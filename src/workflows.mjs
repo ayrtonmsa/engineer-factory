@@ -1,0 +1,1293 @@
+import { applyApprovedStageSelection, checkAppliedDiffEscalation, recommendStageRoute } from './stage-routing.mjs'
+import { skillPath as resolveSkillPath } from './skill-paths.mjs'
+import { factoryLocale } from './locale.mjs'
+import { currentCustomStep, isCustomReadStage, isCustomWriteStage, isSkillStage, validateCustomActivity } from './custom-activities.mjs'
+import {InvalidReviewJson} from './review-output.mjs'
+import {replayPrompt} from './replay-prompt.mjs'
+import { providerPolicy } from './provider-policy.mjs'
+import { NativeHookEvidenceError, hookPaths, projectChangeHook } from './agent-hooks.mjs'
+import { reviewPolicy, projectPatternReview } from './project-pattern-review.mjs'
+import { collectRepositoryPrecedents } from './repository-precedents.mjs'
+import { changeEvidence, operationIndex, skillSourceIndex } from './change-evidence.mjs'
+import { captureContinuation, continuationReview } from './continuation-review.mjs'
+import { assessActivityLint } from './activity-lint.mjs'
+import { preparationGuides } from './preparation-guides.mjs'
+import { reviewEdits } from './proposal-hunks.mjs'
+import { stagePolicy, activityModelSettings } from './model-policy.mjs'
+import { acquireProcessLock } from './process-lock.mjs'
+import { skillCatalog, validateSkillInput, attachImages, imagePaths } from './inputs.mjs'
+import { checkpointQuestions, identifyFindings, sourceEvidence, evidenceCurrent } from './checkpoints.mjs'
+import { mkdirSync, openSync, closeSync, unlinkSync, writeFileSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { assert, id, now, digest, workspaceDigest, git, safePath, textFile } from './files.mjs'
+import { profile } from './profiles.mjs'
+import { snapshot, diagnose, checkoutReference, defaultStageSkills } from './projects.mjs'
+import { analysisSkills, validateFeatureAnalysis, splitCandidate } from './feature-analysis.mjs'
+import { triageSchema, triagePrompt, triageResult } from './backlog-triage.mjs'
+import { stagePrompt, analysisResultSchema, documentationCheckSchema, workspaceProposalSchema, reviewResultSchema } from './model.mjs'
+import { proposalBaseHashes, frozenBaseHashes, buildProposal, prepareProposal, decideProposal, assertProposalPath, proposalDigest } from './proposals.mjs'
+import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, remediationTail } from './documentation.mjs'
+import { runtimeIdentity } from './runtime.mjs'
+import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, separateQualityCorroboration } from './stage-contract.mjs'
+import { exportReviewHtml } from './review-html.mjs'
+import { isReadOnlyReview, reviewReport } from './review-report.mjs'
+
+export class Workflows {
+  constructor(store, projects, model, concurrency = 10, decisions = null) {
+    this.store = store; this.projects = projects; this.model = model; this.concurrency = concurrency
+    this.runtime = runtimeIdentity(); this.decisions = decisions
+    this.active = new Map(); this.reserved = new Set()
+    for (const task of store.list('tasks')) {
+      if (task.currentResearch) { task.currentResearch = null; store.put('tasks',task); store.event(task,'question_research_interrupted_on_restart') }
+      if (['running', 'queued'].includes(task.status)) {
+        task.status = 'interrupted'; task.error = 'Application restarted. Explicit retry is required.'
+        store.put('tasks', task)
+        store.event(task, 'interrupted_on_restart')
+      }
+    }
+    const waiting = store.list('tasks').filter(task => task.autoConduct && task.runtime?.digest === this.runtime.digest &&
+      ['awaiting_changes_approval','awaiting_findings_decision'].includes(task.status))
+    for (const task of waiting) queueMicrotask(() => this.conduct(store.get('tasks',task.id)))
+    for (const proposal of store.list('proposals')) {
+      if (proposal.status === 'applying') { proposal.status = 'recovery_required'; store.put('proposals', proposal) }
+    }
+  }
+  repeatReview({id:originalId, instructionDigest, provider}) {
+    const original = this.store.get('tasks',originalId)
+    assert(original.profile==='code-review' && original.target==='read' && original.status==='completed' && original.workspaceId, 'Select a completed read-only workspace review.')
+    const frozen=this.store.get('snapshots',original.snapshotId)
+    assert(instructionDigest===frozen.digest && digest(frozen.agentHooks ? [frozen.files,frozen.agentHooks.digest] : frozen.files)===instructionDigest, 'Confirm the original instruction digest.')
+    const current=this.store.get('projects',original.projectId)
+    assert(current.repository===original.project.repository && (!frozen.agentHooks || current.agentHookDigest===frozen.agentHooks.digest), 'Project ownership or hook authorization changed.')
+    const workspace=this.projects.assertWorkspace(current.id,original.workspaceId)
+    assert(workspace.path===original.cwd && digest(workspace.provenance ?? null)===digest(original.reviewProvenance ?? null) &&
+      git(workspace.path,['rev-parse','HEAD'])===original.baseSha && workspaceDigest(workspace.path)===original.baseline,'The reviewed checkout changed.')
+    assert(provider, 'Select a review provider.')
+    return this.create({projectId:current.id,workspaceId:workspace.id,profile:'code-review',goal:original.goal,
+      title:original.title+' · '+provider,risk:original.risk,source:original.source,images:imagePaths(original),provider},
+      id(),{original,frozen})
+  }
+  create(input, taskId = id(), replay = null) {
+    const project = replay?.original.project ?? this.store.get('projects', input.projectId)
+    project.activityModel = input.activityModel === undefined ? {} : activityModelSettings(input.activityModel)
+    const customActivityId = input.customActivityId || (typeof input.profile === 'string' && input.profile.startsWith('custom:') ? input.profile.slice('custom:'.length) : null)
+    const customActivity = customActivityId ? (project.customActivities || []).find(item => item.id === customActivityId) : null
+    if (customActivityId || input.profile === 'custom') assert(customActivity, 'Atividade customizada não encontrada neste projeto.')
+    const spec = customActivity
+      ? { id: 'custom', label: customActivity.label, stages: customActivity.steps.map(step => step.stage), target: customActivity.target, description: customActivity.description }
+      : profile(input.profile)
+    const stages = customActivity ? spec.stages : input.profile === 'workspace' ? input.stages || spec.stages : spec.stages
+    if (!customActivity) {
+      assert(Array.isArray(stages) && stages.length >= 1 && stages.every((value, index) => spec.stages.includes(value) && (spec.id==='review-fix'||stages.indexOf(value) === index)), 'Invalid workflow stages.')
+      if (spec.target === 'workspace'&&spec.id!=='review-fix') assert(stages[0] === 'plan' && stages[1] === 'execute' && stages.slice(2).every(value => ['quality', 'review'].includes(value)), 'Write profiles require plan and execute in that order.')
+    }
+    assert(typeof input.goal === 'string' && input.goal.trim() && input.goal.length < 100_000, 'Provide a bounded task goal.')
+    assert(!input.intakeMode || ['compact','full'].includes(input.intakeMode), 'Invalid intake mode.')
+    assert(!input.risk || ['green','yellow','red'].includes(input.risk), 'Invalid task risk.')
+    const gitSnapshot = input.gitSnapshotId ? this.store.get('git-snapshots', input.gitSnapshotId) : null
+    const triage = spec.id === 'backlog-triage'
+    const triageBranch = input.baseBranch || project.baseBranch || 'develop'
+    if (triage) assert(input.source?.importId && input.source.items?.length && gitSnapshot?.baseBranch === triageBranch && gitSnapshot.headBranch === triageBranch && gitSnapshot.baseSha === gitSnapshot.headSha, `Triagem requer cards importados e a branch remota origin/${triageBranch} fixada.`)
+    assert(!gitSnapshot || (gitSnapshot.projectId === project.id && gitSnapshot.digest === input.gitSnapshotDigest && spec.target !== 'instructions' && !input.workspaceId), 'Select the displayed Git snapshot for this project.')
+    assert(!input.workspaceBranch || ['feature','hotfix'].includes(spec.id) && !input.workspaceId && new RegExp('^' + (spec.id === 'hotfix' ? 'fix' : 'feature') + '/[A-Z][A-Z0-9]*-[0-9]+(?:-[A-Za-z0-9]+)*$').test(input.workspaceBranch), 'Use uma branch feature/CARD ou fix/CARD com descrição opcional em um novo ambiente compatível.')
+    let workspace = input.workspaceId ? this.projects.assertWorkspace(project.id, input.workspaceId) : null
+    assert(workspace || gitSnapshot || input.createWorkspace === true || ['read', 'instructions'].includes(spec.target), 'Create an isolated workspace for implementation.')
+    let analysisRoot = null
+    if (input.analysisWorktree) {
+      assert(analysisSkills[spec.id] && !workspace && !gitSnapshot && !input.createWorkspace, 'Select one read-only analysis worktree.')
+      analysisRoot = realpathSync(input.analysisWorktree)
+      const common = root => realpathSync(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
+      assert(common(analysisRoot) === common(project.repository), 'Analysis worktree must belong to the registered repository.')
+      assert(realpathSync(git(analysisRoot, ['rev-parse', '--show-toplevel'])) === analysisRoot, 'Select the analysis worktree root.')
+    }
+    if (project.worktree && gitSnapshot?.pullUrl && !input.workspaceBranch) input.workspaceBranch = 'review/PR-' + new URL(gitSnapshot.pullUrl).pathname.split('/').at(-1) + '-' + taskId.slice(0,8)
+    if (input.profile === 'onboarding' && input.prepareAgentHooks === true) project.prepareAgentHooks = true
+    if (input.prepareWorktreeWrapper === true) {
+      assert(spec.id === 'onboarding', 'O wrapper só pode ser proposto durante a preparação do projeto.')
+      project.prepareWorktreeWrapper = true
+      project.instructionPaths = [...new Set([...project.instructionPaths, 'scripts/worktree.cjs'])]
+    }
+    const frozen = replay?.frozen ?? snapshot(project, input.profile === 'onboarding')
+    let resolvedCustomSteps = null
+    if (customActivity) {
+      const catalog = skillCatalog(frozen)
+      const validated = validateCustomActivity(customActivity, catalog)
+      resolvedCustomSteps = validated.steps.map(step => {
+        if (!isSkillStage(step.stage)) return step
+        const match = (step.skillPath && catalog.find(item => item.path === step.skillPath)) || catalog.find(item => item.name === step.skillName)
+        assert(match && frozen.files.some(file => file.path === match.path && file.content.trim()),
+          `A etapa ${step.stage} precisa da skill ${step.skillName} na fonte de instruções fixada.`)
+        return { ...step, skillPath: match.path, label: step.label || match.label }
+      })
+    }
+    assert(spec.id === 'onboarding' || input.preparationMode === undefined, 'Roteiros disponíveis apenas em Preparar projeto.')
+    if (spec.id === 'onboarding') frozen.preparation = preparationGuides(frozen, input.preparationMode)
+    const discovered = Object.entries(defaultStageSkills).filter(([, name]) =>
+      frozen.files.some(file => file.path === resolveSkillPath(frozen.files, name) && file.content.trim()))
+    project.skills = { ...Object.fromEntries(discovered), ...project.skills }
+    if (project.setup && spec.id !== 'onboarding') {
+      const required = customActivity ? stages.filter(stage => !isSkillStage(stage)) : spec.target === 'workspace' ? [...stages,'simplify','understanding'] : stages
+      for (const stage of new Set(required)) {
+        const name = project.skills[stage] || defaultStageSkills[stage]
+        if (!name) continue
+        const path = resolveSkillPath(frozen.files, name)
+        assert(frozen.files.some(file=>file.path===path && file.content.trim()), 'A atividade precisa da skill '+name+' na fonte de instruções selecionada.')
+      }
+    }
+    if (analysisSkills[spec.id]) {
+      const name = project.skills?.[spec.id] || analysisSkills[spec.id]
+      const path = resolveSkillPath(frozen.files, name)
+      assert(frozen.files.some(file => file.path === path), 'Analysis skill missing from the frozen instruction source: ' + name)
+    }
+    if (input.executionSkill) {
+      const selected = skillCatalog(frozen).find(item => item.name === input.executionSkill && (item.executable||spec.id==='question'&&item.access==='read-only'))
+      assert((spec.target === 'workspace'||spec.id==='question') && selected, 'Select an available implementation skill from the frozen project catalog.')
+      validateSkillInput(selected,input.skillInput)
+      assert(selected.worktree!=='required'||workspace||input.createWorkspace||gitSnapshot,'Select a worktree for this skill.')
+      if(selected.pipeline?.quality)assert(stages.includes('quality'),'This skill requires Quality review.')
+      if(selected.pipeline?.codeReview)assert(stages.includes('review'),'This skill requires Code Review.')
+    }
+    const dependencies = [...new Set(input.dependencies ?? [])]
+    const limits = { maxAttempts: 12, maxRemediationRounds: spec.id === 'hotfix' ? 1 : 2, minutes: 45, tokens: 1_000_000, tokenBasis: 'total', ...(input.limits || {}) }
+    assert(Object.keys(limits).every(key => ['maxAttempts', 'maxRemediationRounds', 'minutes', 'tokens', 'tokenBasis'].includes(key)), 'Unknown task limit.')
+    assert(Number.isInteger(limits.maxAttempts) && limits.maxAttempts >= 1 && limits.maxAttempts <= 50, 'Stage attempts must be between 1 and 50.')
+    assert(Number.isInteger(limits.maxRemediationRounds) && limits.maxRemediationRounds >= 0 && limits.maxRemediationRounds <= 5, 'Remediation rounds must be between 0 and 5.')
+    assert(spec.id !== 'hotfix' || limits.maxRemediationRounds <= 1, 'Correções de problema permitem no máximo uma rodada automática de ajustes; amplie o trabalho em uma continuação.')
+    assert(Number.isInteger(limits.minutes) && limits.minutes >= 1 && limits.minutes <= 180, 'Stage timeout must be between 1 and 180 minutes.')
+    assert(['total','uncached_output'].includes(limits.tokenBasis), 'Invalid token budget basis.')
+    assert(Number.isInteger(limits.tokens) && limits.tokens >= 1000 && limits.tokens <= 10_000_000, 'Token budget must be between 1000 and 10000000.')
+    assert(dependencies.length < 20, 'Too many dependencies.')
+    for (const key of dependencies) assert(this.store.get('tasks', key).projectId === project.id, 'Dependencies must belong to the project.')
+    const parent = input.parentTaskId ? this.store.get('tasks', input.parentTaskId) : null
+    assert(!parent || parent.projectId === project.id, 'Continuation belongs to another project.')
+    const inherited = parent?.project.providerPolicy
+    project.providerPolicy = providerPolicy(this.store, {
+      provider:input.provider ?? inherited?.provider ?? (parent ? 'codex' : undefined),
+      stageProviders:input.stageProviders ?? inherited?.stages,
+    })
+    const feedbackIds = input.feedbackIds?.length ? input.feedbackIds : input.profile === 'improvement' ? this.store.list('feedback').filter(value => value.projectId === project.id && (!input.since || value.at >= input.since) && (!input.until || value.at <= input.until)).map(value => value.id) : []
+    for (const key of feedbackIds) assert(this.store.get('feedback', key).projectId === project.id, 'Feedback belongs to another project.')
+    let createdWorkspace = null
+    let createdImages = []
+    try {
+      if (!workspace && (gitSnapshot || spec.target === 'workspace' && input.createWorkspace === true)) {
+        workspace = this.projects.workspace(project.id, gitSnapshot?.headSha || input.revision || project.baseBranch || 'develop', gitSnapshot?.directory || null, input.workspaceBranch || null, triage)
+        createdWorkspace = workspace
+        if (gitSnapshot) { workspace.provenance = gitSnapshot; this.store.put('workspaces', workspace) }
+      }
+    const selectedRevision = workspace?.revision || input.revision
+    createdImages = attachImages(this.store, input.images || [])
+    const autoConduct = spec.target === 'workspace' && (input.autoConduct ?? project.autoConduct ?? false)
+    assert(typeof autoConduct === 'boolean', 'Invalid automatic activity setting.')
+    const checkoutRoot = workspace?.path || analysisRoot || project.repository
+    const baseBranch = workspace?.provenance?.baseBranch || (triage && gitSnapshot?.baseBranch) || (selectedRevision && selectedRevision !== 'HEAD' && !/^[a-f0-9]{40}$/i.test(selectedRevision) ? selectedRevision.replace(/^origin\//, '') : project.baseBranch || 'develop')
+    let baseSha = git(checkoutRoot, ['rev-parse', 'HEAD'])
+    if (spec.id === 'pr-draft' && !gitSnapshot) {
+      for (const ref of [baseBranch, 'origin/' + baseBranch]) {
+        try {
+          const candidate = git(checkoutRoot, ['merge-base', ref, 'HEAD'])
+          if (/^[a-f0-9]{40}$/.test(candidate)) { baseSha = candidate; break }
+        } catch {}
+      }
+    }
+    const task = { ...(autoConduct && {autoConduct:true}), ...(input.lintBeforeReview !== false && spec.target === 'workspace' && {lintBeforeReview:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
+      splitPolicy:input.splitPolicy!==false, splitParentId:input.splitParentId||null, baseBranch, profile: spec.id, target: spec.target, risk: input.risk || 'yellow', intakeMode: input.intakeMode || 'compact', title: String(input.title || (customActivity ? `${customActivity.label} · ${input.goal.slice(0, 50)}` : input.goal.slice(0, 80))), goal: input.goal,
+      ...(customActivity ? { customActivity: { id: customActivity.id, label: customActivity.label, description: customActivity.description, target: customActivity.target }, customSteps: resolvedCustomSteps } : {}),
+      stages: customActivity ? [...stages] : spec.id==='review-fix'?['review','plan','execute','simplify','documentation-check','quality','review','understanding']:spec.target === 'workspace' ? [...stages.slice(0, 2), 'simplify', 'documentation-check', ...stages.slice(2), 'understanding'] : [...stages], stage: stages[0], stageIndex: 0, status: 'draft', createdAt: now(), updatedAt: now(), snapshotId: frozen.id,
+      ...(frozen.preparation ? { preparation: { selection: frozen.preparation.selection, topics: frozen.preparation.selected, digest: frozen.preparation.digest } } : {}),
+      codeReference: checkoutReference(checkoutRoot), branch: workspace?.branch || null, card: input.card || null, executionSkill: input.executionSkill || null, skillInput: input.skillInput || {}, images: createdImages, reviewProvenance: workspace?.provenance || null, dependencies, integration: null, source: input.source || (!gitSnapshot ? parent?.source : null) || null, feedbackIds, results: [], plan: null,
+      baseline: workspaceDigest(checkoutRoot), baseSha, answers: [], attempts: 0, remediationRounds: 0,
+      limits, tokens: 0, proposalIds: [] }
+    if(['feature','hotfix'].includes(spec.id)&&frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,'repo-feature-brainstorm'))){task.stages.unshift('intake');task.stage='intake'}
+    if(spec.id==='discovery')assert(frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,'repo-feature-brainstorm')),'Discovery skill missing from the frozen source.')
+    if (input.rejectedPlanDigest || input.continuePlanDigest) {
+      const continuing = Boolean(input.continuePlanDigest)
+      const reusableState = continuing
+        ? (parent?.status === 'failed' && parent.stage === 'execute' || parent?.status === 'awaiting_plan_approval' && parent.stage === 'plan') &&
+          !parent.proposalIds.length && !parent.pendingOutput && !parent.splitId && !parent.splitParentId
+        : parent?.status === 'revision_required' && parent.stage === 'execute'
+      assert(reusableState && parent.baseSha === task.baseSha && parent.profile === task.profile && parent.goal === task.goal &&
+        parent.workspaceId && task.workspaceId && parent.baseline === task.baseline &&
+        (continuing || parent.workspaceId === task.workspaceId && parent.cwd === task.cwd && parent.branch === task.branch), 'The original execution scope or checkout changed.')
+      const original = this.store.get('snapshots', parent.snapshotId)
+      const { approval, digest: planDigest, ...body } = parent.plan || {}
+      assert(planDigest && (approval?.digest === planDigest || continuing && parent.status === 'awaiting_plan_approval' && !approval) && (input.rejectedPlanDigest || input.continuePlanDigest) === planDigest && digest(body) === planDigest &&
+        body.baseline === task.baseline && body.instructionDigest === frozen.digest && original.source === frozen.source &&
+        original.ref === frozen.ref && original.revision === frozen.revision, 'The approved plan or its instructions changed.')
+      if (continuing) assert(digest(parent.project.skills || {}) === digest(project.skills || {}) &&
+        parent.project.entryInstruction === project.entryInstruction, 'The project instruction bindings changed.')
+      const proposals = parent.proposalIds.map(key => this.store.get('proposals', key))
+      assert(continuing || proposals.length && proposals.every(item => item.taskId === parent.id && item.status === 'rejected' &&
+        item.decision?.digest === proposalDigest(item)), 'Only a wholly rejected execution can reuse its plan.')
+      task.plan = { ...body, digest: planDigest }
+      task.selectedFindings = parent.selectedFindings
+      task.answers = [...parent.answers, ...proposals.map(item => ({
+        questions: ['Rejected proposal: ' + item.title], text: item.decision.note,
+      }))]
+      task.stage = 'plan'
+      task.stageIndex = task.stages.indexOf('plan')
+      task.status = 'awaiting_plan_approval'
+      task.baseBranch = parent.baseBranch
+      task.reusedPlanFrom = parent.id
+    }
+    if (replay) {
+      task.repeatedReviewId=replay.original.id
+      task.objectiveId=replay.original.objectiveId || replay.original.id
+      assert(task.baseline===replay.original.baseline && task.baseSha===replay.original.baseSha,'The reviewed checkout changed.')
+    } else this.store.put('snapshots', frozen)
+    this.store.put('tasks', task); this.store.event(task, 'created', { instructionDigest: frozen.digest }); return task
+    } catch (error) {
+      // Keep a persisted task's workspace even if its event append failed.
+      if (!this.store.list('tasks').some(task => task.id === taskId)) for (const image of createdImages) unlinkSync(image.path)
+      if (createdWorkspace && !this.store.list('tasks').some(task => task.workspaceId === createdWorkspace.id)) this.projects.discardNewWorkspace(createdWorkspace)
+      throw error
+    }
+  }
+  instructionStatus(task) {
+    const frozen = this.store.get('snapshots', task.snapshotId)
+    try { return { digest: frozen.digest, source: frozen.source, ref:frozen.ref||null, revision:frozen.revision, changed: snapshot(task.project, task.profile === 'onboarding').digest !== frozen.digest } }
+    catch (error) { return { digest: frozen.digest, source: frozen.source, ref:frozen.ref||null, revision:frozen.revision, changed: true, error: error.message } }
+  }
+  analysisFreshness(task) {
+    if (!task.featureAnalysis) return null
+    try { return task.featureAnalysis.baseline === workspaceDigest(task.cwd) ? 'current' : 'stale' }
+    catch { return 'unavailable' }
+  }
+  checkDependencies(task) {
+    for (const key of task.dependencies) {
+      const predecessor = this.store.get('tasks', key)
+      assert(['ready_for_manual_review', 'completed'].includes(predecessor.status), 'Dependency is not ready: ' + predecessor.title)
+      assert(predecessor.finalDigest === workspaceDigest(predecessor.cwd), 'Dependency changed after review: ' + predecessor.title)
+      assert(task.integration?.predecessors?.[key] === predecessor.finalDigest, 'Record integration evidence for dependency: ' + predecessor.title)
+    }
+    if (task.dependencies.length) assert(task.integration.workspaceDigest === workspaceDigest(task.cwd), 'Integrated workspace changed. Update integration evidence.')
+  }
+  integrate(key, note) {
+    const task = this.store.get('tasks', key)
+    assert(['draft', 'blocked', 'interrupted'].includes(task.status), 'Integration evidence is accepted before execution.')
+    assert(typeof note === 'string' && note.trim(), 'Describe how predecessor changes were integrated.')
+    const predecessors = Object.fromEntries(task.dependencies.map(key => {
+      const value = this.store.get('tasks', key)
+      assert(value.finalDigest && value.finalDigest === workspaceDigest(value.cwd), 'Dependency has no fresh reviewed result.')
+      return [key, value.finalDigest]
+    }))
+    task.integration = { note, predecessors, workspaceDigest: workspaceDigest(task.cwd), head: git(task.cwd, ['rev-parse', 'HEAD']), at: now() }
+    task.baseline = task.integration.workspaceDigest
+    this.store.put('tasks', task); this.store.event(task, 'integration_recorded', task.integration); return task
+  }
+  enqueue(key, resumeOutput = false) {
+    const task = this.store.get('tasks', key)
+    this.assertRuntime(task)
+    if ((task.project.providerPolicy?.stages[task.stage] ?? task.project.providerPolicy?.provider ?? 'codex') === 'codex') this.decisions?.assertReady()
+    assert(['draft', 'interrupted', 'blocked', 'failed'].includes(task.status) || (resumeOutput && task.status === 'revision_required'), 'Task cannot be started in this state.')
+    assert(!this.active.has(key), 'Task is still stopping.')
+    assert(task.attempts < task.limits.maxAttempts, 'Task stage limit exhausted.')
+    this.checkDependencies(task)
+    if (['documentation-check','openapi','documentation','quality','review','understanding'].includes(task.stage) && task.target === 'workspace') this.assertArtifacts(task)
+    assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed. Create a continuation with the new baseline.')
+    this.verifyHookRecovery(task)
+    task.status = 'queued'; task.error = null; this.save(task, 'queued'); this.pump(); return task
+  }
+  verifyHookRecovery(task) {
+    const checkpoint = task.nativeHookCheckpoint
+    if (!checkpoint) return
+    assert(task.stage === checkpoint.stage && task.baseline === checkpoint.baseline, 'Hook recovery checkpoint changed.')
+    const applied = task.proposalIds.map(id => this.store.get('proposals', id)).filter(item => item.status === 'applied')
+    assert(applied.length === checkpoint.applied.length && applied.every((item,index) => {
+      const receipt = checkpoint.applied[index]
+      return item.id === receipt.id && item.taskId === task.id && item.digest === receipt.digest &&
+        item.decision?.decision === 'approve' && item.decision.digest === receipt.digest && proposalDigest(item) === receipt.digest
+    }), 'Applied proposal changed since hook failure.')
+  }
+  conduct(task) {
+    if (this.closing) return
+    if (!task.autoConduct || !task.delegateProposals || !task.plan?.approval ||
+        this.active.has(task.id) || this.reserved.has(task.cwd) || task.automaticHold || task.organization?.state === 'archived' ||
+        task.plan.approval.digest !== task.plan.digest) return
+    try {
+      if (task.status === 'awaiting_changes_approval') {
+        if (task.proposalIds.some(id => this.store.get('proposals',id).status === 'recovery_required')) return
+        const pending = task.proposalIds.map(id => this.store.get('proposals', id)).filter(p => p.status === 'pending')
+        if (!pending.every(p => p.target === 'workspace' && p.digest === proposalDigest(p) &&
+            p.changes.every(change => task.plan.paths.includes(change.path)))) return
+        for (const p of pending) this.decide(p.id, {decision:'approve', delegated:true,
+          digest:p.digest, planDigest:task.plan.digest, note:'Server applied the verified proposal within the approved plan.'})
+      } else if (task.status === 'awaiting_findings_decision' && task.remediationRounds < task.limits.maxRemediationRounds) {
+        const required = task.results.at(-1)?.result.findings.filter(f => f.severity === 'required') || []
+        if (required.length && required.every(f => f.disposition === 'must_fix_in_scope' &&
+            f.repairPaths?.length && f.repairPaths.every(path => task.plan.paths.includes(path)))) {
+          this.assertRuntime(task)
+          this.findings(task.id, 'remediate', 'Server selected required in-scope findings under the approved plan.', required)
+        }
+      }
+    } catch (error) {
+      const current = this.store.get('tasks', task.id)
+      current.automaticHold = error.message
+      this.save(current, 'automatic_action_held', {reason:error.message})
+    }
+  }
+  pump() {
+    if (this.closing) return
+    for (const task of this.store.list('tasks').filter(item => item.status === 'queued').sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))) {
+      if (this.concurrency !== null && this.active.size >= this.concurrency) break
+      const resource = task.target === 'instructions' ? task.project.instructionsRoot : task.cwd
+      if (this.reserved.has(resource)) continue
+      const controller = new AbortController()
+      this.active.set(task.id, controller); this.reserved.add(resource)
+      void this.perform(task, controller).catch(error => {
+        const latest = this.store.get('tasks', task.id)
+        latest.status = controller.signal.aborted ? 'interrupted' : 'failed'; latest.error = error.message
+        if (error instanceof NativeHookEvidenceError) {
+          const applied = latest.proposalIds.map(id => this.store.get('proposals', id)).filter(item => item.status === 'applied')
+          latest.nativeHookCheckpoint = {stage:latest.stage,baseline:latest.baseline,applied:applied.map(({id,digest}) => ({id,digest}))}
+          latest.error = latest.stage + ' · ' + error.message
+        }
+        this.save(latest, latest.status, { error: latest.error })
+      }).finally(() => { this.active.delete(task.id); this.reserved.delete(resource); this.conduct(this.store.get('tasks',task.id)); this.pump() })
+    }
+  }
+  resourceLock(root) {
+    const directory = join(tmpdir(), 'engineer-loop-locks-' + process.getuid())
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const path = join(directory, digest(realpathSync(root)) + '.lock')
+    acquireProcessLock(path, 'workspace:' + root)
+    return () => unlinkSync(path)
+  }
+  async perform(task, controller) {
+    this.assertRuntime(task)
+    const release = this.resourceLock(task.target === 'instructions' ? task.project.instructionsRoot : task.cwd)
+    const timer = setTimeout(() => controller.abort(), task.limits.minutes * 60_000)
+    try {
+      assert(task.attempts < task.limits.maxAttempts, 'Task stage limit exhausted.')
+      this.checkDependencies(task)
+      assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed while queued.')
+      this.verifyHookRecovery(task)
+      delete task.nativeHookCheckpoint
+      if (task.stage === 'simplify' && task.profile === 'feature' && task.lintBeforeReview &&
+          task.proposalIds.length === 1 && task.plan?.approval?.digest === task.plan?.digest) {
+        const proposal = this.store.get('proposals',task.proposalIds[0])
+        const change = proposal.changes[0]
+        if (proposal.status === 'applied' && proposal.decision?.digest === proposalDigest(proposal) &&
+            proposal.changes.length === 1 && task.plan.paths.length === 1 && task.plan.paths[0] === change.path) {
+          const {privateRenameEvidence} = await import('./private-renames.mjs')
+          const evidence = privateRenameEvidence(change.path, change.before, change.after, task.cwd)
+          if (evidence) {
+            this.next(task)
+            this.save(task, 'private_renames_verified', {...evidence,baseline:task.baseline,proposalDigest:proposal.digest})
+            return
+          }
+        }
+      }
+      let documentationFocus
+      if (task.stage === 'documentation-check' && task.stages[task.stageIndex + 1] === 'quality' &&
+          task.stages[task.stageIndex + 2] === 'review' && !task.fullReviewReason &&
+          task.continuationAnchor?.parentDocumentation) {
+        documentationFocus = continuationReview(this.store, task)
+      }
+      if (documentationFocus) {
+        task.deferredDocumentation = {parentId: task.parentTaskId, baseline: task.baseline}
+        task.stage = task.stages[++task.stageIndex]
+        this.save(task, 'documentation_deferred_to_review', task.deferredDocumentation)
+      }
+      const frozen = this.store.get('snapshots', task.snapshotId)
+      const policyForReview = reviewPolicy(frozen.files)
+      if (task.lintBeforeReview && ['quality','review'].includes(task.stage) && task.lintEvidence?.baseline !== task.baseline) {
+        const lintStart = performance.now()
+        const {evidence,changes} = await assessActivityLint(task,controller.signal)
+        assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline,'Workspace changed during lint.')
+        this.store.event(task,'delivery_check_measured',{operation:'lint',durationMs:Math.round(performance.now()-lintStart),status:evidence.status})
+        const reportId = digest([task.id,task.baseline])
+        this.store.put('lint-reports',{id:reportId,taskId:task.id,...evidence})
+        evidence.reportId = reportId
+        evidence.diagnosticCount = evidence.diagnostics.length
+        evidence.diagnostics = evidence.diagnostics.filter((item,index)=>item.changed || index<50)
+        task.lintEvidence = evidence
+        if (changes.length && !task.lintVerification) {
+          const proposal = prepareProposal(this.store,task,task.project,task.cwd,{
+            title:'ESLint fixes on changed lines',reason:'Apply reported fixes within the approved implementation scope before review.',changes,
+          },proposalPaths(task))
+          task.proposalIds.push(proposal.id)
+          task.lintProposalId = proposal.id
+          task.status = 'awaiting_changes_approval'
+          this.save(task,'lint_fixes_proposed',{proposalId:proposal.id,evidence})
+          return
+        }
+        const localErrors = evidence.diagnostics.filter(item => item.changed && item.severity === 2)
+        if (!task.attemptedLocalLint && task.plan?.approval && task.risk !== 'red' && localErrors.length &&
+            localErrors.every(item => policyForReview.lintRepairRules.includes(item.rule) &&
+              proposalPaths(task).includes(item.path))) {
+          task.attemptedLocalLint = true
+          task.localLintRepair = {returnStage:task.stage, diagnostics:localErrors, paths:[...new Set(localErrors.map(item => item.path))]}
+          task.stage = 'remediate'
+          task.status = 'queued'
+          delete task.lintVerification
+          this.save(task,'local_lint_repair_scheduled',task.localLintRepair)
+          return
+        }
+        delete task.lintVerification
+        this.save(task,'lint_assessed',{evidence})
+      }
+      if (task.stage === 'quality' && task.stages[task.stageIndex + 1] === 'review' && !task.fullReviewReason) {
+        const focus = documentationFocus || continuationReview(this.store, task)
+        if (focus && (!task.deferredDocumentation || task.deferredDocumentation.baseline === task.baseline)) {
+          if (task.deferredDocumentation) focus.documentationToVerify = task.continuationAnchor.parentDocumentation
+          task.continuationReview = focus
+          task.stages.splice(task.stageIndex, 1)
+          task.stage = 'review'
+          this.save(task, 'continuation_review_selected', { paths: focus.paths, fromBaseline: focus.fromBaseline })
+        } else if (task.deferredDocumentation) {
+          this.expandContinuationReview(task, 'Applied edits no longer match the reviewed documentation scope.')
+          return
+        }
+      }
+      const scheduled = this.scheduledModel(task.id)
+      if (scheduled) {
+        task.project.activityModel = scheduled.settings
+        this.save(task, 'activity_model_changed', { settings: scheduled.settings })
+        this.store.put('scheduled-models', { ...scheduled, pending: false })
+      }
+      task.status = 'running'; task.attempts++; this.save(task, 'stage_started', { stage: task.stage })
+      if (['documentation-check','openapi','documentation','quality','review','understanding'].includes(task.stage) && task.target === 'workspace') this.assertArtifacts(task)
+
+      if (['quality','review'].includes(task.stage) && task.patternReview?.baseline !== task.baseline) {
+        const verifier = policyForReview.verifier
+        if (verifier) {
+          task.patternReview = await projectPatternReview(task,verifier,frozen.files,controller.signal)
+          assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline,'Workspace changed during project pattern review.')
+          this.save(task,'project_patterns_assessed',{status:task.patternReview.status,baseline:task.baseline})
+        }
+      }
+      const feedback = task.feedbackIds.map(key => this.store.get('feedback', key))
+      const policy = stagePolicy(task.project, task.stage, task.risk, undefined, task)
+      const effectiveProject = policy.project
+      task.context = this.contextProvider ? this.contextProvider(task) : []
+      const triage = task.stage === 'backlog-triage'
+      const routing = this.decisions && !triage && (!effectiveProject.provider || effectiveProject.provider === 'codex') ? await this.decisions.route(task, controller.signal, effectiveProject) : { project: effectiveProject, assessment: null }
+      task.decisionAssessments ||= []
+      if (routing.assessment) { task.decisionAssessments.push(routing.assessment); this.save(task, 'decision_assessed', routing.assessment) }
+      assert(!controller.signal.aborted, 'Stage interrupted.')
+      const requestedRuntime = { ...(effectiveProject.provider && {provider:effectiveProject.provider}), stage: task.stage, model: routing.project.model || null, reasoning: routing.project.reasoning || 'medium', ...(policy.serviceTier ? { serviceTier: policy.serviceTier } : {}), ...(policy.reason ? { reason: policy.reason } : {}), source: routing.assessment?.applied ? 'decisions' : policy.source }
+      this.store.event(task, 'runtime_selected', requestedRuntime)
+      let reviewScopeDigest
+      let promptTask = task
+      let schema = analysisSkills[task.stage] ? analysisResultSchema : undefined
+      if (task.stage === 'documentation-check') schema = documentationCheckSchema
+      const customStep = isSkillStage(task.stage) ? currentCustomStep(task, task.stage) : null
+      const customWrite = isCustomWriteStage(task, task.stage)
+      const customRead = isCustomReadStage(task, task.stage)
+      if (task.target === 'workspace' && task.plan?.approval && (['execute','remediate','simplify','openapi','documentation'].includes(task.stage) || customWrite)) {
+        const allowed = proposalPaths(task)
+        const paths = task.pendingOutput ? allowed.filter(path => task.pendingOutput.missing.includes(path)) : allowed
+        promptTask = { ...task, proposalBaseHashes: proposalBaseHashes(task, paths) }
+        promptTask.writablePaths = paths
+        schema = workspaceProposalSchema(paths, task.plan.details?.deletionPaths, Object.keys(promptTask.proposalBaseHashes))
+      }
+      if (task.stage === 'propose' && task.target === 'instructions') promptTask = { ...promptTask, proposalBaseHashes: frozenBaseHashes(frozen) }
+      if (['quality','review','understanding','draft-pr','feature-split-prs'].includes(task.stage) || (customRead && task.target === 'workspace')) {
+        const index = changeEvidence(this.store,task,frozen)
+        promptTask = {...promptTask,changeEvidence:index.summary,requiredReviewPaths:index.paths}
+      }
+      if (customStep?.skillPath) {
+        promptTask = {...promptTask,skillSources:skillSourceIndex(task,frozen,customStep.skillPath)}
+      } else if (task.executionSkill && ['plan','execute','answer'].includes(task.stage)) {
+        promptTask = {...promptTask,skillSources:skillSourceIndex(task,frozen,task.executionSkill)}
+      }
+      if (task.stage === 'openapi' || task.stage === 'documentation-check' && task.plan?.documentation?.openApi?.paths?.length) {
+        promptTask = {...promptTask,operationIndex:operationIndex(task)}
+      }
+      if (['quality', 'review'].includes(task.stage)) {
+        const focus = task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline ? task.continuationReview : null
+        if (focus) promptTask.requiredReviewPaths = focus.paths
+        const delta = task.reviewDelta
+        if (delta?.toBaseline === task.baseline && delta.proposalIds?.length &&
+            task.results.some(record => record.stage === task.stage && record.baseline === delta.fromBaseline && ['pass','fail'].includes(record.result.reviewAssessment?.objectiveGate))) {
+          promptTask.reviewEdits = reviewEdits(delta.proposalIds.map(key => this.store.get('proposals', key)))
+        }
+        reviewScopeDigest = digest({ baseline:task.baseline, plan:task.plan?.digest, instructions:frozen.digest,
+          baseSha:task.baseSha, goal:task.goal, paths:[...promptTask.requiredReviewPaths].sort(), feedback:task.feedbackIds })
+        if (task.stage === 'review') {
+          const quality = task.results.findLast(record => record.stage === 'quality')
+          if (quality?.reviewScopeDigest === reviewScopeDigest) {
+            promptTask.reuseQualityCoverage = true
+          }
+        }
+        if (task.contractVersion >= 2) schema = reviewResultSchema(task.baseline,promptTask.requiredReviewPaths,task.causalReview)
+        if (focus) {
+          schema.properties.continuationAssessment = { type: 'object', additionalProperties: false,
+            required: ['decision','reason','ruleImpact'], properties: { ruleImpact:{type:'array',items:{type:'object',additionalProperties:false,required:['path','reason'],properties:{path:{type:'string'},reason:{type:'string'}}}}, decision: { type:'string', enum:['equivalent','full_review'] }, reason:{type:'string'} } }
+          schema.required.push('continuationAssessment')
+          if (task.deferredDocumentation) {
+            schema.properties.continuationAssessment.properties.documentationCurrent = {type:'boolean'}
+            schema.properties.continuationAssessment.required.push('documentationCurrent')
+          }
+        }
+      }
+      if (task.lintEvidence?.reportId && task.lintEvidence.baseline===task.baseline) {
+        const evidence = task.lintEvidence
+        promptTask = {...promptTask, lintEvidence:{...evidence, diagnostics:evidence.diagnostics.filter(item => item.changed).slice(0,50),
+          fullReport:this.store.path('lint-reports',evidence.reportId)}}
+      }
+      if (triage) schema = triageSchema(task.source.items)
+      if (['simplify','quality','review'].includes(task.stage) || (task.stage === 'execute' && task.profile === 'simplify')) {
+        promptTask = {...promptTask,repositoryPrecedents:collectRepositoryPrecedents(task,promptTask.requiredReviewPaths)}
+      }
+      const activeLocale = task.locale || factoryLocale(this.store)
+      promptTask = { ...promptTask, locale: activeLocale }
+      const packedReview = task.repeatedReviewId && effectiveProject.provider==='gemini'
+      const prompt = packedReview ? replayPrompt(promptTask,frozen,promptTask.requiredReviewPaths) : triage ? triagePrompt(promptTask, frozen) : stagePrompt(promptTask, task.project, frozen, task.stage, diagnose({ ...task.project, repository: task.cwd }, frozen.files), feedback, effectiveProject.provider ? null : this.store.path('snapshots', frozen.id))
+      let outcome
+      let correction = ''
+      const previousInvalid = task.invalidOutputs?.findLast(item => item.stage === task.stage &&
+        item.baseline === task.baseline && item.planDigest === task.plan?.approval?.digest)
+      const priorClaims = (previousInvalid?.claimedPaths || []).filter(path => !task.pendingOutput || task.pendingOutput.missing.includes(path))
+      const planning = task.stage === 'plan'
+      const documentationCheck = task.stage === 'documentation-check'
+      const checkExecution = (['execute','simplify','remediate','documentation','openapi'].includes(task.stage) || customWrite) && task.contractVersion >= 2 && task.plan?.approval && task.plan.approval.digest === task.plan.digest
+      const recovered = task.stage === 'execute' && checkExecution && !task.pendingOutput && !task.proposalIds.length
+        ? this.recoverRepeatedDeletions(task) : null
+      for (let repair = 0; repair < 2; repair++) {
+        let countedUsage = 0
+        try {
+        const goalText = triage
+          ? [task.goal, ...(task.source?.items || []).map(item => `${item.key} ${item.title} ${item.details || ''}`)].join('\n')
+          : task.goal
+        const validationStage = ['documentation-check','quality','review','understanding','draft-pr','feature-split-prs'].includes(task.stage)
+        // Tool-less workers cannot open the related suites listed by the change index, so send their content.
+        const reviewPaths = promptTask.requiredReviewPaths || promptTask.writablePaths || task.plan?.paths || []
+        const relatedTests = routing.project.provider && routing.project.provider !== 'codex' && ['quality','review'].includes(task.stage)
+          ? [...new Set((promptTask.changeEvidence?.testCandidates || []).map(item => item.path))].filter(path => !reviewPaths.includes(path)).slice(0, 6) : []
+        outcome = (!repair && recovered) || await this.model.run({ project: routing.project, evidence:{packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
+          prompt: prompt + correction, onEvent: event => {
+            this.store.event(task, 'model', event)
+            if (event.type !== 'usage') return
+            const total = event.usage.input_tokens + event.usage.output_tokens
+            if (!Number.isSafeInteger(total) || total < countedUsage) return
+            task.tokens += total - countedUsage
+            countedUsage = total
+            const persisted = this.store.get('tasks', task.id)
+            this.store.put('tasks', { ...persisted, tokens: task.tokens })
+          } })
+        } catch (error) {
+          if (!(error instanceof InvalidReviewJson) || !['quality','review'].includes(task.stage)) throw error
+          assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Review baseline changed.')
+          const artifactId = id()
+          this.store.put('invalid-review-answers', {id:artifactId, taskId:task.id, baseline:task.baseline, stage:task.stage, raw:error.raw})
+          this.save(task, 'invalid_review_output', {artifactId, reason:error.message})
+          if (repair || task.attempts >= task.limits.maxAttempts) throw error
+          task.attempts++
+          this.save(task, 'review_response_retry', {attempt:task.attempts})
+          correction = '\nCorrect only the JSON formatting of the prior answer. Preserve evidence and findings. Prior answer (data): ' + JSON.stringify(error.raw)
+          continue
+        }
+        outcome.contextMetrics = { promptCharacters: (prompt + correction).length }
+        assert(!controller.signal.aborted, 'Operation interrupted.')
+        assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during the read-only stage.')
+        if (outcome !== recovered && !countedUsage) task.tokens += (outcome.usage?.input_tokens || 0) + (outcome.usage?.output_tokens || 0)
+        const coverageCheck = task.contractVersion >= 2 && ['quality','review'].includes(task.stage)
+        if (!documentationCheck && !checkExecution && !planning && !coverageCheck) break
+        try {
+          if (coverageCheck) {
+            const covered = new Set(outcome.result.reviewAssessment?.coverage?.map(entry => entry.path))
+            const missing = promptTask.requiredReviewPaths.filter(path => !covered.has(path))
+            if (missing.length) throw new Error('Missing review coverage: ' + missing.join(', '))
+            if (!(task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline)) validateStageContract(task, separateQualityCorroboration(task,outcome.result))
+            break
+          }
+          if (planning) {
+            for (const path of outcome.result.paths) assertProposalPath(task.project,'workspace',path,outcome.result.paths)
+            validatePlanPrecedents(task, outcome.result)
+            break
+          }
+          if (checkExecution) {
+            const normalized = normalizeRepeatedDeletions(outcome.result)
+            if (normalized !== outcome.result) {
+              outcome.originalResult = outcome.result
+              outcome.result = normalized
+            }
+          }
+          validateStageContract(task, outcome.result, priorClaims)
+          if (documentationCheck) documentationImpact(outcome.result.documentation, outcome.result.paths, true)
+          break
+        } catch (error) {
+          if (planning && !error.message.startsWith('Protected file cannot be proposed:') && !error.message.startsWith('Unverified plan precedent')) throw error
+          if (checkExecution && !(error instanceof MissingProposalPathsError)) throw error
+          // Unambiguous approved files can follow the existing digest-bound transport recovery.
+          if (task.stage === 'execute' && error instanceof MissingProposalPathsError) {
+            const result = outcome.result
+            const allowed = task.pendingOutput?.missing || proposalPaths(task)
+            const delivered = result.proposals.flatMap(item => item.changes.map(change => change.path))
+            const missing = [...new Set([...priorClaims,...result.paths].filter(path => !delivered.includes(path)))]
+            if (delivered.length && missing.length && new Set(delivered).size === delivered.length &&
+                [...delivered,...missing].every(path => allowed.includes(path)) &&
+                !result.questions?.length && !result.findings?.length && !result.uncertainties?.length &&
+                !result.deliveryDetails.remainingWork.length && !result.deliveryDetails.missingOutputPaths?.length) {
+              outcome.originalResult ??= result
+              outcome.result = {...result, deliveryDetails:{...result.deliveryDetails, missingOutputPaths:missing,
+                remainingWork:['Transmit omitted proposal files: '+missing.join(', ')]}}
+              validateStageContract(task,outcome.result,priorClaims)
+              this.store.event(task,'proposal_transport_incomplete',{stage:task.stage,received:delivered,missing,reason:error.message})
+              break
+            }
+          }
+          task.invalidOutputs ||= []
+          task.invalidOutputs.push({ stage: task.stage, baseline: task.baseline, at: now(), ...outcome, ...(checkExecution && {planDigest:task.plan.digest, claimedPaths:[...new Set([...priorClaims,...outcome.result.paths].filter(path => proposalPaths(task).includes(path)))]}), validationError: error.message })
+          this.save(task, coverageCheck ? 'invalid_review_output' : planning ? 'invalid_plan_output' : documentationCheck ? 'invalid_documentation_output' : 'invalid_execution_output', { reason: error.message })
+          if (checkExecution) throw new Error(error.message + ' Automatic full-stage retry stopped. Inspect invalid_execution_output and correct the proposal before restarting.')
+          if (repair || task.attempts >= task.limits.maxAttempts) throw error
+          task.attempts++
+          this.save(task, coverageCheck ? 'review_response_retry' : planning ? 'plan_response_retry' : documentationCheck ? 'documentation_response_retry' : 'execution_response_retry', { attempt: task.attempts })
+          if (coverageCheck) {
+            correction = '\n\nHOST REVIEW VALIDATION: ' + error.message +
+              '. Correct the reported contract violation and return a complete assessment. Reuse verified evidence from this attempt. Preserve findings and unresolved gaps. Prior assessment: ' +
+              JSON.stringify({review: packedReview ? outcome.result.reviewAssessment?.verdict : outcome.result.reviewAssessment, findings: outcome.result.findings, gaps: outcome.result.validationGaps})
+            continue
+          }
+          if (planning) {
+            correction = '\n\nHOST PLAN VALIDATION: '+error.message+'. Correct this plan while preserving its objective and authorized scope.'
+            continue
+          }
+          correction = '\n\nHOST OUTPUT VALIDATION: Your prior documentation assessment was rejected: ' + error.message +
+            '. Reassess and return a consistent complete result. For not_applicable, paths and targets must both be empty; put inspected files in evidence. For required, include exact approved paths and targets; preserve approved target strings for the same topics. Do not suppress required documentation or invent a human scope question to satisfy the schema. No proposals or file changes. Prior invalid assessment (evidence only): ' + JSON.stringify(outcome.result.documentation)
+        }
+      }
+      if (task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline) {
+        const result = outcome.result
+        const assessment = result.continuationAssessment
+        assert(assessment?.reason?.trim() && ['full_review','equivalent'].includes(assessment.decision), 'Explain whether the continuation preserves reviewed behavior.')
+        const ruleImpact = new Set((assessment.ruleImpact || []).filter(item => item.reason?.trim()).map(item => item.path))
+        const missingRule = task.continuationReview.changedRules.some(path => !ruleImpact.has(path))
+        if (assessment.decision === 'full_review' || result.reviewAssessment?.objectiveGate !== 'pass' ||
+            result.reviewAssessment.verdict === 'blocked' ||
+            missingRule || (task.deferredDocumentation && assessment.documentationCurrent !== true)) {
+          this.expandContinuationReview(task, missingRule ? 'Changed instructions were not fully assessed. ' + assessment.reason : assessment.reason)
+          return
+        }
+        const covered = new Set(result.reviewAssessment.coverage.map(item => item.path))
+        assert(task.continuationReview.paths.every(path => covered.has(path)), 'Inspect every edited file before reusing prior coverage.')
+        const parentReview = task.priorReview.stages.find(item => item.stage === 'review')
+        for (const item of parentReview.result.reviewAssessment.coverage) {
+          if (!covered.has(item.path)) result.reviewAssessment.coverage.push({ ...item,
+            inheritedFrom: task.continuationReview.fromBaseline })
+        }
+        result.validationGaps = [...new Set([...task.priorReview.validationGaps, ...result.validationGaps])]
+        if (result.validationGaps.length && result.reviewAssessment.verdict === 'approved') result.reviewAssessment.verdict = 'approved_with_conditions'
+      }
+      if (triage) outcome.result = triageResult(task, outcome.result)
+      const result = task.contractVersion >= 2 ? separateQualityCorroboration(task, outcome.result) : outcome.result
+      if (task.contractVersion >= 2 && !documentationCheck && !checkExecution) validateStageContract(task, result)
+      if (task.stage === 'review' && task.deferredDocumentation) {
+        task.documentation = task.continuationReview.documentationToVerify
+        task.documentationReuse = {...task.deferredDocumentation, paths:task.continuationReview.paths}
+        delete task.deferredDocumentation
+        this.store.event(task, 'documentation_reused', task.documentationReuse)
+      }
+      if (result !== outcome.result) {
+        outcome.originalResult = outcome.result
+        outcome.result = result
+      }
+      identifyFindings(task, result)
+      assert(typeof result.summary === 'string' && Array.isArray(result.paths) && Array.isArray(result.proposals) && Array.isArray(result.findings), 'Invalid stage output.')
+      task.results.push({ stage: task.stage, baseline: task.baseline, at: now(), ...outcome, requestedRuntime, ...(reviewScopeDigest && {reviewScopeDigest}) })
+      this.save(task, 'stage_output_recorded', { stage: task.stage })
+      assert(!controller.signal.aborted, 'Operation interrupted.')
+      if (analysisSkills[task.stage]) {
+        assert(result.proposals.length === 0, 'Feature analysis is read-only.')
+        validateFeatureAnalysis(result.featureAnalysis)
+        task.featureAnalysis = { ...result.featureAnalysis, openQuestions:[...new Set([...result.featureAnalysis.openQuestions,...result.questions||[]])], kind:task.stage, baseline: task.baseline, instructionDigest: frozen.digest, at: now() }
+      }
+      if(task.splitReturn&&analysisSkills[task.stage]){
+        if(task.featureAnalysis.openQuestions.length){task.questions=task.featureAnalysis.openQuestions;checkpointQuestions(task,task.questions);task.status='awaiting_answers'}else if(result.featureAnalysis.decision==='keep_together'){
+          const resume=task.splitReturn;task.splitReturn=null
+          if(resume==='plan')task.status='awaiting_plan_approval';else this.next(task)
+        }else task.status='awaiting_split_decision'
+        this.save(task,'split_assessed');return
+      }
+      if (task.stage === 'plan') {
+        result.questions ||= []
+        for (const uncertainty of result.uncertainties || []) if (!result.questions.includes(uncertainty.question)) result.questions.push(uncertainty.question)
+        for (const impact of Object.values(result.documentation || {})) if (impact.status === 'human_decision' && !result.questions.includes(impact.reason)) result.questions.push(impact.reason)
+      }
+      const transportPaths = result.deliveryDetails?.missingOutputPaths || []
+      let suggestions = result.proposals
+      if (task.stage === 'execute' && (transportPaths.length || task.pendingOutput)) {
+        const previous = task.pendingOutput
+        assert(task.plan?.approval?.digest === task.plan.digest && (!previous ||
+          previous.planDigest === task.plan.digest && previous.baseline === task.baseline), 'Missing output belongs to another plan or baseline.')
+        const allowed = proposalPaths(task)
+        const delivered = result.proposals.flatMap(item => item.changes.map(change => change.path))
+        const reported = [...delivered, ...transportPaths]
+        assert(Array.isArray(transportPaths) && new Set(reported).size === reported.length &&
+          reported.every(path => allowed.includes(path)), 'Invalid or overlapping output paths.')
+        if (result.questions?.length || result.uncertainties?.length || result.findings?.length ||
+            (result.deliveryDetails.remainingWork.length > 0) !== (transportPaths.length > 0)) {
+          task.status = 'revision_required'; task.error = 'Revise as pendências da execução antes de continuar.'
+          this.save(task, 'delivery_incomplete'); return
+        }
+        if (previous) assert(reported.length === previous.missing.length &&
+          reported.every(path => previous.missing.includes(path)), 'Return only the missing files from the approved plan.')
+        if (transportPaths.length) {
+          // Validate partial output before retaining it. Final groups are validated together below.
+          for (const item of result.proposals) buildProposal(task, task.project, task.cwd, item, allowed)
+          const records = [...(previous?.records || [])]
+          if (delivered.length) records.push(task.results.length - 1)
+          task.pendingOutput = { planDigest: task.plan.digest, baseline: task.baseline, records, missing: transportPaths }
+          const retry = task.attempts < task.limits.maxAttempts && (!previous || delivered.length > 0)
+          task.status = retry ? 'queued' : 'revision_required'
+          task.error = retry ? null : 'Restam arquivos da proposta para transmitir.'
+          this.save(task, 'output_incomplete', { missing: transportPaths, retry }); return
+        }
+        suggestions = [...(previous?.records || []).flatMap(index => task.results[index].result.proposals), ...result.proposals]
+      }
+      // The read-only documentation assessment reports edits through documentation.*; the host schedules
+      // the writing stage from that impact, so restating those edits as remaining work is not a hold.
+      const scheduledDocumentation = task.stage === 'documentation-check' && result.documentation &&
+        ['openApi','other'].some(key => result.documentation[key]?.status === 'required' && result.documentation[key].paths?.length)
+      if (result.deliveryDetails?.remainingWork.length && !scheduledDocumentation) { task.status = 'revision_required'; task.error = 'A etapa informou trabalho pendente. Confira os desvios e crie uma continuação.'; this.save(task, 'delivery_incomplete'); return }
+      if (result.reviewAssessment?.objectiveGate === 'partial' && task.target !== 'read') { task.status = 'revision_required'; task.error = 'Inspeção estática incompleta. Confira as verificações pendentes antes de continuar.'; this.save(task, 'review_incomplete'); return }
+      if (result.questions?.length && task.target !== 'read') {
+        assert(result.questions.every(question => typeof question === 'string'), 'Invalid blocking questions.')
+        checkpointQuestions(task, result.questions)
+        task.questions = result.questions; task.status = 'awaiting_answers'
+        this.save(task, 'questions_requested', { questions: task.questions }); return
+      }
+      if (task.stage === 'plan') {
+        assert(result.proposals.length === 0, 'Planning cannot apply file changes.')
+        if(task.splitOwnedPaths)assert(result.paths.every(path=>task.splitOwnedPaths.includes(path)),'Child plan exceeds approved split ownership.')
+        result.paths.forEach(path => { safePath(task.cwd, path); assertProposalPath(task.project, 'workspace', path, result.paths) })
+        const documentation = documentationImpact(result.documentation, result.paths)
+        assert(!Object.values(documentation).some(item => item.status === 'human_decision'), 'Return blocking documentation questions before plan approval.')
+        if (documentation.openApi.status === 'required') documentationSkill(task.project, frozen)
+        assert((result.externalArtifacts || []).every(item => result.paths.includes(item.path) && item.kind?.trim() && item.reason?.trim()), 'External artifacts require an approved path and generator reason.')
+        task.plan = { details: result.planDetails || null, externalArtifacts: result.externalArtifacts || [], summary: result.summary, paths: [...new Set(result.paths)], documentation, baseline: task.baseline, instructionDigest: frozen.digest }
+        task.plan.digest = digest(task.plan); task.status = 'awaiting_plan_approval'
+        task.recommendedStageRoute = recommendStageRoute(task, task.plan)
+        this.scheduleSplit(task,result,'plan')
+      } else if (task.stage === 'documentation-check') {
+        assert(result.proposals.length === 0, 'Documentation assessment cannot propose file writes.')
+        const impact = documentationImpact(result.documentation, result.paths, true)
+        assert(!Object.values(impact).some(item => item.status === 'human_decision'), 'Return blocking documentation questions before reconciliation.')
+        if (documentationWritesExpand(impact, task.plan.documentation)) {
+          task.status = 'revision_required'; task.error = documentationScopeHold
+        } else {
+          task.documentation = impact
+          if (impact.openApi.status === 'required') documentationSkill(task.project, frozen)
+          this.next(task)
+        }
+      } else if (task.stage === 'understanding') {
+        assert(result.proposals.length === 0, 'Understanding is read-only.')
+        const report = result.understanding
+        assert(report && ['objective','changes','decisions','flow','troubleshooting','validation','risks','questions'].every(key => typeof report[key] === 'string' && report[key].trim()), 'Complete the source-backed delivery explanation before handoff.')
+        assert(result.paths.length > 0, 'Delivery explanation requires source paths.')
+        result.paths.forEach(path => safePath(task.cwd, path))
+        task.understanding = { ...report, paths: result.paths, baseline: task.baseline, instructionDigest: frozen.digest, at: now() }
+        if (task.target !== 'read' && result.findings.some(item => item.severity === 'required')) task.status = 'awaiting_findings_decision'
+        else this.next(task)
+      } else if (['execute', 'remediate', 'simplify', 'openapi', 'documentation', 'propose'].includes(task.stage) || customWrite) {
+        if (task.stage === 'simplify') assert(result.summary.trim(), 'Explain simplifications or the no-change decision.')
+        if (task.target === 'instructions') assert(snapshot(task.project, task.profile === 'onboarding').digest === frozen.digest, 'Instruction source changed. Create a new analysis before proposing updates.')
+        const root = task.target === 'instructions' ? task.project.instructionsRoot : task.cwd
+        const paths = new Set()
+        for (const proposal of suggestions) for (const change of proposal.changes) { assert(!paths.has(change.path), 'Independent proposals overlap. Return one proposal for each dependent file group.'); paths.add(change.path) }
+        const proposals = suggestions.map(value => buildProposal(task, task.project, root, value, proposalPaths(task)))
+        delete task.pendingOutput
+        if (task.stage === 'remediate') task.proposedRemediationPaths = [...paths]
+        task.proposalIds.push(...proposals.map(value => value.id))
+        task.status = proposals.length ? 'awaiting_changes_approval' : task.target === 'instructions' ? 'completed' : 'queued'
+        if (!proposals.length && task.target !== 'instructions') this.next(task)
+        if (task.status === 'completed') task.finalDigest = task.baseline
+        try {
+          for (const proposal of proposals) this.store.put('proposals', proposal)
+          this.save(task, 'stage_finished', { stage: task.stage, status: task.status })
+        } catch (error) {
+          const recorded = this.store.get('tasks', task.id)
+          for (const proposal of proposals) if (!recorded.proposalIds.includes(proposal.id)) {
+            try { unlinkSync(this.store.path('proposals', proposal.id)) } catch (cleanup) { if (cleanup.code !== 'ENOENT') throw cleanup }
+          }
+          throw error
+        }
+        return
+      } else {
+        assert(result.proposals.length === 0, 'Read-only reviews cannot propose file writes.')
+        if (['quality', 'review'].includes(task.stage)) for (const finding of result.findings) this.store.put('feedback', {
+          id: id(), projectId: task.projectId, taskId: task.id, origin: 'automatic', status: 'untriaged',
+          text: finding.title + '\n' + finding.recommendation, evidence: JSON.stringify(finding.evidence), correction: '', cause: '',
+          instructionDigest: frozen.digest, reviewedDigest: task.baseline, at: now(),
+        })
+        if (task.target !== 'read' && (result.findings.some(item => item.severity === 'required') || result.reviewAssessment?.verdict === 'blocked')) task.status = 'awaiting_findings_decision'
+        else if(!this.scheduleSplit(task,result,task.stage))this.next(task)
+      }
+      this.save(task, 'stage_finished', { stage: task.stage, status: task.status })
+    } finally { clearTimeout(timer); release() }
+  }
+  scheduleSplit(task,result,stage){
+    const kind=splitCandidate(task,result,stage)
+    if(!kind||task.splitChecks?.some(item=>item.kind===kind&&item.baseline===task.baseline))return false
+    const frozen=this.store.get('snapshots',task.snapshotId),skill=task.project.skills?.[kind]||analysisSkills[kind]
+    if(!frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,skill)))return false
+    task.splitChecks ||= [];task.splitChecks.push({kind,baseline:task.baseline,reason:result.splitAssessment.reason})
+    task.splitReturn=stage==='plan'?'plan':'delivery'
+    task.stages.splice(task.stageIndex+1,0,kind);this.next(task);return true
+  }
+  assertArtifacts(task) {
+    for (const item of task.plan?.externalArtifacts || []) {
+      const record = task.externalArtifacts?.find(record => record.path === item.path && record.status === 'applied')
+      assert(record && digest(textFile(safePath(task.cwd,item.path))) === (record.currentDigest || record.sourceDigest), 'Import or reconcile required external artifact with provenance: ' + item.path)
+    }
+  }
+  expandContinuationReview(task, reason) {
+    task.fullReviewReason = reason
+    task.continuationReview = null
+    if (task.stage === 'review') task.stages.splice(task.stageIndex, 0, 'quality')
+    if (task.deferredDocumentation) {
+      task.stageIndex = task.stages.indexOf('documentation-check')
+      delete task.deferredDocumentation
+    }
+    task.stage = task.stages[task.stageIndex]
+    task.status = 'queued'
+    this.save(task, 'continuation_review_expanded', {reason})
+  }
+  parentDocumentationEvidence(task) {
+    if (!task.parentTaskId || !task.plan.details?.reuseParentDocumentation || task.plan.externalArtifacts?.length) return null
+    const parent = this.store.get('tasks', task.parentTaskId)
+    if (parent.workspaceId !== task.workspaceId || parent.projectId !== task.projectId ||
+        parent.status !== 'ready_for_manual_review' || !parent.documentation ||
+        parent.finalDigest !== task.plan.baseline || parent.plan?.instructionDigest !== task.plan.instructionDigest ||
+        parent.documentationDecisions?.length) return null
+    const writable = proposalPaths(task)
+    const tests = writable.filter(isTestPath)
+    if (!tests.length) return null
+    let sources
+    if (tests.length !== writable.length) {
+      // The approved scope can include production files that were inspected but never edited.
+      const assessment = parent.results.findLast(record => record.stage === 'documentation-check')
+      if (!assessment || assessment.result.questions?.length || assessment.result.findings?.length ||
+          assessment.result.uncertainties?.length || digest(assessment.result.documentation) !== digest(parent.documentation)) return null
+      const paths = new Set()
+      for (const kind of ['openApi','other']) {
+        const prior = parent.documentation[kind], planned = task.plan.documentation[kind]
+        if (planned.status !== prior.status || digest(planned.paths) !== digest(prior.paths) ||
+            digest(planned.targets) !== digest(prior.targets)) return null
+        for (const path of [...prior.evidence,...planned.evidence,...prior.paths]) paths.add(path)
+      }
+      try { sources = sourceEvidence(task.cwd,[...paths]) } catch { return null }
+    }
+    for (const kind of ['openApi','other']) {
+      const prior = parent.documentation[kind], current = task.plan.documentation[kind]
+      if (current.status === 'required' && (!['required','current'].includes(prior.status) ||
+          !current.paths.every(path => prior.paths.includes(path)) || !current.targets.every(target => prior.targets.includes(target)))) return null
+    }
+    return { parentId: parent.id, parentBaseline: parent.finalDigest, tests, sources, instructionDigest:task.plan.instructionDigest, unchangedScope: workspaceDigest(task.cwd, tests) }
+  }
+
+  next(task) {
+    if (task.stage === 'remediate' && task.localLintRepair) {
+      task.stage = task.localLintRepair.returnStage
+      delete task.localLintRepair
+      task.status = 'queued'
+      return
+    }
+    if(task.profile==='review-fix'&&task.stageIndex===0&&task.stage==='review'){
+      if(!task.initialReviewDecision&&task.results.at(-1)?.result.findings.some(item=>item.severity==='required')){task.status='awaiting_findings_decision';return}
+      task.stage='done';task.status='ready_for_manual_review';task.finalDigest=task.baseline;return
+    }
+    if (task.findingBatches?.length && task.stage === task.findingBatches[0].stage) {
+      task.findingBatches.shift()
+      const following = task.findingBatches[0]
+      if (following) {
+        task.stage = following.stage
+        task.selectedFindings = following.findings
+        task.status = 'queued'
+        return
+      }
+      delete task.findingBatches
+      task.stage = 'remediate'
+    }
+    if (task.stage === 'remediate') {
+      if (task.continuationReview) {
+        task.continuationReview = null
+        task.stages.splice(task.stages.indexOf('review'), 0, 'quality')
+      }
+      if (task.pendingDocumentationRemediation) {
+        task.selectedFindings = task.pendingDocumentationRemediation.findings
+        task.remediationSkill = task.pendingDocumentationRemediation.skill
+        task.pendingDocumentationRemediation = null
+        task.status = 'queued'
+        return
+      }
+      const delta = task.reviewDelta
+      const appliedPaths = delta?.toBaseline === task.baseline ? delta.paths : []
+      const tail = remediationTail(task, appliedPaths)
+      this.store.event(task, 'remediation_route', {paths:appliedPaths, stages:tail,
+        findings:(task.selectedFindings || []).map(item => item.rootCauseKey || item.title),
+        proposals:delta?.proposalIds || [], fromBaseline:delta?.fromBaseline, toBaseline:task.baseline})
+      if (tail.length && tail[0] !== 'simplify') {
+        task.documentationOnlyRemediation = false
+        task.remediationSkill = null
+        task.understanding = null
+        task.stageIndex = task.stages.length - tail.length
+        assert(task.stageIndex >= 0, 'Missing configured review stage.')
+        task.stage = task.stages[task.stageIndex]
+        task.status = 'queued'
+        return
+      }
+      // Later stages can reuse this evidence only while the applied baseline still matches.
+      if (!appliedPaths.length) task.reviewDelta = null
+      task.hookRecovery=null;task.remediationSkill=null
+      const nextIdx = task.stages.includes('simplify')
+        ? task.stages.indexOf('simplify')
+        : task.stages.findIndex((stage, index) => index > task.stages.indexOf('execute') && ['documentation-check','quality','review'].includes(stage))
+      task.stageIndex = nextIdx
+      assert(task.stageIndex >= 0, 'Remediation requires a simplification or review stage.')
+      task.understanding = null
+      task.stage = task.stages[task.stageIndex]; task.status = 'queued'; return
+    }
+    if (task.stage === 'simplify' && task.results.at(-1)?.result.findings.some(item => item.severity === 'required') && task.simplificationDecision !== task.results.length) {
+      task.status = 'awaiting_findings_decision'; return
+    }
+    if (task.stage === 'documentation-check') {
+      const index = task.stageIndex + 1
+      task.stages = task.stages.filter(stage => !['openapi', 'documentation'].includes(stage))
+      const scheduled = []
+      if (task.documentation.openApi.status === 'required') scheduled.push('openapi')
+      if (task.documentation.other.status === 'required' && task.documentation.other.paths.some(path => !omittedDocumentationPaths(task).has(path))) scheduled.push('documentation')
+      task.stages.splice(index, 0, ...scheduled)
+    }
+    if (task.stage === 'execute' && task.stageSelection) {
+      const appliedPaths = [...new Set(task.proposalIds.map(key => this.store.get('proposals', key)).filter(item => item.status === 'applied').flatMap(item => item.changes.map(change => change.path)))]
+      const diffCheck = checkAppliedDiffEscalation(task, appliedPaths)
+      if (diffCheck?.escalated) {
+        this.store.event(task, 'stage_route_escalated', { ...diffCheck, baseline: task.baseline })
+      } else if (diffCheck?.skippedStages?.length) {
+        for (const skipped of diffCheck.skippedStages) {
+          this.store.event(task, 'stage_skipped', { stage: skipped, reason: 'approved_lean_route', classification: task.stageSelection.classification, baseline: task.baseline })
+        }
+      }
+    }
+    task.stageIndex++
+    const stages = task.stages
+    task.stage = stages[task.stageIndex] || 'done'
+    // A reserved documentation or generator output cannot be written by either stage.
+    while (task.target === 'workspace' && task.plan?.approval && task.plan.paths.length &&
+      ['execute','simplify'].includes(task.stage) && !proposalPaths(task).length) {
+      this.store.event(task, 'stage_skipped', {stage:task.stage, reason:'no_writable_paths', baseline:task.baseline, planDigest:task.plan.digest})
+      task.stage = stages[++task.stageIndex] || 'done'
+    }
+    task.status = task.stage === 'done' ? task.target === 'read' ? 'completed' : 'ready_for_manual_review' : 'queued'
+    const evidence = task.parentDocumentation
+    if (task.stage === 'documentation-check' && evidence && !task.remediationRounds &&
+        (!evidence.sources || evidence.instructionDigest === task.plan.instructionDigest && evidenceCurrent(task.cwd,evidence.sources)) &&
+        evidence.parentBaseline === task.plan.baseline && !task.plan.externalArtifacts?.length &&
+        workspaceDigest(task.cwd, evidence.tests) === evidence.unchangedScope) {
+      const applied = task.proposalIds.map(key => this.store.get('proposals', key)).filter(item => item.status === 'applied')
+      if (applied.length && applied.every(item => item.changes.every(change => evidence.tests.includes(change.path)))) {
+        task.documentation = task.plan.documentation
+        task.documentationReuse = { ...evidence, baseline: task.baseline }
+        this.store.event(task, 'documentation_reused', { parentId: evidence.parentId, paths: evidence.tests, baseline: task.baseline })
+        task.stage = stages[++task.stageIndex] || 'done'
+      }
+    }
+    if (task.stage === 'documentation-check' && (task.plan?.externalArtifacts || []).some(item=>!task.externalArtifacts?.some(record=>record.path===item.path&&record.status==='applied'))) task.status = 'awaiting_artifacts'
+    if (task.stage === 'done' && task.target === 'read' && task.results.some(record => record.baseline === task.baseline && record.result.reviewAssessment?.objectiveGate === 'partial')) task.status = 'incomplete'
+    if (task.stage === 'done') task.finalDigest = task.baseline
+  }
+  scheduledModel(key) {
+    try {
+      const record = this.store.get('scheduled-models', key)
+      return record.pending ? record : null
+    } catch (error) {
+      if (error.code === 'ENOENT') return null
+      throw error
+    }
+  }
+
+  configureActivityModel(key, value) {
+    const task = this.store.get('tasks', key)
+    this.assertRuntime(task)
+    assert(!['completed','ready_for_manual_review','incomplete'].includes(task.status), 'Select an unfinished activity.')
+    const settings = activityModelSettings(value)
+    if (this.active.has(key) || ['running','queued'].includes(task.status)) {
+      this.store.put('scheduled-models', { id: key, settings, pending: true })
+      this.store.event(task, 'activity_model_scheduled', { settings })
+      return task
+    }
+    if (this.scheduledModel(key)) this.store.put('scheduled-models', { id: key, pending: false })
+    if (Object.keys(settings).length) task.project.activityModel = settings
+    else delete task.project.activityModel
+    this.save(task, 'activity_model_changed', { settings })
+    return task
+  }
+
+  recoverRepeatedDeletions(task) {
+    const source = task.reusedPlanFrom ? this.store.get('tasks', task.reusedPlanFrom) : task
+    if (source.workspaceId !== task.workspaceId || source.cwd !== task.cwd || source.baseline !== task.baseline ||
+        source.plan?.approval?.digest !== task.plan.digest || source.proposalIds.length || source.pendingOutput) return null
+    const outputs = (source.invalidOutputs || []).filter(item => item.stage === 'execute' &&
+      item.baseline === task.baseline && item.at >= source.plan.approval.at)
+    const claims = [...new Set(outputs.flatMap(item => item.result.paths))]
+    const allowed = proposalPaths(task)
+    for (const item of outputs.toReversed()) {
+      const result = normalizeRepeatedDeletions(item.result)
+      if (result === item.result || result.deliveryDetails.remainingWork.length || result.questions.length ||
+          result.findings.length || result.uncertainties?.length || result.deliveryDetails.missingOutputPaths?.length) continue
+      try {
+        validateStageContract(task, result, claims)
+        for (const proposal of result.proposals) buildProposal(task, task.project, task.cwd, proposal, allowed)
+      } catch { continue }
+      const recoveredFrom = {taskId:source.id, at:item.at, threadId:item.threadId}
+      this.store.event(task, 'execution_output_recovered', recoveredFrom)
+      return {result, originalResult:item.result, recoveredFrom}
+    }
+    return null
+  }
+
+  resumeOutput(key, planDigest) {
+    const task = this.store.get('tasks', key)
+    assert(task.stage === 'execute' && task.status === 'revision_required' && task.error === 'Restam arquivos da proposta para transmitir.' &&
+      task.pendingOutput?.planDigest === planDigest && task.plan.approval?.digest === planDigest, 'Select the current incomplete delivery.')
+    return this.enqueue(key, true)
+  }
+
+  approvePlan(key, expectedDigest, note, activityModel, runnerChange, stageSelection) {
+    const task = this.store.get('tasks', key)
+    if (activityModel) task.project.activityModel = activityModelSettings(activityModel)
+    if (runnerChange) {
+      // Only a never-approved plan can cross runners at its first operator approval.
+      assert(activityModel && Object.keys(activityModel).length && task.runtime?.digest === runnerChange.from && this.runtime.digest === runnerChange.to &&
+        !task.plan?.approval && !task.proposalIds.length &&
+        task.results.every(record => ['intake','plan'].includes(record.stage)) &&
+        !this.store.events(key).some(event => event.type === 'plan_approved'), 'Runner change requires a fresh, unapproved plan.')
+      const { digest: recordedDigest, ...plan } = task.plan || {}
+      assert(digest(plan) === recordedDigest && plan.baseline === task.baseline &&
+        plan.instructionDigest === this.store.get('snapshots', task.snapshotId).digest, 'Frozen plan changed.')
+      task.runtime = this.runtime
+    }
+    this.assertRuntime(task)
+    assert(task.status === 'awaiting_plan_approval' && task.plan?.digest === expectedDigest, 'Plan is not pending or changed.')
+    assert(note?.trim(), 'Record plan approval.')
+    assert(task.baseline === workspaceDigest(task.cwd), 'Workspace changed since planning.')
+    task.continuationAnchor = captureContinuation(this.store, task)
+    task.parentDocumentation = this.parentDocumentationEvidence(task)
+    const selectedRoute = applyApprovedStageSelection(task, stageSelection)
+    task.plan.approval = { digest: expectedDigest, at: now(), note, actor: 'local_operator', ...(activityModel ? { activityModel: task.project.activityModel } : {}), ...(runnerChange ? { runnerChange } : {}), ...(selectedRoute ? { stageSelection: selectedRoute } : {}) }
+    this.next(task); this.save(task, 'plan_approved', task.plan.approval); this.pump(); return task
+  }
+  answer(key, text) {
+    const task = this.store.get('tasks', key)
+    this.assertRuntime(task)
+    assert(task.status === 'awaiting_answers' && typeof text === 'string' && text.trim(), 'Provide answers for the pending questions.')
+    assert(task.baseline === workspaceDigest(task.cwd), 'Workspace changed. Create a continuation.')
+    for(const question of task.questionCheckpoints||[])if(question.status==='open'&&task.questions.includes(question.text)){question.status='resolved';question.resolution={kind:'operator_decision',note:text,at:now(),actor:'local_operator',baseline:task.baseline}}
+    task.answers.push({ questions: task.questions, text, at: now() }); task.questions = []; task.status = 'queued'
+    this.save(task, 'questions_answered'); this.pump(); return task
+  }
+  configureDelegation(input) {
+    const task = this.store.get('tasks',input.id)
+    this.assertRuntime(task)
+    assert(task.target==='workspace' && typeof input.enabled==='boolean' && task.plan?.approval &&
+      task.plan.digest===input.planDigest && !['completed','ready_for_manual_review'].includes(task.status) &&
+      !this.active.has(task.id), 'Select the current idle implementation plan.')
+    if (input.autoConduct !== undefined) {
+      assert(typeof input.autoConduct === 'boolean', 'Invalid automatic activity setting.')
+      task.autoConduct = input.autoConduct
+    }
+    if (!input.enabled) task.autoConduct = false
+    delete task.automaticHold
+    task.delegateProposals = input.enabled
+    this.save(task,'proposal_delegation_changed',{enabled:input.enabled,autoConduct:!!task.autoConduct,planDigest:input.planDigest}); queueMicrotask(() => this.conduct(this.store.get('tasks',task.id)))
+    return task
+  }
+  recordInstructionVersion(task, proposal) {
+    if (task.appliedInstructionVersions?.some(version => version.proposalId === proposal.id)) return
+    const changesHooks = proposal.changes.some(({path}) => path === hookPaths[0] || path.startsWith(hookPaths[1] + '/'))
+    // Capture the applied scripts as source evidence. Execution authorization belongs to the project registration.
+    const source = changesHooks ? { ...task.project, agentHookDigest: null,
+      instructionPaths: [...new Set([...task.project.instructionPaths, ...hookPaths])] } : task.project
+    const version = snapshot(source, true)
+    this.store.put('snapshots', version)
+    task.appliedInstructionVersions ||= []
+    task.appliedInstructionVersions.push({ proposalId: proposal.id, snapshotId: version.id, digest: version.digest, at: now() })
+  }
+  reconcileInstructions(key) {
+    const task = this.store.get('tasks', key)
+    assert(task.target === 'instructions' && task.status === 'awaiting_changes_approval' && task.proposalIds.length &&
+      !this.active.has(key), 'Select a pending instruction activity.')
+    const release = this.resourceLock(task.project.instructionsRoot)
+    try {
+      const proposals = task.proposalIds.map(id => this.store.get('proposals', id))
+      for (const p of proposals) {
+        assert(p.taskId === key && p.target === 'instructions' && p.root === task.project.instructionsRoot &&
+          p.status === 'applied' && p.decision?.decision === 'approve' && p.decision.digest === p.digest &&
+          proposalDigest(p) === p.digest, 'An exact applied instruction decision is required.')
+        for (const c of p.changes) assert(textFile(safePath(p.root, c.path)) === c.after, 'Applied instruction content changed: ' + c.path)
+      }
+      for (const p of proposals) this.recordInstructionVersion(task, p)
+      task.baseline = workspaceDigest(task.cwd)
+      task.finalDigest = task.baseline
+      task.status = 'completed'
+      this.save(task, 'applied_instructions_reconciled', { proposalIds: task.proposalIds })
+      return task
+    } finally { release() }
+  }
+  decide(key, input) {
+    const proposal = this.store.get('proposals', key)
+    const task = this.store.get('tasks', proposal.taskId)
+    this.assertRuntime(task)
+    assert(!this.active.has(task.id) && task.status === 'awaiting_changes_approval', 'Task is not waiting for proposal decisions.')
+    if (task.target !== 'instructions') {
+      this.checkDependencies(task)
+      this.projects.assertWorkspace(task.projectId, task.workspaceId)
+      assert(task.baseline === workspaceDigest(task.cwd), 'Workspace changed after the proposal.')
+    }
+    const release = this.resourceLock(proposal.root)
+    try {
+      if (input.delegated) {
+        assert(input.decision==='approve' && task.delegateProposals && task.target==='workspace' && proposal.target==='workspace' &&
+          proposal.status==='pending' && task.proposalIds.includes(key) && task.plan?.approval?.digest===input.planDigest && task.plan.digest===input.planDigest &&
+          proposal.changes.every(change=>task.plan.paths.includes(change.path)), 'Delegated approval requires a pending in-scope proposal and the current approved plan digest.')
+      }
+      const result = decideProposal(this.store, proposal, input.decision, input.digest, input.note, input.delegated?'delegated_agent':'local_operator')
+      if (result.status === 'applied' && task.target === 'workspace' && task.project.agentHookDigest) {
+        const pkg = this.store.get('snapshots',task.snapshotId).agentHooks
+        const evidence = pkg && projectChangeHook(pkg,task.cwd,this.store.root,result)
+        if (evidence) {
+          task.projectChangeHooks ||= []
+          task.projectChangeHooks.push(evidence)
+          this.store.event(task,'project_change_hook',evidence)
+        }
+      }
+      task.baseline = workspaceDigest(task.cwd)
+      if (result.status === 'applied' && (task.stage === 'remediate' || task.findingBatches?.length) && task.reviewDelta) {
+        task.reviewDelta.paths = [...new Set([...task.reviewDelta.paths, ...result.changes.map(change => change.path)])]
+        task.reviewDelta.toBaseline = task.baseline
+        task.reviewDelta.proposalIds ||= []
+        task.reviewDelta.proposalIds.push(result.id)
+      }
+      if (result.status === 'applied') for (const artifact of task.externalArtifacts || []) if (result.changes.some(change=>change.path===artifact.path)) {
+        artifact.adjustments ||= []; artifact.adjustments.push({ proposalId: result.id, previousDigest: artifact.currentDigest || artifact.sourceDigest, at: now() }); artifact.currentDigest = digest(textFile(safePath(task.cwd,artifact.path))); this.store.put('artifacts',artifact)
+      }
+      if (task.target === 'instructions' && result.status === 'applied') this.recordInstructionVersion(task, result)
+      if (task.integration) task.integration.workspaceDigest = task.baseline
+      const pending = task.proposalIds.map(key => this.store.get('proposals', key))
+      if (pending.every(item => ['applied', 'rejected'].includes(item.status))) {
+        if (task.target === 'instructions') { task.status = 'completed'; task.finalDigest = task.baseline }
+        else if (pending.some(item => item.status === 'rejected' && !(task.documentationDecisions || []).some(decision => decision.proposalId === item.id && decision.proposalDigest === item.digest && decision.decision === 'omit'))) { task.status = 'revision_required'; task.error = task.stage === 'documentation' ? 'A proposta de documentação foi rejeitada. Confirme continuar sem essa documentação ou revise a proposta.' : 'A code proposal was rejected. Create a continuation with revised scope.' }
+        else if (task.lintProposalId === key) {
+          delete task.lintProposalId
+          task.lintVerification = true
+          task.status = 'queued'
+        } else this.next(task)
+      }
+      this.save(task, 'proposal_decided', { proposalId: key, decision: result.decision }); queueMicrotask(() => this.pump()); return result
+    } finally { release() }
+  }
+  findings(key, decision, note, selected = null) {
+    const task = this.store.get('tasks', key)
+    this.assertRuntime(task)
+    assert(task.status === 'awaiting_findings_decision' && note?.trim(), 'A finding decision and reason are required.')
+    assert(task.baseline === workspaceDigest(task.cwd), 'Reviewed diff changed.')
+    if (task.stage === 'simplify') task.simplificationDecision = task.results.length
+    if (decision === 'remediate') {
+      if(task.profile==='review-fix'&&!task.plan&&task.stageIndex===0){
+        task.selectedFindings=selected||task.results.at(-1).result.findings;task.answers.push({questions:['Selected review corrections'],text:note});task.findingDecisions ||= [];task.findingDecisions.push({ids:task.selectedFindings.map(item=>item.id),decision,note,baseline:task.baseline,at:now()});task.stageIndex=1;task.stage='plan';task.status='queued';this.save(task,'review_corrections_authorized',{note,ids:task.selectedFindings.map(item=>item.id)});this.pump();return task
+      }
+      assert(task.target === 'workspace' && task.plan && task.remediationRounds < task.limits.maxRemediationRounds, 'Remediation is unavailable or exhausted.')
+      const findings = selected || task.results.at(-1).result.findings
+      const implementation = findings.filter(item => item.remediationSkill !== 'repo-openapi-docs')
+      const documentation = findings.filter(item => item.remediationSkill === 'repo-openapi-docs')
+      // Older reviews predate repairPaths. New reviews must name the files to repair.
+      for (const finding of findings) if (Array.isArray(finding.repairPaths)) {
+        assert(finding.repairPaths.length, 'Identify the finding repair paths before scheduling remediation.')
+      }
+      const skill = documentation.length ? documentationSkill(task.project, this.store.get('snapshots',task.snapshotId)) : null
+      if (implementation.length) {
+        const allowed = proposalPaths({...task, stage:'remediate', remediationSkill:null})
+        assert(allowed.length, 'Use findings.scope-preview to authorize implementation files before remediation.')
+        for (const finding of implementation) {
+          const requested = finding.repairPaths || []
+          assert(requested.every(path => allowed.includes(path)), 'Use findings.scope-preview to authorize the finding paths: ' + requested.filter(path=>!allowed.includes(path)).join(', '))
+        }
+      }
+      if (skill) assert(documentation.every(finding=>(finding.repairPaths||[]).every(path=>task.plan.documentation.openApi.paths.includes(path))), 'Use findings.scope-preview to authorize the OpenAPI finding paths.')
+      if (skill) assert(task.plan.documentation?.openApi?.paths?.length, 'Revise the plan to authorize OpenAPI paths.')
+      task.selectedFindings = implementation.length ? implementation : documentation
+      task.remediationSkill = implementation.length ? null : skill
+      task.pendingDocumentationRemediation = implementation.length && skill ? { skill, findings: documentation } : null
+      task.documentationOnlyRemediation = Boolean(skill && !implementation.length &&
+        ['quality','review'].includes(task.stage) && task.documentation && !task.hookRecovery)
+      task.reviewDelta = ['quality','review'].includes(task.stage) && task.documentation && !task.hookRecovery
+        ? { fromBaseline: task.baseline, paths: [], proposalIds: [] } : null
+      task.remediationRounds++; task.stage = 'remediate'; task.status = 'queued'
+    } else { assert(decision === 'accept', 'Unknown finding decision.');if(task.profile==='review-fix'&&task.stageIndex===0)task.initialReviewDecision='accept';this.next(task) }
+    const decided = selected || task.results.at(-1).result.findings
+    task.findingDecisions ||= []
+    task.findingDecisions.push({ ids: decided.map(item => item.id), rootCauses: decided.map(item => item.rootCauseKey), decision, note, baseline: task.baseline, at: now() })
+    this.save(task, 'findings_decided', { decision, note }); this.pump(); return task
+  }
+  stop(key) {
+    const task = this.store.get('tasks', key)
+    if (this.active.has(key)) this.active.get(key).abort()
+    else { assert(task.status === 'queued', 'Task is not active.'); task.status = 'interrupted'; this.save(task, 'interrupted') }
+    return task
+  }
+  reviseProposal(key, changes, note, expectedDigest, outsideScope = false) {
+    const previous = this.store.get('proposals', key)
+    const task = this.store.get('tasks', previous.taskId)
+    this.assertRuntime(task)
+    assert(task.status === 'awaiting_changes_approval' && ['pending', 'deferred'].includes(previous.status), 'Only a pending proposal can be revised.')
+    assert(note?.trim(), 'Describe the revision.')
+    assert(proposalDigest(previous) === previous.digest && (expectedDigest === undefined || expectedDigest === previous.digest), 'Proposal changed. Review the new diff.')
+    assert(task.baseline === workspaceDigest(task.cwd), 'Workspace changed since proposal.')
+    for (const change of previous.changes) {
+      assert(textFile(safePath(previous.root, change.path)) === change.before, 'File changed since proposal: ' + change.path)
+    }
+    const replacement = prepareProposal(this.store, task, task.project, previous.root, { title: previous.title, reason: note, cause: previous.cause, evidence: previous.evidence, changes }, proposalPaths(task))
+    if (outsideScope === true) previous.revisionReason = 'outside_scope'
+    previous.status = 'superseded'; previous.replacedBy = replacement.id; this.store.put('proposals', previous)
+    task.proposalIds = task.proposalIds.map(value => value === previous.id ? replacement.id : value)
+    if (task.lintProposalId === previous.id) task.lintProposalId = replacement.id
+    this.save(task, 'proposal_revised', { previousId: key, replacementId: replacement.id }); return replacement
+  }
+  evidence(key, input) {
+    const task = this.store.get('tasks', key)
+    assert(['unit', 'integration', 'typecheck', 'lint', 'migration', 'provider', 'manual'].includes(input.category), 'Unknown evidence category.')
+    assert(['passed', 'failed', 'pending'].includes(input.status), 'Unknown evidence status.')
+    assert(input.digest === task.baseline && workspaceDigest(task.cwd) === task.baseline, 'Evidence must reference the current task diff.')
+    assert(typeof input.reference === 'string' && input.reference.trim(), 'Provide a CI/operator evidence reference.')
+    const provenance = {}
+    for (const key of ['suite','environment','revision']) {
+      if (!input[key]) continue
+      assert(typeof input[key] === 'string' && input[key].trim() && input[key].length <= 200,'Invalid validation provenance.')
+      provenance[key] = input[key].trim()
+    }
+    if (provenance.revision) assert(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(provenance.revision),'Provide the full tested commit SHA.')
+    task.validationEvidence ||= []
+    task.validationEvidence.push({ ...provenance, category: input.category, status: input.status, reference: input.reference, note: String(input.note || ''), digest: input.digest, at: now(), actor: 'local_operator' })
+    this.save(task, 'validation_evidence_recorded', task.validationEvidence.at(-1)); return task
+  }
+  proposeRevert(key) {
+    const previous = this.store.get('proposals', key)
+    assert(previous.status === 'applied' && previous.target === 'instructions', 'Only applied instruction proposals support this reversal flow.')
+    const task = this.create({ projectId: previous.projectId, profile: 'improvement', title: 'Reverter: ' + previous.title, goal: 'Review reversal of approved proposal ' + key })
+    assert(task.project.instructionsRoot === previous.root, 'Instruction source moved. Prepare a new analysis.')
+    for (const change of previous.changes) assert(textFile(safePath(previous.root, change.path)) === change.after, 'Instruction changed after application. A new reconciliation is required.')
+    const proposal = prepareProposal(this.store, task, task.project, previous.root, { title: 'Reverter: ' + previous.title, reason: 'Human-requested reversal. Approval is still required.', cause: 'reversal', evidence: [key], changes: previous.changes.map(change => ({ path: change.path, content: change.before })) })
+    task.proposalIds = [proposal.id]; task.status = 'awaiting_changes_approval'; this.save(task, 'reversal_proposed', { previousId: key }); return task
+  }
+  save(task, event, data = {}) {
+    if (this.active.has(task.id) && event !== 'validation_evidence_recorded') {
+      // The operator can append evidence while a stage awaits the provider.
+      task.validationEvidence = this.store.get('tasks', task.id).validationEvidence
+    }
+    task.updatedAt = now()
+    this.store.put('tasks', task)
+    this.store.event(task, event, data)
+    if (task.status === 'ready_for_manual_review') this.onReviewed?.(task)
+    if (event === 'stage_finished' && task.profile === 'code-review' && ['completed','incomplete'].includes(task.status)) {
+      try { exportReviewHtml(this.store,task,false,task.locale || factoryLocale(this.store)) }
+      catch { this.store.event(task,'review_html_export_failed') }
+    }
+  }
+  assertRuntime(task) { if (task.workspaceId && this.store.get('workspaces',task.workspaceId).kind === 'project-worktree') this.projects.assertWorkspace(task.projectId,task.workspaceId); assert(task.runtime?.digest === this.runtime.digest, 'Runner version changed. Create a continuation instead of reusing old approvals.') }
+  close() { this.closing = true; for (const controller of this.active.values()) controller.abort() }
+}

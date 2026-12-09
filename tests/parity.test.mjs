@@ -1,0 +1,1205 @@
+import { withContract } from './contract-fixture.mjs'
+import { acquireProcessLock } from '../src/process-lock.mjs'
+import { PullRequests } from '../src/pull-requests.mjs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { application } from '../src/application.mjs'
+import { git, workspaceDigest, digest } from '../src/files.mjs'
+import { checkpointQuestions, identifyFindings } from '../src/checkpoints.mjs'
+import { prepareProposal } from '../src/proposals.mjs'
+import { attachImages, imagePaths } from '../src/inputs.mjs'
+
+function makeSut(t, results = []) {
+  const root = mkdtempSync(join(tmpdir(),'engineer-parity-')); t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const repository=join(root,'repository');mkdirSync(repository)
+  execFileSync('git',['init','-b','develop',repository],{stdio:'ignore'})
+  git(repository,['config','user.name','Fixture']);git(repository,['config','user.email','fixture@example.invalid'])
+  writeFileSync(join(repository,'AGENTS.md'),'Fixture project instructions')
+  writeFileSync(join(repository,'file.txt'),'before')
+  git(repository,['add','.']);git(repository,['commit','-m','Fixture baseline'])
+  const calls=[]
+  const model={async run(input){calls.push(input);assert.ok(results.length,'Unexpected model request');return {result:withContract(input,results.shift()),usage:{input_tokens:1,output_tokens:1}}}}
+  const app=application({root:join(root,'data'),origin:'http://127.0.0.1:4338',model});t.after(()=>app.close())
+  const project=app.projects.save({repository,instructionsRoot:repository,instructionPaths:['AGENTS.md'],model:''})
+  const workspace=app.projects.workspace(project.id,'HEAD')
+  git(workspace.path,['config','user.name','Fixture']);git(workspace.path,['config','user.email','fixture@example.invalid'])
+  const task=app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Bounded fixture change'})
+  return {root,repository,app,project,workspace,task,calls}
+}
+function paused(sut,status='ready_for_manual_review') {
+  const task=sut.app.store.get('tasks',sut.task.id)
+  task.plan={paths:['file.txt','migration.sql'],approval:{note:'Fixture authorization'},digest:'plan'}
+  task.status=status;task.baseline=workspaceDigest(task.cwd);task.finalDigest=task.baseline
+  sut.app.store.put('tasks',task);return task
+}
+const result = overrides => ({summary:'Source answer',paths:['file.txt'],questions:[],proposals:[],findings:[],validationGaps:[],...overrides})
+
+test('administrative closure preserves incomplete evidence and blocks execution until restored',async t=>{
+  const sut=makeSut(t)
+  const before=paused(sut,'awaiting_answers');before.questions=['Unresolved contract'];sut.app.store.put('tasks',before)
+  const closed=await sut.app.command('task.organize',{id:before.id,action:'close',note:'Superseded by a complete review'})
+  assert.equal(closed.status,'awaiting_answers');assert.deepEqual(closed.questions,before.questions)
+  assert.deepEqual(closed.results,before.results);assert.deepEqual(closed.plan,before.plan)
+  assert.equal(closed.organization.state,'closed')
+  await assert.rejects(sut.app.command('task.answer',{id:before.id,text:'Do not submit'}),/Reabra/)
+  const archived=await sut.app.command('task.organize',{id:before.id,action:'archive',note:'Keep history out of active list'})
+  assert.equal(archived.organization.state,'archived')
+  await sut.app.command('task.organize',{id:before.id,action:'group',group:'SSE feature',note:'Group related work'})
+  const restored=await sut.app.command('task.organize',{id:before.id,action:'reopen',note:'Restore pending review'})
+  assert.equal(restored.organization.state,'active');assert.equal(restored.organization.group,'SSE feature');assert.equal(restored.status,'awaiting_answers')
+  restored.status='running';sut.app.store.put('tasks',restored)
+  await assert.rejects(sut.app.command('task.organize',{id:before.id,action:'archive',note:'Unsafe'}),/Interrompa/)
+})
+
+test('author responses bind the displayed report and are inherited as context without accepting findings',async t=>{
+  const sut=makeSut(t)
+  const task=paused(sut,'completed');task.target='read';task.profile='code-review';task.stages=['quality','review'];task.stage='done'
+  const finding={rootCauseKey:'contract',title:'Contract',severity:'required',evidence:['file.txt'],recommendation:'Confirm intent'}
+  task.results=['quality','review'].map(stage=>({stage,baseline:task.baseline,result:result({questions:['Which contract?'],findings:[finding]})}));sut.app.store.put('tasks',task)
+  const report=(await sut.app.command('task.report',{id:task.id})).reviewReport
+  await assert.rejects(sut.app.command('task.review-response',{id:task.id,digest:'stale',subject:'Which contract?',text:'Approved protocol',source:'Author'}),/parecer mudou/)
+  const answered=await sut.app.command('task.review-response',{id:task.id,digest:report.digest,subject:'Which contract?',text:'Approved protocol',source:'Author'})
+  assert.equal(answered.status,'completed');assert.equal(answered.results[0].result.findings[0].severity,'required');assert.equal(answered.findingDecisions,undefined)
+  const continuation=await sut.app.command('task.create',{projectId:task.projectId,workspaceId:task.workspaceId,parentTaskId:task.id,profile:'code-review',goal:'Review updated implementation'})
+  assert.equal(continuation.inheritedResponses[0].text,'Approved protocol');assert.equal(continuation.priorReview.findings.length,1);assert.equal(continuation.status,'draft')
+})
+
+test('fresh remote base/head are pinned in isolated storage without updating the original checkout',async t=>{
+  const sut=makeSut(t),remote=join(sut.root,'remote.git')
+  execFileSync('git',['init','--bare',remote],{stdio:'ignore'})
+  git(sut.repository,['remote','add','origin',remote]);git(sut.repository,['push','origin','develop'])
+  git(sut.repository,['checkout','-b','feature']);writeFileSync(join(sut.repository,'file.txt'),'feature')
+  git(sut.repository,['add','file.txt']);git(sut.repository,['commit','-m','Feature']);git(sut.repository,['push','origin','feature'])
+  const before=workspaceDigest(sut.repository)
+  const snapshot=await sut.app.command('git.prepare',{projectId:sut.project.id,baseBranch:'develop',headBranch:'feature'})
+  assert.notEqual(snapshot.baseSha,snapshot.headSha)
+  const workspace=await sut.app.command('git.checkout',{snapshotId:snapshot.id,digest:snapshot.digest})
+  assert.equal(git(workspace.path,['rev-parse','HEAD']),snapshot.headSha)
+  assert.equal(workspaceDigest(sut.repository),before)
+  const review=sut.app.workflows.create({projectId:sut.project.id,workspaceId:workspace.id,profile:'code-review',goal:'Review fixed heads'})
+  const inspected=await sut.app.command('task.inspect',{id:review.id})
+  assert.match(inspected.review.diff,/feature/)
+  assert.equal(review.reviewProvenance.headSha,snapshot.headSha)
+  assert.throws(()=>sut.app.projects.workspace(sut.project.id,'--upload-pack=bad'))
+})
+
+test('commit plan requires exact reviewed files, hook authorization and explicit publication',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Update fixture',paths:['file.txt']}]})
+  await assert.rejects(sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Yes'}),/hook/)
+  const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve exact commit and fixture hooks',hooksAuthorized:true})
+  assert.equal(committed.status,'completed');assert.equal(committed.completed.length,1)
+  const closed = sut.app.store.get('tasks',task.id)
+  assert.equal(closed.organization.state,'closed')
+  assert.equal(closed.organization.deliveryId,plan.id)
+  assert.equal(closed.status,'ready_for_manual_review')
+  const replay=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Same approval',hooksAuthorized:true})
+  assert.deepEqual(replay.completed,committed.completed)
+  assert.equal(sut.app.store.events(task.id).filter(event=>event.type==='commits_created').length,1)
+  assert.equal(readFileSync(join(sut.repository,'file.txt'),'utf8'),'before')
+  const remote=join(sut.root,'delivery.git');execFileSync('git',['init','--bare',remote],{stdio:'ignore'})
+  const publication=await sut.app.command('git.publish-plan',{deliveryId:plan.id,remote,branch:'review/fixture'})
+  assert.throws(()=>git(remote,['rev-parse','refs/heads/review/fixture']))
+  await assert.rejects(sut.app.command('git.publish',{id:publication.id,digest:'stale',note:'Send'}),/exact remote/)
+  await sut.app.command('git.publish',{id:publication.id,digest:publication.digest,note:'Authorize fixture remote'})
+  assert.equal(git(remote,['rev-parse','refs/heads/review/fixture']),publication.head)
+})
+
+test('failed hook cannot be bypassed and retry uses the displayed new digest',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  const hook=join(sut.repository,'.git/hooks/pre-commit');writeFileSync(hook,'#!/bin/sh\nexit 1\n');chmodSync(hook,0o755)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Change',paths:['file.txt']}]})
+  const failed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve fixture hooks',hooksAuthorized:true})
+  assert.equal(failed.status,'failed');assert.notEqual(failed.digest,plan.digest)
+  assert.notEqual(sut.app.store.get('tasks',task.id).organization?.state,'closed')
+  await assert.rejects(sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Retry',hooksAuthorized:true}),/exact commit/)
+  assert.equal(git(sut.workspace.path,['rev-parse','HEAD']),plan.head)
+})
+
+test('question research uses frozen instructions and source resolution rejects evidence drift',async t=>{
+  const sut=makeSut(t,[result()]);const task=paused(sut,'awaiting_answers');task.questions=['What does file.txt contain?'];checkpointQuestions(task,task.questions);sut.app.store.put('tasks',task)
+  const question=task.questionCheckpoints[0]
+  const researched=await sut.app.command('question.research',{taskId:task.id,questionId:question.id})
+  assert.equal(researched.research[0].evidence[0].path,'file.txt')
+  assert.match(sut.calls[0].prompt,/FROZEN INSTRUCTIONS/)
+  writeFileSync(join(task.cwd,'file.txt'),'changed')
+  await assert.rejects(sut.app.command('question.resolve',{taskId:task.id,questionId:question.id,kind:'source_fact',note:'Verified'}),/workspace changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'before')
+  const resolved=await sut.app.command('question.resolve',{taskId:task.id,questionId:question.id,kind:'source_fact',note:'The source contains before'})
+  assert.equal(resolved.status,'draft');assert.equal(resolved.questionCheckpoints[0].status,'resolved')
+})
+
+for (const effect of ['future_debt', 'before_merge']) {
+  test('question resolves its selected review cause with effect ' + effect, async t => {
+    const sut = makeSut(t)
+    const task = paused(sut, 'awaiting_answers')
+    task.stage = 'quality'
+    task.questions = ['When should we repair this?']
+    checkpointQuestions(task, task.questions)
+    task.results.push({stage: task.stage, baseline: task.baseline, result: result({
+      questions: task.questions, findings: [
+        {id:'one', rootCauseKey:'producer'}, {id:'two', rootCauseKey:'producer'},
+        {id:'other', rootCauseKey:'unrelated'},
+      ],
+    })})
+    sut.app.store.put('tasks', task)
+    const input = {taskId:task.id, questionId:task.questionCheckpoints[0].id,
+      kind:'operator_decision', note:'Explicit delivery decision'}
+    await assert.rejects(sut.app.command('question.resolve', {...input,
+      findingDecision:{findingId:'stale', effect}}), /current finding/)
+    const resolved = await sut.app.command('question.resolve', {...input,
+      findingDecision:{findingId:'one', effect}})
+    const decision = resolved.findingDecisions.at(-1)
+    assert.equal(decision.effect, effect)
+    assert.deepEqual(decision.ids, ['one','two'])
+    assert.deepEqual(resolved.questionCheckpoints[0].resolution.findingDecision, decision)
+    assert.equal(resolved.answers.length, 1)
+    await assert.rejects(sut.app.command('question.resolve', input), /open question/)
+  })
+}
+
+test('plan revision invalidates the old approval and selected findings leave other blockers pending',async t=>{
+  const sut=makeSut(t);let task=paused(sut,'awaiting_plan_approval')
+  const revised=await sut.app.command('task.revise-plan',{taskId:task.id,digest:'plan',note:'Revise explicit contract'})
+  assert.equal(revised.plan,null);assert.equal(revised.stage,'plan')
+  task=paused(sut,'awaiting_findings_decision');const review=result({findings:[{title:'One',evidence:['file.txt'],severity:'required',recommendation:'Fix one'},{title:'Two',evidence:['file.txt:2'],severity:'required',recommendation:'Fix two'}]});identifyFindings(task,review);task.results.push({stage:'quality',result:review});sut.app.store.put('tasks',task)
+  const triaged=await sut.app.command('findings.select',{taskId:task.id,ids:[review.findings[0].id],decision:'false_positive',note:'Evidence disproves first only'})
+  assert.equal(triaged.status,'awaiting_findings_decision');assert.equal(triaged.findingDecisions.length,1)
+})
+
+test('artifact import preserves provenance and cannot write before exact approval',async t=>{
+  const sut=makeSut(t);const task=paused(sut,'draft'),source=join(sut.root,'generated.sql');writeFileSync(source,'CREATE TABLE fixture (id INT);')
+  const pending=await sut.app.command('artifact.import',{taskId:task.id,path:'migration.sql',source,provenance:'Generated by fixture operator',reference:'ci/fixture'})
+  assert.throws(()=>readFileSync(join(task.cwd,'migration.sql')),/ENOENT/)
+  await assert.rejects(sut.app.command('artifact.approve',{id:pending.artifact.id,digest:pending.artifact.digest,proposalDigest:'stale',note:'Approve'}),/changed/)
+  const applied=await sut.app.command('artifact.approve',{id:pending.artifact.id,digest:pending.artifact.digest,proposalDigest:pending.proposal.digest,note:'Approve generated artifact'})
+  assert.equal(readFileSync(join(task.cwd,'migration.sql'),'utf8'),'CREATE TABLE fixture (id INT);')
+  assert.equal(applied.stage,'documentation-check');assert.equal(applied.externalArtifacts[0].sourceDigest,digest('CREATE TABLE fixture (id INT);'))
+})
+
+test('external validation failures become selectable findings bound to the reviewed workspace',async t=>{
+  const sut=makeSut(t),task=paused(sut)
+  await assert.rejects(sut.app.command('validation.failure',{taskId:task.id,digest:'stale',reference:'ci/1',failures:[]}),/current CI/)
+  const failed=await sut.app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/1',failures:[{title:'Contract failed',recommendation:'Fix bounded behavior',paths:['file.txt']}]})
+  assert.equal(failed.status,'awaiting_findings_decision');assert.equal(failed.results.at(-1).result.findings[0].severity,'required')
+})
+
+test('partial proposal recovery requires a fresh digest and a new reviewed continuation',async t=>{
+  const sut=makeSut(t),task=paused(sut,'failed')
+  const proposal=prepareProposal(sut.app.store,task,sut.project,task.cwd,{title:'Change',reason:'Fixture',changes:[{path:'file.txt',content:'after'},{path:'migration.sql',content:'SQL'}]},task.plan.paths)
+  writeFileSync(join(task.cwd,'file.txt'),'after');proposal.status='recovery_required';sut.app.store.put('proposals',proposal)
+  const view=await sut.app.command('proposal.recover',{id:proposal.id})
+  await assert.rejects(sut.app.command('proposal.recover',{id:proposal.id,digest:'old',action:'rollback',note:'Recover'}),/displayed recovery/)
+  const recovered=await sut.app.command('proposal.recover',{id:proposal.id,digest:view.digest,action:'rollback',note:'Revert partial fixture change'})
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before');assert.equal(recovered.status,'revision_required')
+})
+
+test('context promotion is versioned and becomes stale after its evidence changes',async t=>{
+  const sut=makeSut(t),task=paused(sut)
+  const context=await sut.app.command('context.promote',{taskId:task.id,kind:'decision',note:'Use the owning file',paths:['file.txt']})
+  assert.ok(context.digest);assert.equal((await sut.app.command('task.report',{id:task.id})).context[0].current,true)
+  writeFileSync(join(task.cwd,'file.txt'),'new')
+  assert.equal((await sut.app.command('task.report',{id:task.id})).context[0].current,false)
+})
+
+test('images are immutable copies and malformed inputs are rejected',t=>{
+  const sut=makeSut(t),image=join(sut.root,'image.png');writeFileSync(image,Buffer.from([137,80,78,71,13,10,26,10,0]))
+  const images=attachImages(sut.app.store,[image]);writeFileSync(image,'changed source')
+  assert.equal(imagePaths({images}).length,1)
+  writeFileSync(images[0].path,'tampered');assert.throws(()=>imagePaths({images}),/changed/)
+  assert.throws(()=>attachImages(sut.app.store,[image]),/PNG/)
+})
+
+
+test('dependent tasks integrate only reviewed unchanged predecessors and reject conflicting content',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'dependency');const predecessor=paused(sut)
+  const workspace=sut.app.projects.workspace(sut.project.id,'HEAD')
+  const target=sut.app.workflows.create({projectId:sut.project.id,workspaceId:workspace.id,profile:'feature',goal:'Dependent change',dependencies:[predecessor.id]})
+  const prepared=await sut.app.command('dependencies.prepare',{taskId:target.id})
+  assert.equal(readFileSync(join(workspace.path,'file.txt'),'utf8'),'before')
+  await sut.app.command('dependencies.approve',{id:prepared.id,digest:prepared.digest,note:'Approve reviewed predecessor'})
+  const integrated=sut.app.store.get('tasks',target.id)
+  assert.equal(readFileSync(join(workspace.path,'file.txt'),'utf8'),'dependency')
+  assert.doesNotThrow(()=>sut.app.workflows.checkDependencies(integrated))
+  writeFileSync(join(sut.workspace.path,'file.txt'),'drift')
+  assert.throws(()=>sut.app.workflows.checkDependencies(integrated),/changed after review/)
+})
+
+test('per-stage runtime and protected risk model reach the executor without changing project settings',async t=>{
+  const sut=makeSut(t,[result({paths:[]})])
+  const project=sut.app.projects.save({...sut.project,reasoning:'medium',stageModels:{review:{model:'stage-fixture',reasoning:'low'}},riskModel:'protected-fixture'})
+  const task=sut.app.workflows.create({projectId:project.id,profile:'code-review',goal:'Risk review',risk:'red'})
+  task.stage='review';task.stageIndex=1;task.status='queued';sut.app.store.put('tasks',task)
+  await sut.app.workflows.perform(task,new AbortController())
+  assert.equal(sut.calls[0].project.model,'protected-fixture');assert.equal(sut.calls[0].project.reasoning,'high')
+  assert.equal(sut.app.store.get('projects',project.id).model,'')
+})
+
+test('specialized skills require frozen availability and required project parameters',async t=>{
+  const sut=makeSut(t)
+  const directory=join(sut.repository,'.codex/skills/repo-special');mkdirSync(directory,{recursive:true});writeFileSync(join(directory,'SKILL.md'),'---\nname: repo-special\ndescription: Fixture implementation\n---\nUse the fixture scope.')
+  const project=sut.app.projects.save({...sut.project,instructionPaths:['AGENTS.md','.codex/skills']})
+  const catalog=await sut.app.command('project.skills',{id:project.id});assert.equal(catalog[0].name,'repo-special')
+  assert.throws(()=>sut.app.workflows.create({projectId:project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Special work',executionSkill:'repo-special',skillInput:{}}),/inputs are missing/)
+  const task=sut.app.workflows.create({projectId:project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Special work',executionSkill:'repo-special',skillInput:{scope:'Fixture'}})
+  assert.equal(task.executionSkill,'repo-special')
+})
+
+test('PR publication binds exact remote head and reuses only an identical existing draft',async t=>{
+  const sut=makeSut(t),task=paused(sut)
+  const publication={id:'publication',taskId:task.id,status:'published',baseline:task.baseline,remote:'https://github.com/fixture/repo.git',branch:'feature/fixture',head:git(task.cwd,['rev-parse','HEAD'])};sut.app.store.put('publications',publication)
+  const calls=[];const prs=new PullRequests(sut.app.store,sut.app.workflows,args=>{calls.push(args);return JSON.stringify([{url:'https://github.com/fixture/repo/pull/1',title:'Fixture title',body:'Fixture body',headRefOid:publication.head}])},()=>publication.head+'\trefs/heads/feature/fixture')
+  const plan=prs.plan({publicationId:publication.id,title:'Fixture title',body:'Fixture body',baseBranch:'develop'})
+  assert.equal(calls.length,0)
+  assert.throws(()=>prs.publish({id:plan.id,digest:'stale',note:'Approve'}),/exact PR/)
+  const published=prs.publish({id:plan.id,digest:plan.digest,note:'Approve fixture draft'})
+  assert.equal(published.status,'published');assert.equal(calls.length,1);assert.equal(calls[0][1],'list')
+})
+
+
+test('server startup recovers only a dead-owner lock and preserves a live owner',t=>{
+  const sut=makeSut(t),path=join(sut.root,'server.lock')
+  writeFileSync(path,JSON.stringify({pid:2147483647,origin:'http://127.0.0.1:4338'}))
+  acquireProcessLock(path,'http://127.0.0.1:4338')
+  assert.equal(JSON.parse(readFileSync(path,'utf8')).pid,process.pid)
+  assert.throws(()=>acquireProcessLock(path,'http://127.0.0.1:4338'),/still owns/)
+  assert.equal(JSON.parse(readFileSync(path,'utf8')).pid,process.pid)
+})
+
+
+test('expected Husky hooks must be configured before committing a reviewed change',async t=>{
+  const sut=makeSut(t);mkdirSync(join(sut.repository,'.husky'));writeFileSync(join(sut.repository,'.husky/pre-commit'),'exit 0')
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Fixture',paths:['file.txt']}]})
+  assert.equal(plan.hooks.missingSetup,true)
+  const failed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve',hooksAuthorized:true})
+  assert.equal(failed.status,'failed');assert.equal(git(task.cwd,['rev-parse','HEAD']),plan.head)
+})
+
+test('configured worktree hooks identify missing sourced Husky support at planning time',async t=>{
+  const sut=makeSut(t), cwd=sut.repository
+  mkdirSync(join(cwd,'.husky'))
+  writeFileSync(join(cwd,'.husky/pre-commit'),'#!/bin/sh\n. "$(dirname -- "$0")/_/husky.sh"\n')
+  git(cwd,['config','core.hooksPath','.husky'])
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after')
+  const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Fixture',paths:['file.txt']}]})
+  assert.deepEqual(plan.hooks.missingHelpers,[join(cwd,'.husky/_/husky.sh')])
+  assert.equal(plan.hooks.missingSetup,true)
+})
+
+test('delivery uses principal hooks and Node packages with the activity index and cwd', async t=>{
+  const sut=makeSut(t)
+  for(const [dir,version] of [[sut.repository,'principal'],[sut.workspace.path,'worktree']]){
+    git(dir,['config','core.hooksPath','.husky'])
+    mkdirSync(join(dir,'.husky'))
+    mkdirSync(join(dir,'node_modules/tool'),{recursive:true})
+    writeFileSync(join(dir,'node_modules/tool/index.js'),'module.exports='+JSON.stringify(version))
+    writeFileSync(join(dir,'.git/info/exclude'),'.husky/\nnode_modules/\n')
+    for(const name of ['pre-commit','commit-msg']){
+      const path=join(dir,'.husky',name)
+      writeFileSync(path,dir===sut.repository?'#!/bin/sh\nset -e\ntest "$(node -p \'require("tool")\')" = principal\ntest "$(git diff --cached --name-only)" = file.txt\n':'#!/bin/sh\nexit 11\n')
+      chmodSync(path,0o755)
+    }
+  }
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after')
+  const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'feat: fixture',paths:['file.txt']}]})
+  assert.equal(plan.hooks.source,sut.repository)
+  const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve',hooksAuthorized:true})
+  assert.equal(committed.status,'completed',committed.failureReason)
+  assert.equal(git(sut.repository,['rev-parse','HEAD']),plan.head)
+  assert.equal(readFileSync(join(sut.workspace.path,'node_modules/tool/index.js'),'utf8'),'module.exports="worktree"')
+})
+
+test('task creation binds a project snapshot and rolls back an unreferenced remote clone on persistence failure',async t=>{
+  const sut=makeSut(t)
+  const pinned={id:'pinned',projectId:sut.project.id,directory:sut.repository,headSha:git(sut.repository,['rev-parse','HEAD']),baseBranch:'release/next',digest:'displayed'}
+  sut.app.store.put('git-snapshots',pinned)
+  const input={projectId:sut.project.id,profile:'feature',goal:'Bounded task',gitSnapshotId:pinned.id,gitSnapshotDigest:pinned.digest}
+  const count=sut.app.store.list('workspaces').length
+  await assert.rejects(()=>sut.app.command('task.create',{...input,gitSnapshotDigest:'stale'}),/displayed Git snapshot/)
+  assert.equal(sut.app.store.list('workspaces').length,count)
+  sut.app.store.put('git-snapshots',{...pinned,projectId:'another-project'})
+  await assert.rejects(()=>sut.app.command('task.create',input),/displayed Git snapshot/)
+  sut.app.store.put('git-snapshots',pinned)
+  const created=await sut.app.command('task.create',input)
+  assert.equal(created.baseBranch,'release/next');assert.equal(created.baseSha,pinned.headSha)
+  assert.equal(created.reviewProvenance.digest,'displayed');assert.equal(created.status,'draft')
+  const put=sut.app.store.put.bind(sut.app.store)
+  sut.app.store.put=(collection,value)=>{if(collection==='tasks')throw new Error('fixture persistence failure');return put(collection,value)}
+  await assert.rejects(()=>sut.app.command('task.create',input),/persistence failure/)
+  assert.equal(sut.app.store.list('workspaces').length,count+1)
+  assert.equal(workspaceDigest(sut.repository),workspaceDigest(sut.workspace.path))
+})
+
+
+test('activity uses the previewed source snapshot and rejects partial or foreign imports',async t=>{
+  const sut=makeSut(t)
+  const source={id:'source-fixture',projectId:sut.project.id,items:[{provider:'jira',body:'Acceptance criteria'}],errors:[]}
+  sut.app.store.put('source-imports',source)
+  const input={projectId:sut.project.id,profile:'question',goal:'Explain the linked requirement',sourceImportId:source.id}
+  const task=await sut.app.command('task.create',input)
+  assert.deepEqual(task.source,source);assert.equal(task.status,'draft');assert.equal(sut.calls.length,0)
+  sut.app.store.put('source-imports',{...source,errors:[{message:'Unavailable'}]})
+  await assert.rejects(()=>sut.app.command('task.create',input),/Importe todos/)
+  sut.app.store.put('source-imports',{...source,projectId:'another-project'})
+  await assert.rejects(()=>sut.app.command('task.create',input),/Importe todos/)
+})
+
+test('imported PR preparation checks project and GitHub repository and uses the pull ref for fork heads',async t=>{
+  const sut=makeSut(t)
+  git(sut.repository,['remote','add','origin','git@github.com:org/repo.git'])
+  const item={provider:'github',kind:'pull',url:'https://github.com/org/repo/pull/42',pull:{base:{ref:'develop',sha:'a'.repeat(40)},head:{ref:'fork-feature',sha:'b'.repeat(40)}}}
+  sut.app.store.put('source-imports',{id:'import',projectId:sut.project.id,items:[item],errors:[]})
+  let observed
+  const {GitDelivery}=await import('../src/git-delivery.mjs')
+  const delivery=new GitDelivery(sut.app.store,sut.app.projects,sut.app.workflows)
+  delivery.prepare=(input,pull)=>{observed={input,pull};return observed}
+  delivery.prepareImportedPull({projectId:sut.project.id,sourceImportId:'import'})
+  assert.equal(observed.pull.headRef,'refs/pull/42/head')
+  assert.equal(observed.input.headBranch,'fork-feature')
+  assert.throws(()=>delivery.prepareImportedPull({projectId:'foreign',sourceImportId:'import'}),/outro projeto/)
+  git(sut.repository,['remote','set-url','origin','https://github.com/other/repo.git'])
+  assert.throws(()=>delivery.prepareImportedPull({projectId:sut.project.id,sourceImportId:'import'}),/outro repositório/)
+  git(sut.repository,['remote','set-url','origin','https://github.com/org/repo.git'])
+  sut.app.store.put('source-imports',{id:'import',projectId:sut.project.id,items:[item,{...item,url:'https://github.com/org/repo/pull/43'}],errors:[]})
+  assert.throws(()=>delivery.prepareImportedPull({projectId:sut.project.id,sourceImportId:'import'}),/único PR/)
+  delivery.prepareImportedPull({projectId:sut.project.id,sourceImportId:'import',url:item.url})
+  assert.equal(observed.pull.pullUrl,item.url)
+})
+
+test('pull snapshots fetch exact PR refs and reject changed imported SHAs',async t=>{
+  const sut=makeSut(t),remote=join(sut.root,'remote.git')
+  execFileSync('git',['init','--bare',remote],{stdio:'ignore'})
+  git(sut.repository,['remote','add','origin',remote]);git(sut.repository,['push','origin','develop'])
+  const baseSha=git(sut.repository,['rev-parse','HEAD'])
+  git(sut.repository,['checkout','-b','fork-feature']);writeFileSync(join(sut.repository,'file.txt'),'fork change')
+  git(sut.repository,['add','.']);git(sut.repository,['commit','-m','Fork change']);git(sut.repository,['push','origin','HEAD:refs/pull/42/head'])
+  const headSha=git(sut.repository,['rev-parse','HEAD']),before=workspaceDigest(sut.repository)
+  const {GitDelivery}=await import('../src/git-delivery.mjs')
+  const delivery=new GitDelivery(sut.app.store,sut.app.projects,sut.app.workflows)
+  const input={projectId:sut.project.id,baseBranch:'develop',headBranch:'fork-feature'}
+  const pull={headRef:'refs/pull/42/head',expected:{base:{sha:baseSha},head:{sha:headSha}},sourceImportId:'import',pullUrl:'https://github.com/org/repo/pull/42'}
+  const record=await delivery.prepare(input,pull)
+  assert.equal(record.headSha,headSha);assert.equal(record.sourceImportId,'import')
+  assert.equal(workspaceDigest(sut.repository),before)
+  await assert.rejects(delivery.prepare(input,{...pull,expected:{base:{sha:baseSha},head:{sha:'0'.repeat(40)}}}),/mudou desde a importação/)
+})
+
+test('imported cards create named feature and fix branches in owned clones and preserve the source checkout',async t=>{
+  const sut=makeSut(t),before=workspaceDigest(sut.repository),head=git(sut.repository,['symbolic-ref','--short','HEAD'])
+  const url='https://example.atlassian.net/browse/DEMO2-9999'
+  sut.app.store.put('source-imports',{id:'card-import',projectId:sut.project.id,items:[{provider:'jira',key:'DEMO2-9999',title:'Imported feature title',url}],errors:[]})
+  for(const [profile,prefix] of [['feature','feature'],['hotfix','fix']]){
+    const task=await sut.app.command('task.create',{projectId:sut.project.id,profile,goal:'Implement imported requirements',createWorkspace:true,revision:'develop',sourceImportId:'card-import',cardUrl:url,workspaceBranch:prefix+'/DEMO2-9999'})
+    assert.equal(task.title,'Imported feature title');assert.equal(task.branch,prefix+'/DEMO2-9999')
+    assert.equal(git(task.cwd,['symbolic-ref','--short','HEAD']),task.branch)
+    assert.equal(task.card.key,'DEMO2-9999');assert.equal(task.status,'draft')
+    assert.equal(task.baseBranch,'develop')
+  }
+  assert.equal(workspaceDigest(sut.repository),before)
+  assert.equal(git(sut.repository,['symbolic-ref','--short','HEAD']),head)
+  const count=sut.app.store.list('workspaces').length
+  await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'feature',goal:'Duplicate',createWorkspace:true,sourceImportId:'card-import',cardUrl:url,workspaceBranch:'feature/DEMO2-9999'}),/Já existe/)
+  await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'hotfix',goal:'Wrong branch',createWorkspace:true,sourceImportId:'card-import',cardUrl:url,workspaceBranch:'feature/DEMO2-9999'}),/branch mudou/)
+  await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'feature',goal:'Foreign card',createWorkspace:true,sourceImportId:'card-import',cardUrl:'https://example.com/TEST-1',workspaceBranch:'feature/TEST-1'}),/card da importação/)
+  assert.equal(sut.app.store.list('workspaces').length,count)
+})
+
+test('named branch rejects an existing source branch without replacing it',async t=>{
+  const sut=makeSut(t);git(sut.repository,['branch','feature/TEST-999'])
+  const before=git(sut.repository,['rev-parse','feature/TEST-999']),count=sut.app.store.list('workspaces').length
+  assert.throws(()=>sut.app.projects.workspace(sut.project.id,'develop',null,'feature/TEST-999'),/branch já existe/)
+  assert.equal(git(sut.repository,['rev-parse','feature/TEST-999']),before)
+  assert.equal(sut.app.store.list('workspaces').length,count)
+})
+
+test('uploaded images pass through task creation as private immutable evidence',async t=>{
+  const sut=makeSut(t),content=Buffer.from([137,80,78,71,13,10,26,10,0])
+  const task=await sut.app.command('task.create',{projectId:sut.project.id,profile:'question',goal:'Investigate email images',images:[{name:'../../email.png',base64:content.toString('base64')}]})
+  assert.equal(task.images.length,1);assert.equal(task.images[0].name,'../../email.png')
+  assert.ok(task.images[0].path.startsWith(join(sut.app.store.root,'images')+'/'))
+  assert.deepEqual(readFileSync(imagePaths(task)[0]),content)
+  assert.throws(()=>attachImages(sut.app.store,[{name:'x.png',base64:'not base64'}]),/encoding/)
+  assert.throws(()=>attachImages(sut.app.store,[{name:'x.png',base64:Buffer.from('text').toString('base64')}]),/PNG/)
+  assert.throws(()=>attachImages(sut.app.store,Array(6).fill({name:'x.png',base64:content.toString('base64')})),/five/)
+})
+
+test('code reference records actual checkout independently of comparison base and preserves historical tasks',async t=>{
+  const sut=makeSut(t)
+  git(sut.repository,['checkout','-b','main'])
+  const task=await sut.app.command('task.create',{projectId:sut.project.id,profile:'question',goal:'Investigate actual checkout',revision:'develop'})
+  assert.equal(task.baseBranch,'develop');assert.equal(task.codeReference.branch,'main')
+  assert.equal(task.codeReference.commit,task.baseSha);assert.equal(task.codeReference.dirty,false)
+  const overview=await sut.app.command('overview')
+  assert.equal(overview.projects[0].currentCheckout.branch,'main')
+  git(sut.repository,['checkout','--detach'])
+  writeFileSync(join(sut.repository,'file.txt'),'local changes')
+  const view=await sut.app.command('task.inspect',{id:task.id})
+  assert.equal(view.task.codeReference.branch,'main');assert.equal(view.currentCheckout.branch,null);assert.equal(view.currentCheckout.dirty,true)
+  delete task.codeReference;sut.app.store.put('tasks',task)
+  const historical=await sut.app.command('task.inspect',{id:task.id})
+  assert.equal(historical.task.codeReference,undefined);assert.equal(sut.app.store.get('tasks',task.id).codeReference,undefined)
+})
+
+function retainedDelivery(sut){
+  const task=paused(sut,'revision_required')
+  const none={status:'not_applicable',reason:'Fixture',paths:[],targets:[],evidence:['file.txt']}
+  task.plan={paths:['file.txt'],documentation:{openApi:none,other:none},instructionDigest:sut.app.store.get('snapshots',task.snapshotId).digest,baseline:task.baseline}
+  task.plan.digest=digest(task.plan);task.plan.approval={digest:task.plan.digest,note:'Approved fixture scope'}
+  task.stage='execute';task.stageIndex=1;task.tokens=1200;task.limits.tokens=1000;task.attempts=2
+  task.error='A etapa informou trabalho pendente. Confira os desvios e crie uma continuação.'
+  task.results=[{stage:'execute',baseline:task.baseline,result:result({deliveryDetails:{completedItems:['Proposed file'],deviations:[],remainingWork:['Host application','External CI']},proposals:[{title:'Fixture edit',reason:'Approved scope',changes:[{path:'file.txt',content:'after'}]}]})}]
+  sut.app.store.put('tasks',task);return task
+}
+const recoveryInput=(task,packet)=>({taskId:task.id,digest:packet.digest,confirmComplete:true,acceptRuntime:true,note:'Reviewed completed proposal and external pending items',classifications:['host_approval','external_validation'],limits:{tokens:2000}})
+
+test('a missing single-file output can be restored only against its recorded hash and approved path', async t => {
+  const sut = makeSut(t), task = retainedDelivery(sut)
+  const output = task.results.at(-1).result
+  output.paths = ['file.txt']
+  output.proposals = []
+  output.deliveryDetails.completedItems = ['Prepared UTF-8 content, SHA-256 ' + digest('after')]
+  sut.app.store.put('tasks', task)
+  const input = { taskId: task.id, restoredFile: { path: 'file.txt', content: 'after' } }
+  await assert.rejects(sut.app.command('task.recovery-preview', { ...input, restoredFile: { path: 'other', content: 'after' } }), /single missing file/)
+  await assert.rejects(sut.app.command('task.recovery-preview', { ...input, restoredFile: { path: 'file.txt', content: 'changed' } }), /SHA-256/)
+  const packet = await sut.app.command('task.recovery-preview', input)
+  const recovered = await sut.app.command('task.recover-delivery', { ...recoveryInput(task, packet), ...input })
+  assert.equal(recovered.status, 'awaiting_changes_approval')
+  assert.deepEqual(recovered.results, task.results)
+  assert.equal(readFileSync(join(task.cwd, 'file.txt'), 'utf8'), 'before')
+})
+
+test('retained delivery recovery preserves activity, evidence and counters and requires separate file approval',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  task.runtime={digest:'older-runner'};sut.app.store.put('tasks',task)
+  const packet=await sut.app.command('task.recovery-preview',{taskId:task.id})
+  assert.equal(packet.runtimeChanged,true);assert.equal(packet.proposals[0].changes[0].before,'before')
+  assert.equal(sut.app.store.list('proposals').length,0)
+  await assert.rejects(sut.app.command('task.recover-delivery',{...recoveryInput(task,packet),acceptRuntime:false}),/runner change/)
+  await assert.rejects(sut.app.command('task.recover-delivery',{...recoveryInput(task,packet),classifications:['unfinished','external_validation']}),/Classify/)
+  const recovered=await sut.app.command('task.recover-delivery',recoveryInput(task,packet))
+  assert.equal(recovered.id,task.id);assert.equal(recovered.workspaceId,task.workspaceId);assert.equal(recovered.status,'awaiting_changes_approval')
+  assert.deepEqual(recovered.results,task.results);assert.equal(recovered.tokens,1200);assert.equal(recovered.attempts,2)
+  assert.equal(recovered.limits.tokens,2000);assert.equal(recovered.recoveryDecisions[0].previousRuntime.digest,'older-runner')
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before');assert.equal(sut.calls.length,0)
+  await assert.rejects(sut.app.command('task.recover-delivery',recoveryInput(task,packet)),/stopped standalone/)
+  const proposal=sut.app.store.get('proposals',recovered.proposalIds[0])
+  await assert.rejects(sut.app.command('proposal.decide',{id:proposal.id,decision:'approve',digest:'stale',note:'Reviewed'}),/changed/)
+  sut.app.workflows.closing=true
+  await sut.app.command('proposal.decide',{id:proposal.id,decision:'approve',digest:proposal.digest,note:'Approve exact fixture diff'})
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'after')
+})
+
+test('recovery rejects stale previews, changed files, changed plans and rejected proposal decisions',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  const packet=await sut.app.command('task.recovery-preview',{taskId:task.id})
+  task.results[0].result.summary='Changed result';sut.app.store.put('tasks',task)
+  await assert.rejects(sut.app.command('task.recover-delivery',recoveryInput(task,packet)),/preview changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'external edit')
+  await assert.rejects(sut.app.command('task.recovery-preview',{taskId:task.id}),/Workspace changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'before')
+  task.plan.paths.push('other.txt');sut.app.store.put('tasks',task)
+  await assert.rejects(sut.app.command('task.recovery-preview',{taskId:task.id}),/approved plan changed/)
+  task.plan.paths.pop();sut.app.store.put('tasks',task)
+  sut.app.store.put('proposals',{id:'rejected',taskId:task.id,status:'rejected'})
+  await assert.rejects(sut.app.command('task.recovery-preview',{taskId:task.id}),/decisions must not be bypassed/)
+})
+
+test('recovery validates all proposals before persistence and rolls back failed preparation',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  task.results[0].result.proposals.push({title:'Outside scope',reason:'Invalid fixture',changes:[{path:'outside.txt',content:'bad'}]});sut.app.store.put('tasks',task)
+  await assert.rejects(sut.app.command('task.recovery-preview',{taskId:task.id}),/outside the approved plan/)
+  assert.equal(sut.app.store.list('proposals').length,0)
+  task.results[0].result.proposals.pop();sut.app.store.put('tasks',task)
+  const packet=await sut.app.command('task.recovery-preview',{taskId:task.id}),put=sut.app.store.put.bind(sut.app.store)
+  sut.app.store.put=(collection,value)=>{if(collection==='tasks')throw new Error('Fixture persistence failure');return put(collection,value)}
+  await assert.rejects(sut.app.command('task.recover-delivery',recoveryInput(task,packet)),/persistence failure/)
+  sut.app.store.put=put
+  assert.equal(sut.app.store.list('proposals').length,0);assert.equal(sut.app.store.get('tasks',task.id).status,'revision_required')
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+})
+
+test('budget increases bind the displayed usage and do not restart or erase exhausted tasks',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  const view=await sut.app.command('task.inspect',{id:task.id})
+  await assert.rejects(sut.app.command('task.budget',{taskId:task.id,digest:view.budget.digest,limits:{tokens:500},note:'Lower'}),/only increase/)
+  const updated=await sut.app.command('task.budget',{taskId:task.id,digest:view.budget.digest,limits:{tokens:2000,maxAttempts:15},note:'More room for remaining stages'})
+  assert.equal(updated.tokens,1200);assert.equal(updated.status,'revision_required');assert.equal(sut.calls.length,0)
+  await assert.rejects(sut.app.command('task.budget',{taskId:task.id,digest:view.budget.digest,limits:{tokens:3000},note:'Stale'}),/Budget changed/)
+  updated.status='running';sut.app.store.put('tasks',updated)
+  await assert.rejects(sut.app.command('task.budget',{taskId:task.id,digest:view.budget.digest,limits:{tokens:3000},note:'Active'}),/paused/)
+})
+
+test('operator can select a cache-aware budget without resetting consumption or automatically resuming',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  task.results[0].usage={input_tokens:1100,cached_input_tokens:1000,output_tokens:100};sut.app.store.put('tasks',task)
+  const before=await sut.app.command('task.inspect',{id:task.id})
+  assert.equal(before.budget.exhausted,false)
+  await sut.app.command('task.budget',{taskId:task.id,digest:before.budget.digest,limits:{tokenBasis:'uncached_output'},note:'Use verified cache-aware counting'})
+  const after=await sut.app.command('task.inspect',{id:task.id})
+  assert.equal(after.budget.exhausted,false);assert.equal(after.usage.budgetTokens,200);assert.equal(after.task.tokens,1200)
+  assert.equal(after.task.status,'revision_required');assert.equal(sut.calls.length,0)
+  sut.app.workflows.closing=true;after.task.status='draft';sut.app.store.put('tasks',after.task)
+  const queued=await sut.app.command('task.start',{id:task.id});assert.equal(queued.status,'queued');assert.equal(sut.calls.length,0)
+})
+
+test('exceeding tokens never blocks admission or recovery but exhausted stages still block',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  task.tokens=2000000;sut.app.store.put('tasks',task)
+  const packet=await sut.app.command('task.recovery-preview',{taskId:task.id})
+  assert.equal(packet.budget.exhausted,false);assert.equal(packet.budget.usage.warningMilestone,2)
+  const input=recoveryInput(task,packet);delete input.limits
+  const recovered=await sut.app.command('task.recover-delivery',input)
+  assert.equal(recovered.limits.tokens,1000);assert.equal(recovered.status,'awaiting_changes_approval')
+  recovered.status='draft';sut.app.store.put('tasks',recovered);sut.app.workflows.closing=true
+  const queued=await sut.app.command('task.start',{id:task.id});assert.equal(queued.status,'queued')
+  queued.status='draft';queued.attempts=queued.limits.maxAttempts;sut.app.store.put('tasks',queued)
+  await assert.rejects(sut.app.command('task.start',{id:task.id}),/stage limit exhausted/)
+})
+
+test('explicit documentation retry keeps same workspace and approvals and rejects stale authorization',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  task.status='failed';task.stage='documentation-check';task.stageIndex=task.stages.indexOf(task.stage);task.error='Non-applicable documentation cannot schedule targets.';task.runtime={digest:'prior-runner'}
+  sut.app.store.put('tasks',task);sut.app.workflows.closing=true
+  const packet=await sut.app.command('task.documentation-retry-preview',{taskId:task.id})
+  await assert.rejects(sut.app.command('task.retry-documentation',{taskId:task.id,digest:'stale',acceptRuntime:true,note:'Retry only documentation'}),/Confirm/)
+  const retried=await sut.app.command('task.retry-documentation',{taskId:task.id,digest:packet.digest,acceptRuntime:true,note:'Operator requested correction and continuation'})
+  assert.equal(retried.status,'queued');assert.equal(retried.stage,'documentation-check');assert.equal(retried.workspaceId,task.workspaceId)
+  assert.deepEqual(retried.plan,task.plan);assert.deepEqual(retried.results,task.results);assert.equal(retried.attempts,task.attempts)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before');assert.equal(sut.calls.length,0)
+  await assert.rejects(sut.app.command('task.retry-documentation',{taskId:task.id,digest:packet.digest,acceptRuntime:true,note:'Replay'}),/paused/)
+})
+
+test('resume a retained current assessment without repeating it or admitting new writes', async t => {
+  const sut = makeSut(t), task = retainedDelivery(sut)
+  task.stage = 'documentation-check'
+  task.stageIndex = task.stages.indexOf(task.stage)
+  task.error = 'Documentation scope expanded. Create a continuation and approve a revised plan before any documentation write.'
+  const openApi = {status:'required', paths:['api.yaml'], targets:['GET /items'], reason:'Checked schema', evidence:['api.yaml']}
+  const assessment = result({paths:['api.yaml'], uncertainties:[], documentation:{openApi, other:task.plan.documentation.other}})
+  task.results.push({stage:task.stage, baseline:task.baseline, result:assessment})
+  sut.app.store.put('tasks',task)
+  const input = {taskId:task.id}
+  await assert.rejects(sut.app.command('task.documentation-retry-preview',input), /scope decision/)
+  openApi.status = 'current'
+  sut.app.store.put('tasks',task)
+  sut.app.workflows.closing = true
+  const preview = await sut.app.command('task.documentation-retry-preview',input)
+  assert.equal(preview.reuseAssessment,true)
+  const resumed = await sut.app.command('task.retry-documentation',{...input,digest:preview.digest,acceptRuntime:true,note:'Use verified assessment'})
+  assert.equal(resumed.stage,'quality')
+  assert.deepEqual(resumed.plan,task.plan)
+  assert.equal(resumed.attempts,task.attempts)
+  assert.equal(sut.calls.length,0)
+})
+
+function rejectedDocumentation(sut){
+  const task=retainedDelivery(sut)
+  task.stage='documentation';task.stages=['plan','execute','documentation-check','documentation','quality','review'];task.stageIndex=3
+  task.documentation={openApi:{status:'not_applicable',paths:[],targets:[]},other:{status:'required',paths:['file.txt'],targets:['Fixture docs']}}
+  task.plan.documentation=task.documentation
+  const {digest:oldDigest,approval,...plan}=task.plan;task.plan={...plan,digest:digest(plan)};task.plan.approval={...approval,digest:task.plan.digest}
+  const proposal=prepareProposal(sut.app.store,task,task.project,task.cwd,{title:'Document fixture',reason:'Approved documentation',changes:[{path:'file.txt',content:'documentation'}]},['file.txt'])
+  proposal.status='rejected';proposal.decision={decision:'reject',note:'Not needed for this change',digest:proposal.digest};sut.app.store.put('proposals',proposal)
+  task.proposalIds=[proposal.id];sut.app.store.put('tasks',task);return {task,proposal}
+}
+test('explicit documentation omission advances same task and preserves rejected proposal and original plan',async t=>{
+  const sut=makeSut(t),{task,proposal}=rejectedDocumentation(sut);sut.app.workflows.closing=true
+  const preview=await sut.app.command('task.documentation-omit-preview',{taskId:task.id})
+  await assert.rejects(sut.app.command('task.omit-documentation',{taskId:task.id,digest:'stale',note:'Continue without docs',acceptRuntime:true}),/Confirm/)
+  const next=await sut.app.command('task.omit-documentation',{taskId:task.id,digest:preview.digest,note:'Operator explicitly dispenses with documentation',acceptRuntime:true})
+  assert.equal(next.id,task.id);assert.equal(next.workspaceId,task.workspaceId);assert.equal(next.stage,'quality');assert.equal(next.status,'queued')
+  assert.deepEqual(next.plan,task.plan);assert.equal(sut.app.store.get('proposals',proposal.id).status,'rejected')
+  assert.equal(next.documentationDecisions[0].proposalDigest,proposal.digest)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before');assert.equal(sut.calls.length,0)
+  await assert.rejects(sut.app.command('task.omit-documentation',{taskId:task.id,digest:preview.digest,note:'Replay',acceptRuntime:true}),/paused/)
+})
+test('documentation omission fails closed for changed files, implementation rejection and pending proposals',async t=>{
+  const sut=makeSut(t),{task,proposal}=rejectedDocumentation(sut)
+  writeFileSync(join(task.cwd,'file.txt'),'external')
+  await assert.rejects(sut.app.command('task.documentation-omit-preview',{taskId:task.id}),/Workspace or stage changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'before')
+  task.stage='execute';sut.app.store.put('tasks',task)
+  await assert.rejects(sut.app.command('task.documentation-omit-preview',{taskId:task.id}),/rejected documentation/)
+  task.stage='documentation';sut.app.store.put('tasks',task);proposal.status='pending';sut.app.store.put('proposals',proposal)
+  await assert.rejects(sut.app.command('task.documentation-omit-preview',{taskId:task.id}),/pending proposal/)
+})
+
+function deliverySkill(sut,name){
+  const task=sut.app.store.get('tasks',sut.task.id),frozen=sut.app.store.get('snapshots',task.snapshotId)
+  frozen.files.push({path:`.codex/skills/${name}/SKILL.md`,content:'Fixture '+name+' procedure',digest:digest('Fixture '+name+' procedure')});frozen.digest=digest(frozen.files);sut.app.store.put('snapshots',frozen)
+}
+
+test('agent commit planning uses the frozen skill, preserves files and supports explicit exclusions',async t=>{
+  const sut=makeSut(t,[{summary:'One coherent change',questions:[],groups:[{message:'fix: update fixture',paths:['file.txt'],reason:'Behavior'}],excluded:[{path:'notes.txt',reason:'Unrelated operator notes'}]}]);deliverySkill(sut,'repo-commit')
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after');writeFileSync(join(sut.workspace.path,'notes.txt'),'private notes');const task=paused(sut)
+  const before=git(task.cwd,['rev-parse','HEAD'])
+  const prepared=await sut.app.command('git.suggest',{taskId:task.id,notes:'Only the implementation'})
+  assert.match(sut.calls[0].prompt,/\$repo-commit/);assert.equal(git(task.cwd,['rev-parse','HEAD']),before);assert.equal(git(task.cwd,['diff','--cached','--name-only']),'')
+  const plan=sut.app.store.get('deliveries',prepared.commitPlanning.deliveryId)
+  const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve fixture',hooksAuthorized:true})
+  assert.equal(committed.status,'completed');assert.equal(git(task.cwd,['status','--porcelain']),'?? notes.txt');assert.equal(committed.completed.length,1)
+})
+
+test('ambiguous commit scope asks questions without creating an executable plan',async t=>{
+  const sut=makeSut(t,[{summary:'Scope question',questions:['Include the notes?'],groups:[],excluded:[]}]);deliverySkill(sut,'repo-commit');writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  const prepared=await sut.app.command('git.suggest',{taskId:task.id})
+  assert.deepEqual(prepared.commitPlanning.questions,['Include the notes?']);assert.equal(sut.app.store.list('deliveries').length,0)
+})
+
+test('mutating pre-commit hooks are allowed only inside selected files and final subjects are verified',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const hook=join(sut.repository,'.git/hooks/pre-commit');writeFileSync(hook,'#!/bin/sh\nprintf formatted > file.txt\ngit add -- file.txt\n');chmodSync(hook,0o755);const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'fix: format fixture',paths:['file.txt']}]})
+  const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Authorize fixture formatting hooks',hooksAuthorized:true})
+  assert.equal(committed.status,'completed');assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'formatted');assert.equal(committed.completed[0].subject,'fix: format fixture')
+})
+
+test('batch hook failure creates no commits and replanning preserves content while clearing only reviewed staging',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const hook=join(sut.repository,'.git/hooks/pre-commit');writeFileSync(hook,'#!/bin/sh\nexit 1\n');chmodSync(hook,0o755);const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'fix: fixture',paths:['file.txt']}]})
+  await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Run fixture hook',hooksAuthorized:true})
+  const preview=await sut.app.command('git.replan-preview',{id:plan.id})
+  await assert.rejects(sut.app.command('git.replan',{id:plan.id,digest:'stale',note:'Retry'}),/displayed/)
+  await sut.app.command('git.replan',{id:plan.id,digest:preview.digest,note:'Reviewed the exact failure diff'})
+  assert.equal(git(task.cwd,['rev-parse','HEAD']),plan.head);assert.equal(git(task.cwd,['diff','--cached','--name-only']),'');assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'after')
+})
+
+test('PR skill prepares reusable content and Markdown requires its own exact proposal approval',async t=>{
+  const draft=result({pullRequest:{title:'Fixture PR',body:'Evidence-backed fixture description'}})
+  const sut=makeSut(t,[draft,draft]);deliverySkill(sut,'repo-pr-write');writeFileSync(join(sut.workspace.path,'file.txt'),'after');git(sut.workspace.path,['add','file.txt']);git(sut.workspace.path,['commit','-m','fix: fixture']);const task=paused(sut)
+  const prepared=await sut.app.command('pr.draft',{taskId:task.id})
+  assert.match(sut.calls[0].prompt,/\$repo-pr-write/);assert.equal(prepared.prDraft.title,'Fixture PR')
+  assert.equal((await sut.app.command('pr.draft',{taskId:task.id})).prDraft.digest,prepared.prDraft.digest)
+  assert.equal(sut.calls.length,1)
+  await sut.app.command('pr.draft',{taskId:task.id,notes:'Include the operator check'})
+  assert.equal(sut.calls.length,2)
+  const proposal=await sut.app.command('pr.draft-file-preview',{taskId:task.id})
+  await assert.rejects(sut.app.command('pr.save-draft',{taskId:task.id,digest:'stale',note:'Save'}),/changed/)
+  await sut.app.command('pr.save-draft',{taskId:task.id,digest:proposal.digest,note:'Approve this Markdown export'})
+  assert.match(readFileSync(join(task.cwd,'pr-description.md'),'utf8'),/Fixture PR/)
+  assert.equal(sut.app.store.list('publications').length,0)
+})
+
+test('OpenAPI findings route directly to the documentation skill and retain its approved file boundary',async t=>{
+  const sut=makeSut(t);deliverySkill(sut,'repo-openapi-docs');sut.app.workflows.closing=true
+  const task=paused(sut,'awaiting_findings_decision');task.plan.documentation={openApi:{paths:['api.yml']},other:{paths:[]}};task.plan.paths=['file.txt','api.yml'];task.results=[{stage:'review',result:result({findings:[{id:'api',rootCauseKey:'api',title:'Document response',severity:'required',remediationSkill:'repo-openapi-docs',evidence:['api.yml'],recommendation:'Correct schema'}]})}];sut.app.store.put('tasks',task)
+  const next=await sut.app.command('task.findings',{id:task.id,decision:'remediate',note:'Correct only the API documentation'})
+  assert.equal(next.stage,'remediate');assert.equal(next.remediationSkill,'repo-openapi-docs')
+  const {proposalPaths}=await import('../src/documentation.mjs');assert.deepEqual(proposalPaths(next),['api.yml'])
+})
+
+test('resolved research can resume immediately and records the explicit answer without another start',async t=>{
+  const sut=makeSut(t);sut.app.workflows.closing=true;const task=paused(sut,'awaiting_answers');task.questions=['Choose environment'];checkpointQuestions(task,task.questions);sut.app.store.put('tasks',task)
+  const next=await sut.app.command('question.resolve',{taskId:task.id,questionId:task.questionCheckpoints[0].id,kind:'operator_decision',note:'Production',continue:true})
+  assert.equal(next.status,'queued');assert.equal(next.answers.at(-1).text,'Production')
+})
+
+test('failed commit correction stays in the same task with approved paths and renewed reviews',async t=>{
+  const sut=makeSut(t);sut.app.workflows.closing=true;writeFileSync(join(sut.workspace.path,'file.txt'),'after')
+  const hook=join(sut.repository,'.git/hooks/pre-commit');writeFileSync(hook,'#!/bin/sh\nexit 1\n');chmodSync(hook,0o755);const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'fix: fixture',paths:['file.txt']}]})
+  await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Fixture hooks',hooksAuthorized:true})
+  const preview=await sut.app.command('git.replan-preview',{id:plan.id})
+  const next=await sut.app.command('git.correct-hook',{id:plan.id,digest:preview.digest,note:'Propose the smallest fixture correction',acceptRuntime:true})
+  assert.equal(next.id,task.id);assert.equal(next.stage,'remediate');assert.equal(next.status,'queued');assert.deepEqual(next.hookRecovery.paths,['file.txt']);assert.equal(next.proposalIds.length,0)
+})
+
+test('hooks cannot add unapproved files and failed delivery cannot bless them through replanning',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after')
+  const hook=join(sut.repository,'.git/hooks/pre-commit');writeFileSync(hook,'#!/bin/sh\nprintf outside > unrelated.txt\n');chmodSync(hook,0o755);const task=paused(sut)
+  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'fix: fixture',paths:['file.txt']}]})
+  const failed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Run fixture hooks',hooksAuthorized:true})
+  assert.equal(failed.status,'failed');assert.equal(git(task.cwd,['rev-parse','HEAD']),plan.head)
+  await assert.rejects(sut.app.command('git.replan-preview',{id:plan.id}),/Unexpected changed files/)
+})
+
+test('skill approval wording becomes a pending commit plan, never an approval or a blocking scope question',async t=>{
+  const sut=makeSut(t,[{summary:'Prepared',questions:['aprovar plano de commits: yes/no'],groups:[{message:'fix: fixture',paths:['file.txt'],reason:'Bounded'}],excluded:[]}]);deliverySkill(sut,'repo-commit');writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  const prepared=await sut.app.command('git.suggest',{taskId:task.id})
+  assert.deepEqual(prepared.commitPlanning.questions,[]);assert.deepEqual(prepared.commitPlanning.approvalRequests,['aprovar plano de commits: yes/no'])
+  const plan=sut.app.store.get('deliveries',prepared.commitPlanning.deliveryId)
+  assert.equal(plan.status,'pending');assert.equal(plan.approval,undefined);assert.equal(git(task.cwd,['rev-parse','HEAD']),plan.head)
+})
+
+test('retained commit plan recovery uses exact saved contents and rejects stale previews or genuine questions',async t=>{
+  const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  task.commitPlanning={summary:'Prepared previously',questions:['aprovar plano de commits: yes/no'],groups:[{message:'fix: retained',paths:['file.txt'],reason:'Existing plan'}],excluded:[],baseline:task.finalDigest,instructionDigest:sut.app.store.get('snapshots',task.snapshotId).digest};sut.app.store.put('tasks',task)
+  const preview=await sut.app.command('git.retained-preview',{taskId:task.id})
+  await assert.rejects(sut.app.command('git.prepare-retained',{taskId:task.id,digest:'stale'}),/changed/)
+  const next=await sut.app.command('git.prepare-retained',{taskId:task.id,digest:preview.digest})
+  const plan=sut.app.store.get('deliveries',next.commitPlanning.deliveryId)
+  assert.deepEqual(plan.groups,task.commitPlanning.groups);assert.equal(plan.status,'pending');assert.equal(sut.calls.length,0);assert.equal(git(task.cwd,['diff','--cached','--name-only']),'')
+  next.commitPlanning.deliveryId=null;next.commitPlanning.questions=['aprovar plano de commits: yes/no','Include unrelated files?'];sut.app.store.put('tasks',next)
+  await assert.rejects(sut.app.command('git.retained-preview',{taskId:task.id}),/scope questions/)
+})
+
+test('answering a scope question and revising its plan preserves unrelated open questions', async t => {
+  const sut = makeSut(t)
+  const task = paused(sut,'awaiting_answers')
+  task.questions = ['Expand contract files?', 'Which consumer?']
+  checkpointQuestions(task,task.questions)
+  sut.app.store.put('tasks',task)
+  const [scope, other] = task.questionCheckpoints
+  const input = {taskId:task.id, digest:task.plan.digest, questionId:scope.id, note:'Include the contract file.', continue:true}
+  const revised = await sut.app.command('task.revise-plan',input)
+  assert.equal(revised.plan,null)
+  assert.equal(revised.stage,'plan')
+  assert.equal(revised.status,'awaiting_answers')
+  assert.deepEqual(revised.questions,[other.text])
+  assert.deepEqual(revised.questionCheckpoints.map(item=>item.status),['resolved','open'])
+  assert.equal(revised.answers.find(item=>item.questions.includes(scope.text)).text,input.note)
+  await assert.rejects(sut.app.command('task.revise-plan',input),/changed/)
+})
+
+test('hunk preview uses immutable CRLF snapshots and revision refuses changed workspace files', async t => {
+  const sut = makeSut(t)
+  const file = join(sut.workspace.path,'file.txt')
+  writeFileSync(file,'first\r\nkeep\r\nlast')
+  const task = paused(sut,'awaiting_changes_approval')
+  const proposal = prepareProposal(sut.app.store,task,task.project,task.cwd,{
+    title:'Two edits',reason:'Fixture',changes:[{path:'file.txt',content:'FIRST\r\nkeep\r\nLAST'}],
+  },task.plan.paths)
+  task.proposalIds=[proposal.id];sut.app.store.put('tasks',task)
+  const preview = await sut.app.command('proposal.hunks',{id:proposal.id,digest:proposal.digest})
+  assert.deepEqual(preview[0].hunks,[
+    {beforeStart:0,removed:1,afterStart:0,added:1},{beforeStart:2,removed:1,afterStart:2,added:1},
+  ])
+  const input={id:proposal.id,digest:proposal.digest,changes:[{path:'file.txt',content:'FIRST\r\nkeep\r\nlast'}],note:'Keep first hunk'}
+  await assert.rejects(sut.app.command('proposal.revise',{...input,digest:'stale'}),/changed/)
+  writeFileSync(file,'operator edit')
+  await assert.rejects(sut.app.command('proposal.revise',input),/changed/)
+  writeFileSync(file,'first\r\nkeep\r\nlast')
+  const revision=await sut.app.command('proposal.revise',input)
+  assert.notEqual(revision.digest,proposal.digest)
+  assert.equal(readFileSync(file,'utf8'),'first\r\nkeep\r\nlast')
+  await assert.rejects(sut.app.command('proposal.decide',{...input,decision:'approve'}),/no longer pending/)
+})
+
+test('delivery summary groups only linked project activities and preserves independent statuses', async t => {
+  const sut=makeSut(t);const parent=paused(sut,'failed')
+  const child=await sut.app.command('task.create',{projectId:parent.projectId,workspaceId:parent.workspaceId,parentTaskId:parent.id,profile:'question',goal:'Inspect implementation'})
+  await sut.app.command('task.create',{projectId:parent.projectId,workspaceId:parent.workspaceId,profile:'question',goal:'Unrelated inquiry'})
+  const {delivery}=await sut.app.command('task.inspect',{id:child.id})
+  assert.deepEqual(delivery.activities.map(item=>[item.id,item.status]),[[parent.id,'failed'],[child.id,'draft']])
+  assert.equal(delivery.approvedPlans,1)
+  assert.equal(delivery.firstEvidenceAt,null)
+})
+
+test('plain and dollar-prefixed commit requests resolve only against a fresh frozen review', async t => {
+  const sut=makeSut(t)
+  deliverySkill(sut,'repo-commit')
+  const task=paused(sut)
+  task.project.automaticRouting=true
+  task.project.reasoning='auto'
+  sut.app.store.put('tasks',task)
+  const resolve=skill=>sut.app.command('skill.resolve',{skill,cwd:task.cwd})
+  const route=await resolve('repo-commit')
+  assert.deepEqual(route,await resolve('$repo-commit'))
+  assert.equal(route.command,'git.suggest')
+  assert.equal(route.runtime.model,'gpt-6.2-sol')
+  assert.equal(route.runtime.reasoning,'low')
+  assert.equal(sut.calls.length,0)
+  writeFileSync(join(task.cwd,'file.txt'),'changed after review')
+  assert.equal((await resolve('repo-commit')).command,undefined)
+  await assert.rejects(resolve('use repo-commit'),/exact/)
+})
+
+test('lint preflight checks the declared plugin before selecting an ESLint executable', async t => {
+  const sut=makeSut(t),cwd=sut.repository
+  const put=(dir,file,data)=>{mkdirSync(join(cwd,dir),{recursive:true});writeFileSync(join(cwd,dir,file),data)}
+  put('.','package.json',JSON.stringify({devDependencies:{eslint:'8.57.1','@typescript-eslint/parser':'7.18.0'}}))
+  put('node_modules/.bin','eslint','fixture')
+  put('node_modules/eslint','package.json','{"version":"8.57.1"}')
+  put('node_modules/@typescript-eslint/parser','package.json','{"version":"8.72.0"}')
+  const check=()=>sut.app.command('lint.preflight',{projectId:sut.project.id,workspaceId:sut.workspace.id})
+  assert.equal((await check()).status,'no_verified_installation')
+  put('node_modules/@typescript-eslint/parser','package.json','{"version":"7.18.0"}')
+  assert.equal((await check()).dependencyRoot,cwd)
+})
+
+test('finding Q&A binds the frozen skill, comparison and question without changing the review verdict',async t=>{
+  const sut=makeSut(t,[result({})])
+  const task=paused(sut,'completed')
+  Object.assign(task,{target:'read',profile:'code-review',stages:['quality','review'],stage:'done'})
+  const f={rootCauseKey:'caller',title:'Caller changed',severity:'optional',recommendation:'Check callers',evidence:['file.txt']}
+  task.results=task.stages.map(stage=>({stage,baseline:task.baseline,result:result({findings:[f]})}))
+  sut.app.store.put('tasks',task)
+  const report=(await sut.app.command('task.report',{id:task.id})).reviewReport
+  const input={id:task.id,digest:report.digest,finding:'caller',question:'Which caller changed?'}
+  await assert.rejects(sut.app.command('review.ask-finding',{...input,digest:'old'}),/parecer mudou/)
+  await assert.rejects(sut.app.command('review.ask-finding',input),/Q&A está ausente/)
+  const frozen=sut.app.store.get('snapshots',task.snapshotId)
+  frozen.files.push({path:'.codex/skills/repo-qna/SKILL.md',content:'Frozen fixture Q&A'})
+  sut.app.store.put('snapshots',frozen)
+  const answer=await sut.app.command('review.ask-finding',input)
+  assert.equal(answer.answer.shortAnswer,'Fixture source answer')
+  assert.match(sut.calls[0].prompt,/Frozen fixture Q&A/)
+  assert.match(sut.calls[0].prompt,/Which caller changed/)
+  assert.match(sut.calls[0].prompt,/Caller changed/)
+  const after=await sut.app.command('task.inspect',{id:task.id})
+  assert.equal(after.reviewReport.digest,report.digest)
+  assert.equal(after.task.status,'completed')
+  assert.equal(after.task.findingAnswers.length,1)
+  assert.equal(after.usage.total,2)
+  writeFileSync(join(task.cwd,'file.txt'),'drift')
+  await assert.rejects(sut.app.command('review.ask-finding',input),/checkout mudou/)
+})
+
+test('continue-plan presents the verified plan in another registered workspace at the same baseline',async t=>{
+  const sut=makeSut(t,[result({documentation:{
+    openApi:{status:'not_applicable',reason:'Private fixture',paths:[],targets:[],evidence:['file.txt']},
+    other:{status:'not_applicable',reason:'Private fixture',paths:[],targets:[],evidence:['file.txt']},
+  }})])
+  await sut.app.command('task.model',{id:sut.task.id,activityModel:{model:'gpt-6.2-astra',reasoning:'xhigh'}})
+  await sut.app.command('task.start',{id:sut.task.id})
+  while(sut.app.workflows.active.has(sut.task.id)) await new Promise(resolve=>setTimeout(resolve,5))
+  const parent=sut.app.store.get('tasks',sut.task.id)
+  assert.equal(parent.status,'awaiting_plan_approval')
+  const target=sut.app.projects.workspace(sut.project.id,'develop',null,'feature/TEST-511-descriptive')
+  const input={id:parent.id,digest:parent.plan.digest,workspaceId:target.id}
+  const child=await sut.app.command('task.continue-plan',input)
+  assert.deepEqual(child.project.activityModel,{})
+  assert.equal(child.branch,'feature/TEST-511-descriptive')
+  assert.equal(child.plan.digest,input.digest)
+  assert.equal(child.plan.approval,undefined)
+  assert.equal(child.status,'awaiting_plan_approval')
+  assert.equal(sut.calls.length,1)
+  assert.equal((await sut.app.command('task.continue-plan',input)).id,child.id)
+})
+
+const fixtureCommit = () => ({
+  summary:'One fixture commit', questions:[], excluded:[],
+  groups:[{message:'fix: update fixture', paths:['file.txt'], reason:'Fixture change'}],
+  hookInspection:{reusable:true, summary:'No active fixture hook'},
+})
+
+test('planning during review creates one pending approval only after the same workspace finishes review', async t => {
+  const sut = makeSut(t, [fixtureCommit()])
+  deliverySkill(sut, 'repo-commit')
+  writeFileSync(join(sut.workspace.path, 'file.txt'), 'new')
+  const task = paused(sut, 'running')
+  task.stage = 'review'
+  sut.app.store.put('tasks', task)
+  const route = await sut.app.command('skill.resolve', {skill:'repo-commit', cwd:task.cwd})
+  assert.equal(route.command, 'git.suggest')
+  const early = await sut.app.command(route.command, route.input)
+  assert.equal(early.earlyCommitStatus, 'waiting')
+  assert.equal(sut.app.store.list('deliveries').length, 0)
+  await sut.app.command(route.command, route.input)
+  assert.equal(sut.calls.length, 1)
+  await assert.rejects(sut.app.command('git.plan', {taskId:task.id}), /reviewed implementation/)
+  task.status = 'ready_for_manual_review'
+  sut.app.workflows.save(task, 'stage_finished')
+  assert.equal(sut.app.store.list('deliveries').length, 1)
+  assert.equal(sut.app.store.list('deliveries')[0].status, 'pending')
+  assert.equal(git(task.cwd,['diff','--cached','--name-only']), '')
+})
+
+test('changed workspace invalidates an early plan and configuration changes invalidate hook reuse', async t => {
+  const sut = makeSut(t,[fixtureCommit(), fixtureCommit(), fixtureCommit()])
+  deliverySkill(sut, 'repo-commit')
+  writeFileSync(join(sut.workspace.path, 'file.txt'), 'first')
+  const task = paused(sut, 'queued')
+  task.stage = 'quality'
+  sut.app.store.put('tasks',task)
+  await sut.app.command('git.suggest',{taskId:task.id})
+  writeFileSync(join(task.cwd,'file.txt'),'changed after planning')
+  task.status='ready_for_manual_review'
+  task.baseline=task.finalDigest=workspaceDigest(task.cwd)
+  sut.app.workflows.save(task,'stage_finished')
+  assert.equal(sut.app.store.get('commit-drafts',task.id).status,'discarded')
+  assert.equal(sut.app.store.list('deliveries').length,0)
+  const prepared=await sut.app.command('git.suggest',{taskId:task.id})
+  assert.match(sut.calls[1].prompt,/Verified hook inspection for these paths/)
+  writeFileSync(join(sut.repository,'package.json'),'{"lint-staged":{}}')
+  const plan=sut.app.store.get('deliveries',prepared.commitPlanning.deliveryId)
+  const rejected=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve fixture',hooksAuthorized:true})
+  assert.equal(rejected.status,'failed')
+  assert.match(rejected.failureReason,/hook inputs changed/)
+  assert.deepEqual(rejected.completed,[])
+  await sut.app.command('git.suggest',{taskId:task.id})
+  assert.doesNotMatch(sut.calls[2].prompt,/Verified hook inspection for these paths/)
+})
+
+async function makeContinuationSut(t, decision, changeInstructions = false, options = {}) {
+  const {paths = ['file.txt'], profile = 'hotfix', documentationCurrent, boundaryPath, risk} = options
+  const sut = makeSut(t,[result({continuationAssessment:{decision,reason:'Checked call and contract',ruleImpact:[],documentationCurrent}})])
+  const {app,workspace} = sut
+  for(let i=1;i<24;i++) writeFileSync(join(workspace.path,'reviewed-'+i+'.txt'),'reviewed')
+  writeFileSync(join(workspace.path,'file.txt'),'old condition')
+  const parent = paused(sut)
+  parent.stages=['quality','review']
+  const prior = withContract({cwd:parent.cwd,prompt:'\n\nTASK\n'+JSON.stringify({...parent,stage:'review'})+'\n\nDIAGNOSIS'},result({validationGaps:['Pending external check']}))
+  parent.results=parent.stages.map(stage=>({stage,baseline:parent.baseline,result:prior}))
+  const impact = {status:'not_applicable',paths:[],targets:[],reason:'Internal changes',evidence:['file.txt']}
+  if (documentationCurrent !== undefined) parent.documentation = {openApi:impact,other:impact}
+  app.store.put('tasks',parent)
+  if (changeInstructions) writeFileSync(join(sut.repository,'AGENTS.md'),'Updated fixture guidance')
+  const child = app.workflows.create({profile,risk,parentTaskId:parent.id,projectId:parent.projectId,workspaceId:parent.workspaceId,goal:'Extract the condition',lintBeforeReview:false})
+  child.stages=['plan','execute',...(parent.documentation ? ['documentation-check'] : []),'quality','review','understanding']
+  child.stage='plan';child.stageIndex=0;child.status='awaiting_plan_approval'
+  child.plan={paths,digest:'fixture',baseline:child.baseline,documentation:parent.documentation,
+    details:{reuseParentDocumentation:!!parent.documentation,patternChecks:paths.map(path=>({
+      path,classification:path===boundaryPath?'boundary_change':'existing_pattern',precedentPath:'file.txt',
+      reason:'Existing call',evidence:['file.txt']}))}}
+  app.store.put('tasks',child)
+  app.workflows.pump=()=>{}
+  app.workflows.approvePlan(child.id,'fixture','Approve fixture plan')
+  const task=app.store.get('tasks',child.id)
+  const proposal=prepareProposal(app.store,task,task.project,task.cwd,{title:'Extract condition',reason:'Readability',changes:paths.map(path=>({path,content:'named condition'}))},paths)
+  task.proposalIds=[proposal.id];task.status='awaiting_changes_approval'
+  app.store.put('tasks',task)
+  app.workflows.decide(proposal.id,{decision:'approve',digest:proposal.digest,note:'Fixture approval'})
+  return {...sut,child:app.store.get('tasks',child.id)}
+}
+
+test('single continuation review carries 23 unchanged files and open gaps from the reviewed parent', async t=>{
+  const {app,child,calls}=await makeContinuationSut(t,'equivalent')
+  await app.workflows.perform(child,new AbortController())
+  const packet=JSON.parse(calls[0].prompt.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS')[0])
+  assert.deepEqual(packet.requiredReviewPaths,['file.txt'])
+  assert.equal(packet.stage,'review')
+  assert.equal(packet.continuationReview.edits.length,1)
+  assert.equal(child.stage,'understanding')
+  assert.equal(child.results.at(-1).result.reviewAssessment.coverage.filter(item=>item.inheritedFrom).length,23)
+  assert.deepEqual(child.results.at(-1).result.validationGaps,['Pending external check'])
+})
+
+test('uncertain continuation restores both full review stages', async t=>{
+  const {app,child}=await makeContinuationSut(t,'full_review')
+  await app.workflows.perform(child,new AbortController())
+  assert.equal(child.stage,'quality')
+  assert.deepEqual(child.stages.slice(child.stageIndex,child.stageIndex+2),['quality','review'])
+  assert.equal(child.results.length,0)
+})
+
+test('a three-file human correction reviews each edit, reuses confirmed documentation and carries the other 21 files', async t => {
+  const paths = ['file.txt','reviewed-1.txt','reviewed-2.txt']
+  const {app,child,calls} = await makeContinuationSut(t,'equivalent',false,{paths,profile:'fix-code-review',documentationCurrent:true})
+  await app.workflows.perform(child,new AbortController())
+  const packet = JSON.parse(calls[0].prompt.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS')[0])
+  assert.deepEqual(packet.requiredReviewPaths,paths)
+  assert.deepEqual(packet.continuationReview.edits.map(edit=>edit.path), paths)
+  assert.ok(packet.continuationReview.documentationToVerify)
+  assert.equal(child.stage,'understanding')
+  assert.deepEqual(child.documentationReuse.paths,paths)
+  assert.equal(child.results.at(-1).result.reviewAssessment.coverage.filter(row=>row.inheritedFrom).length,21)
+})
+
+test('documentation uncertainty restores documentation and both reviews before handoff', async t => {
+  const {app,child} = await makeContinuationSut(t,'equivalent',false,{profile:'fix-code-review',documentationCurrent:false})
+  await app.workflows.perform(child,new AbortController())
+  assert.equal(child.stage,'documentation-check')
+  assert.deepEqual(child.stages.slice(child.stageIndex,child.stageIndex+3),['documentation-check','quality','review'])
+  assert.equal(child.documentationReuse,undefined)
+})
+
+test('boundary changes, red risk and larger corrections keep the full review', async t => {
+  for (const options of [{boundaryPath:'file.txt'},{risk:'red'},
+    {paths:['file.txt','reviewed-1.txt','reviewed-2.txt','reviewed-3.txt','reviewed-4.txt']}]) {
+    const {app,child,calls} = await makeContinuationSut(t,'equivalent',false,{...options,profile:'fix-code-review'})
+    await app.workflows.perform(child,new AbortController())
+    assert.equal(child.results.at(-1).stage,'quality')
+    assert.equal(child.stage,'review')
+    assert.equal(calls.length,1)
+  }
+})
+
+test('an unassessed changed instruction expands a continuation to full review', async t => {
+  const {app,child} = await makeContinuationSut(t,'equivalent',true)
+  await app.workflows.perform(child,new AbortController())
+  assert.equal(child.stage,'quality')
+  assert.equal(child.continuationReview,null)
+})
+
+test('review finishing during commit planning keeps its own state and creates one delivery', async t => {
+  let resolvePlan
+  const pendingPlan = new Promise(resolve => { resolvePlan = resolve })
+  const sut = makeSut(t)
+  deliverySkill(sut,'repo-commit')
+  writeFileSync(join(sut.workspace.path,'file.txt'),'changed')
+  const task = paused(sut,'running')
+  task.stage = 'review'
+  sut.app.store.put('tasks',task)
+  sut.app.workflows.model.run = () => pendingPlan
+  const preparing = sut.app.command('git.suggest',{taskId:task.id})
+  await assert.rejects(sut.app.command('git.suggest',{taskId:task.id}),/already running/)
+  task.stage = 'done'
+  task.status = 'ready_for_manual_review'
+  task.tokens = 10
+  sut.app.workflows.save(task,'stage_finished')
+  resolvePlan({result:fixtureCommit(),usage:{input_tokens:4,output_tokens:2}})
+  const completed = await preparing
+  assert.equal(completed.stage,'done')
+  assert.equal(completed.tokens,16)
+  assert.equal(completed.earlyCommitStatus,'completed')
+  const reused = await sut.app.command('git.suggest',{taskId:task.id})
+  assert.equal(reused.commitPlanning.deliveryId,completed.commitPlanning.deliveryId)
+  assert.equal(sut.app.store.list('deliveries').length,1)
+})
+
+test('an extra edit outside the continuation proposal prevents parent coverage reuse', async t => {
+  const {app,child,calls}=await makeContinuationSut(t,'equivalent')
+  writeFileSync(join(child.cwd,'reviewed-1.txt'),'separate change')
+  child.baseline=workspaceDigest(child.cwd)
+  await app.workflows.perform(child,new AbortController())
+  const packet=JSON.parse(calls[0].prompt.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS')[0])
+  assert.equal(packet.stage,'quality')
+  assert.equal(packet.requiredReviewPaths.length,24)
+  assert.equal(child.stage,'review')
+})
+
+function approveFixturePlan(sut,task,paths,externalArtifacts=[]) {
+  const none = { status:'not_applicable', reason:'No documentation change', paths:[], targets:[], evidence:['file.txt'] }
+  const plan = { paths, baseline:task.baseline, externalArtifacts, documentation:{openApi:{...none},other:{...none}} }
+  const key = digest(plan)
+  task.plan = {...plan,digest:key,approval:{digest:key,note:'Approved fixture plan'}}
+  sut.app.store.put('tasks',task)
+}
+
+test('generated file reconciliation binds the actual path, exact bytes and unchanged checkout',async t=>{
+  const sut=makeSut(t)
+  const task=paused(sut,'awaiting_artifacts')
+  task.stage='documentation-check'
+  const reservedPath='generated/placeholder.sql',path='generated/actual.sql'
+  approveFixturePlan(sut,task,[reservedPath],[{path:reservedPath,kind:'generated',reason:'External generator'}])
+  mkdirSync(join(task.cwd,'generated'))
+  writeFileSync(join(task.cwd,path),'original')
+  const input={taskId:task.id,path,reservedPath,reference:'fixture evidence',provenance:'fixture generator'}
+  const preview=await sut.app.command('artifact.path-preview',input)
+  assert.equal(preview.content,'original')
+  writeFileSync(join(task.cwd,path),'reviewed change')
+  await assert.rejects(sut.app.command('artifact.path-approve',{...input,digest:preview.digest,note:'Approve'}),/changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'outside scope')
+  await assert.rejects(sut.app.command('artifact.path-preview',input),/Other workspace changes/)
+  writeFileSync(join(task.cwd,'file.txt'),'before')
+  const current=await sut.app.command('artifact.path-preview',input)
+  const updated=await sut.app.command('artifact.path-approve',{...input,digest:current.digest,note:'Approve exact bytes'})
+  assert.deepEqual(updated.plan.paths,[path])
+  assert.deepEqual(updated.planRevisions[0].plan.paths,[reservedPath])
+  assert.equal(updated.externalArtifacts[0].sourceDigest,digest('reviewed change'))
+  assert.equal(updated.baseline,workspaceDigest(task.cwd))
+  assert.equal(updated.status,'draft')
+  assert.deepEqual(git(task.cwd,['ls-files','--others','--exclude-standard']),path)
+  await assert.rejects(sut.app.command('artifact.path-approve',{...input,digest:current.digest,note:'Retry'}),/paused implementation/)
+})
+
+test('finding amendment preserves the review and routes selected paths in the same checkout',async t=>{
+  const sut=makeSut(t)
+  sut.app.workflows.closing=true
+  const task=paused(sut,'awaiting_findings_decision')
+  task.stage='quality'
+  task.stageIndex=task.stages.indexOf('quality')
+  const findings=['test.ts','README.md'].map((path,i)=>({id:'f'+i,rootCauseKey:'shared',title:'Correct '+path,repairPaths:[path],severity:'required',evidence:['file.txt'],recommendation:'Correct it'}))
+  task.results=[{stage:task.stage,baseline:task.baseline,result:result({findings})}]
+  approveFixturePlan(sut,task,['file.txt'])
+  const input={taskId:task.id,ids:['f0','f1']}
+  await assert.rejects(sut.app.command('findings.scope-preview',{...input,ids:['f0']}),/clusters/)
+  const preview=await sut.app.command('findings.scope-preview',input)
+  assert.deepEqual(preview.added,['test.ts','README.md'])
+  assert.deepEqual(preview.routes.documentation.map(i=>i.path),['README.md'])
+  await assert.rejects(sut.app.command('findings.scope-approve',{...input,digest:'stale',note:'Approve'}),/changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'unreviewed')
+  await assert.rejects(sut.app.command('findings.scope-approve',{...input,digest:preview.digest,note:'Approve'}),/current review/)
+  writeFileSync(join(task.cwd,'file.txt'),'before')
+  const updated=await sut.app.command('findings.scope-approve',{...input,digest:preview.digest,note:'Correct both findings'})
+  assert.equal(updated.id,task.id)
+  assert.equal(updated.stage,'remediate')
+  assert.deepEqual(updated.planRevisions[0].plan.paths,['file.txt'])
+  assert.deepEqual(updated.findingBatches[0].paths,['test.ts'])
+  sut.app.workflows.next(updated)
+  assert.equal(updated.stage,'documentation')
+  assert.deepEqual(updated.selectedFindings.map(f=>f.id),['f1'])
+})
+
+test('a frozen calculator uses selected workspace bytes and rejects stale instructions before execution', async t => {
+  const sut = makeSut(t)
+  const root = join(sut.repository,'.codex/skills/repo-example')
+  mkdirSync(root,{recursive:true})
+  writeFileSync(join(root,'SKILL.md'),'Fixture calculation.')
+  writeFileSync(join(root,'calculator.json'),JSON.stringify({version:1,sources:['package-lock.json'],fields:['file']}))
+  writeFileSync(join(root,'calculate.cjs'),"const fs=require('node:fs');const {inputs,files}=JSON.parse(fs.readFileSync(0,'utf8'));process.stdout.write(JSON.stringify(files[inputs.file].length))")
+  sut.app.projects.save({...sut.project,instructionPaths:['AGENTS.md','.codex/skills']})
+  writeFileSync(join(sut.workspace.path,'value.js'),'example')
+  writeFileSync(join(sut.workspace.path,'package-lock.json'),'{}')
+  const resolved = await sut.app.command('skill.resolve',{skill:'repo-example',cwd:sut.workspace.path})
+  assert.equal(resolved.command,'skill.calculate')
+  const input = {...resolved.input,inputs:{file:'value.js'}}
+  assert.equal((await sut.app.command(resolved.command,input)).result,7)
+  await assert.rejects(sut.app.command(resolved.command,{...input,inputs:{file:'../value.js'}}),/regular project source/)
+  writeFileSync(join(root,'SKILL.md'),'Updated fixture.')
+  await assert.rejects(sut.app.command(resolved.command,input),/digest/)
+  assert.equal(sut.calls.length,0)
+})
+
+test('Husky support edits invalidate both commit and push approvals', async t => {
+  const sut = makeSut(t)
+  const husky = join(sut.repository,'.husky')
+  mkdirSync(join(husky,'_'),{recursive:true})
+  mkdirSync(join(husky,'scripts'))
+  const helper = join(husky,'scripts','check.js')
+  writeFileSync(helper,'// initial')
+  for (const name of ['commit-msg','pre-push']) {
+    writeFileSync(join(husky,'_',name),'#!/bin/sh\n. "$(dirname "$0")/h"\n',{mode:0o755})
+    writeFileSync(join(husky,name),'exit 0\n')
+  }
+  writeFileSync(join(husky,'_','h'),'exit 0\n')
+  git(sut.repository,['add','.husky'])
+  git(sut.repository,['config','core.hooksPath','.husky/_'])
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after')
+  const task = paused(sut)
+  const plan = () => sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Fixture',paths:['file.txt']}]})
+  const commit = record => sut.app.command('git.commit',{id:record.id,digest:record.digest,note:'Approve',hooksAuthorized:true})
+  const first = await plan()
+  assert.ok(first.hooks.files.some(file => file.path === helper))
+  writeFileSync(helper,'// revised')
+  assert.equal((await commit(first)).status,'failed')
+  assert.equal(git(task.cwd,['rev-parse','HEAD']),first.head)
+  const second = await plan()
+  assert.equal((await commit(second)).status,'completed')
+  const remote = join(sut.root,'remote.git')
+  execFileSync('git',['init','--bare',remote],{stdio:'ignore'})
+  const publication = await sut.app.command('git.publish-plan',{deliveryId:second.id,remote,branch:'fixture'})
+  writeFileSync(helper,'// revised again')
+  await assert.rejects(sut.app.command('git.publish',{id:publication.id,digest:publication.digest,note:'Approve'}),/pre-push/)
+  assert.throws(()=>git(remote,['rev-parse','refs/heads/fixture']))
+})
+
+test('review records a declared frozen project verifier without loading later edits',async t=>{
+  const sut = makeSut(t)
+  const hooks = join(sut.repository,'.codex','review')
+  mkdirSync(hooks,{recursive:true})
+  const file = join(hooks,'fixture.mjs')
+  const original = "import {readFileSync} from 'node:fs'; const {changes}=JSON.parse(readFileSync('/review/input.json')); console.log(JSON.stringify({findings:[{path:changes[0].path,rule:'fixture'}]}))"
+  writeFileSync(join(sut.workspace.path,'file.txt'),'updated')
+  writeFileSync(join(sut.repository,'.codex/review-policy.json'),JSON.stringify({version:1,verifier:{
+    path:'.codex/review/fixture.mjs',sha256:digest(original),extensions:['.txt'],messages:{fixture:'Fixture finding'}
+  }}))
+  writeFileSync(file,original)
+  const task = sut.app.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'audit',goal:'Fixture review'})
+  writeFileSync(file,'throw new Error("changed fixture")')
+  await sut.app.command('task.start',{id:task.id})
+  for (let i=0;i<200 && !sut.app.store.get('tasks',task.id).patternReview;i++) await new Promise(resolve=>setTimeout(resolve,10))
+  const evidence = sut.app.store.get('tasks',task.id).patternReview
+  assert.equal(evidence.status,'signals')
+  assert.equal(evidence.verifierDigest,digest(original))
+  assert.equal(evidence.baseline,task.baseline)
+})
+
+test('a missing project policy enables no repair and mismatched verifier bytes stay unexecuted', async t => {
+  const {reviewPolicy,projectPatternReview} = await import('../src/project-pattern-review.mjs')
+  const sut = makeSut(t)
+  assert.deepEqual(reviewPolicy([]),{lintRepairRules:[]})
+  const path = '.codex/review/example.mjs'
+  const declaration = {path,sha256:digest('approved'),extensions:['.txt'],messages:{}}
+  const evidence = await projectPatternReview(sut.task,declaration,[{path,content:'changed'}])
+  assert.equal(evidence.status,'unverified_script')
+  assert.equal(evidence.verifierDigest,digest('changed'))
+})

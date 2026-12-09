@@ -1,0 +1,151 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,readdirSync,lstatSync,readlinkSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Store } from '../src/store.mjs'
+import { LocalIntegrations } from '../src/local-integrations.mjs'
+import { Model, workspaceProposalSchema } from '../src/model.mjs'
+
+function makeSut(t) {
+  const root=mkdtempSync(join(tmpdir(),'engineer-local-'));t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const home=join(root,'personal');mkdirSync(join(home,'.codex'),{recursive:true});mkdirSync(join(home,'.config','gh'),{recursive:true})
+  const auth=join(home,'.codex','auth.json')
+  writeFileSync(auth,JSON.stringify({tokens:{access_token:'fixture-secret',refresh_token:'refresh-secret',account_id:'account-one'}}))
+  writeFileSync(join(home,'.codex','config.toml'),'developer_instructions="PERSONAL INSTRUCTIONS"\n[mcp_servers.dangerous]\ncommand="never-run"')
+  writeFileSync(join(home,'.config','gh','hosts.yml'),'fixture-github-secret')
+  const store=new Store(join(root,'data')),calls=[]
+  let busy=false,account='fixture-user',fail=false
+  let servers=[{name:'jira',enabled:true,transport:{url:'https://mcp.atlassian.com/v2/mcp',bearer_token_env_var:'JIRA_TOKEN',http_headers:{Authorization:'fixture-secret'}}}]
+  const environment={HOME:home,PATH:process.env.PATH,JIRA_TOKEN:'jira-secret',GH_TOKEN:'gh-secret',OPENAI_DECISIONS_API_KEY:'decision-secret',CODEX_API_KEY:'separate-key'}
+  const local=new LocalIntegrations(store,{environment,idle:()=>!busy,run:async(command,args,options)=>{
+    calls.push({command,args,options})
+    if(fail)throw new Error('Never expose fixture-secret '+environment.JIRA_TOKEN)
+    if(command==='gh')return {stdout:account+'\n'}
+    if(args.includes('status'))return {stdout:'Logged in using ChatGPT'}
+    return {stdout:JSON.stringify(servers)}
+  }})
+  return {root,home,auth,store,local,calls,setBusy(value){busy=value},setAccount(value){account=value},setFail(value){fail=value},setServers(value){servers=value}}
+}
+
+test('inspection exposes only sanitized accounts and capabilities without selecting or copying secrets',async t=>{
+  const sut=makeSut(t),before=readFileSync(sut.auth,'utf8')
+  const result=await sut.local.inspect()
+  assert.equal(result.codex.ready,true);assert.equal(result.github.account,'fixture-user');assert.equal(result.jira.candidates[0].reusable,true)
+  const output=JSON.stringify(result)
+  for(const secret of ['fixture-secret','refresh-secret','gh-secret','jira-secret','decision-secret','separate-key'])assert.equal(output.includes(secret),false)
+  assert.equal(output.includes(sut.home),false)
+  assert.equal(sut.local.status().codex.mode,'isolated');assert.equal(sut.store.list('settings').length,0)
+  assert.equal(readFileSync(sut.auth,'utf8'),before);assert.deepEqual(readdirSync(sut.local.directory),[])
+  const probe=sut.calls.find(call=>call.args.includes('status'))
+  assert.notEqual(probe.options.env.CODEX_HOME,join(sut.home,'.codex'))
+  assert.equal(probe.options.env.CODEX_API_KEY,undefined)
+})
+
+test('explicit local selection isolates Codex configuration and switches back without deleting the local login',async t=>{
+  const sut=makeSut(t),preview=await sut.local.inspect()
+  await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
+  const session=sut.local.prepareCodex()
+  assert.equal(lstatSync(join(session.env.CODEX_HOME,'auth.json')).isSymbolicLink(),true)
+  assert.equal(readlinkSync(join(session.env.CODEX_HOME,'auth.json')),sut.auth)
+  assert.deepEqual(readdirSync(session.env.CODEX_HOME),['auth.json'])
+  assert.equal(session.env.JIRA_TOKEN,undefined);assert.equal(session.env.GH_TOKEN,undefined);assert.equal(session.env.CODEX_API_KEY,undefined)
+  session.cleanup()
+  await sut.local.select({service:'codex',mode:'isolated'})
+  assert.equal(sut.local.prepareCodex().env.CODEX_HOME,join(sut.store.root,'codex'))
+  assert.match(readFileSync(sut.auth,'utf8'),/fixture-secret/)
+})
+
+test('selection rejects stale previews, changed identities and active work',async t=>{
+  const sut=makeSut(t),preview=await sut.local.inspect()
+  await assert.rejects(()=>sut.local.select({service:'github',mode:'local',digest:'old'}),/expirou/)
+  sut.setAccount('another-user')
+  await assert.rejects(()=>sut.local.select({service:'github',mode:'local',digest:preview.digest}),/mudou/)
+  sut.setAccount('fixture-user');sut.setBusy(true)
+  await assert.rejects(()=>sut.local.select({service:'github',mode:'local',digest:preview.digest}),/operações ativas/)
+  sut.setBusy(false);await sut.local.select({service:'github',mode:'local',digest:preview.digest})
+  assert.equal(sut.local.githubEnvironment().GH_CONFIG_DIR,join(sut.home,'.config','gh'))
+  assert.equal(sut.local.githubEnvironment().GH_TOKEN,'gh-secret')
+  assert.equal(sut.local.githubEnvironment().JIRA_TOKEN,undefined)
+  writeFileSync(join(sut.home,'.config','gh','hosts.yml'),'changed-account')
+  assert.throws(()=>sut.local.githubEnvironment(),/sessão local do gh mudou/)
+  await sut.local.select({service:'github',mode:'isolated'})
+  assert.equal(sut.local.githubEnvironment().GH_TOKEN,undefined)
+})
+
+test('missing file/keyring-only and CLI failures remain unavailable with no sensitive diagnostics',async t=>{
+  const sut=makeSut(t);rmSync(sut.auth);sut.setFail(true)
+  const result=await sut.local.inspect()
+  assert.equal(result.codex.ready,false);assert.equal(result.github.ready,false)
+  assert.deepEqual(result.jira.candidates,[])
+  assert.doesNotMatch(JSON.stringify(result),/fixture-secret|jira-secret/)
+})
+
+test('Jira detection distinguishes OAuth from reusable environment references and rejects credential URLs',async t=>{
+  const sut=makeSut(t)
+  sut.setServers([{transport:{url:'https://mcp.atlassian.com/v2/mcp'}},{transport:{url:'https://mcp.atlassian.com/v2/mcp?token=secret'}},{transport:{url:'https://user:secret@mcp.atlassian.com/v2/mcp'}}])
+  const result=await sut.local.inspect();assert.equal(result.jira.candidates.length,1);assert.equal(result.jira.candidates[0].reusable,false)
+  const selected=await sut.local.jiraSelection({digest:result.digest,candidateId:result.jira.candidates[0].id})
+  assert.equal(selected.tokenEnv,null)
+  sut.setServers([])
+  await assert.rejects(()=>sut.local.jiraSelection({digest:result.digest,candidateId:selected.id}),/mudou/)
+})
+
+test('local Codex execution retains read-only controls and removes its temporary auth session on success or failure',async t=>{
+  const sut=makeSut(t),preview=await sut.local.inspect();await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
+  let failure=false
+  const model=new Model(sut.store.root,sut.local,options=>{
+    assert.equal(options.config.cli_auth_credentials_store,'file');assert.equal(options.config.project_doc_max_bytes,0)
+    assert.equal(options.config.features.memories,false)
+    assert.equal(options.config.service_tier, 'default')
+    assert.deepEqual(readdirSync(options.env.CODEX_HOME),['auth.json'])
+    return {startThread(settings){
+      assert.equal(settings.sandboxMode,'read-only');assert.equal(settings.approvalPolicy,'never');assert.equal(settings.networkAccessEnabled,false)
+      assert.equal(settings.workingDirectory,join(sut.store.root,'executor'))
+      return {id:'fixture',async runStreamed(){return {events:(async function*(){if(failure)throw new Error('fixture execution failure');yield {type:'item.completed',item:{type:'agent_message',text:'{"summary":"Done"}'}}})()}}}
+    }}
+  })
+  await model.run({project:{},cwd:'/fixture',prompt:'Read only'})
+  assert.deepEqual(readdirSync(sut.local.directory),[])
+  failure=true;await assert.rejects(()=>model.run({project:{serviceTier:'fast'},cwd:'/fixture',prompt:'Read only'}),/execution failure/)
+  assert.deepEqual(readdirSync(sut.local.directory),[])
+  assert.match(readFileSync(sut.auth,'utf8'),/fixture-secret/)
+})
+
+test('selected connection checks distinguish authentication from remote access and clear failed health',async t=>{
+  const sut=makeSut(t)
+  assert.equal(sut.local.connectionStatus().codex.status,'login_required')
+  mkdirSync(join(sut.store.root,'codex'))
+  writeFileSync(join(sut.store.root,'codex','auth.json'),JSON.stringify({tokens:{access_token:'synthetic'}}))
+  assert.equal(sut.local.connectionStatus().codex.status,'credentials_present_not_verified')
+  assert.equal((await sut.local.verify('codex')).status,'authenticated')
+  assert.equal((await sut.local.verify('github')).status,'connected')
+  assert.equal(sut.calls.at(-1).options.env.GH_CONFIG_DIR,join(sut.store.root,'github'))
+  sut.setFail(true)
+  const failed=await sut.local.verify('github')
+  assert.equal(failed.status,'unavailable')
+  assert.ok(!JSON.stringify(failed).includes('secret'))
+  await sut.local.select({service:'github',mode:'isolated'})
+  assert.equal(sut.local.connectionStatus().github.status,'login_required')
+})
+
+test('mixed workspace transport binds seven anchored edits and one new file to their own paths',async t=>{
+  const sut=makeSut(t)
+  const existing=Array.from({length:7},(_,index)=>'existing-'+index+'.ts')
+  const paths=['dto.ts',...existing]
+  const schema=workspaceProposalSchema(paths,[],existing)
+  const changes=Object.fromEntries(existing.map(path=>[path,{baseSha256:'x',edits:[{search:'before',replacement:'after',startLine:null}]}]))
+  changes['dto.ts']={content:'new DTO'}
+  const model=new Model(sut.store.root,sut.local,()=>({startThread:()=>({id:'fixture',async runStreamed(input,options){
+    const slots=options.outputSchema.properties.proposals.items.properties.changes
+    assert.deepEqual(slots.required,paths)
+    for(const path of existing) assert.ok(!slots.properties[path].anyOf.some(op=>op.properties?.content))
+    const response={proposals:[{changes}]}
+    return {events:[{type:'item.completed',item:{type:'agent_message',text:JSON.stringify(response)}}]}
+  }})}))
+  const {result}=await model.run({project:{},cwd:'/fixture',prompt:'Prepare the mixed proposal',schema})
+  const delivered=result.proposals[0].changes
+  assert.deepEqual(delivered.map(c=>c.path).sort(),paths.sort())
+  assert.equal(delivered.filter(c=>c.edits).length,7)
+  assert.deepEqual(delivered.find(c=>c.content),{path:'dto.ts',content:'new DTO'})
+})

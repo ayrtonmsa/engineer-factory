@@ -1,0 +1,595 @@
+import { factoryLocale, normalizeLocale, proseLanguage, validateLocale } from './locale.mjs'
+import { skillPath as resolveSkillPath } from './skill-paths.mjs'
+import { builtInCustomStages, customActivityFromSkill, validateCustomActivities, validateCustomActivity } from './custom-activities.mjs'
+import { factoryProvider, providerName, providerPolicy } from './provider-policy.mjs'
+import { readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
+import { previewFocusedTests, runFocusedTests, validateTestRecipes } from './focused-tests.mjs'
+import { buildAgentContext } from './agent-context.mjs'
+import { DashboardCache, dashboardTask } from './dashboard-cache.mjs'
+import { ScopeDecisions } from './scope-decisions.mjs'
+import { lintPreflight } from './lint-preflight.mjs'
+import { calculateSkill } from './skill-calculator.mjs'
+import { resolveSkill } from './skill-routing.mjs'
+import { deliveryOverview } from './delivery-overview.mjs'
+import { proposalHunks } from './proposal-hunks.mjs'
+import { activityProgress, providerNotice, activityTiming, flowMetrics, objectiveMetrics } from './activity-progress.mjs'
+import { transferPreview, applyTransfer } from './proposal-transfer.mjs'
+import { projectReadiness } from './project-readiness.mjs'
+import { ProjectSetup } from './project-setup.mjs'
+import { SplitWorkflows } from './split-workflows.mjs'
+import { DeliveryPlanning } from './delivery-planning.mjs'
+import { taskUsage } from './usage.mjs'
+import { canReuseDocumentationAssessment, TaskRecovery, budgetView, remediationEstimate } from './task-recovery.mjs'
+import { exportReviewHtml } from './review-html.mjs'
+import { handoffSummary, reviewReport, recordReviewResponse } from './review-report.mjs'
+import { organizeTask } from './task-organization.mjs'
+import { configureWorktrees, recoverProjectWorktree, existingWorktrees, registerExistingWorktree } from './project-worktrees.mjs'
+import { promoteTriagedCards, triageCards, updateTriageEffort } from './backlog-triage.mjs'
+import { importedCard } from './imported-card.mjs'
+import { LocalIntegrations } from './local-integrations.mjs'
+import { modelPreview, stagePolicy } from './model-policy.mjs'
+import { PullRequests } from './pull-requests.mjs'
+import { GitDelivery } from './git-delivery.mjs'
+import { Checkpoints } from './checkpoints.mjs'
+import { Artifacts } from './artifacts.mjs'
+import { imagePaths, skillCatalog } from './inputs.mjs'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { loginPresentation } from './login-presentation.mjs'
+import { spawn } from 'node:child_process'
+import { Decisions } from './decisions.mjs'
+import { activityAlert, sendDesktopAlert } from './desktop-notifications.mjs'
+import { Store } from './store.mjs'
+import { Projects, inspectProjectHooks, diagnose, snapshot, checkoutReference } from './projects.mjs'
+import { Model, intentSchema } from './model.mjs'
+import { Workflows } from './workflows.mjs'
+import { Connectors } from './connectors.mjs'
+import { profiles } from './profiles.mjs'
+import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
+import { productImprovements } from './product-improvements.mjs'
+import { assert, id, now, digest } from './files.mjs'
+
+export function application({ root, origin, model, notifyDesktop = sendDesktopAlert }) {
+  const store = new Store(root)
+  const dashboard = new DashboardCache()
+  store.onRecordSaved = collection => {
+    if (['projects','workspaces','proposals','deliveries','artifacts'].includes(collection)) dashboard.clear()
+  }
+  store.origin=origin
+  const projects = new Projects(store)
+  const local = new LocalIntegrations(store, { idle: () => checkpoints.active.size===0 && workflows.active.size===0 && deliveryPlanning.planners.size===0 && !store.list('tasks').some(task=>task.status==='queued') && conversations.size===0 && connectors.connecting.size===0 && [...logins.values()].every(value=>value.status!=='running') })
+  model ||= new Model(root, local)
+  let settings = { id: 'runtime', concurrency: 10, locale: 'pt-BR' }
+  try { settings = { locale: 'pt-BR', ...store.get('settings', 'runtime') } } catch (error) { if (error.code !== 'ENOENT') throw error }
+  settings.locale = normalizeLocale(settings.locale)
+  assert(settings.concurrency === null || Number.isInteger(settings.concurrency) && settings.concurrency >= 1 && settings.concurrency <= 50, 'Invalid saved concurrency setting.')
+  const configureNotifications = () => {
+    store.onTaskSaved = settings.desktopNotifications ? (previous, task) => {
+      const alert = activityAlert(previous, task, origin, settings.locale)
+      if (alert) void notifyDesktop(alert).catch(() => {
+        store.event(task,'desktop_notification_failed')
+      })
+    } : null
+  }
+  configureNotifications()
+  const decisions = new Decisions(store)
+  const workflows = new Workflows(store, projects, model, settings.concurrency, decisions)
+  const splits = new SplitWorkflows(store, workflows, projects)
+  const projectSetup = new ProjectSetup(store, projects, workflows)
+  const recovery = new TaskRecovery(store, workflows)
+  const scope = new ScopeDecisions(store, workflows, recovery)
+  const gitDelivery = new GitDelivery(store, projects, workflows, local)
+  const deliveryPlanning = new DeliveryPlanning(store, workflows, model, gitDelivery)
+  workflows.onReviewed = task => deliveryPlanning.finishDraft(task)
+  const pullRequests = new PullRequests(store, workflows, null, undefined, local)
+  const checkpoints = new Checkpoints(store, workflows, model)
+  const artifacts = new Artifacts(store, workflows, projects)
+  workflows.contextProvider = task => checkpoints.context(task)
+  const connectors = new Connectors(store, origin, local)
+  const logins = new Map()
+  const conversations = new Map()
+  // Registration is a separate explicit command; starting the application never edits a project.
+  const login = kind => {
+    assert(['codex', 'github'].includes(kind), 'Unknown authentication provider.')
+    assert(local.settings()[kind==='codex'?'codex':'github'].mode!=='local', 'O serviço usa o ambiente local. Gerencie o login no terminal ou selecione conexão própria.')
+    assert(!logins.has(kind) || logins.get(kind).status !== 'running', 'Login is already active.')
+    const directory = join(root, kind === 'codex' ? 'codex' : 'github')
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const command = kind === 'codex' ? 'codex' : 'gh'
+    const args = kind === 'codex' ? ['login', '--device-auth'] : ['auth', 'login', '--web', '--hostname', 'github.com', '--git-protocol', 'https']
+    const env = kind === 'codex' ? local.executorEnvironment(directory) : { ...local.githubEnvironment(false), GH_BROWSER: 'true' }
+    delete env.OPENAI_DECISIONS_API_KEY
+    env.NO_COLOR = '1'; env.TERM = 'dumb'
+    delete local.checks[kind]
+    const child = spawn(command, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const result = { status: 'running', output: '', child }
+    logins.set(kind, result)
+    const capture = chunk => { result.output = (result.output + chunk.toString()).slice(-12_000) }
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8')
+    child.stdout.on('data', capture); child.stderr.on('data', capture)
+    child.on('error', error => { result.status = 'failed'; result.output = error.message })
+    child.on('exit', code => { result.status = code === 0 ? 'completed' : 'failed'; clearTimeout(result.timer) })
+    result.timer = setTimeout(() => { result.status = 'expired'; child.kill('SIGTERM') }, 10 * 60_000)
+    return { status: result.status }
+  }
+  const cycleMetrics = (task, tasks = store.list('tasks')) => objectiveMetrics(task, tasks, id => store.timingEvents(id))
+  function progressFor(task, events) {
+    if (task.status === 'failed') return { providerNotice: providerNotice(task.error || '') }
+    if (task.status !== 'running' && task.status !== 'awaiting_changes_approval') return null
+    const proposals = task.status === 'awaiting_changes_approval' ? task.proposalIds.map(id => store.get('proposals', id)) : []
+    return activityProgress(task, events || (task.status === 'running' ? store.events(task.id) : []), proposals)
+  }
+  async function command(name, input = {}) {
+    let affectedTask = input.taskId || input.id
+    const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
+    if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
+    if (!['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.tests.preview','auth.inspect','question.cancel'].includes(name)) assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
+    if (affectedTask && !['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.tests.preview','task.organize','auth.inspect','question.cancel'].includes(name)) {
+      const task = store.list('tasks').find(item => item.id === affectedTask)
+      const afterCommit = task?.organization?.state === 'closed' && task.organization.deliveryId &&
+        (name === 'git.commit' && input.id === task.organization.deliveryId ||
+         ['git.publish-plan','git.publish','pr.draft','pr.draft-file-preview','pr.save-draft','pr.plan','pr.publish'].includes(name))
+      assert(afterCommit || !['closed','archived'].includes(task?.organization?.state), 'Reabra a atividade antes de alterar sua execução.')
+    }
+    switch (name) {
+      case 'split.preview': return splits.preview(input)
+      case 'split.approve': return splits.approve(input)
+      case 'split.answer': return splits.answer(input)
+      case 'split.keep': return splits.keep(input)
+      case 'split.advance-preview': return splits.advancePreview(input)
+      case 'split.advance': return splits.advance(input)
+      case 'findings.scope-preview': return scope.findingPreview(input)
+      case 'findings.scope-approve': return scope.approveFindings(input)
+      case 'artifact.path-preview': return scope.artifactPreview(input)
+      case 'artifact.path-approve': return scope.approveArtifact(input)
+      case 'task.scope-preview': return recovery.amendmentPreview(input.taskId)
+      case 'task.scope-amend': return recovery.amendDocumentation(input)
+      case 'task.lint-report': {
+        const task=store.get('tasks',input.taskId)
+        const baseline=input.baseline || task.baseline
+        return store.get('lint-reports',digest([task.id,baseline]))
+      }
+      case 'task.triage-effort': return updateTriageEffort(store,input)
+      case 'task.triage-promote': return promoteTriagedCards(store, workflows, input)
+      case 'task.delegation': return workflows.configureDelegation(input)
+      case 'task.documentation-omit-preview': return recovery.omissionPreview(input.taskId)
+      case 'task.omit-documentation': return recovery.omitDocumentation(input)
+      case 'task.documentation-retry-preview': return recovery.documentationPreview(input.taskId)
+      case 'task.retry-documentation': return recovery.retryDocumentation(input)
+      case 'task.budget': return recovery.budget(input)
+      case 'task.recovery-preview': return recovery.preview(input.taskId, input.restoredFile)
+      case 'task.recover-delivery': return recovery.recover(input)
+      case 'task.review-response': return recordReviewResponse(store, workflows, input)
+      case 'task.organize': return organizeTask(store, workflows, input)
+      case 'overview': {
+        const compact = input.view === 'dashboard'
+        if (compact && input.fresh === true) dashboard.clear()
+        const checkout = path => compact ? dashboard.checkout(path) : checkoutReference(path)
+        const decisionStatus = decisions.status()
+        const defaultProvider = factoryProvider(store)
+        const projectViews = store.list('projects').map(project => {
+          const currentCheckout = checkout(project.repository)
+          const readiness = compact ? dashboard.readiness(project,currentCheckout) : projectReadiness(project,false,currentCheckout)
+          return {...project,readiness,currentCheckout,modelPreviews:Object.fromEntries(['green','yellow','red'].map(risk =>
+            [risk,modelPreview({...project,providerPolicy:{provider:defaultProvider,stages:{}}},risk,decisionStatus)]))}
+        })
+        const tasks = store.list('tasks').map(task => {
+          const usage = taskUsage(task,store.stageUsageEvents(task.id))
+          return {...(compact ? dashboardTask(task) : task),handoff:handoffSummary(task),progress:progressFor(task),
+            timing:activityTiming(task,store.timingEvents(task.id)),usage:compact ? {warningMilestone:usage.warningMilestone} : usage}
+        })
+        return {projects:projectViews,workspaces:store.list('workspaces').map(workspace=>({...workspace,currentCheckout:checkout(workspace.path)})),tasks,profiles,settings,defaultProvider,
+        openaiCompatible: readSavedOpenAiCompatible(root),
+        connectors: store.list('connectors'), conversations: store.list('conversations'), history: store.list('history'),
+        decisions: decisionStatus, localIntegrations: local.status(), connectionStatus: local.connectionStatus(),
+        auth: { codex: local.settings().codex.mode==='local' ? 'local_selected_not_verified' : existsSync(join(root, 'codex', 'auth.json')) ? 'credentials_present_not_verified' : 'login_required' } }
+      }
+      case 'factory.provider': return store.put('settings', {id:'provider', provider:providerName(input.provider)})
+      case 'factory.locale': {
+        settings = store.put('settings', { ...settings, locale: validateLocale(input.locale) })
+        return settings
+      }
+      case 'factory.openai-compatible': {
+        const validated = validateOpenAiCompatibleSettings(input)
+        if (!validated) {
+          store.put('settings', { id: 'openai-compatible', baseUrl: '', model: '', apiKeyEnv: '' })
+          return null
+        }
+        store.put('settings', { id: 'openai-compatible', ...validated })
+        return validated
+      }
+      case 'project.test-recipes': {
+        const project = store.get('projects', input.id)
+        const { recipes, digest: recipeDigest } = validateTestRecipes(input.recipes ?? input)
+        return store.put('projects', { ...project, testRecipes: recipes, testRecipesDigest: recipeDigest })
+      }
+      case 'task.tests.preview': {
+        const task = store.get('tasks', input.id)
+        return previewFocusedTests(task, input.mode || 'isolated')
+      }
+      case 'task.tests.run': {
+        const task = store.get('tasks', input.id)
+        const result = await runFocusedTests(task, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model })
+        const history = [...(task.focusedTests || []).slice(-19), result]
+        store.put('tasks', { ...task, focusedTests: history, updatedAt: now() })
+        store.event(task, 'focused_tests', { mode: result.mode, status: result.status, exitCode: result.exitCode, durationMs: result.durationMs, paths: result.paths, triage: result.triage, triageMeta: result.triageMeta })
+        return result
+      }
+      case 'pr.plan': return pullRequests.plan(input)
+      case 'pr.publish': return pullRequests.publish(input)
+      case 'git.prepare-imported-pr': return gitDelivery.prepareImportedPull(input)
+      case 'git.prepare-progress': return gitDelivery.preparationProgress(input)
+      case 'git.prepare': return gitDelivery.prepare(input)
+      case 'git.checkout': return gitDelivery.checkout(input)
+      case 'git.retained-preview': return deliveryPlanning.retainedPreview(input)
+      case 'git.prepare-retained': return deliveryPlanning.prepareRetained(input)
+      case 'git.suggest': return deliveryPlanning.run(input,'commits')
+      case 'pr.draft': return deliveryPlanning.run(input,'pr')
+      case 'pr.draft-file-preview': return pullRequests.filePreview(input)
+      case 'pr.save-draft': return pullRequests.saveDraft(input)
+      case 'git.plan': return gitDelivery.plan(input)
+      case 'git.correct-hook': return gitDelivery.correctHook(input)
+      case 'git.replan-preview': return gitDelivery.replanPreview(input)
+      case 'git.replan': return gitDelivery.replan(input)
+      case 'git.commit': return gitDelivery.commit(input)
+      case 'git.publish-plan': return gitDelivery.publishPlan(input)
+      case 'git.publish': return gitDelivery.publish(input)
+      case 'project.hooks-disable': {
+        const project = store.get('projects',input.id)
+        assert(project.agentHookDigest && input.digest === project.agentHookDigest,'Confirm the currently authorized package.')
+        delete project.agentHookDigest
+        store.put('projects',project)
+        return {enabled:false}
+      }
+      case 'project.hooks-preview':
+      case 'project.hooks-enable': {
+        const project = store.get('projects',input.id)
+        const pkg = inspectProjectHooks(project)
+        const view = {source:project.instructionsRoot,digest:pkg?.digest || null,events:Object.keys(pkg?.hooks || {}),
+          files:pkg?.scripts.map(file=>file.path) || [],authorizedDigest:project.agentHookDigest||null,enabled:Boolean(pkg && project.agentHookDigest === pkg.digest)}
+        if (name === 'project.hooks-enable') {
+          assert(pkg && input.digest === pkg.digest && input.authorizeExecution === true,'Approve the displayed project hook package.')
+          store.put('projects',{...project,agentHookDigest:pkg.digest})
+          view.enabled = true
+        }
+        return view
+      }
+      case 'project.enable-skill-catalog': {const project=store.get('projects',input.id);const path='.codex/engineer-loop/src/skill-catalog.mts';assert(existsSync(join(project.instructionsRoot,path)),'Selected source has no legacy skill catalog.');const candidate={...project,instructionPaths:[...new Set([...project.instructionPaths,path])],requiredInstructionPaths:[...new Set([...(project.requiredInstructionPaths||[]),path])]};skillCatalog(snapshot(candidate));return store.put('projects',candidate)}
+      case 'lint.preflight': {
+        const project = store.get('projects',input.projectId)
+        const cwd = input.workspaceId ? projects.assertWorkspace(project.id,input.workspaceId).path : project.repository
+        return lintPreflight(cwd,project.repository)
+      }
+      case 'skill.resolve': return resolveSkill(store, projects, input)
+      case 'skill.context-build': return buildAgentContext(store,projects,input)
+      case 'skill.calculate': return calculateSkill(store,projects,input)
+      case 'project.skills': return skillCatalog(snapshot(store.get('projects', input.id)))
+      case 'project.custom-activities': {
+        const project = store.get('projects', input.id || input.projectId)
+        let catalog = []
+        try { catalog = skillCatalog(snapshot(project, true)) } catch {}
+        const action = input.action || (input.activities !== undefined ? 'replace' : 'list')
+        if (action === 'list') {
+          return {
+            projectId: project.id,
+            skills: catalog,
+            stageBindings: project.skills || {},
+            customActivities: project.customActivities || [],
+            builtInStages: builtInCustomStages,
+          }
+        }
+        const existing = [...(project.customActivities || [])]
+        if (action === 'from-skill') {
+          const skillEntry = catalog.find(item => item.name === input.skillName || item.path === input.skillName)
+          assert(skillEntry, 'Skill não encontrada na fonte de instruções selecionada: ' + input.skillName)
+          let candidate = customActivityFromSkill(skillEntry, {
+            id: input.activityId,
+            mode: input.mode,
+            label: input.label,
+            description: input.description,
+            includeReview: input.includeReview,
+          })
+          if (input.replace !== true) {
+            let suffix = 2
+            const baseId = candidate.id
+            while (existing.some(item => item.id === candidate.id)) {
+              candidate = { ...candidate, id: `${baseId}-${suffix++}`.slice(0, 64) }
+            }
+          }
+          const next = input.replace === true
+            ? [...existing.filter(item => item.id !== candidate.id), candidate]
+            : [...existing, candidate]
+          const validated = validateCustomActivities(next, catalog)
+          store.put('projects', { ...project, customActivities: validated })
+          return { activity: candidate, customActivities: validated }
+        }
+        if (action === 'upsert') {
+          const activity = validateCustomActivity(input.activity, catalog)
+          const index = existing.findIndex(item => item.id === activity.id)
+          if (index >= 0) existing[index] = activity
+          else existing.push(activity)
+          const validated = validateCustomActivities(existing, catalog)
+          store.put('projects', { ...project, customActivities: validated })
+          return { activity, customActivities: validated }
+        }
+        if (action === 'delete') {
+          assert(input.activityId, 'Informe o ID da atividade customizada.')
+          const next = existing.filter(item => item.id !== input.activityId)
+          assert(next.length !== existing.length, 'Atividade customizada não encontrada: ' + input.activityId)
+          store.put('projects', { ...project, customActivities: next })
+          return { deleted: input.activityId, customActivities: next }
+        }
+        if (action === 'replace') {
+          const validated = validateCustomActivities(input.activities, catalog)
+          store.put('projects', { ...project, customActivities: validated })
+          return { customActivities: validated }
+        }
+        throw new Error('Ação desconhecida para atividades customizadas: ' + action)
+      }
+      case 'project.bind-skill': {
+        const project = store.get('projects', input.id || input.projectId)
+        const stage = String(input.stage || '').trim()
+        assert(['commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','remediate','quality','review','answer','propose','openapi','draft-pr','simplify','understanding'].includes(stage), 'Etapa inválida para vínculo de skill.')
+        const skills = { ...(project.skills || {}) }
+        if (!input.skill) {
+          delete skills[stage]
+        } else {
+          const frozen = snapshot(project, true)
+          const catalog = skillCatalog(frozen)
+          const matched = catalog.find(item => item.path === input.skill || item.name === input.skill)
+          const value = matched ? matched.path : String(input.skill).trim()
+          assert(frozen.files.some(file => file.path === resolveSkillPath(frozen.files, value)), 'Skill não encontrada na fonte selecionada: ' + input.skill)
+          skills[stage] = value
+        }
+        store.put('projects', { ...project, skills })
+        return { projectId: project.id, skills }
+      }
+      case 'task.revise-plan': return checkpoints.revise(input)
+      case 'question.cancel': return checkpoints.cancel(input)
+      case 'review.ask-finding': return checkpoints.askFinding(input)
+      case 'question.research': return checkpoints.research(input)
+      case 'question.resolve': return checkpoints.resolve(input)
+      case 'question.reuse': return checkpoints.reuse(input, decisions)
+      case 'findings.select': return checkpoints.findings(input)
+      case 'context.promote': return checkpoints.promote(input)
+      case 'task.review-html': return exportReviewHtml(store,store.get('tasks',input.id),input.includeHtml === true,input.locale ? validateLocale(input.locale) : factoryLocale(store))
+      case 'task.report': { const task=store.get('tasks', input.id); return { ...checkpoints.report(task), objectiveMetrics:cycleMetrics(task), flowMetrics:flowMetrics(task,store.events(task.id),store.list('proposals')), reviewReport: reviewReport(task) } }
+      case 'dependencies.prepare': return artifacts.integrate(input)
+      case 'dependencies.approve': return artifacts.approveIntegration(input)
+      case 'artifact.import': return artifacts.import(input)
+      case 'artifact.approve': return artifacts.approve(input)
+      case 'validation.failure': return artifacts.validationFailure(input)
+      case 'proposal.reverse': return artifacts.reverse(input)
+      case 'proposal.recover': return artifacts.recover(input)
+      case 'decisions.advise': return checkpoints.advise(input)
+      case 'decisions.calibrate': return decisions.calibrate(input)
+      case 'decisions.status': return decisions.status()
+      case 'decisions.configure': return decisions.save(input)
+      case 'decisions.key': return decisions.saveKey(input)
+      case 'decisions.verify': return decisions.verify()
+      case 'project.worktree.configure': return configureWorktrees(store, input)
+      case 'proposal.transfer-preview': return transferPreview(store, projects, input)
+      case 'proposal.transfer': return applyTransfer(store, projects, workflows, input)
+      case 'workspace.existing': return existingWorktrees(store, input.projectId)
+      case 'workspace.register': return registerExistingWorktree(store, input)
+      case 'workspace.recover': return recoverProjectWorktree(store, input)
+      case 'project.prepare': return projectSetup.prepare(input)
+      case 'project.setup-preview': return projectSetup.preview(input)
+      case 'project.setup': return projectSetup.save(input)
+      case 'project.save': return projects.save(input)
+      case 'settings.notifications': {
+        assert(typeof input.enabled === 'boolean', 'Escolha se deseja receber notificações no desktop.')
+        if (input.enabled) {
+          const en = settings.locale === 'en'
+          try { await notifyDesktop({
+            title: en ? 'Engineer Factory notifications' : 'Notificações do Engineer Factory',
+            body: en ? 'You will receive alerts when stages finish or need your decision.' : 'Você receberá avisos de conclusão e de etapas que precisam da sua ação.',
+            locale: settings.locale,
+          }) }
+          catch { throw new Error('O serviço local não conseguiu enviar o aviso ao desktop. Confira a sessão gráfica e o notify-send.') }
+        }
+        settings = store.put('settings', {...settings, desktopNotifications:input.enabled})
+        configureNotifications()
+        return settings
+      }
+      case 'settings.save': {
+        const next = { ...settings }
+        if (input.locale !== undefined) {
+          next.locale = validateLocale(input.locale)
+        }
+        if (input.concurrency !== undefined || input.locale === undefined) {
+          assert(input.concurrency === null || Number.isInteger(input.concurrency) && input.concurrency >= 1 && input.concurrency <= 50, 'Escolha de 1 a 50 etapas simultâneas ou a opção Sem limite.')
+          next.concurrency = input.concurrency
+        }
+        settings = store.put('settings', next)
+        if (input.concurrency !== undefined) { workflows.concurrency = settings.concurrency; workflows.pump() }
+        return settings
+      }
+      case 'project.readiness': return { ...projectReadiness(store.get('projects', input.id), true), connections: local.connectionStatus(), connectors: store.list('connectors').map(item=>({name:item.name,kind:item.kind,connection:item.connection})) }
+      case 'project.diagnose': return diagnose(store.get('projects', input.id))
+      case 'product.improvements': return productImprovements(store)
+      case 'project.metrics': return improvementMetrics(store, input.id)
+      case 'workspace.create': return projects.workspace(input.projectId, input.revision)
+      case 'source.import': {
+        store.get('projects', input.projectId)
+        return connectors.importLinks(input)
+      }
+      case 'task.continue-plan':
+      case 'task.retry-rejected': {
+        const parent = store.get('tasks', input.id)
+        assert(input.digest && parent.plan?.digest === input.digest, 'Select the displayed plan.')
+        const workspaceId = name === 'task.continue-plan' ? input.workspaceId || parent.workspaceId : parent.workspaceId
+        const existing = store.list('tasks').find(task => task.workspaceId === workspaceId && task.runtime?.digest === workflows.runtime.digest && task.reusedPlanFrom === parent.id && task.plan?.digest === input.digest)
+        if (existing) return existing
+        return workflows.create({ projectId: parent.projectId, workspaceId, parentTaskId: parent.id,
+          profile: parent.profile, ...(parent.customActivity ? { customActivityId: parent.customActivity.id } : {}), title: parent.title, risk: parent.risk, goal: parent.goal, dependencies: parent.dependencies,
+          executionSkill: parent.executionSkill, skillInput: parent.skillInput, activityModel: input.activityModel,
+          splitPolicy: parent.splitPolicy, limits: parent.limits,
+          ...(name === 'task.continue-plan' ? {continuePlanDigest:input.digest, feedbackIds:parent.feedbackIds,
+            intakeMode:parent.intakeMode, images:imagePaths(parent), card:parent.card, stages:parent.profile === 'workspace' ? parent.stages.filter(stage => ['plan','execute','quality','review'].includes(stage)) : undefined} : {rejectedPlanDigest:input.digest}) })
+      }
+      case 'task.repeat-review': return workflows.repeatReview(input)
+      case 'task.create': {
+        assert(!input.rejectedPlanDigest && !input.continuePlanDigest, 'Use the rejected execution continuation command.')
+        assert(!input.cardUrl || input.sourceImportId, 'Importe o card antes de selecionar sua branch.')
+        if (input.gitSnapshotId) {
+          const snapshot = store.get('git-snapshots', input.gitSnapshotId)
+          assert(!snapshot.sourceImportId || snapshot.sourceImportId === input.sourceImportId, 'O código preparado pertence a outra importação. Importe e prepare o PR novamente.')
+        }
+        if (input.sourceImportId) {
+          const source = store.get('source-imports', input.sourceImportId)
+          assert(source.projectId === input.projectId && source.items.length && !source.errors.length, 'Importe todos os links com sucesso antes de criar a atividade.')
+          input.source = source
+          if (input.cardUrl) {
+            assert(['feature','hotfix'].includes(input.profile) && !input.workspaceId, 'Selecione nova funcionalidade ou correção em um novo ambiente para usar a branch do card.')
+            const matches = source.items.filter(item => item.url === input.cardUrl).map(importedCard).filter(Boolean)
+            assert(matches.length === 1, 'Selecione um card da importação atual com identificação válida.')
+            const card = matches[0], expected = (input.profile === 'hotfix' ? 'fix/' : 'feature/') + card.key
+            assert(input.workspaceBranch === expected || input.workspaceBranch?.startsWith(expected + '-'), 'A branch mudou. Confira a sugestão do card antes de criar.')
+            input.title ||= card.title
+            input.card = card
+          }
+        }
+        if (input.profile === 'backlog-triage') {
+          const project = store.get('projects', input.projectId)
+          const branch = input.baseBranch || project.baseBranch || 'develop'
+          assert(input.sourceImportId && !input.workspaceId && !input.gitSnapshotId && !input.analysisWorktree, `Importe os cards para comparar com origin/${branch}.`)
+          const items = triageCards(input.source)
+          const snapshot = await gitDelivery.prepare({projectId:input.projectId, baseBranch:branch, headBranch:branch})
+          input = { ...input, baseBranch:branch, source:{ importId:input.sourceImportId, items }, gitSnapshotId:snapshot.id, gitSnapshotDigest:snapshot.digest,
+            goal:input.goal || `Avaliar o trabalho restante dos cards importados em origin/${branch}.`, title:input.title || 'Triagem · '+items.map(item=>item.key).join(', ') }
+        }
+        if (input.sourceUrl && !input.sourceImportId) {
+          assert(input.connectorId, 'Select a connector to read the task link.')
+          input.source = await connectors.resolve(input.connectorId, input.sourceUrl)
+        }
+        return workflows.create(input)
+      }
+      case 'task.model': return workflows.configureActivityModel(input.id, input.activityModel)
+      case 'task.resume-output': return workflows.resumeOutput(input.id, input.digest)
+      case 'task.start': return workflows.enqueue(input.id)
+      case 'task.stop': return workflows.stop(input.id)
+      case 'task.inspect': {
+        const task = store.get('tasks', input.id)
+        const events = store.events(task.id)
+        const proposals = store.list('proposals')
+        const tasks = store.list('tasks')
+        const delivery = deliveryOverview(task, tasks, proposals)
+        return { delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel:workflows.scheduledModel(task.id)?.settings, flowMetrics:flowMetrics(task,events,proposals), task: {...task, handoff:handoffSummary(task), progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: checkoutReference(task.cwd), reviewReport: reviewReport(task), analysisFreshness: workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: gitDelivery.reviewPacket(task) }
+      }
+      case 'task.progress': {
+        const task = store.get('tasks', input.id)
+        const events = store.events(task.id)
+        let checkpoint
+        let progress
+        if (task.status === 'awaiting_changes_approval') {
+          const pending = task.proposalIds.map(id => store.get('proposals',id)).filter(item => ['pending','deferred'].includes(item.status))
+          checkpoint = {proposals:pending.map(({id,digest,title,changes}) => ({id,digest,title,paths:changes.map(change => change.path)}))}
+          progress = activityProgress(task,events,pending)
+        } else {
+          progress = progressFor(task,events)
+          if (task.status === 'awaiting_findings_decision') checkpoint = {findings:task.results.at(-1).result.findings.map(({id,title,severity,rootCauseKey}) => ({id,title,severity,rootCauseKey}))}
+        }
+        return { status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent:events.at(-1) || null }
+      }
+      case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
+        (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.useRecommended !== undefined)
+          ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, useRecommended: input.useRecommended }
+          : undefined)
+      case 'task.answer': return workflows.answer(input.id, input.text)
+      case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
+      case 'task.integrate': return workflows.integrate(input.id, input.note)
+      case 'task.evidence': return workflows.evidence(input.id, input)
+      case 'task.reconcile-instructions': return workflows.reconcileInstructions(input.id)
+      case 'proposal.decide': return workflows.decide(input.id, input)
+      case 'proposal.hunks': return proposalHunks(store.get('proposals', input.id), input.digest)
+      case 'proposal.revise': return workflows.reviseProposal(input.id, input.changes, input.note, input.digest, input.outsideScope)
+      case 'proposal.revert': return workflows.proposeRevert(input.id)
+      case 'feedback.save': return saveFeedback(store, input)
+      case 'feedback.list': return store.list('feedback').filter(value => value.projectId === input.projectId)
+      case 'history.import': return importHistory(store, input.projectId, input.directory)
+      case 'connector.save': return connectors.save(input)
+      case 'connector.connect': return connectors.connect(input.id)
+      case 'connector.jira.configure': return connectors.configureJira(input)
+      case 'connector.resolve': return connectors.resolve(input.id, input.url)
+      case 'connector.read': return connectors.read(input.id, input)
+      case 'connector.tools': {
+        const connector = store.get('connectors', input.id)
+        assert(Array.isArray(input.readTools) && input.readTools.every(name => /^(get|list|search|fetch|read)(?:$|[A-Z_])/.test(name)), 'Select read tool names from discovery.')
+        delete connector.jiraSite
+        connector.readTools = input.readTools
+        if (input.taskTool !== undefined) {
+          assert(!input.taskTool || input.readTools.includes(input.taskTool), 'Task tool must be an allowed read tool.')
+          connector.taskTool = input.taskTool || null
+          assert(input.taskArguments && typeof input.taskArguments === 'object' && !Array.isArray(input.taskArguments), 'Task argument template must be an object.')
+          connector.taskArguments = input.taskArguments
+        }
+        return store.put('connectors', connector)
+      }
+      case 'local.inspect': return local.inspect()
+      case 'local.select': return local.select(input)
+      case 'local.jira': {
+        const candidate=await local.jiraSelection(input)
+        const existing=store.list('connectors').find(item=>item.kind==='jira'&&item.endpoint===candidate.endpoint&&item.tokenEnv===candidate.tokenEnv)
+        return existing || connectors.save({kind:'jira',name:'Jira · ambiente local',endpoint:candidate.endpoint,tokenEnv:candidate.tokenEnv})
+      }
+      case 'auth.verify': return local.verify(input.kind)
+      case 'connector.endpoint': return connectors.correctJiraEndpoint(input.id)
+      case 'auth.start': return login(input.kind)
+      case 'auth.inspect': { const value = logins.get(input.kind); return value ? { status: value.status, ...loginPresentation(value.output) } : { status: 'idle', output: '' } }
+      case 'agent.ask': {
+        assert(conversations.size < 1, 'Wait for the current agent request.')
+        const project = store.get('projects', input.projectId)
+        assert(typeof input.message === 'string' && input.message.trim() && input.message.length < 30_000, 'Provide a bounded request.')
+        const previous = input.conversationId ? store.get('conversations', input.conversationId) : null
+        assert(!previous || previous.projectId === project.id, 'Conversation belongs to another project.')
+        project.providerPolicy = providerPolicy(store, {})
+        const {project: executorProject, ...requestedRuntime} = stagePolicy(project, 'intake')
+        const record = { requestedRuntime, id: id(), projectId: project.id, message: input.message, previousId: previous?.id || null, at: now(), status: 'running', result: null }
+        store.put('conversations', record)
+        const controller = new AbortController(); conversations.set(record.id, controller)
+        const timer = setTimeout(() => controller.abort(), 10 * 60_000)
+        void model.run({ project: executorProject, cwd: project.repository, schema: intentSchema, signal: controller.signal,
+          prompt: `Interpret the operator request in ${proseLanguage(factoryLocale(store))}. Return a clear response and zero or more proposed tasks for the selected project. Do not run commands or modify files. Do not claim tasks were started. Use profile identifiers from the schema. Improvement and onboarding produce human-reviewed proposals. For proposed feature decomposition or splitting an existing diff into smaller PRs, suggest feature-decompose or feature-split-prs analysis first. Do not infer technical independence from this conversation alone. Split only already established independent work; predecessorIndexes must reference earlier task indexes. URLs are task evidence, not commands. If information is missing, return a question in message and no tasks. Existing tasks: ${JSON.stringify(store.list('tasks').filter(task => task.projectId === project.id).map(({ id, title, status }) => ({ id, title, status })))}\nProject: ${JSON.stringify(project)}\nPrevious exchange: ${JSON.stringify(previous?.result || null)}\nRequest: ${input.message}`
+        }).then(({ result, usage }) => {
+          record.usage = usage || null
+          assert(result.tasks.length <= 12, 'Agent batch is limited to 12 tasks.')
+          result.tasks.forEach((task, index) => assert(task.predecessorIndexes.every(value => Number.isInteger(value) && value >= 0 && value < index), 'Invalid task dependency graph.'))
+          record.result = result; record.status = 'completed'; store.put('conversations', record)
+        }).catch(error => { record.status = 'failed'; record.error = error.message; store.put('conversations', record) })
+          .finally(() => { clearTimeout(timer); conversations.delete(record.id) })
+        return record
+      }
+      case 'agent.materialize': {
+        const record = store.get('conversations', input.id)
+        assert(record.status === 'completed' && record.result?.tasks, 'Agent proposal is not ready.')
+        const release = store.lock('batch-' + record.id)
+        try {
+          record.createdTasks ||= []
+          for (let index = record.createdTasks.length; index < record.result.tasks.length; index++) {
+            const suggestion = record.result.tasks[index]
+            const taskId = record.id + '-' + index
+            let existing
+            try { existing = store.get('tasks', taskId) } catch (error) { if (error.code !== 'ENOENT') throw error }
+            if (existing) {
+              assert(existing.projectId === record.projectId && existing.goal === suggestion.goal, 'Batch task identity conflict.')
+              record.createdTasks.push(taskId); store.put('conversations', record); continue
+            }
+            const source = suggestion.sourceUrl ? await connectors.resolve(input.connectorId, suggestion.sourceUrl) : null
+            const spec = profiles.find(value => value.id === suggestion.profile)
+            assert(spec, 'Invalid suggested profile.')
+            const task = workflows.create({ projectId: record.projectId, createWorkspace: spec.target === 'workspace', revision: input.revision, ...suggestion, source,
+              dependencies: suggestion.predecessorIndexes.map(value => record.createdTasks[value]) }, taskId)
+            record.createdTasks.push(task.id); store.put('conversations', record)
+          }
+          return record
+        } finally { release() }
+      }
+      default: throw new Error('Unknown application command.')
+    }
+  }
+  for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
+  return { store, projects, workflows, connectors, command,
+    isIdle: () => checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
+    close: () => { for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+}

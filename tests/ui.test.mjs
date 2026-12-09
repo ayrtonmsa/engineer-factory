@@ -1,0 +1,1636 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { JSDOM } from 'jsdom'
+import { profiles } from '../src/profiles.mjs'
+
+async function makeSut(t, overrides = {}) {
+  const dom = new JSDOM(readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'), { url: overrides.url || 'http://127.0.0.1:4328/' })
+  t.after(() => dom.window.close())
+  dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new dom.window.Event('close')) }
+  dom.window.prompt = () => 'Human review note'
+  const project = { id: 'project', name: 'Fixture project', repository: '/fixture/repository', instructionsRoot: '/fixture/current-instructions', instructionPaths: ['AGENTS.md', 'docs'], entryInstruction: 'AGENTS.md', reasoning: 'medium' }
+  const state = { projects: [project], workspaces: [], tasks: [], profiles, connectors: [], conversations: [], history: [], auth: { codex: 'login_required' }, settings: { concurrency: 2 }, ...overrides.state }
+  const task = { id: 'task', projectId: project.id, project, title: 'Fixture task', goal: 'Change a bounded file', profile: 'feature', stages: ['plan','execute','quality','review'], stage: 'execute', status: 'awaiting_changes_approval', snapshotId: 'snapshot', baseline: 'baseline', objectiveId: 'task', proposalIds: ['proposal'], results: [], dependencies: [], attempts: 2, tokens: 10, cwd: '/fixture/owned-workspace' }
+  const proposal = { id: 'proposal', taskId: 'task', title: 'Change file', reason: 'Accepted evidence', status: 'pending', target: 'workspace', digest: 'reviewed-digest', changes: [{ path: 'file.txt', before: 'old', after: 'new' }] }
+  const calls = [], timers = []
+  const commands = {
+    overview: () => state,
+    'workspace.create': () => ({ id: 'workspace' }),
+    'task.create': input => { Object.assign(task, input, { status: 'draft' }); state.tasks = [task]; return task },
+    'task.inspect': () => ({ task, proposals: [proposal], events: [], instructions: { source: project.instructionsRoot, digest: 'frozen', changed: false } }),
+    'proposal.decide': input => { proposal.status = input.decision === 'approve' ? 'applied' : 'rejected'; return proposal },
+    'proposal.revise': () => proposal,
+    'feedback.list': () => [],
+    'project.metrics': () => ({ feedback: 0, proposals: 0 }),
+    'connector.connect': () => ({ status: 'authorization_required', authorizationUrl: 'https://provider.example/authorize' }),
+    ...overrides.commands,
+  }
+  const fetch = async (url, init) => {
+    if (url === '/api/session') return new Response(JSON.stringify({ token: 'fixture-token' }))
+    assert.equal(init.headers['X-Engineer-Token'], 'fixture-token')
+    const request = JSON.parse(init.body); calls.push(request)
+    assert.ok(commands[request.command], 'Unexpected command: ' + request.command)
+    return new Response(JSON.stringify(await commands[request.command](request.input)))
+  }
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
+  await new AsyncFunction('document','window','localStorage','location','fetch','setInterval','clearInterval', readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'))(
+    dom.window.document,dom.window,dom.window.localStorage,dom.window.location,fetch,callback=>{timers.push(callback);return timers.length},()=>{})
+  const click = async text => {
+    const node = [...dom.window.document.querySelectorAll('button')].find(node => node.textContent === text || node.getAttribute('aria-label') === text)
+    assert.ok(node, 'Missing button: ' + text); await node.onclick()
+  }
+  const navigate = async page => { dom.window.history.replaceState(null, '', '#' + page); await dom.window.onhashchange() }
+  return { dom, document: dom.window.document, state, task, proposal, calls, click, navigate, timers }
+}
+
+test('project screen displays the selected instruction source without running any task', async t => {
+  const sut = await makeSut(t)
+  assert.match(sut.document.querySelector('#view').textContent, /current-instructions/)
+  assert.equal(sut.calls.some(call => call.command.startsWith('task.')), false)
+})
+
+test('feature creation requests an owned workspace and leaves execution explicit', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=title]').value = 'New task'
+  sut.document.querySelector('[name=goal]').value = 'Implement a bounded change'
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'workspace.create'), false)
+  assert.equal(sut.calls.find(call => call.command === 'task.create').input.createWorkspace, true)
+  assert.equal(sut.calls.some(call => call.command === 'task.start'), false)
+})
+
+test('approval sends the displayed digest and explicit human note', async t => {
+  const sut = await makeSut(t)
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Revisar alterações'); sut.document.querySelector('[name=proposalNote]').value='Human review note'; await sut.click('Aprovar e aplicar')
+  assert.deepEqual(sut.calls.find(call => call.command === 'proposal.decide').input, { id: 'proposal', decision: 'approve', digest: 'reviewed-digest', note: 'Human review note' })
+})
+
+test('editing a deletion can turn it into a reviewed text update', async t => {
+  const sut = await makeSut(t)
+  sut.proposal.changes[0].after = null; sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Revisar alterações'); await sut.click('Editar diff')
+  sut.document.querySelector('[name=content]').value = 'keep this new text'
+  sut.document.querySelector('#dialog-content input[type=checkbox]').checked = false
+  sut.document.querySelector('[name=note]').value = 'Keep the file'
+  await sut.click('Salvar nova proposta')
+  assert.equal(sut.calls.find(call => call.command === 'proposal.revise').input.changes[0].content, 'keep this new text')
+  assert.equal(sut.calls.some(call => call.command === 'proposal.decide'), false)
+})
+
+test('connector authorization is shown as an operator link, not automatically followed', async t => {
+  const sut = await makeSut(t, { state: { connectors: [{ id: 'connector', name: 'Fixture MCP', kind: 'mcp', endpoint: 'https://provider.example/mcp', readTools: [] }] } })
+  await sut.navigate('connections'); await sut.click('Verificar / autorizar')
+  assert.equal(sut.document.querySelector('#dialog-content a').href, 'https://provider.example/authorize')
+  assert.equal(sut.document.querySelector('#dialog-content a').rel, 'noopener noreferrer')
+})
+
+test('a late task response cannot replace the task selected more recently', async t => {
+  const pending = new Map()
+  const sut = await makeSut(t, { commands: { 'task.inspect': input => new Promise(resolve => pending.set(input.id, resolve)) } })
+  const firstTask = { ...sut.task, id: 'first', title: 'First task' }
+  const secondTask = { ...sut.task, id: 'second', title: 'Second task' }
+  sut.state.tasks = [secondTask, firstTask]
+  await sut.navigate('tasks')
+  const buttons = [...sut.document.querySelectorAll('button')].filter(node => node.textContent === 'Revisar alterações')
+  const first = buttons[0].onclick()
+  const second = buttons[1].onclick()
+  const response = task => ({ task, proposals: [], events: [], instructions: { source: '/fixture/instructions', digest: 'frozen', changed: false } })
+  pending.get('second')(response(secondTask)); await second
+  assert.equal(sut.document.querySelector('#dialog-content h2').textContent, 'Second task')
+  pending.get('first')(response(firstTask)); await first
+  assert.equal(sut.document.querySelector('#dialog-content h2').textContent, 'Second task')
+})
+
+test('empty goal shows a Portuguese modal error, focuses the field and creates nothing', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade'); await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => ['workspace.create','task.create'].includes(call.command)), false)
+  assert.match(sut.document.querySelector('#dialog-content [role=alert]').textContent, /Informe um objetivo/)
+  assert.equal(sut.document.activeElement.name, 'goal')
+  assert.equal(sut.document.querySelector('#notice').hidden, true)
+  await sut.navigate('projects')
+  assert.equal(sut.document.querySelector('#notice').hidden, true)
+  assert.equal(sut.document.querySelector('[data-action-error]'), null)
+  assert.equal(sut.document.querySelector('#dialog').open, false)
+})
+
+test('invalid limits and missing link connection are rejected before creation', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Bounded goal'
+  sut.document.querySelector('[name=minutes]').value = '999'
+  await sut.click('Criar atividade')
+  assert.equal(sut.document.activeElement.name, 'minutes')
+  assert.equal(sut.document.querySelector('[name=minutes]').closest('details').open, true)
+  sut.document.querySelector('[name=minutes]').value = ''
+  sut.document.querySelector('[name=url]').value = 'https://example.com/task'
+  await sut.click('Criar atividade')
+  assert.equal(sut.document.activeElement.name, 'connector')
+  assert.equal(sut.calls.some(call => ['workspace.create','task.create'].includes(call.command)), false)
+})
+
+test('profile-specific controls and advanced setup do not clutter the feature form', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  const profile = sut.document.querySelector('[name=profile]')
+  assert.equal(sut.document.querySelector('[data-profile-fields=custom]').hidden, true)
+  assert.equal(sut.document.querySelector('[data-profile-fields=feedback]').hidden, true)
+  assert.equal(sut.document.querySelector('[name=minutes]').closest('details').open, false)
+  assert.equal(sut.document.querySelector('[name=limits]'), null)
+  profile.value = 'workspace'; profile.onchange()
+  assert.equal(sut.document.querySelector('[data-profile-fields=custom]').hidden, false)
+  profile.value = 'improvement'; profile.onchange(); await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sut.document.querySelector('[data-profile-fields=feedback]').hidden, false)
+  assert.equal(sut.document.querySelector('[data-profile-fields=custom]').hidden, true)
+})
+
+test('server errors stay inside their action dialog and double submission is blocked', async t => {
+  let fail
+  const sut = await makeSut(t, { commands: { 'task.create': () => new Promise((resolve,reject) => { fail=reject }) } })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Bounded goal'
+  const first=sut.click('Criar atividade'); await sut.click('Criar atividade')
+  assert.equal(sut.calls.filter(call=>call.command==='task.create').length, 1)
+  fail(new Error('Provide a bounded task goal.')); await first
+  assert.match(sut.document.querySelector('#dialog-content [role=alert]').textContent,/Informe um objetivo/)
+  assert.equal(sut.document.querySelector('#notice').hidden,true)
+})
+
+test('late action failure cannot leak into another view', async t => {
+  let fail
+  const sut = await makeSut(t, { commands: { 'task.create': () => new Promise((resolve,reject) => { fail=reject }) } })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Bounded goal'
+  const pending=sut.click('Criar atividade'); await sut.navigate('projects')
+  fail(new Error('Old failure')); await pending
+  assert.equal(sut.document.querySelector('#notice').hidden,true)
+  assert.equal(sut.document.querySelector('[data-action-error]'),null)
+})
+
+
+test('documentation timeline and assessed scope are visible without granting approval', async t => {
+  const sut = await makeSut(t)
+  sut.task.stages = ['plan', 'execute', 'documentation-check', 'openapi', 'documentation', 'quality', 'review']
+  sut.task.stage = 'openapi'
+  sut.task.results = [{ stage: 'documentation-check', result: { summary: 'Contract changed', findings: [], documentation: { openApi: { paths: ['api.yaml'], targets: ['GET /items'] } }, validationGaps: ['Renderer pending'] } }]
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Revisar alterações')
+  assert.match(sut.document.querySelector('dialog').textContent, /Impacto documental/)
+  assert.match(sut.document.querySelector('dialog').textContent, /GET \/items/)
+  assert.match(sut.document.querySelector('.steps .current').textContent, /OpenAPI/)
+  assert.equal(sut.calls.some(call => call.command === 'proposal.decide'), false)
+})
+
+
+test('Decisions secret entry is masked, clears on submission and never triggers verification implicitly', async t => {
+  const sut = await makeSut(t, { commands: { 'decisions.key': () => ({ keyPresent: true }) } })
+  await sut.navigate('connections'); await sut.click('Adicionar / substituir chave')
+  const field = sut.document.querySelector('[name=decisionKey]')
+  assert.equal(field.type, 'password'); field.value = 'sk-test-private-only'
+  await sut.click('Salvar chave')
+  assert.equal(field.value, '')
+  assert.equal(sut.calls.some(call => call.command === 'decisions.verify'), false)
+  assert.equal(sut.calls.filter(call => call.command === 'decisions.key').length, 1)
+})
+
+
+test('Git preparation displays pinned revisions before requesting a checkout',async t=>{
+  const sut=await makeSut(t,{commands:{'git.prepare':()=>({id:'snapshot',digest:'pinned',baseSha:'base',headSha:'head'}),'git.checkout':()=>({id:'workspace'})}})
+  await sut.click('Preparar base / revisão Git')
+  await sut.click('Buscar e fixar revisões')
+  assert.equal(sut.calls.some(call=>call.command==='git.checkout'),false)
+  await sut.click('Criar ambiente desses SHAs')
+  assert.deepEqual(sut.calls.find(call=>call.command==='git.checkout').input,{snapshotId:'snapshot',digest:'pinned'})
+})
+
+
+test('developer explanation is readable in the task and stale evidence is labelled', async t => {
+  const sut=await makeSut(t)
+  sut.task.status='ready_for_manual_review';sut.task.stage='done';sut.task.stages=['simplify','understanding']
+  sut.task.results=[{stage:'understanding',baseline:'older-content',result:{summary:'Explanation of the approved change',paths:['src/flow.mjs'],findings:[],validationGaps:[],understanding:{objective:'Observable change',changes:'src/flow.mjs execute',decisions:'Preserve the existing contract',flow:'Input to output',troubleshooting:'Inspect existing failure signal',validation:'CI remains pending',risks:'Runtime unverified',questions:'Why this path? It owns the flow.'}}}]
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const text=sut.document.querySelector('dialog').textContent
+  assert.match(text,/Por que foi feito assim/);assert.match(text,/Como investigar problemas/)
+  assert.match(text,/src\/flow.mjs execute/);assert.match(text,/Explicação histórica/)
+  assert.equal(sut.calls.some(call=>['task.start','proposal.decide'].includes(call.command)),false)
+})
+
+const inspection = task => ({ task, proposals: [], events: [], instructions: { source: '/fixture/instructions', changed: false } })
+
+test('Failed opening of an activity must display an error', async t => {
+  const sut = await makeSut(t, { commands: { 'task.inspect': () => { throw new Error('HTTP unavailable') } } })
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Revisar alterações')
+  assert.equal(sut.document.querySelector('#notice').hidden, false, 'Opening failure was silently swallowed')
+})
+
+test('Completion of an old action must preserve a newer dialog and its draft', async t => {
+  let complete
+  const sut = await makeSut(t, { commands: { 'task.start': () => new Promise(resolve => { complete = resolve }) } })
+  sut.task.status = 'draft'; sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Abrir atividade')
+  const pending = sut.click('Iniciar atividade')
+  sut.document.querySelector('#dialog').close()
+  await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Preserve this unsaved draft'
+  complete({ status: 'queued' }); await pending
+  assert.equal(sut.document.querySelector('[name=goal]')?.value, 'Preserve this unsaved draft', 'Old success replaced the new dialog')
+})
+
+test('External state changes must refresh actionable controls', async t => {
+  const sut = await makeSut(t, { commands: { 'task.progress': () => ({ status: 'awaiting_plan_approval', stage: 'plan' }) } })
+  sut.task.status = 'draft'; sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Abrir atividade')
+  sut.task.status = 'awaiting_plan_approval'; sut.task.plan = { digest: 'new-plan', paths: ['file.txt'] }
+  await sut.timers[0]()
+  assert.ok([...sut.document.querySelectorAll('button')].some(node => node.textContent === 'Aprovar este plano'), 'Only progress text updated; old start button remains')
+})
+
+test('Required artifact holds must have a Portuguese status', async t => {
+  const sut = await makeSut(t)
+  sut.task.status = 'awaiting_artifacts'; sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  assert.doesNotMatch(sut.document.querySelector('#view').textContent, /awaiting_artifacts/)
+})
+
+test('Selected findings must remain selected after validation failure', async t => {
+  const sut = await makeSut(t, { commands: { 'findings.select': () => { throw new Error('Task workspace changed; create a continuation.') } } })
+  sut.task.status = 'awaiting_findings_decision'
+  sut.task.results = [{stage: 'review', result: {summary: 'Review', findings: [{id: 'f1', rootCauseKey: 'r1', title: 'Finding', severity: 'required', recommendation: 'Fix', evidence: ['file.txt']}]}}]
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Abrir atividade')
+  sut.document.querySelector('input[type=checkbox][value=r1]').checked = true
+  sut.document.querySelector('[name=triage]').value = 'Only this cause'
+  await sut.click('Aplicar decisão aos selecionados')
+  assert.equal(sut.document.querySelector('input[value=r1]').checked, true)
+  assert.equal(sut.document.querySelector('[name=triage]').value, 'Only this cause')
+  assert.ok(sut.document.querySelector('[role=alert]'))
+})
+
+
+test('custom preview reflects the stages sent for unchecked reviews', async t => {
+  const sut=await makeSut(t);await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const profile=sut.document.querySelector('[name=profile]');profile.value='workspace';profile.onchange()
+  const checks=[...sut.document.querySelectorAll('[data-profile-fields=custom] input')]
+  for(const check of checks){check.checked=false;check.onchange()}
+  const preview=[...sut.document.querySelectorAll('#dialog-content p')].find(p=>p.textContent.includes('Etapas:')).textContent
+  assert.doesNotMatch(preview,/Qualidade|Code review/);assert.match(preview,/Simplificação.*Impacto documental.*Entendimento/)
+  sut.document.querySelector('[name=goal]').value='Bounded fixture change';await sut.click('Criar atividade')
+  assert.deepEqual(sut.calls.find(c=>c.command==='task.create').input.stages,['plan','execute'])
+})
+
+test('polling preserves an edited triage draft and offers explicit refresh', async t => {
+  const sut=await makeSut(t,{commands:{'task.progress':()=>({status:'completed',stage:'done'})}})
+  sut.task.status='awaiting_findings_decision';sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const note=sut.document.querySelector('[name=triage]');note.value='Keep this decision';note.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  await sut.timers[0]();await sut.timers[0]()
+  assert.equal(sut.document.querySelector('[name=triage]').value,'Keep this decision')
+  assert.equal(sut.document.querySelectorAll('[data-state-update]').length,1)
+})
+
+test('artifact approval state explains the separate human gate', async t => {
+  const sut=await makeSut(t);sut.task.status='awaiting_artifact_approval';sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  assert.doesNotMatch(sut.document.querySelector('dialog').textContent,/awaiting_artifact_approval/)
+  assert.match(sut.document.querySelector('.callout').textContent,/aprovação explícita/)
+})
+
+test('remote base is prepared inside the activity form and changing it invalidates the displayed snapshot',async t=>{
+  const sut=await makeSut(t,{commands:{'git.prepare':()=>({id:'git-snapshot',digest:'displayed-digest',baseBranch:'release/next',headBranch:'release/next',baseSha:'aaa',headSha:'bbb'})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value='Bounded change'
+  const mode=sut.document.querySelector('[name=baseMode]');mode.value='remote';mode.onchange()
+  const localRevision=sut.document.querySelector('[name=revision]')
+  assert.equal(localRevision.parentElement.hidden,true)
+  const style=sut.document.createElement('style');style.textContent=readFileSync(new URL('../public/styles.css',import.meta.url),'utf8');sut.document.head.append(style)
+  assert.equal(sut.dom.window.getComputedStyle(localRevision.parentElement).display,'none')
+  await sut.click('Criar atividade');assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  const base=sut.document.querySelector('[name=remoteBase]');base.value='release/next';base.oninput()
+  await sut.click('Buscar base e conferir SHAs')
+  assert.match(sut.document.querySelector('dialog').textContent,/bbb/)
+  assert.equal(sut.calls.some(call=>call.command==='git.checkout'),false)
+  base.value='release/other';base.oninput();await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(input.gitSnapshotId,'git-snapshot');assert.equal(input.gitSnapshotDigest,'displayed-digest');assert.equal(input.createWorkspace,false)
+})
+
+test('model preview changes with task risk and never invents an executor model',async t=>{
+  const sut=await makeSut(t)
+  sut.state.projects[0].modelPreviews={yellow:[{stage:'review',model:'risk-model',reasoning:'high',source:'risk'}],green:[{stage:'review',model:null,reasoning:'medium',source:'executor',escalation:'possible-model'}]}
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  assert.match(sut.document.querySelector('[data-model-preview]').textContent,/risk-model/)
+  const risk=[...sut.document.querySelectorAll('select')].find(node=>node.parentElement.textContent.startsWith('Risco da atividade'))
+  risk.value='green';risk.onchange()
+  const text=sut.document.querySelector('[data-model-preview]').textContent
+  assert.match(text,/Decidido pelo executor/);assert.match(text,/pode selecionar possible-model/);assert.doesNotMatch(text,/risk-model/)
+})
+
+test('guided model settings preserve per-stage values without requiring JSON',async t=>{
+  const sut=await makeSut(t,{commands:{'project.save':input=>input}})
+  sut.state.projects[0].stageModels={execute:{model:'execution-model',reasoning:'high'}}
+  await sut.navigate('projects');await sut.click('Configurar')
+  assert.equal(sut.document.querySelector('[name=model-execute]').value,'execution-model')
+  sut.document.querySelector('[name=model-review]').value='review-model'
+  await sut.click('Salvar projeto')
+  const saved=sut.calls.find(call=>call.command==='project.save').input
+  assert.deepEqual(saved.stageModels.execute,{model:'execution-model',reasoning:'high'})
+  assert.equal(saved.stageModels.review.model,'review-model')
+})
+
+test('guided Jira site selection and test link prefill a task without creating it',async t=>{
+  const connector={id:'jira',kind:'jira',name:'Fixture Jira',readTools:[],taskArguments:{}}
+  const configured={...connector,jiraSite:{id:'site',name:'Fixture',url:'https://fixture.atlassian.net'}}
+  const sut=await makeSut(t,{state:{connectors:[connector]},commands:{
+    'connector.connect':()=>({status:'connected',tools:[],jira:{supported:true,sites:[configured.jiraSite]}}),
+    'connector.jira.configure':()=>configured,
+    'connector.resolve':()=>({title:'Issue title',body:'Issue description'})
+  }})
+  await sut.navigate('connections');await sut.click('Verificar / autorizar');await sut.click('Usar este site')
+  assert.deepEqual(sut.calls.find(call=>call.command==='connector.jira.configure').input,{id:'jira',siteId:'site'})
+  sut.document.querySelector('[name=jiraUrl]').value='https://fixture.atlassian.net/browse/TEST-1'
+  await sut.click('Consultar tarefa Jira');await sut.click('Criar atividade com esta tarefa')
+  assert.equal(sut.document.querySelector('[name=goal]').value,'Issue description')
+  assert.equal(sut.document.querySelector('[name=connector]').value,'jira')
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+})
+
+test('PR preparation inherits the activity base rather than develop',async t=>{
+  let sut
+  sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'/fixture'},publications:[{id:'published',taskId:'task',status:'published'}]})}})
+  sut.task.baseBranch='release/next';sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Revisar alterações');await sut.click('Preparar PR para publicação')
+  assert.equal(sut.document.querySelector('[name=base]').value,'release/next')
+})
+
+test('local integration inspection requires an explicit per-service selection and exposes isolated fallback',async t=>{
+  const result={digest:'reviewed-local',codex:{ready:true,account:'ChatGPT local',source:'Credential file'},github:{ready:true,account:'fixture-user',source:'Local gh'},jira:{candidates:[],source:'Plugin OAuth needs a separate connection'}}
+  const sut=await makeSut(t,{commands:{'local.inspect':()=>result,'local.select':input=>{
+    sut.state.localIntegrations={codex:{mode:input.mode,account:'ChatGPT local'},github:{mode:'isolated'}};return sut.state.localIntegrations
+  }}})
+  await sut.navigate('connections');await sut.click('Usar ambiente local')
+  assert.equal(sut.calls.some(call=>call.command==='local.select'),false)
+  assert.match(sut.document.querySelector('dialog').textContent,/Plugin OAuth/)
+  await sut.click('Usar Codex local')
+  assert.deepEqual(sut.calls.find(call=>call.command==='local.select').input,{service:'codex',mode:'local',digest:'reviewed-local'})
+  assert.match(sut.document.querySelector('#view').textContent,/ambiente local selecionado/)
+  await sut.click('Usar conexão própria · Codex')
+  assert.equal(sut.calls.filter(call=>call.command==='local.select').at(-1).input.mode,'isolated')
+  assert.equal(sut.calls.some(call=>call.command==='auth.start'||call.command==='task.start'),false)
+})
+
+test('unavailable local credentials are explained without offering a misleading use action',async t=>{
+  const sut=await makeSut(t,{commands:{'local.inspect':()=>({digest:'inspection',codex:{ready:false,source:'Keyring requires separate connection'},github:{ready:false,source:'gh unavailable'},jira:{candidates:[],source:'Plugin only'}})}})
+  await sut.navigate('connections');await sut.click('Usar ambiente local')
+  const buttons=[...sut.document.querySelectorAll('dialog button')].map(node=>node.textContent)
+  assert.equal(buttons.includes('Usar Codex local'),false);assert.equal(buttons.includes('Usar GitHub CLI local'),false)
+  assert.match(sut.document.querySelector('dialog').textContent,/Keyring/)
+})
+
+test('connection choices show recommended accounts first and only reveal the selected controls without changing authentication',async t=>{
+  const sut=await makeSut(t)
+  await sut.navigate('connections')
+  const cards=[...sut.document.querySelectorAll('.connection-option')]
+  assert.deepEqual(cards.map(card=>card.querySelector('h2').textContent),['Conta do executor','Ambiente local'])
+  assert.match(cards[0].textContent,/Recomendado/)
+  assert.equal(sut.document.querySelector('#connection-own-controls').hidden,false)
+  assert.equal(sut.document.querySelector('#connection-local-controls').hidden,true)
+  const count=sut.calls.length
+  const local=sut.document.querySelector('[name=connection-mode][value=local]');local.checked=true;local.onchange()
+  assert.equal(sut.document.querySelector('#connection-own-controls').hidden,true)
+  assert.equal(sut.document.querySelector('#connection-local-controls').hidden,false)
+  assert.equal(sut.calls.length,count)
+  await sut.navigate('connections')
+  assert.equal(sut.document.querySelector('#connection-local-controls').hidden,false)
+})
+
+test('an existing local selection remains visible and choosing account setup does not silently disable it',async t=>{
+  const sut=await makeSut(t,{state:{localIntegrations:{codex:{mode:'local',account:'Existing account'},github:{mode:'isolated'}}}})
+  await sut.navigate('connections')
+  assert.equal(sut.document.querySelector('#connection-local-controls').hidden,false)
+  assert.match(sut.document.querySelector('.connection-status').textContent,/Existing account/)
+  const own=sut.document.querySelector('[name=connection-mode][value=isolated]');own.checked=true;own.onchange()
+  assert.equal(sut.document.querySelector('#connection-own-controls').hidden,false)
+  assert.match(sut.document.querySelector('#connection-own-controls').textContent,/Usar conexão própria · Codex/)
+  assert.equal(sut.calls.some(call=>call.command==='local.select'||call.command==='auth.start'),false)
+})
+
+
+test('analysis form submits an existing read-only worktree without creating an implementation', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  const profile = sut.document.querySelector('[name="profile"]'); profile.value = 'feature-split-prs'; profile.onchange()
+  sut.document.querySelector('[name="goal"]').value = 'Assess the large diff'
+  sut.document.querySelector('[name="analysisWorktree"]').value = '/fixture/existing-feature'
+  await sut.click('Criar atividade')
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(request.profile, 'feature-split-prs')
+  assert.equal(request.analysisWorktree, '/fixture/existing-feature')
+  assert.equal(request.createWorkspace, false)
+  assert.equal(request.executionSkill, null)
+  assert.equal(sut.calls.some(call => call.command === 'task.start'), false)
+})
+
+
+test('analysis result explains dependencies without implying application', async t => {
+  const sut = await makeSut(t)
+  sut.task.profile = 'feature-decompose'; sut.task.status = 'completed'; sut.task.stage = 'done'
+  sut.task.featureAnalysis = { decision: 'split', reason: 'Independent behavior', baseRole: 'Integration', slices: [{ title: 'Base', dependsOn: [], startRef: 'develop', prTarget: 'develop' }, { title: 'Child', dependsOn: ['base'], startRef: 'feature/base', prTarget: 'feature/base' }], integrationOrder: ['base','child'], waves: [['base'],['child']], openQuestions: [], risks: [] }
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Abrir atividade')
+  assert.match(sut.document.querySelector('dialog').textContent, /Divisão recomendada/)
+  assert.match(sut.document.querySelector('dialog').textContent, /base → child/)
+  assert.match(sut.document.querySelector('dialog').textContent, /Proposta de divisão/)
+  assert.equal(sut.document.querySelectorAll('dialog tbody tr').length, 2)
+})
+
+
+test('activity choice opens the selected profile without creating or starting work', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks')
+  assert.equal(sut.document.querySelector('#view textarea'),null)
+  const options=[...sut.document.querySelectorAll('.activity-option')]
+  assert.equal(options.length,profiles.length)
+  assert.equal(sut.document.querySelector('.activity-chooser details').open,false)
+  assert.deepEqual(options.slice(0,6).map(node=>node.dataset.profile),['feature','hotfix','code-review','fix-code-review','review-fix','simplify'])
+  assert.equal(new Set(options.map(node=>node.dataset.profile)).size,profiles.length)
+  for(const option of options){
+    await option.onclick()
+    assert.equal(sut.document.querySelector('[name=profile]').value,option.dataset.profile)
+    sut.document.querySelector('#dialog').close()
+  }
+  assert.equal(sut.calls.some(call=>call.command.startsWith('task.')),false)
+  await sut.click('Perguntar ao projeto')
+  sut.document.querySelector('[name=goal]').value='Explain why saving fails'
+  assert.match(sut.document.querySelector('.task-context').textContent,/somente de leitura/)
+  await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(input.profile,'question');assert.equal(input.createWorkspace,false)
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('project shortcut binds the activity to the clicked project rather than the previous selection', async t => {
+  const sut = await makeSut(t)
+  sut.state.projects.push({ ...sut.state.projects[0], id: 'second', name: 'Second project', baseBranch: 'release' })
+  await sut.navigate('projects')
+  const buttons = [...sut.document.querySelectorAll('#view button')].filter(node => node.textContent === 'Iniciar atividade')
+  await buttons[1].onclick()
+  assert.match(sut.document.querySelector('#dialog-content h2').textContent, /Second project/)
+  assert.match(sut.document.querySelector('.task-context').textContent, /release local/)
+  sut.document.querySelector('[name=goal]').value = 'Implement this change'
+  await sut.click('Criar atividade')
+  const input = sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(input.projectId, 'second'); assert.equal(input.revision, 'release')
+})
+
+test('prepared planning task highlights the explicit next step without granting approval', async t => {
+  const sut = await makeSut(t, { commands: { 'task.start': () => { sut.task.status = 'queued'; return sut.task } } })
+  sut.task.status = 'draft'; sut.task.stage = 'plan'; sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Abrir atividade')
+  assert.match(sut.document.querySelector('[data-next-action]').textContent, /Tudo pronto para começar/)
+  assert.equal(sut.calls.some(call => call.command === 'task.start'), false)
+  await sut.click('Iniciar planejamento')
+  assert.equal(sut.calls.filter(call => call.command === 'task.start').length, 1)
+  assert.equal(sut.calls.some(call => call.command.includes('approve') || call.command === 'proposal.decide'), false)
+})
+
+
+test('activity polling refreshes idle cards but preserves keyboard focus',async t=>{
+  const sut=await makeSut(t);sut.task.status='running';sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const before=sut.calls.filter(call=>call.command==='overview').length
+  await sut.timers[0]()
+  assert.equal(sut.calls.filter(call=>call.command==='overview').length,before+1)
+  const option=sut.document.querySelector('.activity-option');option.focus();await sut.timers[0]()
+  assert.equal(sut.document.activeElement,option)
+  assert.equal(sut.calls.filter(call=>call.command==='overview').length,before+2)
+  option.blur();await sut.timers[0]()
+  assert.equal(sut.calls.filter(call=>call.command==='overview').length,before+3)
+})
+
+test('activity polling discovers external tasks from an empty list and updates their stage cards',async t=>{
+  const sut=await makeSut(t)
+  await sut.navigate('tasks')
+  assert.match(sut.document.querySelector('#activity-list').textContent,/Nenhuma atividade/)
+  sut.task.status='running';sut.task.stage='execute';sut.state.tasks=[sut.task]
+  await sut.timers[0]()
+  const list=sut.document.querySelector('#activity-list')
+  assert.equal(list.querySelector('.stage-flow'),null)
+  assert.match(list.querySelector('.activity-next').textContent,/Implementação.*Trabalho em andamento/)
+  const open=list.querySelector('button');open.focus()
+  sut.task.status='awaiting_changes_approval';await sut.timers[0]()
+  assert.match(list.querySelector('.activity-next').textContent,/Diff pronto para aprovação · 1 arquivo/)
+  assert.equal(sut.document.activeElement.textContent,'Revisar alterações')
+  sut.task.status='completed';sut.task.stage='done';await sut.timers[0]()
+  assert.equal(list.querySelector('[aria-current=step]'),null)
+  assert.match(list.querySelector('.activity-next').textContent,/Atividade concluída/)
+})
+
+test('prepared remote branches offer an update action and reset after editing the selection',async t=>{
+  const sut=await makeSut(t,{commands:{'git.prepare':()=>({id:'snapshot',digest:'pinned',baseSha:'base',headSha:'head'})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const mode=sut.document.querySelector('[name=baseMode]');mode.value='remote';mode.onchange()
+  await sut.click('Buscar base e conferir SHAs')
+  assert.ok([...sut.document.querySelectorAll('button')].some(node=>node.textContent==='Atualizar branches e SHAs'))
+  const head=sut.document.querySelector('[name=remoteHead]');head.value='other';head.oninput()
+  assert.ok([...sut.document.querySelectorAll('button')].some(node=>node.textContent==='Buscar base e conferir SHAs'))
+})
+
+test('activity filters separate archived incomplete runs and group continuations without changing technical status',async t=>{
+  const sut=await makeSut(t)
+  const old={...sut.task,id:'old',objectiveId:'old',title:'Feature review',status:'awaiting_answers',organization:{state:'archived'}}
+  const latest={...sut.task,id:'latest',objectiveId:'old',parentTaskId:'old',title:'Complete review',status:'completed',stage:'done'}
+  sut.state.tasks=[old,latest];await sut.navigate('tasks')
+  assert.equal(sut.document.querySelectorAll('[data-activity-id]').length,1)
+  assert.match(sut.document.querySelector('[data-activity-group]>h3').textContent,/Feature review/)
+  await sut.click('Arquivadas (1)')
+  assert.match(sut.document.querySelector('#activity-list').textContent,/Responder perguntas/)
+  assert.equal(sut.document.querySelector('[data-activity-id]').dataset.activityId,'old')
+  await sut.click('Concluídas / encerradas (1)')
+  assert.equal(sut.document.querySelector('[data-activity-id]').dataset.activityId,'latest')
+})
+
+test('default activity list puts running and waiting work above newer history without hiding it',async t=>{
+  const sut=await makeSut(t)
+  const task=(id,status,day,organization)=>({...sut.task,id,objectiveId:id,title:id,status,
+    updatedAt:'2026-12-'+day+'T08:00:00Z',organization})
+  sut.state.tasks=[
+    task('finished','completed','09'),task('failed','failed','08'),
+    task('older-approval','awaiting_plan_approval','02'),
+    task('review','ready_for_manual_review','04'),
+    task('active','running','01'),task('queue','queued','03'),
+    task('closed-wait','awaiting_answers','10',{state:'closed'}),
+    task('archived-wait','awaiting_answers','11',{state:'archived'}),
+  ]
+  await sut.navigate('tasks')
+  const activityIds=()=>[...sut.document.querySelectorAll('#activity-list [data-activity-id]')].map(node=>node.dataset.activityId)
+  assert.equal(sut.document.querySelector('[data-filter=all]').getAttribute('aria-pressed'),'true')
+  assert.deepEqual(activityIds(),['active','review','queue','older-approval','failed','closed-wait','finished'])
+  await sut.click('Concluídas / encerradas (2)')
+  assert.deepEqual(activityIds(),['closed-wait','finished'])
+  await sut.click('Todas (7)')
+  assert.equal(activityIds()[0],'active')
+})
+
+test('review findings show the structured fields and a selectable PR comment without publishing',async t=>{
+  const sut=await makeSut(t)
+  sut.task.results=[{stage:'quality',result:{summary:'Review',findings:[{title:'Mismatch',severity:'required',location:'route.ts:12',reason:'Wrong contract',reproduction:'Static inspection only',recommendation:'Align docs',prComment:'Please align the documented contract.',evidence:['route.ts:12']}]}}];sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Revisar alterações')
+  const body=sut.document.querySelector('#dialog-content')
+  for(const label of ['Local','Motivo','Como reproduzir','Como resolver','Comentário no PR'])assert.ok(body.textContent.includes(label))
+  const comment=body.querySelector('[name=prComment]');assert.equal(comment.readOnly,true);assert.equal(comment.value,'Please align the documented contract.')
+  await sut.click('Copiar comentário do PR')
+  assert.equal(sut.calls.some(call=>call.command.includes('publish')),false)
+})
+
+test('review handoff displays author questions and prepares a fresh linked review without reusing the old workspace',async t=>{
+  const report={complete:true,verdict:'Ajustes necessários',questions:['Is the header required?'],markdown:'# Review\nQuestion for author'}
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,reviewReport:report,proposals:[],events:[],instructions:{source:'/fixture',changed:false}})}})
+  Object.assign(sut.task,{profile:'code-review',target:'read',status:'completed',stage:'done',stages:['quality','review'],workspaceId:'old',reviewProvenance:{pullUrl:'https://github.com/org/repo/pull/1'}});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  assert.match(sut.document.querySelector('[data-review-report]').textContent,/Parecer consolidado/)
+  assert.match(sut.document.querySelector('[data-review-report]').textContent,/Is the header required/)
+  assert.equal(sut.document.querySelector('[name=reviewReport]').readOnly,true)
+  await sut.click('Revisar após ajustes')
+  assert.equal(sut.document.querySelector('[name=url]').value,'https://github.com/org/repo/pull/1')
+  assert.equal(sut.calls.some(item=>['task.create','task.start'].includes(item.command)),false)
+})
+
+test('review response form submits a digest-bound annotation without approving or starting work',async t=>{
+  const report={complete:true,digest:'shown-report',verdict:'Esclarecimentos pendentes',questions:['Which handshake?'],findings:[],markdown:'Review',responses:[]}
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,reviewReport:report,proposals:[],events:[],instructions:{source:'/fixture',changed:false}}),'task.review-response':input=>input}})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Revisar alterações');await sut.click('Registrar resposta do autor')
+  await sut.click('Registrar resposta');assert.equal(sut.calls.some(item=>item.command==='task.review-response'),false)
+  sut.document.querySelector('[name=reviewResponse]').value='Use the existing protocol';sut.document.querySelector('[name=responseSource]').value='PR author comment'
+  await sut.click('Registrar resposta')
+  const input=sut.calls.find(item=>item.command==='task.review-response').input;assert.equal(input.digest,'shown-report');assert.equal(input.subject,'Which handshake?')
+  assert.equal(sut.calls.some(item=>item.command.includes('approve')||item.command==='task.start'),false)
+})
+
+test('multi-link import preserves the selected activity and prepares PR context without starting work', async t => {
+  const sut=await makeSut(t,{commands:{'git.prepare-imported-pr':()=>({id:'pr-snapshot',digest:'pr-digest',baseBranch:'develop',headBranch:'feature',baseSha:'base',headSha:'head'}),'source.import':input=>({id:'import',items:[{provider:'github',kind:'pull',url:input.links[0],title:'Review title',body:'PR requirements',pull:{base:{ref:'develop'},head:{ref:'feature'}}},{provider:'jira',title:'Issue title',body:'Acceptance criteria'}],errors:[]})}})
+  await sut.navigate('tasks')
+  assert.equal(sut.document.querySelector('#view button').textContent,'Nova atividade')
+  await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=url]').value='https://github.com/org/repo/pull/1\nhttps://team.atlassian.net/browse/TEST-1'
+  await sut.click('Importar informações dos links')
+  assert.equal(sut.calls.find(call=>call.command==='source.import').input.links.length,2)
+  assert.equal(sut.document.querySelector('[name=profile]').value,'feature')
+  assert.match(sut.document.querySelector('#dialog-content').textContent,/Acceptance criteria/)
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.find(call=>call.command==='task.create').input.sourceImportId,'import')
+  assert.equal(sut.calls.find(call=>call.command==='task.create').input.gitSnapshotId,'pr-snapshot')
+  assert.equal(sut.calls.find(call=>call.command==='task.create').input.gitSnapshotDigest,'pr-digest')
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('editing links while import is in flight cannot attach stale context', async t => {
+  let finish
+  const sut=await makeSut(t,{commands:{'source.import':()=>new Promise(resolve=>{finish=resolve})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const links=sut.document.querySelector('[name=url]');links.value='https://github.com/org/repo/pull/1'
+  const pending=sut.click('Importar informações dos links')
+  links.value='https://github.com/org/repo/pull/2';links.oninput()
+  finish({id:'stale',items:[{title:'Old title',body:'Old context'}],errors:[]});await pending
+  assert.equal(sut.document.querySelector('[name=title]').value,'')
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+})
+
+test('connection overview labels saved credentials and checked access and offers reconnect',async t=>{
+  const sut=await makeSut(t,{state:{connectionStatus:{codex:{status:'authenticated'},github:{status:'connected',checkedAt:'2026-11-12T10:00:00Z'}}}})
+  await sut.navigate('connections')
+  assert.match(sut.document.querySelector('.connection-status').textContent,/Autenticado · execução ainda não testada/)
+  assert.match(sut.document.querySelector('.connection-status').textContent,/Conectado · verificação/)
+  assert.ok([...sut.document.querySelectorAll('button')].some(b=>b.textContent==='Reconectar GitHub CLI'))
+})
+
+test('incorrect Jira endpoint offers explicit repair before any network verification',async t=>{
+  const sut=await makeSut(t,{state:{connectors:[{id:'jira',kind:'jira',name:'Jira',endpoint:'https://fixture.atlassian.net'}]}})
+  await sut.navigate('connections');await sut.click('Verificar / autorizar')
+  assert.match(sut.document.querySelector('dialog').textContent,/não o servidor MCP/)
+  assert.ok(!sut.calls.some(c=>c.command==='connector.connect'))
+})
+
+test('device login provides copyable code and link and stops polling when another dialog opens',async t=>{
+  const sut=await makeSut(t,{commands:{'auth.start':()=>({status:'running'}),'auth.inspect':()=>({status:'running',output:'Clean output',deviceCode:'ABCD-1234',authorizationUrl:'https://github.com/login/device'})}})
+  await sut.navigate('connections');await sut.click('Conectar GitHub CLI');await sut.timers.at(-1)()
+  assert.ok([...sut.document.querySelectorAll('dialog input')].some(i=>i.readOnly&&i.value==='ABCD-1234'))
+  assert.equal(sut.document.querySelector('dialog a').href,'https://github.com/login/device')
+  await sut.click('Conectar Jira MCP');const count=sut.calls.length;await sut.timers.at(-1)();assert.equal(sut.calls.length,count)
+})
+
+test('direct activities replace the Agent screen and old bookmarks without invoking conversational commands',async t=>{
+  const sut=await makeSut(t,{state:{conversations:[{id:'old',projectId:'project',status:'completed',message:'Preserved history'}]}})
+  assert.equal(sut.document.querySelector('nav a[href="#agent"]'),null)
+  await sut.navigate('agent')
+  assert.equal(sut.dom.window.location.hash,'#tasks')
+  assert.equal(sut.document.querySelector('#heading').textContent,'Atividades')
+  assert.equal(sut.document.querySelector('nav a.active').hash,'#tasks')
+  await sut.click('Nova funcionalidade')
+  assert.ok(sut.document.querySelector('dialog [name=goal]'))
+  assert.ok(!sut.calls.some(call=>call.command.startsWith('agent.')))
+  assert.equal(sut.state.conversations[0].message,'Preserved history')
+})
+
+test('parallelism can be saved as fifty or unlimited and invalid values stay in the form',async t=>{
+  const sut=await makeSut(t,{state:{settings:{concurrency:10}},commands:{'settings.save':input=>{sut.state.settings=input;return input}}})
+  await sut.navigate('tasks');await sut.click('Configurar paralelismo')
+  let limit=sut.document.querySelector('[name=concurrency]');assert.equal(limit.value,'10')
+  limit.value='51';await sut.click('Salvar paralelismo')
+  assert.equal(sut.calls.filter(call=>call.command==='settings.save').length,0)
+  assert.equal(sut.document.activeElement,limit)
+  limit.value='50';await sut.click('Salvar paralelismo')
+  assert.match(sut.document.querySelector('#view').textContent,/Até 50 etapas simultâneas/)
+  await sut.click('Configurar paralelismo')
+  const mode=sut.document.querySelector('[name=concurrencyMode]');mode.value='unlimited';mode.onchange()
+  assert.equal(sut.document.querySelector('[name=concurrency]').disabled,true)
+  await sut.click('Salvar paralelismo')
+  assert.equal(sut.calls.filter(call=>call.command==='settings.save').at(-1).input.concurrency,null)
+  assert.match(sut.document.querySelector('#view').textContent,/Etapas simultâneas: sem limite/)
+  await sut.click('Configurar paralelismo')
+  assert.equal(sut.document.querySelector('[name=concurrencyMode]').value,'unlimited')
+})
+
+test('multiple imported PRs require choosing the review code and never silently select the first',async t=>{
+  const pulls=[1,2].map(n=>({provider:'github',kind:'pull',url:`https://github.com/org/repo/pull/${n}`,title:'PR',pull:{base:{ref:'develop'},head:{ref:'feature-'+n}}}))
+  const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items:pulls,errors:[]}),'git.prepare-imported-pr':()=>({id:'chosen',digest:'digest',baseBranch:'develop',headBranch:'feature-2',baseSha:'base',headSha:'head'})}})
+  await sut.navigate('tasks');await sut.click('Revisar alteração')
+  sut.document.querySelector('[name=url]').value=pulls.map(p=>p.url).join('\n')
+  await sut.click('Importar informações dos links');await sut.click('Criar atividade')
+  assert.ok(!sut.calls.some(c=>['git.prepare-imported-pr','task.create'].includes(c.command)))
+  await sut.click('Revisar PR · '+pulls[1].url)
+  assert.equal(sut.calls.find(c=>c.command==='git.prepare-imported-pr').input.url,pulls[1].url)
+  await sut.click('Criar atividade');assert.equal(sut.calls.find(c=>c.command==='task.create').input.gitSnapshotId,'chosen')
+})
+
+test('editing imported links during PR fetch invalidates the prepared code',async t=>{
+  let finish
+  const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items:[{provider:'github',kind:'pull',url:'https://github.com/org/repo/pull/1',title:'PR',pull:{base:{ref:'develop'},head:{ref:'feature'}}}],errors:[]}),'git.prepare-imported-pr':()=>new Promise(resolve=>{finish=resolve})}})
+  await sut.navigate('tasks');await sut.click('Revisar alteração')
+  const links=sut.document.querySelector('[name=url]');links.value='https://github.com/org/repo/pull/1'
+  const pending=sut.click('Importar informações dos links')
+  while(!finish)await new Promise(resolve=>setImmediate(resolve))
+  links.value='https://github.com/org/repo/pull/2';links.oninput()
+  finish({id:'stale',digest:'stale',baseBranch:'develop',headBranch:'feature',baseSha:'base',headSha:'head'});await pending
+  assert.ok(!sut.document.querySelector('.task-context').textContent.includes('SHAs conferidos'))
+  await sut.click('Criar atividade');assert.ok(!sut.calls.some(c=>c.command==='task.create'))
+})
+
+test('card import previews feature and fix branches and preserves an explicitly edited title',async t=>{
+  const url='https://team.atlassian.net/browse/TEST-999',card={key:'TEST-999',title:'Card title',url}
+  const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items:[{provider:'jira',url,title:card.title,card}],errors:[]})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const links=sut.document.querySelector('[name=url]');links.value=url;await sut.click('Importar informações dos links')
+  assert.equal(sut.document.querySelector('[name=title]').value,'Card title')
+  assert.equal(sut.document.querySelector('[name=workspaceBranch]').value,'feature/TEST-999')
+  sut.document.querySelector('[name=title]').value='My chosen title'
+  const profile=sut.document.querySelector('[name=profile]');profile.value='hotfix';profile.onchange()
+  assert.equal(sut.document.querySelector('[name=workspaceBranch]').value,'fix/TEST-999')
+  sut.document.querySelector('[name=workspaceBranch]').value='fix/TEST-999-descriptive-name'
+  assert.equal(sut.document.querySelector('[name=title]').value,'My chosen title')
+  await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(input.workspaceBranch,'fix/TEST-999-descriptive-name');assert.equal(input.cardUrl,url);assert.equal(input.title,'My chosen title')
+})
+
+test('multiple cards require a primary selection and editing links clears the branch',async t=>{
+  const items=['TEST-1','DEMO2-2'].map(key=>({provider:'jira',url:'https://team.atlassian.net/browse/'+key,card:{key,title:key,url:'https://team.atlassian.net/browse/'+key}}))
+  const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items,errors:[]})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const links=sut.document.querySelector('[name=url]');links.value=items.map(item=>item.url).join('\n');await sut.click('Importar informações dos links')
+  await sut.click('Criar atividade');assert.ok(!sut.calls.some(call=>call.command==='task.create'))
+  const primary=sut.document.querySelector('[name=cardUrl]');primary.value=items[1].url;primary.onchange()
+  assert.equal(sut.document.querySelector('[name=workspaceBranch]').value,'feature/DEMO2-2')
+  assert.equal(sut.document.querySelector('[name=title]').value,'DEMO2-2')
+  links.value=items[0].url;links.oninput()
+  assert.equal(sut.document.querySelector('[name=workspaceBranch]').value,'')
+})
+
+test('investigation accepts visible image uploads and removes selected files before creation', async t => {
+  const sut=await makeSut(t)
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const profile=sut.document.querySelector('[name=profile]');profile.value='question';profile.onchange()
+  const picker=sut.document.querySelector('[name=imageUploads]')
+  assert.equal(picker.closest('details'),null)
+  const bytes=new Uint8Array([137,80,78,71,13,10,26,10,0])
+  const files=[new sut.dom.window.File([bytes],'email.png',{type:'image/png'}),new sut.dom.window.File([bytes],'remove.png',{type:'image/png'})]
+  Object.defineProperty(picker,'files',{configurable:true,value:files});await picker.onchange()
+  await sut.click('Remover remove.png')
+  sut.document.querySelector('[name=goal]').value='Identify the email and investigate broken images'
+  await sut.click('Criar atividade')
+  const created=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(created.profile,'question');assert.equal(created.images.length,1)
+  assert.equal(created.images[0].name,'email.png');assert.deepEqual(Buffer.from(created.images[0].base64,'base64'),Buffer.from(bytes))
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('image selection rejects unsupported files and excess count without creating a task', async t => {
+  const sut=await makeSut(t);await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const picker=sut.document.querySelector('[name=imageUploads]')
+  Object.defineProperty(picker,'files',{configurable:true,value:[new sut.dom.window.File(['text'],'bad.svg',{type:'image/svg+xml'})]});await picker.onchange()
+  assert.match(sut.document.body.textContent,/Use imagens PNG/)
+  Object.defineProperty(picker,'files',{configurable:true,value:Array.from({length:6},()=>new sut.dom.window.File(['x'],'image.png',{type:'image/png'}))});await picker.onchange()
+  assert.match(sut.document.body.textContent,/Anexe no máximo 5/)
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+})
+
+function pasteImages(sut, target, files, { textOnly=false, filesOnly=false }={}) {
+  const event=new sut.dom.window.Event('paste',{bubbles:true,cancelable:true})
+  Object.defineProperty(event,'clipboardData',{value:{items:textOnly?[]:filesOnly?[]:files.map(file=>({kind:'file',type:file.type,getAsFile:()=>file})),files:textOnly?[]:files}})
+  target.dispatchEvent(event)
+  return event
+}
+
+test('pasting images in the objective attaches removable evidence and preserves ordinary text paste',async t=>{
+  const sut=await makeSut(t);await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const goal=sut.document.querySelector('[name=goal]');goal.value='Investigate missing email images'
+  const profile=sut.document.querySelector('[name=profile]');profile.value='question';profile.onchange()
+  const file=new sut.dom.window.File(['image bytes'],'clipboard.png',{type:'image/png'})
+  assert.equal(pasteImages(sut,goal,[],{textOnly:true}).defaultPrevented,false)
+  assert.equal(pasteImages(sut,goal,[file]).defaultPrevented,true)
+  assert.equal(goal.value,'Investigate missing email images')
+  await sut.click('Remover clipboard.png')
+  assert.equal(pasteImages(sut,goal,[file],{filesOnly:true}).defaultPrevented,true)
+  await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(input.images.length,1);assert.equal(input.images[0].name,'clipboard.png')
+  assert.equal(Buffer.from(input.images[0].base64,'base64').toString(),'image bytes')
+  assert.equal(pasteImages(sut,sut.document.querySelector('dialog h2'),[file]).defaultPrevented,false,'Task details retain no paste handler')
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('pasted images share picker limits and reject unsupported formats and oversized files',async t=>{
+  const sut=await makeSut(t);await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const goal=sut.document.querySelector('[name=goal]'),picker=sut.document.querySelector('[name=imageUploads]')
+  const file=new sut.dom.window.File(['x'],'picked.png',{type:'image/png'})
+  Object.defineProperty(picker,'files',{value:[file]});await picker.onchange()
+  pasteImages(sut,goal,Array.from({length:5},()=>file));await Promise.resolve()
+  assert.match(sut.document.body.textContent,/Anexe no máximo 5/)
+  pasteImages(sut,goal,[new sut.dom.window.File(['x'],'bad.svg',{type:'image/svg+xml'})]);await Promise.resolve()
+  assert.match(sut.document.body.textContent,/Use imagens PNG/)
+  const large=new sut.dom.window.File(['x'],'large.png',{type:'image/png'});Object.defineProperty(large,'size',{value:10*1024*1024+1})
+  pasteImages(sut,goal,[large]);await Promise.resolve()
+  assert.match(sut.document.body.textContent,/Use imagens PNG/)
+  goal.value='Investigate';await sut.click('Criar atividade')
+  assert.equal(sut.calls.find(call=>call.command==='task.create').input.images.length,1)
+})
+
+test('visible branch picker prepares an isolated read-only base and rejects edited unconfirmed selection',async t=>{
+  const sut=await makeSut(t,{commands:{'git.prepare':input=>({id:'base',digest:'digest',baseBranch:input.baseBranch,headBranch:input.headBranch,baseSha:'base-sha',headSha:'head-sha'})}})
+  sut.state.projects[0].currentCheckout={branch:'develop',commit:'original-sha',dirty:false}
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const profile=sut.document.querySelector('[name=profile]');profile.value='question';profile.onchange()
+  assert.match(sut.document.querySelector('.task-context').textContent,/develop.*original-sha/)
+  const branch=sut.document.querySelector('[name=quickBranch]');assert.equal(branch.closest('details'),null)
+  branch.value='main';branch.oninput();sut.document.querySelector('[name=goal]').value='Investigate email'
+  await sut.click('Criar atividade');assert.equal(sut.calls.some(c=>c.command==='task.create'),false)
+  await sut.click('Usar esta branch')
+  const {requestId,...selection}=sut.calls.find(c=>c.command==='git.prepare').input
+  assert.match(requestId,/^git-/);assert.deepEqual(selection,{projectId:'project',baseBranch:'main',headBranch:'main'})
+  assert.equal(sut.calls.some(c=>c.command==='task.create'),false)
+  branch.value='release';branch.oninput();await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(c=>c.command==='task.create'),false)
+  await sut.click('Usar esta branch');await sut.click('Criar atividade')
+  const input=sut.calls.find(c=>c.command==='task.create').input
+  assert.equal(input.gitSnapshotId,'base');assert.equal(input.workspaceId,null);assert.equal(input.profile,'question')
+})
+
+test('branch visibility applies to every profile and instruction targets do not offer code switching',async t=>{
+  const sut=await makeSut(t);await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const profile=sut.document.querySelector('[name=profile]')
+  for(const spec of profiles){profile.value=spec.id;profile.onchange();const field=sut.document.querySelector('[name=quickBranch]');assert.equal(field.parentElement.hidden,spec.target==='instructions'||spec.id==='backlog-triage',spec.id);assert.ok(sut.document.querySelector('.task-context').textContent)}
+})
+
+test('activity details distinguish captured branch from current checkout and changing branch preserves existing task',async t=>{
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'/instructions',changed:false},currentCheckout:{branch:'main',commit:'new-sha',dirty:false}})}})
+  Object.assign(sut.task,{profile:'question',status:'running',baseSha:'old-sha',codeReference:{branch:'develop',commit:'old-sha',dirty:true},baseBranch:'release'})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const panel=sut.document.querySelector('[data-code-reference]')
+  assert.match(panel.textContent,/Código na criação: develop.*old-sha/)
+  assert.match(panel.textContent,/Checkout atual do ambiente: main.*new-sha/)
+  assert.match(panel.textContent,/Referência de comparação: release/)
+  await sut.click('Nova atividade em outra branch')
+  assert.equal(sut.document.querySelector('[name=baseMode]').value,'remote')
+  assert.equal(sut.task.status,'running');assert.equal(sut.task.codeReference.branch,'develop')
+  assert.equal(sut.calls.some(c=>['task.create','task.stop','git.prepare'].includes(c.command)),false)
+})
+
+test('global attention includes actionable states across projects and excludes inactive history',async t=>{
+  const sut=await makeSut(t)
+  const actionable=['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','awaiting_findings_decision','awaiting_artifacts','awaiting_artifact_approval','revision_required','ready_for_manual_review','incomplete','failed','interrupted','blocked','recovery_required','draft']
+  sut.state.projects.push({id:'other',name:'Other project'})
+  sut.state.tasks=[...actionable.map((status,index)=>({...sut.task,id:'pending-'+index,projectId:index%2?'other':'project',status,title:status})),...['running','queued','completed'].map(status=>({...sut.task,id:status,status})),...['closed','archived'].map(state=>({...sut.task,id:state,status:'awaiting_answers',organization:{state}}))]
+  await sut.navigate('projects')
+  const panel=sut.document.querySelector('#attention')
+  assert.equal(panel.hidden,false);assert.equal(panel.querySelectorAll('[data-attention-task]').length,actionable.length)
+  assert.match(panel.textContent,/Other project/);assert.match(panel.textContent,/Responda para continuar/);assert.match(panel.textContent,/Tudo pronto para começar/)
+  assert.match(sut.document.title,/\(14\)/)
+  sut.state.tasks=[];await sut.timers[0]()
+  assert.equal(panel.hidden,true);assert.equal(sut.document.title,'Engineer Factory')
+})
+
+test('global attention opens the correct project and task without starting or approving anything',async t=>{
+  const sut=await makeSut(t)
+  sut.state.projects.push({...sut.state.projects[0],id:'other',name:'Other project'})
+  Object.assign(sut.task,{projectId:'other',title:'Answer billing question',status:'awaiting_answers'})
+  sut.state.tasks=[sut.task];await sut.navigate('projects')
+  await sut.click('Abrir atividade: Answer billing question · Other project')
+  assert.equal(sut.document.querySelector('#project').value,'other')
+  assert.equal(sut.dom.window.localStorage.getItem('engineer-project'),'other')
+  assert.equal(sut.dom.window.location.hash,'#tasks')
+  assert.equal(sut.document.querySelector('#dialog').dataset.taskId,sut.task.id)
+  assert.equal(sut.calls.filter(call=>call.command==='task.inspect').at(-1).input.id,sut.task.id)
+  assert.equal(sut.calls.some(call=>['task.start','task.answer','task.approve-plan'].includes(call.command)),false)
+})
+
+test('global polling discovers attention during an edited creation form and preserves focus and draft',async t=>{
+  const sut=await makeSut(t);await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const goal=sut.document.querySelector('[name=goal]');goal.value='Do not erase this draft';goal.focus()
+  goal.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  sut.state.projects.push({id:'other',name:'Other project'})
+  sut.state.tasks=[{...sut.task,id:'other-task',projectId:'other',status:'awaiting_plan_approval'}]
+  await sut.timers[0]()
+  assert.equal(sut.document.activeElement,goal);assert.equal(goal.value,'Do not erase this draft')
+  assert.equal(sut.document.querySelector('#attention').hidden,false)
+  assert.match(sut.document.querySelector('#attention').textContent,/Other project.*Confira o plano/s)
+  assert.equal(sut.calls.some(call=>call.command==='task.inspect'),false)
+})
+
+test('attention updates preserve expanded list and focus and remove resolved tasks',async t=>{
+  const sut=await makeSut(t)
+  sut.state.tasks=[{...sut.task,status:'awaiting_answers'}];await sut.navigate('projects')
+  const details=sut.document.querySelector('#attention-details');details.open=true
+  const open=sut.document.querySelector('[data-attention-task]');open.focus();await sut.timers[0]()
+  assert.equal(sut.document.activeElement,open);assert.equal(details.open,true)
+  sut.state.tasks[0].status='awaiting_plan_approval';await sut.timers[0]()
+  assert.equal(sut.document.activeElement.dataset.attentionTask,sut.task.id);assert.equal(details.open,true)
+  sut.state.tasks[0].status='completed';await sut.timers[0]()
+  assert.equal(sut.document.querySelector('#attention').hidden,true)
+})
+
+test('scope hold exposes retained proposals, pending work and exhausted budget with an explicit continuation',async t=>{
+  const sut=await makeSut(t)
+  Object.assign(sut.task,{status:'revision_required',profile:'hotfix',target:'workspace',workspaceId:'existing',tokens:1200,attempts:2,limits:{tokens:1000,maxAttempts:12},error:'A etapa informou trabalho pendente. Confira os desvios e crie uma continuação.',results:[{stage:'execute',result:{summary:'Only proposed changes',findings:[],questions:[],deliveryDetails:{completedItems:['Prepared helper'],deviations:[],remainingWork:['Host approval','External CI']},proposals:[{title:'Fix asset URLs',reason:'Use configured base',changes:[{path:'email.hbs',content:'proposed template'}]}]}}]})
+  sut.state.workspaces=[{id:'existing',projectId:'project',path:'/existing'}];sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const panel=sut.document.querySelector('[data-scope-hold]')
+  assert.match(panel.textContent,/Host approval/);assert.match(panel.textContent,/External CI/)
+  assert.match(panel.textContent,/email.hbs.*proposed template/s)
+  assert.match(panel.textContent,/não foi aplicado/);assert.doesNotMatch(panel.textContent,/Orçamento.*esgotado/)
+  assert.equal([...panel.querySelectorAll('button')].some(b=>/Aprovar|Aplicar/.test(b.textContent)),false)
+  await sut.click('Preparar continuação')
+  assert.equal(sut.document.querySelector('[name=goal]').value.includes('Host approval'),true)
+  assert.equal(sut.task.status,'revision_required')
+  assert.equal(sut.calls.some(c=>['task.create','task.start','task.revise-plan','proposal.decide'].includes(c.command)),false)
+})
+
+test('recovery requires explicit pending-item classification, runtime confirmation and budget before exposing approvals',async t=>{
+  let recovery
+  const sut=await makeSut(t,{commands:{
+    'task.recovery-preview':()=>({digest:'displayed-recovery',plan:{paths:['file.txt']},remainingWork:['Host application','External CI'],runtimeChanged:true,previousRuntime:{digest:'old'},currentRuntime:{digest:'new'},budget:{limits:{tokens:1000,maxAttempts:12,minutes:45},tokens:1200,attempts:2},proposals:[{title:'Retained change',reason:'Scope',changes:[{path:'file.txt',before:'before',after:'after'}]}]}),
+    'task.recover-delivery':input=>{recovery=input;sut.task.status='awaiting_changes_approval';return sut.task},
+  }})
+  Object.assign(sut.task,{target:'workspace',status:'revision_required',error:'A etapa informou trabalho pendente. Confira os desvios e crie uma continuação.',limits:{tokens:1000,maxAttempts:12,minutes:45},tokens:1200,attempts:2,results:[{stage:'execute',result:{summary:'Prepared',questions:[],findings:[],deliveryDetails:{completedItems:['Prepared'],deviations:[],remainingWork:['Host application','External CI']},proposals:[{title:'Retained',reason:'Scope',changes:[{path:'file.txt',content:'after'}]}]}}]})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Recuperar nesta atividade')
+  await sut.click('Disponibilizar proposta para aprovação');assert.equal(recovery,undefined)
+  sut.document.querySelector('[name=confirmComplete]').checked=true;sut.document.querySelector('[name=acceptRuntime]').checked=true
+  sut.document.querySelector('[name=remaining-0]').value='host_approval';sut.document.querySelector('[name=remaining-1]').value='external_validation'
+  sut.document.querySelector('[name=recoveryNote]').value='Reviewed all proposed contents'
+  assert.equal(sut.document.querySelector('[name=tokens]'),null)
+  await sut.click('Disponibilizar proposta para aprovação')
+  assert.equal(recovery.taskId,sut.task.id);assert.equal(recovery.digest,'displayed-recovery');assert.equal(recovery.limits.tokens,undefined)
+  assert.deepEqual(recovery.classifications,['host_approval','external_validation'])
+  assert.equal(sut.calls.some(call=>['task.create','task.start','proposal.decide'].includes(call.command)),false)
+})
+
+test('rejected documentation continues the same task only after an explicit digest-bound omission',async t=>{
+  let saved
+  const sut=await makeSut(t,{commands:{
+    'task.documentation-omit-preview':()=>({digest:'shown-omission',previousRuntime:{digest:'old'},currentRuntime:{digest:'new'},proposals:[{paths:['README.md'],rejection:{note:'Documentation is unnecessary'}}]}),
+    'task.omit-documentation':input=>{saved=input;sut.task.status='queued';sut.task.stage='quality';return sut.task},
+  }})
+  Object.assign(sut.task,{status:'revision_required',stage:'documentation'});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  assert.match(sut.document.querySelector('[data-scope-hold]').textContent,/Documentação rejeitada/)
+  await sut.click('Continuar sem esta documentação');assert.equal(saved,undefined)
+  assert.equal(sut.document.querySelector('[name=omissionNote]').value,'Documentation is unnecessary')
+  await sut.click('Confirmar dispensa e continuar')
+  assert.equal(saved.taskId,sut.task.id);assert.equal(saved.digest,'shown-omission');assert.equal(saved.acceptRuntime,true)
+  assert.equal(sut.calls.some(call=>['task.create','task.start','proposal.decide'].includes(call.command)),false)
+})
+
+test('budget dialog saves an explicit increase without restarting the task',async t=>{
+  let saved
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'/instructions'},budget:{digest:'budget-preview'}}),'task.budget':input=>{saved=input;return sut.task}}})
+  Object.assign(sut.task,{status:'failed',limits:{tokens:1000,maxAttempts:12,minutes:45},tokens:1200,attempts:2});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Ajustar limites e avisos')
+  sut.document.querySelector('[name=maxAttempts]').value='15';sut.document.querySelector('[name=budgetNote]').value='Authorize remaining stages'
+  await sut.click('Salvar limites e avisos')
+  assert.equal(saved.digest,'budget-preview');assert.equal(saved.taskId,sut.task.id);assert.equal(saved.limits.maxAttempts,15)
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('usage panel shows stage cache breakdown and missing historical usage without claiming financial cost',async t=>{
+  const usage={stages:[{stage:'plan',usage:{uncached:85083,cached:595712,output:10507,total:691302}},{stage:'execute',usage:null}],total:700000,cached:595712,budgetTokens:700000,unattributed:8698,unknownCacheInput:0}
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,usage,proposals:[],events:[],instructions:{source:'/instructions'}})}})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Revisar alterações')
+  const panel=sut.document.querySelector('[data-usage]')
+  assert.match(panel.textContent,/85.083/);assert.match(panel.textContent,/595.712/)
+  assert.match(panel.textContent,/Não informado/);assert.match(panel.textContent,/não uma estimativa de custo/)
+  assert.match(panel.textContent,/histórico sem detalhamento/)
+})
+
+test('cache-aware budget is an explicit selection and keeps the original token limit',async t=>{
+  let saved
+  const usage={total:1200,cached:1000}
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,usage:{...usage,stages:[],budgetTokens:1200},budget:{digest:'usage-digest'},proposals:[],events:[],instructions:{source:'/instructions'}}),'task.budget':input=>{saved=input;return sut.task}}})
+  Object.assign(sut.task,{status:'failed',limits:{tokens:1000,maxAttempts:12,minutes:45},tokens:1200,attempts:2});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Ajustar limites e avisos')
+  assert.equal(sut.document.querySelector('[name=tokenBasis]').value,'total')
+  sut.document.querySelector('[name=tokenBasis]').value='uncached_output';sut.document.querySelector('[name=budgetNote]').value='Count verified cache separately'
+  await sut.click('Salvar limites e avisos')
+  assert.equal(saved.limits.tokens,undefined);assert.equal(saved.limits.tokenBasis,'uncached_output')
+  assert.equal(sut.calls.some(c=>c.command==='task.start'),false)
+})
+
+test('running activity token warnings update at million boundaries without taking focus or issuing mutations',async t=>{
+  const sut=await makeSut(t)
+  sut.state.tasks=[{...sut.task,status:'running',usage:{warningMilestone:0}}]
+  await sut.navigate('projects');assert.equal(sut.document.querySelector('#attention').hidden,true)
+  sut.state.tasks[0].usage.warningMilestone=1;await sut.timers[0]()
+  assert.match(sut.document.querySelector('#attention').textContent,/1.000.000 tokens atingidos · sem bloqueio/)
+  const status=sut.document.querySelector('#attention-status'),previous=status.textContent
+  await sut.timers[0]();assert.equal(status.textContent,previous)
+  sut.state.tasks[0].usage.warningMilestone=2;await sut.timers[0]()
+  assert.match(status.textContent,/2 milhão/)
+  assert.equal(sut.calls.some(c=>!['overview'].includes(c.command)),false)
+})
+
+test('every activity profile puts the current action before collapsed history and technical details',async t=>{
+  const sut=await makeSut(t);sut.task.status='running';sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  for(const profile of profiles){
+    sut.task.profile=profile.id
+    await sut.click('Abrir atividade')
+    const panel=sut.document.querySelector('[data-next-action]')
+    assert.equal(sut.document.querySelector('#dialog-content').children[1],panel)
+    assert.match(panel.textContent,/nenhuma ação necessária/)
+    for(const title of ['Histórico das etapas e decisões','Consumo e detalhes técnicos','Mais opções']){
+      const details=[...sut.document.querySelectorAll('#dialog-content>details')].find(node=>node.querySelector('summary').textContent===title)
+      assert.equal(details.open,false)
+    }
+    assert.equal(panel.querySelector('.stage-flow'),null)
+    await sut.navigate('tasks')
+  }
+  assert.equal(sut.calls.some(call=>['task.start','task.create','proposal.decide'].includes(call.command)),false)
+})
+
+test('blocking questions are visible with individual fields and one answer resumes the same task',async t=>{
+  const sut=await makeSut(t,{commands:{'task.answer':()=>{sut.task.status='queued';return sut.task}}})
+  Object.assign(sut.task,{status:'awaiting_answers',questions:['Qual ambiente?','Precisa atualizar a documentação?']});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const panel=sut.document.querySelector('[data-next-action]')
+  assert.match(panel.textContent,/Qual ambiente/)
+  assert.equal(panel.querySelector('[name=answer-0]').closest('details'),null)
+  await sut.click('Responder e continuar')
+  assert.equal(sut.calls.some(call=>call.command==='task.answer'),false)
+  panel.querySelector('[name=answer-0]').value='Produção'
+  panel.querySelector('[name=answer-1]').value='Não é necessário'
+  await sut.click('Responder e continuar')
+  assert.deepEqual(sut.calls.find(call=>call.command==='task.answer').input,{id:sut.task.id,text:'Qual ambiente?\nProdução\n\nPrecisa atualizar a documentação?\nNão é necessário'})
+  assert.match(sut.document.querySelector('[data-next-action]').textContent,/continuará automaticamente/)
+  assert.equal(sut.calls.some(call=>['task.create','task.start'].includes(call.command)),false)
+})
+
+test('documentation rejection resolves inline and preserves the task context',async t=>{
+  let decision
+  const sut=await makeSut(t,{commands:{
+    'task.documentation-omit-preview':()=>({digest:'docs-digest',currentRuntime:{digest:'current'},proposals:[{paths:['README.md'],rejection:{note:'Unnecessary'}}]}),
+    'task.omit-documentation':input=>{decision=input;sut.task.status='queued';return sut.task},
+  }})
+  Object.assign(sut.task,{stage:'documentation',status:'revision_required'});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Continuar sem esta documentação')
+  assert.equal(sut.document.querySelector('#dialog-content>h2').textContent,sut.task.title)
+  assert.ok(sut.document.querySelector('[data-next-action] [name=omissionNote]'))
+  await sut.click('Confirmar dispensa e continuar')
+  assert.equal(decision.digest,'docs-digest');assert.equal(decision.taskId,sut.task.id)
+})
+
+test('failed documentation assessment exposes digest-bound retry in the action panel',async t=>{
+  const sut=await makeSut(t,{commands:{'task.documentation-retry-preview':()=>({digest:'retry-digest'}),'task.retry-documentation':()=>{sut.task.status='queued';return sut.task}}})
+  Object.assign(sut.task,{stage:'documentation-check',status:'failed',error:'Invalid documentation'});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Retomar análise documental nesta atividade')
+  assert.ok(sut.document.querySelector('[data-next-action] [name=retryNote]'))
+  assert.equal(sut.calls.some(call=>call.command==='task.retry-documentation'),false)
+  await sut.click('Confirmar e retomar análise documental')
+  const call=sut.calls.find(call=>call.command==='task.retry-documentation')
+  assert.equal(call.input.digest,'retry-digest');assert.equal(call.input.taskId,sut.task.id)
+})
+
+test('artifact and finding holds expose their resolution controls without opening technical details',async t=>{
+  const sut=await makeSut(t);sut.task.target='workspace';sut.task.plan={approval:{digest:'plan'}};sut.state.tasks=[sut.task]
+  for(const [status,label] of [['awaiting_artifacts','Importar artefato externo'],['awaiting_findings_decision','Solicitar ajustes']]){
+    sut.task.status=status;await sut.navigate('tasks');await sut.click('Abrir atividade')
+    const action=[...sut.document.querySelectorAll('[data-next-action] button')].find(node=>node.textContent===label)
+    assert.ok(action);assert.equal(action.closest('details'),null)
+  }
+})
+
+test('inline question drafts survive polling when another client changes the activity',async t=>{
+  const sut=await makeSut(t,{commands:{'task.progress':()=>({status:'queued',stage:'execute',attempts:2,tokens:10})}})
+  Object.assign(sut.task,{status:'awaiting_answers',questions:['Qual ambiente?']});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const input=sut.document.querySelector('[name=answer-0]');input.value='Produção';input.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  await sut.timers[0]()
+  assert.equal(sut.document.querySelector('[name=answer-0]').value,'Produção')
+  assert.ok(sut.document.querySelector('[data-state-update]'))
+  assert.equal(sut.calls.some(call=>call.command==='task.answer'),false)
+})
+
+test('commit preparation asks the agent instead of requiring operator messages and file lists',async t=>{
+  const sut=await makeSut(t,{commands:{'git.suggest':()=>sut.task}})
+  Object.assign(sut.task,{target:'workspace',status:'ready_for_manual_review'});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Preparar commits com o agente')
+  assert.equal(sut.document.querySelector('[name=message]'),null);assert.equal(sut.document.querySelector('[name=paths]'),null)
+  sut.document.querySelector('[name=deliveryNotes]').value='Only the approved hotfix'
+  await sut.click('Analisar e preparar')
+  assert.deepEqual(sut.calls.find(call=>call.command==='git.suggest').input,{taskId:sut.task.id,notes:'Only the approved hotfix'})
+  assert.equal(sut.calls.some(call=>call.command==='git.commit'),false)
+})
+
+test('pending commit messages are visible before a digest-bound approval in the same panel',async t=>{
+  const delivery={id:'delivery',status:'pending',digest:'shown-plan',groups:[{message:'fix: first group',paths:['first.ts'],reason:'Independent behavior'},{message:'fix: second group',paths:['second.ts'],reason:'Depends on first'}],excluded:[]}
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'/instructions'},deliveries:[delivery]}),'git.commit':()=>{delivery.status='completed';return delivery}}})
+  Object.assign(sut.task,{status:'ready_for_manual_review',target:'workspace'});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const panel=sut.document.querySelector('[data-commit-plan]')
+  assert.equal(panel.closest('details'),null);assert.match(panel.textContent,/2 commits · 2 arquivos/)
+  assert.deepEqual([...panel.querySelectorAll('ol>li>strong')].map(node=>node.textContent),['fix: first group','fix: second group'])
+  assert.equal(sut.calls.some(call=>call.command==='git.commit'),false)
+  await sut.click('Aprovar commits e hooks')
+  assert.equal(sut.calls.find(call=>call.command==='git.commit').input.digest,'shown-plan')
+})
+
+test('split decision displays exact destinations before approval and supports continuing the same task',async t=>{
+  let sut
+  sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'fixture',changed:false},analysisFreshness:'current',analysisDigest:'analysis'}),'split.preview':()=>({digest:'split-digest',baseBranch:'develop',baseSha:'pinned',integrationBranch:'feature/integration',nodes:[{id:'base',title:'Base',branch:'feature/base',prTarget:'develop',dependsOn:[],paths:['base.txt'],edits:[],worktree:'isolated'}]}),'split.approve':input=>{assert.equal(input.digest,'split-digest');sut.task.status='awaiting_parts';return {}},'split.keep':()=>{sut.task.status='awaiting_plan_approval';return sut.task}}})
+  sut.task.status='awaiting_split_decision';sut.task.featureAnalysis={decision:'split',reason:'Independent behavior',baseRole:'Foundation',slices:[],integrationOrder:[],waves:[],openQuestions:[],risks:[]};sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');assert.match(sut.document.querySelector('[data-next-action]').textContent,/Continuar sem dividir/)
+  await sut.click('Conferir e aprovar divisão');assert.equal(sut.calls.some(call=>call.command==='split.approve'),false);assert.match(sut.document.querySelector('dialog').textContent,/feature\/base/);assert.match(sut.document.querySelector('dialog').textContent,/pinned/)
+  await sut.click('Aprovar divisão e iniciar partes');assert.equal(sut.task.status,'awaiting_parts')
+})
+
+test('split parent keeps child navigation and next dependency action prominent',async t=>{
+  let sut
+  sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'fixture',changed:false},split:{state:'active',nodes:[{id:'base',title:'Foundation',branch:'feature/base',prTarget:'develop',dependsOn:[],taskId:'base-task'}],joins:[],integration:null}})}})
+  sut.task.status='awaiting_parts';sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade');const action=sut.document.querySelector('[data-next-action]');assert.match(action.textContent,/Foundation/);assert.match(action.textContent,/Abrir parte/);assert.match(action.textContent,/Conferir próximo passo/)
+})
+
+test('new project setup reviews branch capabilities and binds saving to the displayed digest',async t=>{
+  const sut=await makeSut(t,{commands:{'project.setup-preview':input=>({revision:'pinned-develop',instructionsRef:input.instructionsRef,skills:['repo-plan'],missing:[],localMismatch:[],worktree:{createScript:'scripts/worktree.cjs'},digest:'setup-digest'}),'project.setup':input=>input}})
+  await sut.navigate('projects');await sut.click('Adicionar projeto');sut.document.querySelector('[name=repository]').value='/fixture/new';assert.equal(sut.document.querySelector('[name=instructionsRef]').value,'develop')
+  await sut.click('Conferir branch');assert.match(sut.document.querySelector('dialog').textContent,/pinned-develop/);assert.equal(sut.calls.some(c=>c.command==='project.setup'),false)
+  await sut.click('Cadastrar projeto');const call=sut.calls.find(c=>c.command==='project.setup');assert.equal(call.input.digest,'setup-digest');assert.equal(call.input.instructionsRef,'develop')
+})
+
+test('editing a reviewed project branch clears its old setup approval',async t=>{
+  const sut=await makeSut(t,{commands:{'project.setup-preview':()=>({revision:'old',instructionsRef:'develop',skills:[],missing:[],localMismatch:[],worktree:{},digest:'old'})}})
+  await sut.navigate('projects');await sut.click('Adicionar projeto');sut.document.querySelector('[name=repository]').value='/fixture/new';await sut.click('Conferir branch')
+  const ref=sut.document.querySelector('[name=instructionsRef]');ref.value='main';ref.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}));assert.equal([...sut.document.querySelectorAll('dialog button')].some(node=>node.textContent==='Cadastrar projeto'),false)
+})
+
+
+test('Engineer Factory improvements are global and available without registered projects', async t => {
+  const sut = await makeSut(t, { state: { projects: [] }, commands: {
+    'product.improvements': () => ({ totalActivities: 0, activitiesWithHistory: 0, affectedActivities: 0, observations: [], limitation: 'Local event history only.' }),
+  } })
+  await sut.navigate('improvements')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sut.document.querySelector('#heading').textContent, 'Melhorias do Engineer Factory')
+  assert.equal(sut.document.querySelector('#project').hidden, true)
+  assert.match(sut.document.querySelector('#view').textContent, /Nenhum sinal/)
+  assert.equal(sut.calls.some(call => ['feedback.list', 'project.metrics', 'task.create'].includes(call.command)), false)
+  await sut.navigate('projects')
+  assert.equal(sut.document.querySelector('#project').hidden, false)
+})
+
+test('product improvements display recommendations and open existing activity evidence', async t => {
+  const sut = await makeSut(t, { commands: {
+    'product.improvements': () => ({ totalActivities: 1, activitiesWithHistory: 1, affectedActivities: 1, limitation: 'Observations are not causes.', observations: [
+      { title: 'Falhas de execução', affectedActivities: 1, occurrences: 2, suggestion: 'Improve recovery', validation: 'Reproduce interruption', activities: [{ taskId: 'task', occurrences: 2 }] },
+    ] }),
+  } })
+  sut.state.tasks = [sut.task]
+  await sut.navigate('improvements')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.match(sut.document.querySelector('#view').textContent, /Improve recovery/)
+  await sut.click('Fixture task · 2')
+  assert.ok(sut.calls.some(call => call.command === 'task.inspect'))
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+})
+
+
+test('unavailable activities are disabled and configuration explains missing skills and connections', async t => {
+  const report={source:'/fixture/instructions',ref:'develop',revision:'abc123',activities:[{id:'feature',label:'Nova funcionalidade',available:false,configuration:[],missing:[{message:'Falta repo-plan na fonte selecionada.'}]}],connections:{codex:{status:'login_required'},github:{status:'not_verified'}},connectors:[],note:'Local source check only.'}
+  const sut=await makeSut(t,{commands:{'project.readiness':()=>report}})
+  sut.state.projects[0].readiness=report
+  await sut.navigate('tasks')
+  assert.equal(sut.document.querySelector('[data-profile=feature]').disabled,true)
+  await sut.click('Ver o que falta configurar')
+  assert.match(sut.document.querySelector('#dialog-content').textContent,/Falta repo-plan/)
+  assert.match(sut.document.querySelector('#dialog-content').textContent,/Não conectado/)
+  assert.equal(sut.calls.some(item=>item.command==='task.create'),false)
+  await sut.navigate('tasks');await sut.click('Nova atividade')
+  assert.equal(sut.document.querySelector('[name=profile] option[value=feature]').disabled,true)
+  assert.equal(sut.document.querySelector('[name=taskIntent][value=feature]').disabled,true)
+})
+
+
+test('activities and groups follow most recent updates across polling and filters',async t=>{
+  const sut=await makeSut(t)
+  const task=(id,date,group)=>({...sut.task,id,title:id,objectiveId:group||id,createdAt:date,updatedAt:date,status:'completed'})
+  sut.state.tasks=[task('z-old','2026-01-01'),task('a-new','2026-03-01'),task('m-middle','2026-02-01','z-old')]
+  await sut.navigate('tasks')
+  const order=()=>[...sut.document.querySelectorAll('[data-activity-id]')].map(node=>node.dataset.activityId)
+  assert.deepEqual(order(),['a-new','m-middle','z-old'])
+  sut.state.tasks[0].updatedAt='2026-04-01'
+  await sut.timers[0]()
+  assert.deepEqual(order(),['z-old','m-middle','a-new'])
+  const filter=sut.document.querySelector('[data-filter=closed]');await filter.onclick()
+  assert.deepEqual(order(),['z-old','m-middle','a-new'])
+})
+
+test('review-fix import displays change requests and keeps the operator goal and profile',async t=>{
+  const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items:[{provider:'github',kind:'pull',title:'PR',url:'https://github.com/org/repo/pull/1',reviews:[{state:'CHANGES_REQUESTED',author:'reviewer',body:'Handle retry failures',url:'https://github.com/org/repo/pull/1#review-1'},{kind:'inline',path:'src/retry.js',line:42,body:'Release the reservation'}],truncated:true}],errors:[]}),'git.prepare-imported-pr':()=>({id:'pr',digest:'digest'})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const profile=sut.document.querySelector('[name=profile]');profile.value='review-fix';profile.onchange()
+  sut.document.querySelector('[name=goal]').value='Fix the requested retries only'
+  sut.document.querySelector('[name=url]').value='https://github.com/org/repo/pull/1'
+  await sut.click('Importar informações dos links')
+  assert.equal(profile.value,'review-fix')
+  assert.equal(sut.document.querySelector('[name=goal]').value,'Fix the requested retries only')
+  const text=sut.document.querySelector('#dialog-content').textContent
+  assert.match(text,/2 comentários e avaliações importados · 1 avaliações com alterações solicitadas/)
+  assert.match(text,/Alterações solicitadas · reviewer/)
+  assert.match(text,/src\/retry.js:42/)
+  assert.match(text,/Importação parcial/)
+  await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(input.profile,'review-fix');assert.equal(input.sourceImportId,'import')
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+
+test('Git progress shows transfer percentages and cannot replace a completed SHA confirmation',async t=>{
+  let finish,finishProgress
+  const sut=await makeSut(t,{commands:{'git.prepare':()=>new Promise(resolve=>{finish=resolve}),'git.prepare-progress':()=>new Promise(resolve=>{finishProgress=resolve})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const pending=sut.click('Usar esta branch')
+  assert.match(sut.document.querySelector('dialog [role=status]').textContent,/Reaproveitando objetos/)
+  const poll=sut.timers.at(-1)()
+  finishProgress({phase:'receiving',percent:42,elapsedSeconds:3});await poll
+  assert.match(sut.document.querySelector('dialog [role=status]').textContent,/Recebendo objetos · 42% · 3 s/)
+  const latePoll=sut.timers.at(-1)()
+  finish({id:'prepared',digest:'digest',baseBranch:'develop',headBranch:'develop',baseSha:'base-sha',headSha:'head-sha'})
+  await pending
+  finishProgress({phase:'receiving',percent:80,elapsedSeconds:4});await latePoll
+  assert.match(sut.document.querySelector('dialog [role=status]').textContent,/head-sha/)
+  assert.ok(!sut.document.querySelector('dialog [role=status]').textContent.includes('80%'))
+  const count=sut.calls.length;await sut.timers.at(-1)();assert.equal(sut.calls.length,count)
+})
+
+test('editing the branch suppresses old progress and prevents an old fetch from confirming it',async t=>{
+  let finish
+  const sut=await makeSut(t,{commands:{'git.prepare':()=>new Promise(resolve=>{finish=resolve}),'git.prepare-progress':()=>({phase:'receiving',percent:50,elapsedSeconds:2})}})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const pending=sut.click('Usar esta branch'),poll=sut.timers.at(-1)
+  const branch=sut.document.querySelector('[name=quickBranch]');branch.value='another';branch.oninput()
+  const count=sut.calls.length;await poll();assert.equal(sut.calls.length,count)
+  finish({id:'old',digest:'old',baseBranch:'develop',headBranch:'develop',baseSha:'old-base',headSha:'old-head'});await pending
+  assert.ok(!sut.document.querySelector('dialog [role=status]').textContent.includes('old-head'))
+})
+
+test('selecting an existing Git worktree uses that environment for the new activity',async t=>{
+  const candidate={path:'/fixture/.worktrees/existing',branch:'feature/existing',head:'abcd12345678'}
+  const sut=await makeSut(t,{commands:{'workspace.existing':()=>[candidate],'workspace.register':()=>({...candidate,id:'registered'})}})
+  sut.state.projects[0].worktree={}
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  await sut.click('Selecionar worktree existente');await sut.click('Usar worktree selecionada')
+  sut.document.querySelector('[name=goal]').value='Implement in selected checkout'
+  await sut.click('Criar atividade')
+  const input=sut.calls.find(item=>item.command==='task.create').input
+  assert.equal(input.workspaceId,'registered');assert.equal(input.createWorkspace,false)
+})
+
+test('transferring displays the selected destination and sends its exact approval digest',async t=>{
+  const target={path:'/fixture/target',branch:'feature/target',head:'abc123'}
+  const sut=await makeSut(t,{commands:{
+    'workspace.existing':()=>[target],
+    'proposal.transfer-preview':()=>({source:{path:'/fixture/src',branch:'review/source',head:'def456'},target,changes:[{path:'file.txt',before:'old',after:'new'}],digest:'transfer-digest'}),
+    'proposal.transfer':()=>({status:'applied',target})
+  }})
+  Object.assign(sut.task,{status:'ready_for_manual_review',stage:'done',target:'workspace'})
+  Object.assign(sut.proposal,{projectId:'project',status:'applied'})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Transferir para outra worktree')
+  await sut.click('Conferir origem, destino e diff')
+  assert.match(sut.document.querySelector('#dialog').textContent,/feature\/target · abc123/)
+  await sut.click('Aprovar e transferir')
+  const input=sut.calls.find(item=>item.command==='proposal.transfer').input
+  assert.equal(input.path,target.path);assert.equal(input.digest,'transfer-digest')
+})
+
+test('running card and dialog distinguish an observed action from time awaiting the executor',async t=>{
+  const now=Date.now()
+  const progress={startedAt:new Date(now-25*60000).toISOString(),limitMinutes:45,lastAction:{kind:'command_execution',phase:'completed',file:'DeleteCampaignsService.ts',at:new Date(now-22*60000).toISOString()}}
+  const sut=await makeSut(t,{commands:{'task.progress':()=>({status:'running',stage:'execute',attempts:2,tokens:10,progress:{...progress,providerNotice:'capacity'}})}})
+  Object.assign(sut.task,{status:'running',stage:'execute',progress});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const line=sut.document.querySelector('.activity-next').textContent
+  assert.match(line,/Aguardando retorno do executor/);assert.match(line,/Consultou DeleteCampaignsService.ts há 22 min/);assert.match(line,/25 min de 45 min/)
+  await sut.click('Abrir atividade');await sut.timers[0]()
+  assert.match(sut.document.querySelector('#live-task-progress').textContent,/falta de capacidade/)
+  assert.equal(sut.calls.some(c=>['task.start','task.stop'].includes(c.command)),false)
+})
+
+test('comment excerpt is previewed before creating the activity', async t => {
+  const url = 'https://fixture.atlassian.net/browse/TEST-42?focusedCommentId=12'
+  const sut = await makeSut(t, {commands:{'source.import': () => ({id:'import', items:[{provider:'jira', url, body:'Return the flag.'}], errors:[]})}})
+  await sut.navigate('tasks')
+  await sut.click('Nova funcionalidade')
+  const links = sut.document.querySelector('[name=url]')
+  links.value = url
+  links.oninput()
+  sut.document.querySelector('[name=commentExcerpt]').value = 'Return the flag.'
+  await sut.click('Importar informações dos links')
+  assert.deepEqual(sut.calls.find(call => call.command === 'source.import').input.links, [{url, excerpt:'Return the flag.'}])
+  assert.match(sut.document.querySelector('#dialog-content').textContent, /Return the flag/)
+  assert.ok(!sut.calls.some(call => call.command === 'task.create'))
+})
+
+test('hunk selection keeps the omitted CRLF text and never applies the revised proposal', async t => {
+  const sut = await makeSut(t, {commands:{
+    'proposal.hunks': () => [{path:'file.txt',hunks:[
+      {beforeStart:0,removed:1,afterStart:0,added:1},{beforeStart:2,removed:1,afterStart:2,added:1},
+    ]},{path:'empty',wholeFile:true}],
+  }})
+  sut.proposal.changes=[{path:'file.txt',before:'one\r\nkeep\r\nthree',after:'ONE\r\nkeep\r\nTHREE'},{path:'empty',before:null,after:''}]
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Revisar alterações');await sut.click('Revisar por trecho')
+  const boxes=sut.document.querySelectorAll('#dialog-content input[type=checkbox]')
+  boxes[0].checked=false;boxes[2].checked=false;boxes[0].onchange()
+  sut.document.querySelector('[name=outsideScope]').checked=true
+  sut.document.querySelector('[name=note]').value='Only the last edit'
+  await sut.click('Salvar seleção para aprovação')
+  const request=sut.calls.find(call=>call.command==='proposal.revise')
+  assert.equal(request.input.digest,sut.proposal.digest)
+  assert.equal(request.input.outsideScope,true)
+  assert.deepEqual(request.input.changes,[{path:'file.txt',content:'one\r\nkeep\r\nTHREE'}])
+  assert.equal(sut.calls.some(call=>call.command==='proposal.decide'),false)
+})
+
+test('the primary question action binds a plan revision to the answered checkpoint', async t => {
+  const sut = await makeSut(t,{commands:{'task.revise-plan': () => ({})}})
+  Object.assign(sut.task,{target:'workspace',status:'awaiting_answers',questions:['Authorize contract changes?'],plan:{digest:'old-plan',paths:[]},
+    questionCheckpoints:[{id:'scope',text:'Authorize contract changes?',status:'open',baseline:sut.task.baseline}]})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade')
+  sut.document.querySelector('[name=answer-0]').value='Include approved path'
+  await sut.click('Responder e revisar plano')
+  assert.deepEqual(sut.calls.find(call=>call.command==='task.revise-plan').input,{
+    taskId:'task',digest:'old-plan',questionId:'scope',note:'Include approved path',continue:true,
+  })
+})
+
+test('a continuation shows current validation separately from historical evidence', async t => {
+  let sut
+  sut=await makeSut(t,{commands:{'task.inspect':() => ({
+    task:sut.task,proposals:[],events:[],instructions:{source:'fixture'},delivery:{
+      activities:[{id:'task',title:'Earlier task',stage:'quality',status:'failed',applied:1},{id:'child',parentTaskId:'task',title:'Follow-up',status:'completed',applied:1}],
+      approvedPlans:2,applied:2,revised:1,
+    },
+  })}})
+  Object.assign(sut.task,{target:'workspace',status:'failed',validationEvidence:[
+    {digest:'old',category:'integration',status:'passed',reference:'stale-run'},
+    {digest:sut.task.baseline,category:'unit',status:'failed',reference:'current-run'},
+  ]})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const action=sut.document.querySelector('[data-next-action]').textContent
+  assert.match(action,/Continuação: Follow-up/)
+  assert.match(action,/unit · Falhou · current-run/)
+  assert.doesNotMatch(action,/stale-run/)
+})
+
+test('local instruction source is directly selectable and saves the chosen folder', async t => {
+  const sut = await makeSut(t, { commands: { 'project.save': input => input } })
+  await sut.navigate('projects')
+  await sut.click('Adicionar projeto')
+  const dialog = sut.document.querySelector('dialog')
+  const local = [...dialog.querySelectorAll('button')].find(node => node.textContent === 'Usar arquivos de uma pasta local')
+  assert.equal(local.closest('details'), null)
+  dialog.querySelector('[name=repository]').value = '/fixture/repo'
+  await sut.click('Usar arquivos de uma pasta local')
+  dialog.querySelector('[name=instructions]').value = '/fixture/instructions'
+  await sut.click('Salvar projeto')
+  const { input } = sut.calls.find(call => call.command === 'project.save')
+  assert.equal(input.repository, '/fixture/repo')
+  assert.equal(input.instructionsRoot, '/fixture/instructions')
+  assert.equal(input.instructionsRef, undefined)
+})
+
+test('preparation topic selection reaches task creation only in the onboarding flow', async t => {
+  const sut = await makeSut(t,{commands:{'project.hooks-preview':()=>({digest:null})}})
+  await sut.navigate('tasks')
+  await sut.click('Preparar projeto')
+  const picker = sut.document.querySelector('[name=preparationMode]')
+  assert.equal(picker.parentElement.hidden, false)
+  assert.equal(sut.document.querySelector('[name=prepareAgentHooks]').checked,true)
+  const wrapper=sut.document.querySelector('[name=prepareWorktreeWrapper]')
+  assert.equal(wrapper.checked,false)
+  wrapper.checked=true
+  picker.value = 'testing'
+  sut.document.querySelector('[name=goal]').value = 'Verificar as convenções de testes.'
+  await sut.click('Criar atividade')
+  const input=sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(input.prepareWorktreeWrapper,true)
+  assert.equal(input.preparationMode,'testing')
+  assert.equal(input.prepareAgentHooks,true)
+  await sut.navigate('tasks')
+  await sut.click('Nova funcionalidade')
+  assert.equal(sut.document.querySelector('[name=preparationMode]').parentElement.hidden, true)
+})
+
+test('project preparation reuses the hooks already available in the selected source',async t=>{
+  const sut=await makeSut(t,{commands:{'project.hooks-preview':()=>({digest:'existing-package'})}})
+  await sut.navigate('tasks')
+  await sut.click('Preparar projeto')
+  sut.document.querySelector('[name=goal]').value='Preparar o projeto.'
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.find(call=>call.command==='task.create').input.prepareAgentHooks,false)
+})
+
+test('activity creation defaults to project routing at the standard tier', async t => {
+  const sut = await makeSut(t)
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Bounded feature'
+  const fast = sut.document.querySelector('[name=activityFast]')
+  assert.equal(fast,null)
+  await sut.click('Criar atividade')
+  assert.deepEqual(sut.calls.find(call=>call.command==='task.create').input.activityModel,{})
+})
+
+test('a desktop notification opens the named activity in its project', async t=>{
+  const task={id:'finished',projectId:'other',title:'Completed review',status:'completed'}
+  const sut=await makeSut(t,{url:'http://127.0.0.1:4328/?activity=finished#tasks',state:{projects:[
+    {id:'project',name:'Original project'},{id:'other',name:'Review project'}
+  ],tasks:[task]}})
+  assert.equal(sut.document.querySelector('#project').value,'other')
+  assert.ok(sut.calls.some(call=>call.command==='task.inspect' && call.input.id==='finished'))
+  assert.equal(sut.dom.window.location.search,'')
+})
+
+test('a question opened from an exported finding waits for submission and displays the scoped answer',async t=>{
+  const f={rootCauseKey:'payload',title:'Payload changed',group:'pr',stages:['review'],evidence:['handler'],occurrences:[]}
+  const report={complete:true,digest:'snapshot-report',verdict:'Ajustes necessários',questions:[],responses:[],findings:[f],findingGroups:{pr:'Problemas do PR'},stages:[{stage:'review',result:{}}],markdown:'Fixture'}
+  const task={id:'reviewed',projectId:'project',profile:'code-review',target:'read',title:'Fixture',goal:'Review',stage:'done',status:'completed',stages:['review'],dependencies:[],results:[],proposalIds:[]}
+  const sut=await makeSut(t,{url:'http://127.0.0.1:4328/?activity=reviewed&finding=payload&report=snapshot-report#question=Qual+impacto%3F',
+    state:{tasks:[task]},commands:{'task.inspect':()=>({task,reviewReport:report,instructions:{source:'fixture',digest:'scope'},events:[],proposals:[]}),
+      'review.ask-finding':input=>({question:input.question,answer:{shortAnswer:'Resposta contextual',evidence:['handler'],assumptions:[],unverified:[],recommendation:'Conferir contrato'}})}})
+  const panel=sut.document.querySelector('[data-finding="payload"]')
+  assert.equal(panel.open,true)
+  assert.equal(panel.querySelector('textarea').value,'Qual impacto?')
+  assert.equal(sut.calls.some(item=>item.command==='review.ask-finding'),false)
+  await sut.click('Enviar pergunta ao Q&A')
+  assert.deepEqual(sut.calls.find(item=>item.command==='review.ask-finding').input,{id:'reviewed',digest:'snapshot-report',finding:'payload',question:'Qual impacto?'})
+  assert.match(panel.textContent,/Resposta contextual/)
+})
+
+test('review scope approval uses the displayed digest for the selected findings',async t=>{
+  const sut=await makeSut(t,{commands:{
+    'findings.scope-preview':()=>({digest:'reviewed-scope',routes:{documentation:[{title:'Restore procedure',path:'guide.md'}]},added:['guide.md']}),
+    'findings.scope-approve':()=>({})
+  }})
+  Object.assign(sut.task,{stage:'review',status:'awaiting_findings_decision',target:'workspace',plan:{approval:{digest:'approved'},paths:['file.txt']},results:[{stage:'review',result:{findings:[{id:'finding',title:'Restore procedure',repairPaths:['guide.md'],severity:'required',evidence:['file.txt']}]}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Solicitar ajustes')
+  assert.ok(sut.document.querySelector('dialog').textContent.includes('guide.md'))
+  assert.equal(sut.calls.some(call=>call.command==='findings.scope-approve'),false)
+  sut.document.querySelector('[name=reason]').value='Approve the runbook correction'
+  await sut.click('Aprovar escopo e corrigir')
+  assert.deepEqual(sut.calls.find(call=>call.command==='findings.scope-approve').input,{taskId:'task',ids:['finding'],digest:'reviewed-scope',note:'Approve the runbook correction'})
+})
+
+test('generated artifact approval shows the actual bytes and keeps its generated path',async t=>{
+  const sut=await makeSut(t,{commands:{
+    'artifact.path-preview':input=>({...input,digest:'artifact-digest',content:'generated SQL'}),
+    'artifact.path-approve':()=>({status:'awaiting_artifacts'})
+  }})
+  Object.assign(sut.task,{status:'awaiting_artifacts',target:'workspace',plan:{approval:{digest:'plan'},externalArtifacts:[{path:'reserved.sql'}]}})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click('Abrir atividade');await sut.click('Conferir arquivo gerado na worktree')
+  sut.document.querySelector('[name=path]').value='actual.sql'
+  sut.document.querySelector('[name=provenance]').value='generator'
+  sut.document.querySelector('[name=reference]').value='job 10'
+  await sut.click('Conferir conteúdo e caminho')
+  assert.match(sut.document.querySelector('dialog').textContent,/generated SQL/)
+  assert.equal(sut.calls.some(call=>call.command==='artifact.path-approve'),false)
+  sut.document.querySelector('[name=note]').value='Approve generated contents'
+  await sut.click('Aprovar e registrar geração')
+  const approved=sut.calls.find(call=>call.command==='artifact.path-approve').input
+  assert.equal(approved.path,'actual.sql');assert.equal(approved.reservedPath,'reserved.sql');assert.equal(approved.digest,'artifact-digest')
+})
+
+test('first-use button opens an onboarding request for the registered checkout', async t => {
+  const sut = await makeSut(t,{commands:{'project.prepare':() => ({id:'project'})}})
+  await sut.navigate('projects')
+  await sut.click('Adicionar projeto')
+  sut.document.querySelector('[name=repository]').value='/fixture/repository'
+  await sut.click('Preparar este repositório para a Factory')
+  assert.equal(sut.calls.find(call=>call.command==='project.prepare').input.repository,'/fixture/repository')
+  assert.equal(sut.document.querySelector('dialog [name=profile]').value,'onboarding')
+  assert.ok(!sut.calls.some(call=>['task.create','task.start'].includes(call.command)))
+})
+
+test('context generation in the skill picker returns artifacts without creating a task', async t => {
+  const sut = await makeSut(t,{commands:{
+    'project.skills':()=>[{name:'repo-agent-context',label:'Gerador de contexto',contextBuilder:{digest:'confirmed'}}],
+    'skill.context-build':()=>({directory:'/fixture/results',files:[{name:'context-pack.md'}]})
+  }})
+  await sut.navigate('tasks')
+  await sut.click('Nova funcionalidade')
+  await sut.click('Escolher skill especializada')
+  const picker=sut.document.querySelector('option[value="repo-agent-context"]').parentElement
+  picker.value='repo-agent-context'
+  picker.dispatchEvent(new sut.dom.window.Event('change',{bubbles:true}))
+  await sut.click('Gerar contexto no checkout selecionado')
+  const call=sut.calls.find(call=>call.command==='skill.context-build')
+  assert.equal(call.input.digest,'confirmed')
+  assert.equal(call.input.projectId,'project')
+  assert.match(sut.document.querySelector('dialog').textContent,/context-pack.md/)
+  assert.ok(!sut.calls.some(call=>call.command==='task.create'))
+})
+
+test('detail shortcuts reveal recorded evidence and preserve every handoff entry without deciding a proposal', async t => {
+  const sut = await makeSut(t)
+  sut.task.handoff = { pending: ['Verificar ordenação', 'Conferir cobertura', 'Verificar ordenação'] }
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  const panel = sut.document.querySelector('.handoff-summary')
+  assert.equal(panel.querySelectorAll('ul li').length, 2)
+  assert.equal(panel.querySelectorAll('ol li').length, 3)
+  assert.equal(panel.querySelector('details').open, false)
+  await sut.click('Diff')
+  assert.equal(sut.document.querySelector('.proposal .split').closest('details').open, true)
+  assert.equal(sut.document.querySelector('.station[aria-current]').textContent, 'ImplementaçãoEtapa atual')
+  assert.equal(sut.document.querySelector('.station-running'), null)
+  assert.equal(sut.calls.some(call => call.command === 'proposal.decide'), false)
+})
+
+test('room motion defaults on for active work and preserves an explicit Cards choice', async t => {
+  const sut = await makeSut(t)
+  Object.assign(sut.task, { status: 'running', proposalIds: [] })
+  sut.state.tasks = [sut.task]
+  const roomToggle = () => sut.document.querySelector('[aria-controls=activity-list]')
+  const sceneIsActive = () => !!sut.document.querySelector('.activity-scene .scene-light-plane')
+  const openActivity = () => sut.click('Abrir atividade')
+  const closeActivity = () => sut.document.querySelector('dialog').close()
+  await sut.navigate('tasks')
+  assert.equal(roomToggle().getAttribute('aria-pressed'), 'true')
+  assert.equal(sut.document.querySelector('#activity-list').classList.contains('pixel-rooms'), true)
+  assert.equal(sut.document.querySelector('#activity-list .scene-light-plane'), null)
+  await openActivity()
+  assert.equal(sceneIsActive(), true)
+  closeActivity()
+
+  await sut.click('Sala em pixel art')
+  assert.equal(sut.dom.window.localStorage.getItem('engineer-factory-rooms'), 'false')
+  await sut.navigate('projects')
+  await sut.navigate('tasks')
+  assert.equal(roomToggle().getAttribute('aria-pressed'), 'false')
+  assert.equal(sut.document.querySelector('#activity-list').classList.contains('pixel-rooms'), false)
+  await openActivity()
+  assert.equal(sceneIsActive(), false)
+  closeActivity()
+
+  await sut.click('Sala em pixel art')
+  assert.equal(roomToggle().getAttribute('aria-pressed'), 'true')
+  await openActivity()
+  assert.equal(sceneIsActive(), true)
+  closeActivity()
+  sut.task.status = 'failed'
+  await sut.navigate('tasks')
+  await openActivity()
+  assert.equal(sceneIsActive(), false)
+})
+
+test('language switcher toggles dashboard chrome and activity labels between PT-BR and EN', async t => {
+  const sut = await makeSut(t)
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  assert.equal(sut.document.documentElement.lang, 'pt-BR')
+  assert.equal(sut.document.querySelector('#heading').textContent, 'Atividades')
+  await sut.click('EN')
+  assert.equal(sut.document.documentElement.lang, 'en')
+  assert.equal(sut.dom.window.localStorage.getItem('engineer-factory-locale'), 'en')
+  assert.equal(sut.document.querySelector('#heading').textContent, 'Activities')
+  assert.equal(sut.document.querySelector('aside nav a[href="#projects"]').textContent, 'Projects')
+  assert.ok([...sut.document.querySelectorAll('#activity-filters button')].some(b => b.textContent.startsWith('All (')))
+  await sut.click('Review changes')
+  assert.equal(sut.document.querySelector('.activity-detail-header').dataset.roomState, 'awaiting_changes_approval')
+  sut.document.querySelector('dialog').close()
+  await sut.click('PT-BR')
+  assert.equal(sut.document.documentElement.lang, 'pt-BR')
+  assert.equal(sut.document.querySelector('#heading').textContent, 'Atividades')
+})
+
+test('project Skills e fluxos modal promotes discovered skills and lets taskForm launch custom activities', async t => {
+  const customActivity = {
+    id: 'skill-security-audit',
+    label: 'Security Audit',
+    description: 'Audit auth boundaries',
+    target: 'read',
+    steps: [{ stage: 'skill:security-audit', label: 'Security Audit', mode: 'read', skillName: 'security-audit', skillPath: '.claude/skills/security-audit/SKILL.md' }],
+  }
+  const sut = await makeSut(t, {
+    commands: {
+      'project.custom-activities': input => {
+        const proj = sut.state.projects[0]
+        if (input.action === 'list') {
+          return {
+            projectId: proj.id,
+            skills: [{ name: 'security-audit', label: 'Security Audit', path: '.claude/skills/security-audit/SKILL.md', source: 'claude', access: 'read-only', description: 'Audit auth boundaries' }],
+            stageBindings: {},
+            customActivities: proj.customActivities || [],
+            builtInStages: [{ id: 'plan', label: 'Planejamento', mode: 'plan' }, { id: 'review', label: 'Code review', mode: 'read' }],
+          }
+        }
+        if (input.action === 'from-skill') {
+          proj.customActivities = [customActivity]
+          return { activity: customActivity, customActivities: [customActivity] }
+        }
+        throw new Error('Unexpected action: ' + input.action)
+      },
+    },
+  })
+  await sut.navigate('projects')
+  await sut.click('Skills e fluxos')
+  assert.ok(sut.document.querySelector('dialog').textContent.includes('.claude/skills/security-audit/SKILL.md'))
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'project.custom-activities' && call.input.action === 'from-skill' && call.input.skillName === 'security-audit'), true)
+  await sut.click('Iniciar')
+  const goal = sut.document.querySelector('[name=goal]')
+  goal.value = 'Auditar autenticação'
+  await sut.click('Criar atividade')
+  const created = sut.calls.find(call => call.command === 'task.create')
+  assert.equal(created.input.profile, 'custom')
+  assert.equal(created.input.customActivityId, 'skill-security-audit')
+})

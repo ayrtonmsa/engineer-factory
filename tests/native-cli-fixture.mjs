@@ -1,0 +1,59 @@
+import {mkdirSync,writeFileSync} from 'node:fs'
+import {join} from 'node:path'
+
+export function installFixtureCli(t,provider,root) {
+  const bin = join(root,'bin')
+  mkdirSync(bin)
+  const home = join(root,'home')
+  mkdirSync(join(home,'.claude'),{recursive:true})
+  writeFileSync(join(home,'.claude','.credentials.json'),JSON.stringify({claudeAiOauth:{accessToken:'synthetic-access'}}))
+  for (const [key,value] of Object.entries({HOME:home,PATH:bin+':/usr/bin:/bin',ANTHROPIC_API_KEY:'synthetic',GEMINI_API_KEY:'synthetic',AGY_ADC_AUTH:'true'})) {
+    const old = process.env[key]
+    process.env[key] = value
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old})
+  }
+  const record = join(root,'calls')
+  const cli = provider==='claude'?'claude':'agy'
+  writeFileSync(join(bin,cli),'#!'+process.execPath+'\n'+`
+    const fs=require('node:fs')
+    const args=process.argv.slice(2)
+    if(process.env.ANTHROPIC_API_KEY || process.env.GEMINI_API_KEY || process.env.AGY_ADC_AUTH)process.exit(2)
+    fs.appendFileSync(${JSON.stringify(record)},JSON.stringify(args)+'\\n')
+    if(args.includes('--version'))console.log('test cli 1')
+    else if(args.includes('status'))console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}))
+    else if(args.includes('usage'))console.log(JSON.stringify({status:'SUCCESS',command:{name:'usage'},response:'Gemini Models: Limit Remaining'}))
+    else {
+      const input=fs.readFileSync(0,'utf8')
+      const answerPath=${JSON.stringify(join(root,'reply.json'))}
+      const scripted=fs.existsSync(answerPath)
+      const answer=scripted?JSON.parse(fs.readFileSync(answerPath,'utf8')):{message:'Synthetic answer',tasks:[]}
+      const settings=JSON.parse(args[args.indexOf('--settings')+1])
+      const gemini=process.argv[1].endsWith('agy')
+      fs.writeFileSync(${JSON.stringify(join(root,'fixture-workspace'))},process.cwd())
+      const hooks=gemini && fs.existsSync('.agents/hooks.json')?JSON.parse(fs.readFileSync('.agents/hooks.json'))['factory-project']:settings.hooks
+      if(hooks && !fs.existsSync(${JSON.stringify(join(root,'omit-callbacks'))})) {
+        const run=require('node:child_process').execSync
+        for(const event of ['SessionStart',gemini?'PreInvocation':'UserPromptSubmit','Stop']) {
+          for(const group of hooks[event]||[]) {
+            const handler=gemini?group:group.hooks[0]
+            const payload=gemini?{hookEventName:event,conversationId:'fixture',invocationNum:0,lastUserInput:'Synthetic prompt'}:{hook_event_name:event,session_id:'fixture',source:'startup',prompt:'Synthetic prompt'}
+            const output=JSON.parse(run(handler.command,{input:JSON.stringify(payload),encoding:'utf8'}))
+            if(gemini && event==='PreInvocation' && output.injectSteps?.[0]?.systemMessage.systemMessage!=='fixture guidance')process.exit(4)
+          }
+        }
+      }
+      if(!gemini && args.includes('--input-format')) {
+        const [text,...images]=JSON.parse(input).message.content
+        if(text.text!=='Synthetic prompt'||images.length!==3||images.some(image=>image.type!=='image'||image.source.type!=='base64'))process.exit(5)
+        fs.writeFileSync(${JSON.stringify(join(root,'fixture-images'))},JSON.stringify(images.map(({source})=>source)))
+        console.log(JSON.stringify({type:'result',structured_output:answer}))
+      } else if(args.includes('--input-format')){
+        if(scripted?!JSON.parse(input).message.content.includes('CHECKOUT EVIDENCE'):JSON.parse(input).message.content!==(fs.existsSync(${JSON.stringify(join(root,'expected-prompt'))})?fs.readFileSync(${JSON.stringify(join(root,'expected-prompt'))},'utf8'):'Synthetic prompt'))process.exit(3)
+        console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'Intermediate progress\\nFinal answer',structured_output:answer}}))
+      } else {
+        if(scripted?!input.includes('CHECKOUT EVIDENCE'):input!=='Synthetic prompt')process.exit(3)
+        console.log(JSON.stringify({structured_output:answer,modelUsage:{'claude-haiku-fixture':{outputTokens:3},'claude-main-fixture':{outputTokens:40}}}))
+      }
+    }`,{mode:0o700})
+  return record
+}

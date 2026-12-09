@@ -1,0 +1,15 @@
+# Build the project skill catalog
+
+Use the requested Engineer Factory flows, current setup requirements, target-owned documentation and actual commands. Use the host inventory for stage bindings, file presence, Markdown references and bundled script paths. Inspect a script only to determine its input, output, side effects or suitability for a requested flow. Reuse native worktree handling and deterministic calculators when applicable. Project-specific pure calculations can use the frozen calculator contract. Scaffolding, cache deletion and environment setup require their own execution and approval boundaries. For a new project, start from the approved design and identify future procedures explicitly. For an existing project, retain correct skills and resolve equivalent or misplaced instructions before adding another.
+
+For each missing procedure needed by an operator-selected flow, check first whether an equivalent skill already exists in `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, or `skills/` — if a valid skill already exists for another provider, retain it and recommend binding it directly to the stage (`project.bind-skill`) or invoking it inside a custom activity (`project.custom-activities`) rather than duplicating it. When creating a new project skill, propose `.codex/skills/<alias>/SKILL.md` as the primary canonical location (compatible with Codex as the primary worker and shared across Gemini, Claude, and OpenAI-compatible workers) with a matching name and a description that explains when to use it. Describe the input, the project-specific decision or invariant, and the expected evidence or output. Reference the authoritative project document instead of copying it. Keep model stages read-only and bind any write or delivery operation to its application decision.
+
+For implementation and review, put reuse and comment guidance in one shared design reference and link both skills to it. Before implementing an operation manually, look for the closest native method or existing project helper. Reuse it or explain the specific requirement it cannot meet. Prefer a name or structure when it expresses the intent. Retain comments that explain a non-obvious constraint, necessary tool directives, and generated markers.
+
+Use native Git for ordinary worktrees. Propose a custom wrapper only when the operator selects that option. For worktrees with custom preparation, check the selected project's actual wrapper, argument contract, path boundary and pinned SHA. Verify the catalog using the setup preview on the intended revision. Report missing integrations or validation independently. Return a change proposal with paths and reasons.
+
+For PR writing, inspect the team's existing template and preserve its labels and section order. When the project has several templates or a nonstandard location, ask which one to use and propose a standalone line in the bound skill, for example:
+
+    PR template: `docs/reviews/change.md`
+
+Use the readiness check to verify that the template was captured from the configured source.

@@ -1,0 +1,1329 @@
+import {installFixtureCli} from './native-cli-fixture.mjs'
+import {Model} from '../src/model.mjs'
+import { operationIndex } from '../src/change-evidence.mjs'
+import { withContract } from './contract-fixture.mjs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { Store } from '../src/store.mjs'
+import { Projects } from '../src/projects.mjs'
+import { Workflows } from '../src/workflows.mjs'
+import { assessActivityLint } from '../src/activity-lint.mjs'
+import { ScopeDecisions } from '../src/scope-decisions.mjs'
+import { TaskRecovery } from '../src/task-recovery.mjs'
+import { handoffSummary, reviewReport } from '../src/review-report.mjs'
+import { profiles } from '../src/profiles.mjs'
+
+function makeSut(t, results, withSkill = true, stageResults = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'engineer-factory-flow-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const repository = join(root, 'repository'); mkdirSync(repository)
+  execFileSync('git', ['init', repository], { stdio: 'ignore' })
+  writeFileSync(join(repository, 'AGENTS.md'), 'Project instructions')
+  writeFileSync(join(repository, 'file.txt'), 'before')
+  for (const name of ['repo-simplify','repo-delivery-understanding','fixture-instruction-improvement']) { mkdirSync(join(repository,'.codex/skills',name), {recursive:true}); writeFileSync(join(repository,'.codex/skills',name,'SKILL.md'), 'Fixture project procedure: '+name) }
+  if (withSkill) { mkdirSync(join(repository, '.codex/skills/repo-openapi-docs'), { recursive: true }); writeFileSync(join(repository, '.codex/skills/repo-openapi-docs/SKILL.md'), 'Use verified HTTP contracts.') }
+  execFileSync('git', ['-C', repository, 'add', '.'])
+  execFileSync('git', ['-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'Fixture'], { stdio: 'ignore' })
+  const store = new Store(join(root, 'data')), projects = new Projects(store)
+  const project = projects.save({ repository, instructionsRoot: repository, instructionPaths: ['AGENTS.md', '.codex/skills'], skills: { propose: 'fixture-instruction-improvement' } })
+  const workspace = projects.workspace(project.id, 'HEAD')
+  const prompts = []
+  const model = { async run(input) {
+    prompts.push(input.prompt)
+    const stage = JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0]).stage
+    if (stageResults[stage]?.length) return { result: withContract(input, stageResults[stage].shift()), usage: null }
+    if (stage === 'simplify') return { result: withContract(input,result({ summary: 'Current implementation has no evidenced redundant behavior.' })), usage: null }
+    if (stage === 'understanding') return { result: result({ paths: ['file.txt'], understanding: explanation() }), usage: null }
+    assert.ok(results.length, 'Unexpected model turn'); return { result: withContract(input,results.shift()), usage: null }
+  } }
+  const workflows = new Workflows(store, projects, model)
+  return { root, repository, store, project, workspace, workflows, prompts }
+}
+const explanation = () => ({ objective: 'Bounded fixture change', changes: 'file.txt: updated content', decisions: 'The approved scope selects this file.', flow: 'Read file.txt', troubleshooting: 'Compare the approved content with file.txt', validation: 'Fixture execution only; project CI pending', risks: 'Real runtime unverified', questions: 'Where does the behavior live? file.txt' })
+const none = () => ({ status: 'not_applicable', reason: 'No affected documented contract', paths: [], targets: [], evidence: ['file.txt'] })
+const documentation = () => ({ openApi: none(), other: none() })
+const required = (path, target = 'GET /items') => ({ status: 'required', reason: 'Changed observable contract', paths: [path], targets: [target], evidence: ['file.txt'] })
+const result = overrides => ({ documentation: documentation(), summary: 'Summary', paths: [], proposals: [], findings: [], validationGaps: ['Runtime validation pending'], ...overrides })
+async function settled(sut, key, status) {
+  for (let attempt = 0; attempt < (sut.waitAttempts || 100); attempt++) {
+    const task = sut.store.get('tasks', key)
+    if (task.status === status && !sut.workflows.active.has(key)) return task
+    if (task.status === 'failed') throw new Error(task.error)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.fail('Expected task state: ' + status)
+}
+
+test('evidence submitted during quality survives completion and reaches code review', async t => {
+  const sut = makeSut(t, [result({}),result({})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Review with validation evidence'})
+  const model = sut.workflows.model
+  const run = model.run.bind(model)
+  model.run = async input => {
+    if (!sut.prompts.length) sut.workflows.evidence(task.id, {digest:task.baseline,category:'manual',status:'passed',reference:'Verified examples'})
+    return run(input)
+  }
+  sut.workflows.enqueue(task.id)
+  const completed = await settled(sut,task.id,'completed')
+  assert.equal(completed.validationEvidence.length,1)
+  assert.match(sut.prompts[1],/Verified examples/)
+})
+
+test('missing review coverage gets one targeted correction before stage completion',async t=>{
+  const sut=makeSut(t,[result({}),result({}),result({})])
+  writeFileSync(join(sut.workspace.path,'file.txt'),'review this change')
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Inspect changed files'})
+  const run=sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run=async input=>{
+    const outcome=await run(input)
+    if(sut.prompts.length===1)outcome.result.reviewAssessment.coverage=[]
+    return outcome
+  }
+  sut.workflows.enqueue(task.id)
+  const done=await settled(sut,task.id,'completed')
+  assert.equal(done.invalidOutputs.length,1)
+  assert.match(sut.prompts[2],/matching scope in TASK.results/)
+  assert.equal(done.results[0].reviewScopeDigest,done.results[1].reviewScopeDigest)
+  assert.match(sut.prompts[1],/Missing review coverage: file.txt/)
+  assert.deepEqual(done.results.map(record=>record.stage),['quality','review'])
+})
+
+test('read-only PR review completes both stages with unanswered questions and required findings', async t => {
+  const finding = { title: 'Contract <mismatch>', severity: 'required', evidence: ['file.txt'], recommendation: 'Clarify with author' }
+  const sut=makeSut(t,[result({questions:['Is the header required?'],findings:[finding]}),result({questions:['Which clients use this?'],findings:[]})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Review another developer PR'})
+  sut.workflows.enqueue(task.id)
+  const completed=await settled(sut,task.id,'completed')
+  assert.deepEqual(completed.results.map(item=>item.stage),['quality','review'])
+  assert.equal(completed.answers.length,0)
+  assert.equal(completed.proposalIds.length,0)
+  const report=reviewReport(completed)
+  const html=readFileSync(join(sut.store.root,'reports','review-'+task.id+'.html'),'utf8')
+  assert.match(html,/Contract &lt;mismatch&gt;/)
+  assert.match(html,/Which clients use this/)
+  assert.match(html,/Ajustes necessários/)
+  for(const prompt of sut.prompts){
+    assert.match(prompt,/complementary read-only checklist/)
+    assert.match(prompt,/Fixture project procedure: repo-simplify/)
+  }
+  assert.equal(report.complete,true);assert.equal(report.verdict,'Ajustes necessários')
+  assert.deepEqual(report.questions,['Is the header required?','Which clients use this?'])
+  assert.match(report.markdown,/Quality \/ QA/);assert.match(report.markdown,/Code review/)
+  assert.match(sut.prompts[1],/Questions and required findings are report content/)
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+  assert.equal(reviewReport({...completed,status:'failed'}).complete,false)
+})
+
+test('implementation questions continue to block', async t => {
+  const sut=makeSut(t,[result({questions:['Choose scope']})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Implement a bounded change'})
+  sut.workflows.enqueue(task.id)
+  await settled(sut,task.id,'awaiting_answers')
+  assert.equal(sut.prompts.length,1)
+  assert.equal(reviewReport(sut.store.get('tasks',task.id)),null)
+})
+
+test('all activity profiles preserve their entry gates and structured delivery contracts',async t=>{
+  for(const profile of profiles){
+    const analysis={decision:'keep_together',reason:'Cohesive fixture',baseRole:'Feature',evidence:['file.txt'],slices:[],waves:[],integrationOrder:[],risks:[],openQuestions:['Optional author clarification']}
+    const sut=makeSut(t,[result({paths:['file.txt'],featureAnalysis:analysis,pullRequest:{title:'Fixture PR',body:'Fixture change and validation'},questions:profile.target==='read'?['Author clarification']:[]}),result()])
+    if(profile.id==='discovery'){mkdirSync(join(sut.repository,'.codex/skills/repo-feature-brainstorm'),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-feature-brainstorm/SKILL.md'),'Fixture discovery')}
+    if(profile.id.startsWith('feature-')){mkdirSync(join(sut.repository,'.codex/skills/repo-'+profile.id),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-'+profile.id,'SKILL.md'),'Fixture analysis policy')}
+    if(profile.id==='backlog-triage'){
+      assert.throws(()=>sut.workflows.create({projectId:sut.project.id,profile:profile.id,goal:'Missing import'}),/cards importados/)
+      continue // Full triage lifecycle uses the application import and remote snapshot fixture.
+    }
+    const task=sut.workflows.create({projectId:sut.project.id,workspaceId:profile.target==='workspace'?sut.workspace.id:null,profile:profile.id,goal:'Bounded '+profile.id})
+    sut.workflows.enqueue(task.id)
+    const done=await settled(sut,task.id,profile.id==='review-fix'?'ready_for_manual_review':profile.target==='workspace'?'awaiting_plan_approval':'completed')
+    if(profile.target==='workspace'&&profile.id!=='review-fix'){assert.ok(done.plan.details.acceptanceCriteria.length);assert.ok(done.plan.details.rollbackPlan);assert.equal(done.plan.approval,undefined)}
+    else {assert.equal(done.proposalIds.length,0);assert.equal(done.answers.length,0)}
+    if(profile.id==='hotfix'){assert.equal(done.limits.maxRemediationRounds,1);assert.throws(()=>sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'hotfix',goal:'Incident',limits:{maxRemediationRounds:2}}),/uma rodada/)}
+  }
+})
+
+test('partial static review finishes both read-only stages but remains incomplete',async t=>{
+  const first=result()
+  const sut=makeSut(t,[first,result()])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Complete bounded audit'})
+  first.reviewAssessment={reviewedBaseline:task.baseline,verdict:'blocked',objectiveGate:'partial',remainingChecks:['Inspect consumer'],gates:['scope','architecture','security','reliability','contracts','tests','design'].map(name=>({name,status:'pending',reason:'Static inspection pending',evidence:[]})),coverage:[],priorFindings:[]}
+  sut.workflows.enqueue(task.id)
+  const done=await settled(sut,task.id,'incomplete')
+  assert.deepEqual(done.results.map(item=>item.stage),['quality','review']);assert.equal(reviewReport(done).complete,false)
+})
+
+test('incomplete execution cannot silently advance or create proposals',async t=>{
+  const sut=makeSut(t,[result({paths:['file.txt']}),result({deliveryDetails:{completedItems:['Partial analysis'],deviations:[],remainingWork:['Finish required behavior']},proposals:[{title:'Incomplete edit',reason:'Not ready',changes:[{path:'file.txt',content:'after'}]}]})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Bounded implementation'})
+  sut.workflows.enqueue(task.id);const plan=await settled(sut,task.id,'awaiting_plan_approval');sut.workflows.approvePlan(task.id,plan.plan.digest,'Approve bounded fixture')
+  const stopped=await settled(sut,task.id,'revision_required');assert.equal(stopped.stage,'execute');assert.equal(stopped.proposalIds.length,0)
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+})
+
+test('first plan approval binds the selected model to one task and checks both runner revisions', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [
+    { title: 'Change', reason: 'Fixture', changes: [{ path: 'file.txt', content: 'after' }] }
+  ] })])
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Fixture edit' })
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut, task.id, 'awaiting_plan_approval')
+  const activityModel = { model: 'gpt-6.2-sol', reasoning: 'medium', serviceTier: 'fast' }
+  const runnerChange = { from: planned.runtime.digest, to: 'updated-runner' }
+  sut.workflows.runtime = { ...planned.runtime, digest: runnerChange.to }
+  const approve = (digest, transition) => sut.workflows.approvePlan(task.id, digest, 'Approve exact plan and runner', activityModel, transition)
+  assert.throws(() => approve(planned.plan.digest, { ...runnerChange, from: 'stale' }), /Runner change/)
+  assert.throws(() => approve('stale', runnerChange), /Plan is not pending/)
+  approve(planned.plan.digest, runnerChange)
+  const actual = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.deepEqual(actual.results.at(-1).requestedRuntime, { stage: 'execute', ...activityModel, serviceTier:'default', source: 'activity' })
+  assert.equal(sut.store.get('projects', task.projectId).activityModel, undefined)
+  assert.deepEqual(actual.plan.approval.runnerChange, runnerChange)
+})
+
+test('feature workflow requires plan and file approvals before both independent reviews', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [{ title: 'Change', reason: 'Approved goal', changes: [{ path: 'file.txt', content: 'after' }] }] }), result(), result(), result()])
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Change the file' })
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut, task.id, 'awaiting_plan_approval')
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'before')
+  sut.workflows.approvePlan(task.id, planned.plan.digest, 'Approve scope')
+  const implemented = await settled(sut, task.id, 'awaiting_changes_approval')
+  const proposal = sut.store.get('proposals', implemented.proposalIds[0])
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'before')
+  sut.workflows.decide(proposal.id, { decision: 'approve', digest: proposal.digest, note: 'Approve exact change' })
+  const completed = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.deepEqual(completed.results.map(item => item.stage), ['plan', 'execute', 'simplify', 'documentation-check', 'quality', 'review', 'understanding'])
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'after')
+  assert.equal(readFileSync(join(sut.repository, 'file.txt'), 'utf8'), 'before')
+})
+
+test('instruction improvement waits for a distinct human decision', async t => {
+  const sut = makeSut(t, [result({ proposals: [{ title: 'Clarify', reason: 'Accepted review', changes: [{ path: 'AGENTS.md', content: 'Improved instructions' }] }] })])
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'improvement', goal: 'Improve instructions' })
+  sut.workflows.enqueue(task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.equal(readFileSync(join(sut.repository, 'AGENTS.md'), 'utf8'), 'Project instructions')
+  const proposal = sut.store.get('proposals', pending.proposalIds[0])
+  sut.workflows.decide(proposal.id, { decision: 'reject', digest: proposal.digest, note: 'Not sufficiently supported' })
+  assert.equal(sut.store.get('tasks', task.id).status, 'completed')
+  assert.equal(readFileSync(join(sut.repository, 'AGENTS.md'), 'utf8'), 'Project instructions')
+})
+
+test('invalid task data never allocates a workspace', t => {
+  const sut=makeSut(t, [])
+  const before=readdirSync(join(sut.store.root,'workspaces')).sort()
+  const input={projectId:sut.project.id,profile:'feature',goal:'Bounded goal',createWorkspace:true,revision:'HEAD'}
+  for(const change of [{goal:''},{limits:{minutes:999}},{dependencies:['missing']},{feedbackIds:['missing']}]) {
+    assert.throws(()=>sut.workflows.create({...input,...change}))
+    assert.deepEqual(readdirSync(join(sut.store.root,'workspaces')).sort(),before)
+  }
+  assert.equal(sut.store.list('tasks').length,0)
+})
+
+test('task creation coordinates clone ownership and leaves execution explicit', t => {
+  const sut=makeSut(t, [])
+  const task=sut.workflows.create({projectId:sut.project.id,profile:'feature',goal:'Bounded goal',createWorkspace:true,revision:'HEAD'})
+  assert.equal(task.status,'draft')
+  assert.ok(task.workspaceId)
+  assert.notEqual(task.workspaceId,sut.workspace.id)
+  assert.equal(sut.store.get('workspaces',task.workspaceId).path,task.cwd)
+})
+
+test('failed task persistence rolls back only the newly allocated clone', t => {
+  const sut=makeSut(t, [])
+  const before=readdirSync(join(sut.store.root,'workspaces')).sort()
+  const put=sut.store.put.bind(sut.store)
+  sut.store.put=(collection,value)=>{if(collection==='tasks')throw new Error('Injected write failure');return put(collection,value)}
+  assert.throws(()=>sut.workflows.create({projectId:sut.project.id,profile:'feature',goal:'Bounded goal',createWorkspace:true,revision:'HEAD'}),/Injected write failure/)
+  assert.deepEqual(readdirSync(join(sut.store.root,'workspaces')).sort(),before)
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+  assert.equal(readFileSync(join(sut.repository,'file.txt'),'utf8'),'before')
+})
+
+async function approveNext(sut, id) {
+  const pending = await settled(sut, id, 'awaiting_changes_approval')
+  const proposal = pending.proposalIds.map(id => sut.store.get('proposals', id)).find(item => item.status === 'pending')
+  sut.workflows.decide(proposal.id, { decision: 'approve', digest: proposal.digest, note: 'Approve reviewed diff' })
+  return pending
+}
+async function startPlanned(sut, profile = 'feature') {
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile, limits: { maxAttempts: 20 }, goal: 'Update contract and documentation' })
+  sut.workflows.enqueue(task.id)
+  const pending = await settled(sut, task.id, 'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id, pending.plan.digest, 'Approve documented scope')
+  return task
+}
+const change = (path, content) => ({ title: 'Reconcile', reason: 'Approved contract', changes: [{ path, content }] })
+
+test('OpenAPI uses frozen skill after implementation and requires a separate exact diff approval', async t => {
+  const impact = { openApi: required('api.yaml'), other: none() }
+  const sut = makeSut(t, [result({ paths: ['file.txt', 'api.yaml'], documentation: impact }), result({ proposals: [change('file.txt', 'after')] }), result({ paths: ['api.yaml'], documentation: impact }), result({ proposals: [change('api.yaml', 'verified contract')] }), result(), result()])
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const docs = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.equal(docs.stage, 'openapi')
+  assert.throws(() => readFileSync(join(sut.workspace.path, 'api.yaml')), /ENOENT/)
+  assert.ok(sut.prompts.some(prompt => prompt.includes('\nSTAGE INSTRUCTIONS\n$repo-openapi-docs\n')))
+  await approveNext(sut, task.id)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.deepEqual(done.results.map(item => item.stage), ['plan', 'execute', 'simplify', 'documentation-check', 'openapi', 'quality', 'review', 'understanding'])
+  assert.equal(readFileSync(join(sut.workspace.path, 'api.yaml'), 'utf8'), 'verified contract')
+})
+
+test('documentation-only profile routes non-HTTP docs without requiring an OpenAPI skill', async t => {
+  const impact = { openApi: none(), other: required('README.md', 'Operation') }
+  const sut = makeSut(t, [result({ paths: ['README.md'], documentation: impact }), result({ paths: ['README.md'], documentation: impact }), result({ proposals: [change('README.md', 'Operational behavior')] }), result(), result()], false)
+  const task = await startPlanned(sut, 'documentation')
+  const pending = await approveNext(sut, task.id)
+  assert.equal(pending.stage, 'documentation')
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.equal(done.results.some(item => item.stage === 'openapi'), false)
+})
+
+test('documentation assessment that restates its required edit as remaining work still schedules the writer', async t => {
+  const impact = { openApi: none(), other: required('README.md', 'Operation') }
+  const pending = { completedItems: ['Assessed README.md'], deviations: [], remainingWork: ['Update README.md Operation section'] }
+  const sut = makeSut(t, [result({ paths: ['README.md'], documentation: impact }), result({ paths: ['README.md'], documentation: impact, deliveryDetails: pending }), result({ proposals: [change('README.md', 'Operational behavior')] }), result(), result()], false)
+  const task = await startPlanned(sut, 'documentation')
+  const writer = await approveNext(sut, task.id)
+  assert.equal(writer.stage, 'documentation')
+  await settled(sut, task.id, 'ready_for_manual_review')
+})
+
+test('documentation assessment remaining work without a required documentation edit still holds the activity', async t => {
+  const impact = { openApi: none(), other: required('README.md', 'Operation') }
+  const pending = { completedItems: ['Assessed README.md'], deviations: [], remainingWork: ['Confirm runtime behavior manually'] }
+  const sut = makeSut(t, [result({ paths: ['README.md'], documentation: impact }), result({ documentation: documentation(), deliveryDetails: pending })], false)
+  const task = await startPlanned(sut, 'documentation')
+  const held = await settled(sut, task.id, 'revision_required')
+  assert.match(held.error, /trabalho pendente/)
+})
+
+test('a new documentation target requires revised human scope even if its file was approved', async t => {
+  const planned = { openApi: required('api.yaml'), other: none() }
+  const discovered = { openApi: required('api.yaml', 'POST /items'), other: none() }
+  const sut = makeSut(t, [result({ paths: ['api.yaml'], documentation: planned }), result({ paths: ['api.yaml'], documentation: discovered })])
+  const task = await startPlanned(sut)
+  const held = await settled(sut, task.id, 'revision_required')
+  assert.match(held.error, /scope expanded/)
+  assert.equal(sut.store.list('proposals').length, 0)
+})
+
+test('missing OpenAPI skill blocks before plan approval instead of using target guidance', async t => {
+  const sut = makeSut(t, [result({ paths: ['api.yaml'], documentation: { openApi: required('api.yaml'), other: none() } })], false)
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'hotfix', goal: 'Fix contract' })
+  sut.workflows.enqueue(task.id)
+  for (let i = 0; i < 100 && sut.store.get('tasks', task.id).status !== 'failed'; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.match(sut.store.get('tasks', task.id).error, /skill is missing/)
+  assert.equal(sut.store.get('tasks', task.id).plan, null)
+})
+
+test('remediation repeats documentation assessment and specialized reconciliation before reviews', async t => {
+  const impact = { openApi: required('api.yaml'), other: none() }
+  const check = () => result({ paths: ['api.yaml'], documentation: impact })
+  const sut = makeSut(t, [result({ paths: ['file.txt','api.yaml'], documentation: impact }), result(), check(), result(), result({ findings: [{ title: 'Missing response', evidence: ['api.yaml'], severity: 'required', recommendation: 'Correct API docs' }] }), result(), check(), result({ proposals: [change('api.yaml', 'corrected response')] }), result(), result()])
+  const task = await startPlanned(sut, 'fix-code-review')
+  await settled(sut, task.id, 'awaiting_findings_decision')
+  sut.workflows.findings(task.id, 'remediate', 'Approve correction within documented scope')
+  await approveNext(sut, task.id)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.deepEqual(done.results.map(item => item.stage), ['plan', 'execute', 'documentation-check', 'openapi', 'quality', 'remediate', 'simplify', 'documentation-check', 'openapi', 'quality', 'review', 'understanding'])
+})
+
+test('specialized documentation stage cannot write implementation or broaden a manually revised proposal', async t => {
+  const impact = { openApi: required('api.yaml'), other: none() }
+  const sut = makeSut(t, [result({ paths: ['file.txt', 'api.yaml'], documentation: impact }), result(), result({ paths: ['api.yaml'], documentation: impact }), result({ proposals: [change('api.yaml', 'docs')] })])
+  const task = await startPlanned(sut)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.throws(() => sut.workflows.reviseProposal(pending.proposalIds[0], [{ path: 'file.txt', content: 'unauthorized behavior' }], 'Expand correction'), /outside the approved plan/)
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'before')
+})
+
+test('read-only code review never inserts documentation writers', async t => {
+  const sut = makeSut(t, [result(), result()])
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'code-review', goal: 'Review contract' })
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'completed')
+  assert.deepEqual(done.results.map(item => item.stage), ['quality', 'review'])
+  assert.equal(sut.store.list('proposals').length, 0)
+})
+
+
+test('newly discovered documentation files cannot inherit implementation write authority', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt', 'api.yaml'] }), result(), result({ paths: ['api.yaml'], documentation: { openApi: required('api.yaml'), other: none() } })])
+  const task = await startPlanned(sut)
+  await settled(sut, task.id, 'revision_required')
+  assert.equal(sut.store.list('proposals').length, 0)
+})
+
+test('custom flow cannot omit the mandatory assessment even when optional reviews are disabled', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result(), result()])
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'workspace', stages: ['plan', 'execute'], goal: 'Bounded implementation' })
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut, task.id, 'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id, planned.plan.digest, 'Approve scope')
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.deepEqual(done.results.map(item => item.stage), ['plan', 'execute', 'documentation-check', 'understanding'])
+})
+
+
+test('Blocking questions reach checkpoints without a second provider call', async t => {
+  const sut = makeSut(t, [result({ questions: ['Which contract is intended?'] })])
+  sut.workflows.decisions = { assertReady() {}, route: async task => ({ project: task.project, assessment: null }), advise: async () => assert.fail('Unexpected advisory request') }
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Bounded work' })
+  sut.workflows.enqueue(task.id)
+  const pending = await settled(sut, task.id, 'awaiting_answers')
+  assert.equal(pending.plan, null)
+  assert.deepEqual(pending.decisionAssessments, [])
+  assert.equal(pending.questionCheckpoints[0].status,'open')
+  assert.equal(sut.store.list('proposals').length, 0)
+})
+
+
+test('unresolved planning uncertainty creates a blocking checkpoint even without model questions',async t=>{
+  const sut=makeSut(t,[result({paths:['file.txt'],uncertainties:[{kind:'product_decision',question:'Which contract is approved?',evidence:['file.txt']}]})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Clarify contract'})
+  sut.workflows.enqueue(task.id)
+  const pending=await settled(sut,task.id,'awaiting_answers')
+  assert.equal(pending.plan,null);assert.equal(pending.questionCheckpoints.length,1)
+})
+
+
+test('required external artifacts pause the pipeline before reviews instead of allowing model generation',async t=>{
+  const sut=makeSut(t,[result({paths:['migration.sql'],externalArtifacts:[{path:'migration.sql',kind:'migration',reason:'Operator-generated artifact'}]}),result()])
+  const task=await startPlanned(sut)
+  const paused=await settled(sut,task.id,'awaiting_artifacts')
+  assert.equal(paused.stage,'documentation-check')
+  assert.equal(paused.results.some(item=>['quality','review'].includes(item.stage)),false)
+  assert.equal(sut.store.list('proposals').length,0)
+})
+
+
+test('simplification proposes only reviewed changed paths and waits for exact approval', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [change('file.txt', 'redundant implementation')] }), result(), result(), result()], true,
+    { simplify: [result({ summary: 'Remove a redundant branch while preserving output.', proposals: [change('file.txt', 'simpler implementation')] })] })
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.equal(pending.stage, 'simplify')
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'redundant implementation')
+  await approveNext(sut, task.id)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'simpler implementation')
+  assert.equal(done.understanding.baseline, done.finalDigest)
+  assert.equal(done.results.at(-1).stage, 'understanding')
+})
+
+test('simplification cannot change an untouched approved path or broaden a manual revision', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt','untouched.txt'] }), result({ proposals: [change('file.txt','after')] })], true,
+    { simplify: [result({ proposals: [change('file.txt','simpler')] })] })
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  const proposal = pending.proposalIds.map(id => sut.store.get('proposals',id)).find(item => item.status === 'pending')
+  assert.equal(pending.stage,'simplify')
+  assert.throws(() => sut.workflows.reviseProposal(proposal.id,[{path:'untouched.txt',content:'scope creep'}],'Broaden cleanup'),/outside the approved plan/)
+  sut.workflows.decide(proposal.id,{decision:'reject',digest:proposal.digest,note:'Keep current implementation; revise scope separately'})
+  assert.equal(sut.store.get('tasks',task.id).status,'revision_required')
+})
+
+test('a final explanation cannot write files or silently omit maintenance evidence', async t => {
+  for (const output of [result({ paths:['file.txt'], understanding:explanation(), proposals:[change('file.txt','unauthorized')] }), result({ paths:['file.txt'], understanding:{objective:'Incomplete'} })]) {
+    const sut=makeSut(t,[],true,{understanding:[output]})
+    const task=sut.workflows.create({projectId:sut.project.id,profile:'understanding',goal:'Explain file.txt'})
+    sut.workflows.enqueue(task.id)
+    for(let i=0;i<100&&sut.store.get('tasks',task.id).status!=='failed';i++)await new Promise(resolve=>setTimeout(resolve,5))
+    assert.equal(sut.store.get('tasks',task.id).status,'failed')
+    assert.equal(sut.store.list('proposals').length,0)
+    assert.equal(readFileSync(join(sut.repository,'file.txt'),'utf8'),'before')
+  }
+})
+
+test('explicit understanding profile explains a flow without creating a workspace', async t => {
+  const sut=makeSut(t,[])
+  const task=sut.workflows.create({projectId:sut.project.id,profile:'understanding',goal:'Explain the file.txt flow'})
+  sut.workflows.enqueue(task.id)
+  const done=await settled(sut,task.id,'completed')
+  assert.equal(done.workspaceId,null)
+  assert.equal(done.understanding.changes,'file.txt: updated content')
+  assert.deepEqual(done.results.map(item=>item.stage),['understanding'])
+})
+
+
+test('a required simplification finding blocks until an explicit disposition', async t => {
+  const sut=makeSut(t,[result({paths:['file.txt']}),result(),result(),result(),result()],true,
+    {simplify:[result({findings:[{title:'Redundant path obscures a required guard',evidence:['file.txt'],severity:'required',recommendation:'Inspect the guard before delivery'}]})]})
+  writeFileSync(join(sut.workspace.path,'file.txt'),'pending simplification')
+  const task=await startPlanned(sut)
+  const pending=await settled(sut,task.id,'awaiting_findings_decision')
+  assert.equal(pending.stage,'simplify')
+  assert.equal(pending.results.some(item=>item.stage==='understanding'),false)
+  sut.workflows.findings(task.id,'accept','Operator reviewed the guard and accepts the bounded finding')
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.findingDecisions.at(-1).decision,'accept')
+  assert.ok(done.understanding)
+})
+
+test('new stages select frozen project skills and never read changed live guidance', async t => {
+  const sut=makeSut(t,[result({paths:['file.txt']}),result(),result(),result(),result()])
+  for(const name of ['repo-simplify','repo-delivery-understanding']) {
+    const directory=join(sut.repository,'.codex/skills',name);mkdirSync(directory,{recursive:true})
+    writeFileSync(join(directory,'SKILL.md'),'Original frozen procedure: '+name)
+  }
+  writeFileSync(join(sut.workspace.path,'file.txt'),'pending simplification')
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Bounded feature'})
+  for(const name of ['repo-simplify','repo-delivery-understanding'])writeFileSync(join(sut.repository,'.codex/skills',name,'SKILL.md'),'STALE REPLACEMENT MUST NOT LOAD')
+  sut.workflows.enqueue(task.id)
+  const planned=await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve frozen scope')
+  await settled(sut,task.id,'ready_for_manual_review')
+  for(const name of ['repo-simplify','repo-delivery-understanding']) {
+    const prompt=sut.prompts.find(value=>value.includes('\nSTAGE INSTRUCTIONS\n$'+name+'\n'))
+    assert.ok(prompt)
+    assert.ok(prompt.includes('Original frozen procedure: '+name))
+    assert.equal(prompt.includes('STALE REPLACEMENT MUST NOT LOAD'),false)
+  }
+})
+
+
+test('feature analyses use frozen skills, stay read-only and reject implementation routing', async t => {
+  const analysis = { decision: 'keep_together', reason: 'One cohesive change', baseRole: 'Single feature', evidence: ['file.txt'], slices: [], waves: [], integrationOrder: [], risks: [], openQuestions: [] }
+  for (const name of ['feature-decompose', 'feature-split-prs']) {
+    const sut = makeSut(t, [result({ featureAnalysis: analysis })])
+    mkdirSync(join(sut.repository, '.codex/skills/repo-' + name), { recursive: true })
+    writeFileSync(join(sut.repository, '.codex/skills/repo-' + name, 'SKILL.md'), 'FROZEN ANALYSIS POLICY')
+    const task = sut.workflows.create({ projectId: sut.project.id, profile: name, goal: 'Assess feature' })
+    sut.workflows.enqueue(task.id)
+    const done = await settled(sut, task.id, 'completed')
+    assert.equal(done.featureAnalysis.decision, 'keep_together')
+    assert.equal(done.workspaceId, null)
+    assert.equal(done.proposalIds.length, 0)
+    assert.match(sut.prompts[0], /FROZEN ANALYSIS POLICY/)
+    assert.throws(() => sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Wrong route', executionSkill: 'repo-' + name, skillInput: { scope: 'Feature' } }), /implementation skill/)
+  }
+})
+
+test('analysis fails closed for missing skills and file proposals', async t => {
+  const sut = makeSut(t, [result({ proposals: [change('file.txt', 'unauthorized')] })])
+  assert.throws(() => sut.workflows.create({ projectId: sut.project.id, profile: 'feature-decompose', goal: 'Assess' }), /missing from the frozen/)
+  mkdirSync(join(sut.repository, '.codex/skills/repo-feature-decompose'), { recursive: true })
+  writeFileSync(join(sut.repository, '.codex/skills/repo-feature-decompose/SKILL.md'), 'Read only')
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'feature-decompose', goal: 'Assess' })
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'failed')
+  assert.match(done.error, /read-only/)
+  assert.equal(done.proposalIds.length, 0)
+})
+
+
+test('analysis can inspect a dirty sibling worktree but rejects a foreign repository', async t => {
+  const sut = makeSut(t, [result({ featureAnalysis: { decision: 'keep_together', reason: 'Cohesive', baseRole: 'Single feature', evidence: ['file.txt'], slices: [], waves: [], integrationOrder: [], risks: [], openQuestions: [] } })])
+  mkdirSync(join(sut.repository, '.codex/skills/repo-feature-split-prs'), { recursive: true })
+  writeFileSync(join(sut.repository, '.codex/skills/repo-feature-split-prs/SKILL.md'), 'SELECTED SOURCE ONLY')
+  const sibling = join(sut.root, 'sibling')
+  execFileSync('git', ['-C', sut.repository, 'worktree', 'add', '--detach', sibling, 'HEAD'], { stdio: 'ignore' })
+  writeFileSync(join(sibling, 'file.txt'), 'Dirty feature to preserve')
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'feature-split-prs', analysisWorktree: sibling, goal: 'Assess existing diff' })
+  writeFileSync(join(sut.repository, '.codex/skills/repo-feature-split-prs/SKILL.md'), 'NEW SOURCE MUST NOT REPLACE FROZEN SKILL')
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'completed')
+  assert.equal(done.cwd, sibling)
+  assert.equal(done.workspaceId, null)
+  assert.equal(readFileSync(join(sibling, 'file.txt'), 'utf8'), 'Dirty feature to preserve')
+  assert.match(sut.prompts[0], /SELECTED SOURCE ONLY/)
+  assert.doesNotMatch(sut.prompts[0], /NEW SOURCE MUST NOT REPLACE/)
+  assert.equal(sut.workflows.analysisFreshness(done), 'current')
+  writeFileSync(join(sibling, 'file.txt'), 'Later operator change')
+  assert.equal(sut.workflows.analysisFreshness(done), 'stale')
+  assert.throws(() => sut.workflows.create({ projectId: sut.project.id, profile: 'feature-split-prs', analysisWorktree: sut.workspace.path, goal: 'Foreign clone' }), /registered repository/)
+  assert.throws(() => sut.workflows.create({ projectId: sut.project.id, profile: 'feature', analysisWorktree: sibling, createWorkspace: true, goal: 'Cannot write' }), /read-only analysis/)
+})
+
+function documentationTask(sut){
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Fixture documentation assessment'})
+  task.stage='documentation-check';task.stageIndex=0;task.stages=['documentation-check'];task.plan={paths:['file.txt'],documentation:documentation()}
+  sut.store.put('tasks',task);return task
+}
+test('contradictory documentation gets one bounded correction and retains rejected output and usage',async t=>{
+  const bad=result({documentation:{openApi:{...none(),targets:['Should be evidence only']},other:none()}})
+  const sut=makeSut(t,[bad,result()]),task=documentationTask(sut)
+  const run=sut.workflows.model.run.bind(sut.workflows.model);sut.workflows.model.run=async input=>({...await run(input),usage:{input_tokens:10,cached_input_tokens:5,output_tokens:2}})
+  sut.workflows.enqueue(task.id)
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.attempts,2);assert.equal(done.tokens,24);assert.equal(done.invalidOutputs.length,1)
+  assert.deepEqual(done.invalidOutputs[0].result,bad);assert.equal(done.results.length,1)
+  assert.match(sut.prompts[1],/HOST OUTPUT VALIDATION.*not_applicable/s)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+})
+test('repeated contradictory documentation fails closed without unbounded model retries',async t=>{
+  const bad=result({documentation:{openApi:{...none(),targets:['Contradiction']},other:none()}})
+  const sut=makeSut(t,[bad,bad]),task=documentationTask(sut)
+  sut.workflows.enqueue(task.id)
+  for(let i=0;i<100&&sut.workflows.active.has(task.id);i++)await new Promise(resolve=>setTimeout(resolve,10))
+  const failed=sut.store.get('tasks',task.id)
+  assert.equal(failed.status,'failed');assert.equal(sut.prompts.length,2);assert.equal(failed.invalidOutputs.length,2);assert.equal(failed.results.length,0)
+  assert.equal(failed.stage,'documentation-check');assert.equal(sut.store.list('proposals').length,0)
+})
+
+test('review-fix reviews first and selected corrections return to an approvable plan in the same task',async t=>{
+  const finding={title:'Mismatch',severity:'required',rootCauseKey:'fixture',evidence:['file.txt'],recommendation:'Correct fixture'}
+  const sut=makeSut(t,[result({findings:[finding]}),result({paths:['file.txt']})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'review-fix',goal:'Review then correct'})
+  sut.workflows.enqueue(task.id);const held=await settled(sut,task.id,'awaiting_findings_decision')
+  assert.equal(held.stage,'review');assert.equal(held.plan,null)
+  sut.workflows.findings(task.id,'remediate','Correct only this cause')
+  const planned=await settled(sut,task.id,'awaiting_plan_approval')
+  assert.equal(planned.id,task.id);assert.equal(planned.stage,'plan');assert.equal(planned.selectedFindings.length,1);assert.equal(planned.plan.approval,undefined)
+})
+
+test('new features use frozen discovery before planning while existing task stages remain unchanged',async t=>{
+  const sut=makeSut(t,[result({summary:'Discovery evidence'}),result({paths:['file.txt']})])
+  const existing=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Existing task'})
+  mkdirSync(join(sut.repository,'.codex/skills/repo-feature-brainstorm'),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-feature-brainstorm/SKILL.md'),'Discover bounded scope')
+  const fresh=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'New task'})
+  assert.equal(fresh.stage,'intake');assert.equal(sut.store.get('tasks',existing.id).stage,'plan')
+  sut.workflows.enqueue(fresh.id);await settled(sut,fresh.id,'awaiting_plan_approval');assert.match(sut.prompts[0],/\$repo-feature-brainstorm/)
+})
+
+test('evidenced planning schedules frozen decomposition, and keep-together resumes the same plan gate',async t=>{
+  const analysis={decision:'keep_together',reason:'Coupling outweighs coordination benefit',baseRole:'Single change',evidence:['file.txt'],slices:[],waves:[],integrationOrder:[],risks:[],openQuestions:[]}
+  const sut=makeSut(t,[result({splitAssessment:{recommended:true,reason:'Check distinct outcomes',evidence:['file.txt']}}),result({featureAnalysis:analysis})])
+  mkdirSync(join(sut.repository,'.codex/skills/repo-feature-decompose'),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-feature-decompose/SKILL.md'),'FROZEN DECOMPOSITION')
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Assess coherent deliverables'});sut.workflows.enqueue(task.id)
+  const held=await settled(sut,task.id,'awaiting_plan_approval');assert.deepEqual(held.results.map(item=>item.stage),['plan','feature-decompose']);assert.equal(held.plan.approval,undefined);assert.equal(held.proposalIds.length,0);assert.equal(held.stage,'feature-decompose');assert.match(sut.prompts[1],/FROZEN DECOMPOSITION/)
+})
+
+test('small work and hotfixes skip decomposition even when the frozen skill is available',async t=>{
+  for(const [profile,recommended] of [['feature',false],['hotfix',true]]){
+    const sut=makeSut(t,[result({splitAssessment:{recommended,reason:'Fixture assessment',evidence:['file.txt']}})])
+    mkdirSync(join(sut.repository,'.codex/skills/repo-feature-decompose'),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-feature-decompose/SKILL.md'),'Read only')
+    const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile,goal:'Small cohesive scope'});sut.workflows.enqueue(task.id)
+    const held=await settled(sut,task.id,'awaiting_plan_approval');assert.equal(held.results.length,1);assert.equal(held.stage,'plan')
+  }
+})
+
+test('final review can assess extraction before handoff without automatically applying a split',async t=>{
+  const analysis={decision:'split',reason:'Two independent behaviors',baseRole:'Foundation',evidence:['file.txt'],slices:['a','b'].map(id=>({id,parentFeature:'feature',title:id,paths:[id+'.txt'],dependsOn:[],branch:'feature/'+id,startRef:'proposed',worktree:'proposed',prTarget:'develop',acceptanceCriteria:['Behavior'],validation:['CI pending'],edits:[]})),waves:[['a','b']],integrationOrder:['a','b'],risks:[],openQuestions:[]}
+  const sut=makeSut(t,[],true,{review:[result({splitAssessment:{recommended:true,reason:'Independent outcomes',evidence:['file.txt']}})],'feature-split-prs':[result({featureAnalysis:analysis})]})
+  mkdirSync(join(sut.repository,'.codex/skills/repo-feature-split-prs'),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-feature-split-prs/SKILL.md'),'EXTRACTION POLICY')
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Review completed work'});task.stageIndex=task.stages.indexOf('review');task.stage='review';task.plan={paths:['file.txt'],approval:{note:'Fixture scope'},externalArtifacts:[]};sut.store.put('tasks',task);sut.workflows.enqueue(task.id)
+  const held=await settled(sut,task.id,'awaiting_split_decision');assert.equal(held.stage,'feature-split-prs');assert.equal(held.featureAnalysis.decision,'split');assert.equal(sut.store.list('tasks').length,1);assert.equal(sut.store.list('splits').length,0)
+})
+
+test('analysis questions block integrated continuation and answers resume that same analysis',async t=>{
+  const analysis={decision:'keep_together',reason:'Cohesive scope',baseRole:'Single change',evidence:['file.txt'],slices:[],waves:[],integrationOrder:[],risks:[],openQuestions:[]}
+  const sut=makeSut(t,[result({splitAssessment:{recommended:true,reason:'Potential independent outcomes',evidence:['file.txt']}}),result({featureAnalysis:analysis,questions:['Confirm the shared contract?']}),result({featureAnalysis:analysis})])
+  mkdirSync(join(sut.repository,'.codex/skills/repo-feature-decompose'),{recursive:true});writeFileSync(join(sut.repository,'.codex/skills/repo-feature-decompose/SKILL.md'),'Read only')
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Assess boundaries'});sut.workflows.enqueue(task.id)
+  const held=await settled(sut,task.id,'awaiting_answers');assert.equal(held.stage,'feature-decompose');assert.deepEqual(held.questions,['Confirm the shared contract?'])
+  sut.workflows.answer(task.id,'Use the current contract');const planned=await settled(sut,task.id,'awaiting_plan_approval');assert.equal(planned.id,task.id);assert.equal(planned.answers.length,1);assert.equal(sut.store.list('tasks').length,1)
+})
+
+
+test('instruction improvement without a bound project skill fails before model execution', async t => {
+  const sut = makeSut(t, [])
+  const project = { ...sut.project, skills: {} }; sut.store.put('projects', project)
+  const task = sut.workflows.create({ projectId: project.id, profile: 'improvement', goal: 'Improve project instructions' })
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'failed')
+  assert.match(done.error, /Skills por etapa/)
+  assert.equal(sut.prompts.length, 0)
+  assert.equal(done.proposalIds.length, 0)
+})
+
+test('one mixed triage routes two frozen skills with separate scope and approvals', async t => {
+  const impact = { openApi: required('api.yaml'), other: none() }
+  const check = () => result({paths:['api.yaml'], documentation:impact})
+  const finding = skill => ({title: skill, remediationSkill: skill, evidence:['file.txt'], severity:'required', recommendation:'Correct the selected cause'})
+  const sut = makeSut(t, [
+    result({paths:['file.txt','api.yaml'], documentation:impact}), result(), check(), result(),
+    result({findings:[finding('repo-execute'),finding('repo-openapi-docs')]}),
+    result({proposals:[change('file.txt','fixed')]}), result({proposals:[change('api.yaml','fixed docs')]}),
+    check(), result(), result(), result(),
+  ])
+  const task = await startPlanned(sut)
+  const paused = await settled(sut, task.id, 'awaiting_findings_decision')
+  const selected = paused.results.at(-1).result.findings
+  sut.workflows.findings(task.id, 'remediate', 'Fix both causes', selected)
+  const code = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.deepEqual(code.selectedFindings.map(item => item.id), [selected[0].id])
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'), 'before')
+  assert.throws(() => sut.workflows.reviseProposal(code.proposalIds.at(-1), [{path:'api.yaml',content:'early'}], 'Attempt'), /outside the approved plan/)
+  await approveNext(sut, task.id)
+  const docs = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.deepEqual(docs.selectedFindings.map(item => item.id), [selected[1].id])
+  assert.equal(docs.remediationSkill, 'repo-openapi-docs')
+  assert.throws(() => sut.workflows.reviseProposal(docs.proposalIds.at(-1), [{path:'file.txt',content:'again'}], 'Attempt'), /outside the approved plan/)
+  await approveNext(sut, task.id)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.equal(done.remediationRounds, 1)
+  assert.equal(done.findingDecisions.length, 1)
+  assert.deepEqual(done.findingDecisions[0].ids, selected.map(item => item.id))
+  assert.deepEqual(done.results.slice(-7).map(item => item.stage), ['remediate','simplify','documentation-check','openapi','quality','review','understanding'])
+})
+
+test('pure OpenAPI remediation repeats the reviews at the corrected baseline', async t => {
+  const impact = {openApi:required('api.yaml'),other:none()}
+  const sut = makeSut(t, [
+    result({paths:['api.yaml'],documentation:impact}), result({paths:['api.yaml'],documentation:impact}), result(),
+    result({findings:[{title:'Document auth',remediationSkill:'repo-openapi-docs',severity:'required',recommendation:'Add auth',evidence:['api.yaml']}]}),
+    result({proposals:[change('api.yaml','corrected')]}), result(), result(),
+  ])
+  const task = await startPlanned(sut)
+  await settled(sut,task.id,'awaiting_findings_decision')
+  sut.workflows.findings(task.id,'remediate','Correct contract')
+  await approveNext(sut,task.id)
+  const done = await settled(sut,task.id,'ready_for_manual_review')
+  assert.deepEqual(done.results.slice(-4).map(item=>item.stage), ['remediate','quality','review','understanding'])
+  assert.ok(done.results.slice(-3).every(item=>item.baseline === done.finalDigest))
+})
+
+test('preparation freezes guides and applies only the reviewed document proposal', async t => {
+  const path = '.codex/skills/_shared/architecture.md'
+  const changes = [{ path, content: 'The fixture entry is file.txt.' }]
+  const sut = makeSut(t, [result({ proposals: [{ title: 'Document entry', reason: 'Missing architecture', evidence: ['file.txt'], changes }] })])
+  const create = options => sut.workflows.create({ projectId: sut.project.id, profile: 'onboarding', goal: 'Prepare instructions', ...options })
+  const task = create({})
+  assert.deepEqual(task.preparation.topics, ['architecture', 'testing'])
+  const frozen = sut.store.get('snapshots', task.snapshotId)
+  assert.equal(task.preparation.digest, frozen.preparation.digest)
+  sut.workflows.enqueue(task.id)
+  const waiting = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.match(sut.prompts[0], /# Reconstruct the implemented architecture/)
+  assert.doesNotMatch(sut.prompts[0], /^\$fixture-instruction-improvement/)
+  const proposal = sut.store.get('proposals', waiting.proposalIds[0])
+  assert.throws(() => readFileSync(join(sut.repository, path)), /ENOENT/)
+  assert.throws(() => sut.workflows.decide(proposal.id, { decision: 'approve', digest: 'stale', note: 'Reviewed' }), /changed/)
+  sut.workflows.decide(proposal.id, { decision: 'approve', digest: proposal.digest, note: 'Reviewed' })
+  assert.equal(readFileSync(join(sut.repository, path), 'utf8'), changes[0].content)
+  assert.deepEqual(create({}).preparation.topics, ['testing'])
+  assert.deepEqual(create({ preparationMode: 'architecture' }).preparation.topics, ['architecture'])
+  assert.equal(sut.store.get('snapshots', task.snapshotId).preparation.digest, frozen.preparation.digest)
+  assert.throws(() => create({ preparationMode: '../unsafe' }), /inválida/)
+  assert.throws(() => create({ profile: 'question', preparationMode: 'both' }), /Preparar projeto/)
+})
+
+test('instruction proposals receive frozen base hashes so tool-less workers can anchor edits', async t => {
+  const { createHash } = await import('node:crypto')
+  const base = createHash('sha256').update('Project instructions').digest('hex')
+  const edit = { title: 'Clarify tests', reason: 'Testing guidance', changes: [{ path: 'AGENTS.md', baseSha256: base, edits: [{ search: 'Project instructions', replacement: 'Project instructions\nRun node --test.', startLine: null }] }] }
+  const sut = makeSut(t, [result({ paths: ['AGENTS.md'], proposals: [edit], deliveryDetails: { completedItems: ['Proposed AGENTS.md edit'], deviations: [], remainingWork: [] } })])
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'onboarding', goal: 'Prepare instructions' })
+  sut.workflows.enqueue(task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  const sent = JSON.parse(sut.prompts[0].split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+  assert.equal(sent.proposalBaseHashes['AGENTS.md'], base)
+  assert.equal(Object.keys(sent.proposalBaseHashes)[0], 'AGENTS.md')
+  const proposal = sut.store.get('proposals', pending.proposalIds[0])
+  assert.match(proposal.changes[0].after, /Run node --test/)
+})
+
+test('complete preparation guidance permits zero proposals', async t => {
+  const sut = makeSut(t, [result()])
+  for (const name of ['ARCHITECTURE.md', 'test-authoring.md']) writeFileSync(join(sut.repository, '.codex/skills', name), 'Existing fixture guidance')
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'onboarding', goal: 'Verify existing guidance' })
+  assert.deepEqual(task.preparation.topics, [])
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'completed')
+  assert.deepEqual(done.proposalIds, [])
+  assert.doesNotMatch(sut.prompts[0], /# Reconstruct the implemented architecture|# Reconstruct the project's testing practice/)
+})
+
+test('ambiguous overlapping proposals stop before a full-stage retry', async t => {
+  const paths = ['dto.txt', 'file.txt']
+  const dto = change('dto.txt', 'new DTO')
+  const sut = makeSut(t, [result({paths}), result({paths, proposals:[dto,dto]})])
+  const task = sut.workflows.create({projectId:sut.project.id, workspaceId:sut.workspace.id,
+    profile:'feature', goal:'Expose DTO', limits:{maxAttempts:4}})
+  sut.workflows.enqueue(task.id)
+  const {plan} = await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,plan.digest,'Approve scope')
+  const failed = await settled(sut,task.id,'failed')
+  assert.equal(failed.plan.approval.digest,plan.digest)
+  assert.equal(failed.attempts,2)
+  assert.match(failed.error,/missing from proposal output: file.txt.*Repeated proposal paths: dto.txt.*retry stopped/)
+  assert.equal(failed.invalidOutputs.length,1)
+  assert.deepEqual(failed.proposalIds,[])
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+})
+
+test('omitted approved files are requested without regenerating valid proposal groups',async t=>{
+  const paths=['file.txt','next.txt']
+  const sut=makeSut(t,[result({paths}),result({paths,proposals:[change('file.txt','after')]}),
+    result({paths:['next.txt'],proposals:[change('next.txt','next')]})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'hotfix',goal:'Two approved changes'})
+  sut.workflows.enqueue(task.id)
+  const planned=await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve both files')
+  const pending=await settled(sut,task.id,'awaiting_changes_approval')
+  assert.equal(pending.proposalIds.length,2)
+  assert.match(sut.prompts.at(-1),/Resume only the missing output files listed here: \["next.txt"\]/)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+})
+
+test('a transport-only interruption retains completed proposals and resumes only missing files under the same approval', async t => {
+  const paths = ['file.txt','next.txt']
+  const proposal = path => ({ title:'Edit '+path,reason:'Fixture scope',changes:[{ path, content:'after' }] })
+  const incomplete = { completedItems:['Prepared first file'],deviations:[],remainingWork:['Transmit next.txt'],missingOutputPaths:['next.txt'] }
+  const sut = makeSut(t,[result({paths}),result({deliveryDetails:incomplete,proposals:[proposal(paths[0])]}),
+    result({deliveryDetails:incomplete}),result({proposals:[proposal(paths[1])]})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'hotfix',goal:'Fixture'})
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut,task.id,'awaiting_plan_approval')
+  assert.equal(planned.results[0].requestedRuntime.serviceTier,'default')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approved')
+  const paused = await settled(sut,task.id,'revision_required')
+  assert.deepEqual(paused.pendingOutput.missing,['next.txt'])
+  assert.equal(sut.store.list('proposals').length,0)
+  assert.throws(()=>sut.workflows.resumeOutput(task.id,'stale'),/current incomplete/)
+  writeFileSync(join(sut.workspace.path,'file.txt'),'drift')
+  assert.throws(()=>sut.workflows.resumeOutput(task.id,planned.plan.digest),/Workspace changed/)
+  writeFileSync(join(sut.workspace.path,'file.txt'),'before')
+  sut.workflows.resumeOutput(task.id,planned.plan.digest)
+  const done = await settled(sut,task.id,'awaiting_changes_approval')
+  assert.deepEqual(done.results.map(record => record.stage),['plan','execute','execute','execute'])
+  assert.equal(done.proposalIds.length,2)
+  assert.equal(done.plan.approval.digest,planned.plan.digest)
+  assert.match(sut.prompts.at(-1),/Resume only the missing output files/)
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+})
+
+for (const scenario of ['only tests planned','mixed plan only tests changed','production changed']) {
+  const testOnly = scenario !== 'production changed'
+  test('continuation documentation respects the actual changed scope: '+scenario, async t => {
+    const impact = { openApi:required('api.yaml'), other:none() }
+    const outputs = [result({paths:['file.txt','api.yaml'],documentation:impact}),
+      result({proposals:[change('file.txt','after')]}),result({paths:['api.yaml'],documentation:impact}),
+      result({proposals:[change('api.yaml','verified contract')]}),result(),result()]
+    const sut = makeSut(t,outputs)
+    const parent = await startPlanned(sut)
+    await approveNext(sut,parent.id)
+    await approveNext(sut,parent.id)
+    const reviewed = await settled(sut,parent.id,'ready_for_manual_review')
+    const path = testOnly ? 'api.test.js' : 'api.js'
+    const paths = [path,'api.yaml',...(scenario === 'mixed plan only tests changed' ? ['file.txt'] : [])]
+    const child = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,parentTaskId:parent.id,profile:'hotfix',goal:'Follow-up'})
+    outputs.push(result({paths,documentation:impact,planDetails:{ reuseParentDocumentation:true,
+      acceptanceCriteria:['Verification'],steps:[{description:'Verify',paths,validation:'Fixture'}],risks:[],stopConditions:[],
+      assumptions:[],exclusions:[],rollbackPlan:'Restore',evidence:['file.txt'],patternChecks:paths.map(path=>({path,precedentPath:'file.txt',classification:'existing_pattern',reason:'Existing fixture',evidence:['file.txt']})) }}),
+      result({proposals:[change(path,'new fixture')]}))
+    if (!testOnly) outputs.push(result({paths:['api.yaml'],documentation:impact}),result())
+    outputs.push(result(),result())
+    sut.workflows.enqueue(child.id)
+    const planned = await settled(sut,child.id,'awaiting_plan_approval')
+    assert.equal(planned.baseline,reviewed.finalDigest)
+    sut.workflows.approvePlan(child.id,planned.plan.digest,'Approve scope')
+    await approveNext(sut,child.id)
+    const done = await settled(sut,child.id,'ready_for_manual_review')
+    assert.equal(done.results.some(item=>item.stage==='documentation-check'),!testOnly)
+    assert.equal(done.results.some(item=>item.stage==='openapi'),!testOnly)
+    assert.equal(done.documentationReuse?.parentId,testOnly ? parent.id : undefined)
+    assert.deepEqual(done.results.slice(-3).map(item=>item.stage),['quality','review','understanding'])
+  })
+}
+
+test('changing model while running affects only subsequent stages and keeps Fast disabled', async t => {
+  const sut = makeSut(t,[result({paths:['file.txt']}),result({proposals:[change('file.txt','after')]})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'hotfix',goal:'Fixture',activityModel:{}})
+  sut.workflows.enqueue(task.id)
+  sut.workflows.configureActivityModel(task.id,{ model:'another-model',reasoning:'high',serviceTier:'fast' })
+  const planned = await settled(sut,task.id,'awaiting_plan_approval')
+  assert.equal(planned.results[0].requestedRuntime.serviceTier,'default')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve')
+  const done = await settled(sut,task.id,'awaiting_changes_approval')
+  assert.equal(done.results[1].requestedRuntime.serviceTier,'default')
+  assert.equal(done.results[1].requestedRuntime.model,'another-model')
+  assert.equal(done.results[1].requestedRuntime.reasoning,'high')
+  assert.equal(sut.workflows.scheduledModel(task.id),null)
+  assert.equal(sut.workflows.configureActivityModel(task.id,{}).project.activityModel,undefined)
+})
+
+test('approved file hashes and anchored edits produce the intended diff in one execution', async t => {
+  const before = '  limit = 11\r\n  limit = 11\r\n'
+  const sut = makeSut(t,[result({paths:['file.txt','api.yaml'],documentation:{openApi:required('api.yaml'),other:none()}})])
+  writeFileSync(join(sut.workspace.path,'file.txt'),before)
+  writeFileSync(join(sut.workspace.path,'api.yaml'),'reserved for documentation')
+  const model = sut.workflows.model
+  const original = model.run.bind(model)
+  model.run = async input => {
+    const task = JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+    if (task.stage !== 'execute') {
+      assert.equal(task.proposalBaseHashes,undefined)
+      return original(input)
+    }
+    assert.deepEqual(Object.keys(task.proposalBaseHashes),['file.txt'])
+    return {result:withContract(input,result({proposals:[{title:'Update second limit',reason:'Fixture',changes:[
+      {path:'file.txt',baseSha256:task.proposalBaseHashes['file.txt'],edits:[{startLine:2,search:'  limit = 11',replacement:'  limit = 50'}]}
+    ]}]}))}
+  }
+  const task = await startPlanned(sut,'hotfix')
+  const pending = await settled(sut,task.id,'awaiting_changes_approval')
+  const proposal = sut.store.get('proposals',pending.proposalIds[0])
+  assert.equal(pending.attempts,2)
+  assert.equal(proposal.changes[0].after,'  limit = 11\r\n  limit = 50\r\n')
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),before)
+})
+
+test('a rejected execution can present the same plan in a fresh activity without reusing approval', async t => {
+  const sut = makeSut(t, [result({paths:['file.txt']}), result({proposals:[change('file.txt','wrong')]})])
+  const parent = await startPlanned(sut)
+  const pending = await settled(sut,parent.id,'awaiting_changes_approval')
+  const proposal = sut.store.get('proposals',pending.proposalIds[0])
+  sut.workflows.decide(proposal.id,{digest:proposal.digest,decision:'reject',note:'Incorrect implementation.'})
+  const input = {projectId:parent.projectId,workspaceId:parent.workspaceId,parentTaskId:parent.id,
+    goal:parent.goal,profile:parent.profile,rejectedPlanDigest:pending.plan.digest}
+  const child = sut.workflows.create(input)
+  assert.equal(child.status,'awaiting_plan_approval')
+  assert.equal(child.plan.digest,pending.plan.digest)
+  assert.equal(child.plan.approval,undefined)
+  assert.deepEqual(child.proposalIds,[])
+  assert.match(child.answers.at(-1).text,/Incorrect implementation/)
+  assert.equal(sut.store.get('proposals',proposal.id).status,'rejected')
+  writeFileSync(join(parent.cwd,'file.txt'),'drift')
+  assert.throws(()=>sut.workflows.create(input),/checkout changed/)
+})
+
+test('current documentation is verified at assessment and advances directly to quality',async t=>{
+  const impact = {openApi:required('api.yaml'),other:none()}
+  const current = {...impact,openApi:{...impact.openApi,status:'current',evidence:['api.yaml matches GET /items']}}
+  const sut=makeSut(t,[result({paths:['file.txt'],documentation:{openApi:none(),other:none()}}),result(),
+    result({paths:['api.yaml'],documentation:current}),result(),result()])
+  const task=await startPlanned(sut)
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.documentation.openApi.status,'current')
+  assert.deepEqual(done.results.map(r=>r.stage),['plan','execute','documentation-check','quality','review','understanding'])
+})
+
+test('mixed fixes limited to tests and documentation return to independent reviews of the applied lines', async t => {
+  const impact = {openApi:required('api.yaml'),other:none()}
+  const finding = skill => ({title:skill,remediationSkill:skill,severity:'required',evidence:['api.yaml'],recommendation:'Correct coverage'})
+  const sut = makeSut(t,[
+    result({paths:['file.test.ts','api.yaml'],documentation:impact}),
+    result({proposals:[change('file.test.ts','initial test')]}),
+    result({paths:['api.yaml'],documentation:impact}), result({proposals:[change('api.yaml','initial docs')]}),
+    result({findings:[finding('repo-execute'),finding('repo-openapi-docs')]}),
+    result({proposals:[change('file.test.ts','corrected test')]}),result({proposals:[change('api.yaml','corrected docs')]}),
+    result(),result(),
+  ])
+  const task = await startPlanned(sut)
+  await approveNext(sut,task.id)
+  await approveNext(sut,task.id)
+  await settled(sut,task.id,'awaiting_findings_decision')
+  sut.workflows.findings(task.id,'remediate','Correct both findings')
+  await approveNext(sut,task.id)
+  await approveNext(sut,task.id)
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.deepEqual(done.results.slice(-5).map(r=>r.stage),['remediate','remediate','quality','review','understanding'])
+  const contexts=sut.prompts.map(p=>JSON.parse(p.split('\n\nTASK\n')[1].trimStart().split('\n')[0]))
+  const quality=contexts.findLast(c=>c.stage==='quality')
+  assert.deepEqual(quality.reviewEdits.map(e=>e.added),[['corrected test'],['corrected docs']])
+  assert.ok(quality.results.every(r=>r.stage==='quality'||r.stage==='review'))
+  assert.equal(contexts.find(c=>c.stage==='review').reviewEdits, undefined)
+})
+
+test('failed plan continuation validates baseline and instructions and requests fresh approval without discovery',async t=>{
+  const sut=makeSut(t,[result({paths:['file.txt']}),result({proposals:[change('outside.ts','unapproved')]})])
+  const parent=await startPlanned(sut)
+  const failed=await settled(sut,parent.id,'failed')
+  const input={projectId:parent.projectId,profile:parent.profile,goal:parent.goal,parentTaskId:parent.id,
+    workspaceId:parent.workspaceId,continuePlanDigest:failed.plan.digest}
+  const child=sut.workflows.create(input)
+  assert.equal(child.status,'awaiting_plan_approval')
+  assert.equal(child.plan.approval,undefined)
+  assert.equal(child.plan.digest,failed.plan.digest)
+  assert.equal(child.attempts,0)
+  assert.throws(()=>sut.workflows.create({...input,goal:'New scope'}),/scope or checkout changed/)
+  writeFileSync(join(sut.repository,'AGENTS.md'),'Updated instructions')
+  assert.throws(()=>sut.workflows.create(input),/instructions changed/)
+})
+
+test('usage emitted before a provider parsing failure survives task failure',async t=>{
+  const sut=makeSut(t,[])
+  sut.workflows.model.run=async ({onEvent})=>{
+    onEvent({type:'thread.started',threadId:'broken'})
+    onEvent({type:'usage',usage:{input_tokens:10,cached_input_tokens:3,output_tokens:4}})
+    throw new Error('Malformed response')
+  }
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Confirm usage'})
+  sut.workflows.enqueue(task.id)
+  const failed=await settled(sut,task.id,'failed')
+  assert.equal(failed.tokens,14)
+  assert.equal(failed.results.length,0)
+})
+
+test('requested lint proposes a changed-line fix before quality and shares verification with review',async t=>{
+  const sut=makeSut(t,[result({paths:['new.ts']}),result({proposals:[change('new.ts','bad\n')]}),
+    result(),result(),result()])
+  const cwd=sut.workspace.path
+  writeFileSync(join(sut.repository,'package.json'),JSON.stringify({devDependencies:{eslint:'8.0.0'}}))
+  writeFileSync(join(cwd,'.gitignore'),'node_modules\n')
+  mkdirSync(join(sut.repository,'node_modules/eslint'),{recursive:true})
+  mkdirSync(join(sut.repository,'node_modules/.bin'))
+  writeFileSync(join(sut.repository,'node_modules/eslint/package.json'),'{"version":"8.0.0"}')
+  writeFileSync(join(sut.repository,'node_modules/.bin/eslint'),`#!/usr/bin/env node
+const fs=require('node:fs'),path=require('node:path');
+const file=path.resolve('new.ts'),source=fs.readFileSync(file,'utf8').trim(),bad=source!=='good';
+console.log(JSON.stringify([{filePath:file,errorCount:Number(bad),warningCount:0,messages:bad?[{line:1,severity:2,column:1,message:'Fixture reports a bad word',ruleId:'fixture',fix:{range:[0,source.length],text:source==='bad'?'intermediate':'good'}}]:[]}]))`)
+  execFileSync('chmod',['+x',join(sut.repository,'node_modules/.bin/eslint')])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Verify lint before review'})
+  sut.workflows.enqueue(task.id)
+  const planned=await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve')
+  await approveNext(sut,task.id)
+  const lint=await settled(sut,task.id,'awaiting_changes_approval')
+  assert.equal(lint.stage,'quality')
+  assert.equal(lint.lintEvidence.onChangedLines,1)
+  assert.equal(lint.lintEvidence.preview.errors,0)
+  const residual = await assessActivityLint(lint,undefined,async (root,installation,paths,signal,changes=[])=>[{
+    filePath:join(root,'new.ts'),errorCount:1,warningCount:0,
+    messages:[changes.length ? {line:1,ruleId:'secondary',message:'New error',severity:2}
+      : {line:1,ruleId:'original',message:'Initial error',severity:2,fix:{range:[0,3],text:'intermediate'}}],
+  }])
+  assert.equal(residual.evidence.preview.status,'new_diagnostics')
+  assert.deepEqual(residual.changes,[])
+  const report=sut.store.get('lint-reports',lint.lintEvidence.reportId)
+  assert.equal(report.installation.eslint,'8.0.0')
+  assert.equal(report.diagnostics[0].message,'Fixture reports a bad word')
+  assert.equal(report.diagnostics[0].column,1)
+  assert.equal(readFileSync(join(cwd,'new.ts'),'utf8'),'bad\n')
+  await approveNext(sut,task.id)
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.lintEvidence.status,'passed')
+  assert.equal(done.lintEvidence.baseline,done.finalDigest)
+  assert.equal(handoffSummary(done).lint.errorsOnChangedLines,0)
+  assert.equal(handoffSummary({...done,lintEvidence:{...done.lintEvidence,baseline:'older'}}).lint,null)
+  assert.equal(readFileSync(join(cwd,'new.ts'),'utf8'),'good\n')
+  assert.equal(done.results.filter(record=>record.stage==='quality').length,1)
+})
+
+test('new workspace activities default to lint and respect an explicit opt-out', t=>{
+  const sut=makeSut(t,[])
+  const input={projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Prepare delivery'}
+  assert.equal(sut.workflows.create(input).lintBeforeReview,true)
+  assert.ok(!sut.workflows.create({...input,lintBeforeReview:false}).lintBeforeReview)
+})
+
+test('a scoped amendment resumes the retained assessment, keeps implementation authority and rejects stale decisions',async t=>{
+  const impact={openApi:none(),other:required('README.md','Run the new suite')}
+  const sut=makeSut(t,[result({paths:['file.txt']}),result({proposals:[change('file.txt','after')]}),
+    result({paths:['README.md'],documentation:impact}),result({proposals:[change('README.md','Run fixture suite')]}),result(),result()])
+  const task=await startPlanned(sut)
+  await approveNext(sut,task.id)
+  const held=await settled(sut,task.id,'revision_required')
+  const recovery=new TaskRecovery(sut.store,sut.workflows)
+  const preview=recovery.amendmentPreview(task.id)
+  assert.deepEqual(preview.scope.added,['README.md'])
+  assert.deepEqual(preview.scope.implementation,['file.txt'])
+  assert.deepEqual(preview.scope.removed,[])
+  assert.throws(()=>recovery.amendDocumentation({taskId:task.id,digest:'stale',note:'Approve'}),/displayed scope/)
+  const resumed=recovery.amendDocumentation({taskId:task.id,digest:preview.digest,note:'Approve README extension'})
+  assert.equal(resumed.stage,'documentation')
+  assert.deepEqual(resumed.planRevisions.at(-1).plan,held.plan)
+  assert.notEqual(resumed.plan.digest,held.plan.digest)
+  await approveNext(sut,task.id)
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.results.filter(r=>r.stage==='plan').length,1)
+  assert.equal(done.results.filter(r=>r.stage==='documentation-check').length,1)
+})
+
+test('delegated decisions are opt-in, plan-bound, recorded per exact proposal and revocable',async t=>{
+  const sut=makeSut(t,[result({paths:['file.txt']}),result({proposals:[change('file.txt','after')]})])
+  const task=await startPlanned(sut)
+  const held=await settled(sut,task.id,'awaiting_changes_approval')
+  const proposal=sut.store.get('proposals',held.proposalIds[0])
+  const input={delegated:true,decision:'approve',digest:proposal.digest,planDigest:held.plan.digest,note:'Reviewed delegated change'}
+  assert.throws(()=>sut.workflows.decide(proposal.id,input),/Delegated approval/)
+  sut.workflows.configureDelegation({id:task.id,enabled:true,planDigest:held.plan.digest})
+  assert.throws(()=>sut.workflows.decide(proposal.id,{...input,planDigest:'old'}),/Delegated approval/)
+  sut.workflows.configureDelegation({id:task.id,enabled:false,planDigest:held.plan.digest})
+  assert.throws(()=>sut.workflows.decide(proposal.id,input),/Delegated approval/)
+  sut.workflows.configureDelegation({id:task.id,enabled:true,planDigest:held.plan.digest})
+  sut.workflows.closing=true
+  assert.equal(sut.workflows.decide(proposal.id,input).decision.actor,'delegated_agent')
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'after')
+})
+
+test('a docs-only plan stops an implementation finding before spending a remediation attempt',async t=>{
+  const impact={openApi:none(),other:required('README.md','Run tests')}
+  const sut=makeSut(t,[result({paths:['README.md'],documentation:impact}),result({paths:['README.md'],documentation:impact}),result(),
+    result({findings:[{title:'Broken test',evidence:['test.ts'],severity:'required',recommendation:'Fix the test',repairPaths:['test.ts']}]})])
+  const task=await startPlanned(sut)
+  const held=await settled(sut,task.id,'awaiting_findings_decision')
+  assert.throws(()=>sut.workflows.findings(task.id,'remediate','Fix test'),/authorize implementation files/)
+  assert.equal(sut.store.get('tasks',task.id).attempts,held.attempts)
+})
+
+test('a README finding adds only that path and reaches human review without replaying the plan', async t => {
+  const impact={openApi:none(),other:required('README.md','Recovery')}
+  const sut=makeSut(t,[
+    result({paths:['README.md'],documentation:impact}),
+    result({paths:['README.md'],documentation:impact}),
+    result({proposals:[change('README.md','first version')]}),
+    result(), result({findings:[{title:'Missing recovery step',severity:'required',repairPaths:['README.md'],evidence:['README.md'],recommendation:'Describe replay'}]}),
+    result({proposals:[change('README.md','revised recovery procedure')]}),
+    result(), result()
+  ])
+  const task=await startPlanned(sut,'documentation')
+  await approveNext(sut, task.id)
+  const held=await settled(sut,task.id,'awaiting_findings_decision')
+  const scopes=new ScopeDecisions(sut.store,sut.workflows,new TaskRecovery(sut.store,sut.workflows))
+  const input={taskId:task.id,ids:held.results.at(-1).result.findings.map(f=>f.id)}
+  const preview=scopes.findingPreview(input)
+  scopes.approveFindings({...input,digest:preview.digest,note:'Approve the recovery documentation finding'})
+  const pending=await approveNext(sut,task.id)
+  assert.equal(pending.stage,'documentation')
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(readFileSync(join(task.cwd,'README.md'),'utf8'),'revised recovery procedure')
+  assert.deepEqual(done.results.map(r=>r.stage),['plan','documentation-check','documentation','quality','review','documentation','quality','review','understanding'])
+  assert.deepEqual(sut.store.events(task.id).filter(e=>e.type==='stage_skipped').map(e=>e.data.stage),['execute','simplify'])
+  assert.equal(done.results.at(-1).baseline,done.finalDigest)
+})
+
+test('quality and review share indexed changed paths and test references on the same baseline',async t=>{
+  const sut=makeSut(t,[result(),result()])
+  writeFileSync(join(sut.workspace.path,'value.ts'),'export function exampleValue() { return 1 }\n')
+  writeFileSync(join(sut.workspace.path,'value.test.ts'),'exampleValue()\n')
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Review both files'})
+  sut.workflows.enqueue(task.id)
+  await settled(sut,task.id,'completed')
+  const evidence=sut.store.list('change-evidence')
+  assert.equal(evidence.length,1)
+  assert.equal(evidence[0].files.find(item=>item.path==='value.ts').symbols[0].name,'exampleValue')
+  assert.equal(evidence[0].testCandidates[0].path,'value.test.ts')
+  for (const prompt of sut.prompts) assert.ok(prompt.includes(sut.store.path('change-evidence',evidence[0].id)))
+})
+
+test('OpenAPI navigation links inline and block path references to an operation and flags a missing file', t=>{
+  const sut = makeSut(t)
+  const cwd = sut.workspace.path
+  writeFileSync(join(cwd,'openapi.yaml'),'paths:\n  "/v1/orders": { "$ref": "./orders.yaml" }\n  "/v2/orders":\n    "$ref": "./orders.yaml"\n')
+  writeFileSync(join(cwd,'orders.yaml'),"get:\n  responses:\n    '200':\n      $ref: './missing.yaml#/Response'\n")
+  writeFileSync(join(cwd,'orders.routes.ts'),"ordersRouter.get(\n  '/orders', listOrders)\n")
+  const index = operationIndex({cwd,plan:{paths:['orders.routes.ts'],documentation:{openApi:{paths:['orders.yaml']}}}})
+  assert.deepEqual(index.operations[0].routeCandidates,['/v1/orders','/v2/orders'])
+  assert.deepEqual(index.sourceRoutes[0],{path:'orders.routes.ts',line:1,router:'ordersRouter',method:'GET',relativeRoute:'/orders'})
+  assert.ok(index.references.some(ref=>ref.target==='missing.yaml' && !ref.present))
+})
+
+test('project automatic conduct waits for plan consent then reaches human review without a client', async t => {
+  const sut = makeSut(t, [result({paths:['file.txt']}), result({proposals:[
+    {title:'Change', reason:'Approved change', changes:[{path:'file.txt',content:'after'}]}
+  ]}), result(), result(), result()])
+  sut.workflows.projects.save({...sut.project, autoConduct:true})
+  const input = {projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Apply bounded change'}
+  assert.equal(sut.workflows.create({...input,autoConduct:false}).autoConduct, undefined)
+  const task = sut.workflows.create(input)
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut,task.id,'awaiting_plan_approval')
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve this plan')
+  const done = await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(sut.store.get('proposals',done.proposalIds[0]).decision.actor,'delegated_agent')
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'after')
+})
+
+test('changed shadowing gets one bounded low-effort repair before the first quality review', async t => {
+  const sut = makeSut(t, [result({paths:['new.ts']}), result({proposals:[change('new.ts','shadowed\n')]}),
+    result(), result(), result()], true, {remediate:[result({proposals:[change('new.ts','scoped\n')]})]})
+  const modules = join(sut.repository,'node_modules')
+  writeFileSync(join(sut.repository,'package.json'),JSON.stringify({devDependencies:{eslint:'8.0.0'}}))
+  mkdirSync(join(modules,'eslint'),{recursive:true})
+  mkdirSync(join(modules,'.bin'))
+  writeFileSync(join(modules,'eslint/package.json'),'{"version":"8.0.0"}')
+  writeFileSync(join(modules,'.bin/eslint'),`#!/usr/bin/env node
+const filePath=require('node:path').resolve('new.ts')
+const bad=require('node:fs').readFileSync(filePath,'utf8').includes('shadowed')
+console.log(JSON.stringify([{filePath,errorCount:Number(bad),warningCount:0,messages:bad?[{ruleId:'no-shadow',line:1,column:1,severity:2,message:'Shadowed name'}]:[]}]))`,{mode:0o755})
+  writeFileSync(join(sut.repository,'.codex/review-policy.json'),JSON.stringify({version:1,lintRepairRules:['no-shadow']}))
+  sut.workflows.projects.save({...sut.project,automaticRouting:true,reasoning:'auto'})
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Verify repair routing',autoConduct:true})
+  sut.workflows.enqueue(task.id)
+  const planned=await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve scoped edit')
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.lintEvidence.status,'passed')
+  assert.equal(done.lintEvidence.baseline,done.finalDigest)
+  assert.equal(done.results.filter(r=>r.stage==='quality').length,1)
+  const repair=done.results.find(r=>r.stage==='remediate')
+  assert.equal(repair.requestedRuntime.reasoning,'low')
+  assert.equal(repair.requestedRuntime.model,'gpt-6.2-sol')
+})
+
+test('server conduct leaves product questions for the operator', async t => {
+  const sut = makeSut(t,[result({paths:['file.txt']}),result({questions:['Which public contract should change?']})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Bounded change',autoConduct:true})
+  sut.workflows.enqueue(task.id)
+  const plan = await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,plan.plan.digest,'Approve bounded plan')
+  const held = await settled(sut,task.id,'awaiting_answers')
+  assert.equal(held.proposalIds.length,0)
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+})
+
+test('reconciliation requires an applied human decision and verifies current instruction bytes', async t => {
+  const sut = makeSut(t, [result({ proposals: [{ title: 'Clarify', reason: 'Recorded need', changes: [{ path: 'AGENTS.md', content: 'Revised' }] }] })])
+  const task = sut.workflows.create({ projectId:sut.project.id, profile:'improvement', goal:'Clarify instructions' })
+  sut.workflows.enqueue(task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  const proposal = sut.store.get('proposals', pending.proposalIds[0])
+  assert.throws(() => sut.workflows.reconcileInstructions(task.id), /applied instruction decision/)
+  sut.workflows.decide(proposal.id, { decision:'approve', digest:proposal.digest, note:'Approve displayed revision' })
+  sut.store.put('tasks', pending)
+  writeFileSync(join(sut.repository,'AGENTS.md'), 'Later change')
+  assert.throws(() => sut.workflows.reconcileInstructions(task.id), /content changed/)
+  writeFileSync(join(sut.repository,'AGENTS.md'), 'Revised')
+  assert.equal(sut.workflows.reconcileInstructions(task.id).status, 'completed')
+})
+
+test('recovers a complete recorded execution with repeated identical removals through the approval boundary', async t => {
+  const paths = ['file.txt']
+  const sut = makeSut(t, [result({paths})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Remove obsolete fixture'})
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const outcome = await run(input)
+    outcome.result.planDetails.deletionPaths = paths
+    return outcome
+  }
+  sut.workflows.enqueue(task.id)
+  const waiting = await settled(sut,task.id,'awaiting_plan_approval')
+  const {digest} = await import('../src/files.mjs')
+  const deletion = {path:'file.txt',deleteFile:true,baseSha256:digest(Buffer.from('before'))}
+  const valid = result({questions:[],paths,deliveryDetails:{completedItems:['Remove obsolete file'],deviations:[],remainingWork:[]},
+    proposals:[{title:'Remove fixture',reason:'Obsolete',changes:[deletion,deletion]}]})
+  // Simulate a previously recorded failure, after this exact plan's approval.
+  const failed = {...waiting,status:'failed',stage:'execute',plan:{...waiting.plan,approval:{at:waiting.createdAt,digest:waiting.plan.digest}},
+    invalidOutputs:[{stage:'execute',baseline:waiting.baseline,at:waiting.updatedAt,result:valid}]}
+  sut.store.put('tasks',failed)
+  const cont = sut.workflows.create({projectId:task.projectId,workspaceId:task.workspaceId,parentTaskId:task.id,
+    profile:task.profile,goal:task.goal,continuePlanDigest:waiting.plan.digest})
+  sut.workflows.approvePlan(cont.id,cont.plan.digest,'Approve same plan')
+  const recovered = await settled(sut,cont.id,'awaiting_changes_approval')
+  assert.equal(sut.prompts.length,1)
+  assert.equal(recovered.results.at(-1).recoveredFrom.taskId,task.id)
+  assert.equal(sut.store.get('proposals',recovered.proposalIds[0]).changes.length,1)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+  assert.equal(sut.store.get('tasks',task.id).invalidOutputs[0].result.proposals[0].changes.length,2)
+})
+
+for (const provider of ['claude','gemini']) {
+  test(provider + ' prepares external skills and carries the selected worker through human review', async t => {
+    const skill = '.codex/skills/repo-plan/SKILL.md'
+    const sut = makeSut(t, [
+      result({proposals:[{title:'Prepare plan skill',reason:'Missing procedure',changes:[{path:skill,content:'Fixture external planning procedure'}]}]}),
+      result({paths:['file.txt']}),
+      result({proposals:[{title:'Edit fixture',reason:'Approved change',changes:[{path:'file.txt',content:'after'}]}]}),
+      result(),result(),result()
+    ])
+    sut.waitAttempts=2000
+    installFixtureCli(t,provider,sut.root)
+    t.mock.method(globalThis,'fetch',async url=>{
+      assert.equal(provider,'claude')
+      assert.equal(url,'https://api.anthropic.com/api/oauth/usage')
+      return Response.json({extra_usage:{is_enabled:false}})
+    })
+    const nativeModel=new Model(sut.store.root,{prepareCodex(){assert.fail('Unexpected Codex access')}})
+    const scripted=sut.workflows.model
+    sut.workflows.model={async run(input){
+      const {result}=await scripted.run(input)
+      writeFileSync(join(sut.root,'reply.json'),JSON.stringify(result))
+      return nativeModel.run(input)
+    }}
+    const external = join(sut.root,'external')
+    mkdirSync(external)
+    writeFileSync(join(external,'AGENTS.md'),'External fixture instructions')
+    for (const name of ['repo-simplify','repo-delivery-understanding']) {
+      mkdirSync(join(external,'.codex/skills',name),{recursive:true})
+      writeFileSync(join(external,'.codex/skills',name,'SKILL.md'),'External '+name)
+    }
+    sut.project = sut.workflows.projects.save({...sut.project,instructionsRoot:external,skills:{plan:'repo-plan'}})
+    sut.store.put('settings',{id:'provider',provider})
+    const onboarding=sut.workflows.create({projectId:sut.project.id,profile:'onboarding',goal:'Prepare project skills'})
+    sut.workflows.enqueue(onboarding.id)
+    await approveNext(sut,onboarding.id)
+    assert.equal(readFileSync(join(external,skill),'utf8'),'Fixture external planning procedure')
+    const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Fixture edit'})
+    sut.store.put('settings',{id:'provider',provider:'codex'})
+    sut.workflows.enqueue(task.id)
+    const planned=await settled(sut,task.id,'awaiting_plan_approval')
+    sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve fixture plan')
+    await approveNext(sut,task.id)
+    const done=await settled(sut,task.id,'ready_for_manual_review')
+    assert.ok(done.results.every(record=>record.requestedRuntime.provider===provider))
+    assert.match(sut.prompts[1],/Fixture external planning procedure/)
+    assert.equal(sut.store.get('tasks',onboarding.id).results[0].requestedRuntime.provider,provider)
+  })
+}
+
+test('repeat review binds a fresh read-only activity to the original checkout and instructions',async t=>{
+  const sut=makeSut(t,[result(),result()])
+  const original=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Inspect fixture'})
+  sut.workflows.enqueue(original.id)
+  await settled(sut,original.id,'completed')
+  const frozen=sut.store.get('snapshots',original.snapshotId)
+  const request={id:original.id,instructionDigest:frozen.digest,provider:'gemini'}
+  writeFileSync(join(sut.repository,'AGENTS.md'),'Changed project rules')
+  assert.throws(()=>sut.workflows.repeatReview({...request,instructionDigest:'stale'}),/digest/)
+  const replay=sut.workflows.repeatReview(request)
+  assert.equal(replay.snapshotId,original.snapshotId)
+  assert.equal(replay.repeatedReviewId,original.id)
+  assert.deepEqual(replay.results,[])
+  assert.equal(replay.project.providerPolicy.provider,'gemini')
+  writeFileSync(join(sut.workspace.path,'file.txt'),'changed checkout')
+  assert.throws(()=>sut.workflows.repeatReview(request),/checkout changed/)
+})
+
+test('a failed hook resumes the same stage only with the original applied proposal', async t => {
+  const {verifyHookEvidence} = await import('../src/agent-hooks.mjs')
+  const {proposalDigest} = await import('../src/proposals.mjs')
+  const sut = makeSut(t,[result({}),result({})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Verify recovery'})
+  const proposal = {id:'fixture-patch',taskId:task.id,changes:[],status:'applied',title:'Approved fixture'}
+  proposal.digest = proposalDigest(proposal)
+  proposal.decision = {decision:'approve',digest:proposal.digest}
+  sut.store.put('proposals',proposal)
+  task.proposalIds.push(proposal.id)
+  sut.store.put('tasks',task)
+  const run = sut.workflows.model.run
+  sut.workflows.model.run = async () => verifyHookEvidence([{event:'Stop'}],[])
+  sut.workflows.enqueue(task.id)
+  const failed = await settled(sut,task.id,'failed')
+  assert.match(failed.error,/quality.*Missing: Stop/)
+  assert.deepEqual(failed.nativeHookCheckpoint.applied,[{id:proposal.id,digest:proposal.digest}])
+  sut.store.put('proposals',{...proposal,title:'Altered fixture'})
+  assert.throws(()=>sut.workflows.enqueue(task.id),/Applied proposal changed/)
+  sut.store.put('proposals',proposal)
+  sut.workflows.model.run = run
+  sut.workflows.enqueue(task.id)
+  const completed = await settled(sut,task.id,'completed')
+  assert.deepEqual(completed.results.map(record=>record.stage),['quality','review'])
+})
+
+test('a malformed review answer is retained privately and repaired in the same activity', async t => {
+  const {parseFinalAnswer} = await import('../src/review-output.mjs')
+  const sut = makeSut(t,[result({}),result({})])
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Review fixture'})
+  const run = sut.workflows.model.run
+  sut.workflows.model.run = async input => {
+    sut.workflows.model.run = run
+    return parseFinalAnswer('{} trailing')
+  }
+  sut.workflows.enqueue(task.id)
+  await settled(sut,task.id,'completed')
+  assert.equal(sut.store.list('invalid-review-answers')[0].raw,'{} trailing')
+  assert.equal(sut.store.events(task.id).filter(e=>e.type==='review_response_retry').length,1)
+  assert.match(sut.prompts[0],/Correct only the JSON formatting/)
+})
+
+test('private rename verification rejects changed SQL, values, public names and incomplete references',async()=>{
+  const {privateRenameEvidence} = await import('../src/private-renames.mjs')
+  const before = 'const limit = 8; export class Repo { private block() { return `SELECT ${limit}` } list() { return this.block() } }'
+  const after = before.replaceAll('block','readBlock').replaceAll('limit','candidateLimit')
+  assert.equal(privateRenameEvidence('repo.ts',before,after).renamed.length,2)
+  for (const changed of [after.replace('8','12'),after.replace('SELECT','DELETE'),after.replace('list','all'),after.replace('this.readBlock','this.block')])
+    assert.equal(privateRenameEvidence('repo.ts',before,changed),null)
+})

@@ -1,0 +1,62 @@
+// Provider usage is cumulative processing volume, not a monetary cost estimate.
+export function usageBreakdown(usage) {
+  const valid=value=>Number.isSafeInteger(value)&&value>=0
+  if(!usage||!valid(usage.input_tokens)||!valid(usage.output_tokens))return null
+  const cached=valid(usage.cached_input_tokens)&&usage.cached_input_tokens<=usage.input_tokens?usage.cached_input_tokens:null
+  return {input:usage.input_tokens,cached,uncached:cached===null?null:usage.input_tokens-cached,output:usage.output_tokens,total:usage.input_tokens+usage.output_tokens}
+}
+// The event journal receives provider usage before parsing or contract validation.
+export function isStageUsageEvent(event) {
+  if (event.type === 'model') return ['thread.started','usage'].includes(event.data?.type)
+  return ['stage_started','failed','interrupted','interrupted_on_restart','invalid_execution_output','invalid_documentation_output','invalid_review_output','invalid_plan_output'].includes(event.type)
+}
+export function taskUsage(task, events = []) {
+  const outputs = [...(task.results || []), ...(task.invalidOutputs || []), ...(task.deliveryUsage || [])]
+  const byThread = new Map()
+  let stage, call
+  for (const event of events) {
+    if (event.type === 'stage_started') { stage = event.data.stage; call = null }
+    if (event.type === 'model' && event.data.type === 'thread.started' && stage) {
+      call = { stage, at:event.at, threadId:event.data.threadId }
+      byThread.set(call.threadId, call)
+    }
+    if (call && event.type === 'model' && event.data.type === 'usage') {
+      call.usage = event.data.usage
+      call.seconds = Math.max(0, Math.round((Date.parse(event.at) - Date.parse(call.at)) / 1000))
+    }
+    if (call && ['failed','interrupted','interrupted_on_restart','invalid_execution_output','invalid_documentation_output','invalid_review_output','invalid_plan_output'].includes(event.type))
+      call.reason = event.data?.error || event.data?.reason || event.type
+  }
+  const knownThreads = new Set(outputs.map(record => record.threadId).filter(Boolean))
+  const calls = outputs.map(record => {
+    let emitted = byThread.get(record.threadId)
+    // Some older accepted outputs omitted the thread ID. Match one usage
+    // occurrence in the same stage, without consuming a known rejected call.
+    if (!record.threadId && record.usage && record.at && !task.deliveryUsage?.includes(record)) {
+      emitted = [...byThread.values()].reverse().find(call => !knownThreads.has(call.threadId) &&
+        call.stage === record.stage && call.at <= record.at && (!call.reason || record.validationError) &&
+        call.usage?.input_tokens === record.usage.input_tokens && call.usage?.output_tokens === record.usage.output_tokens &&
+        call.usage?.cached_input_tokens === record.usage.cached_input_tokens)
+    }
+    if (emitted) byThread.delete(emitted.threadId)
+    return { ...emitted, ...record, usage: emitted?.usage || record.usage, reason:record.validationError || emitted?.reason }
+  })
+  const stages = [...calls, ...byThread.values()].sort((a,b) => (a.at || '').localeCompare(b.at || '')).map(record => ({
+    stage:record.stage, at:record.at, promptCharacters:record.contextMetrics?.promptCharacters ?? null,
+    seconds:record.seconds, reason:record.reason, threadId:record.threadId, usage:usageBreakdown(record.usage),
+  }))
+  const research=(task.questionCheckpoints||[]).flatMap(question=>(question.research||[]).filter(record=>!record.reusedFrom).map(record=>usageBreakdown(record.usage)))
+  const decisions=[...new Map((task.decisionAssessments||[]).filter(record=>record.providerRequests>0).map(record=>[record.id,record])).values()].map(record=>usageBreakdown(record.usage))
+  const records=[...stages.map(stage=>stage.usage),...research,...(task.findingAnswers||[]).map(item=>usageBreakdown(item.usage)),...decisions].filter(Boolean)
+  const sum=key=>records.reduce((total,record)=>total+(record[key]||0),0)
+  const recorded=sum('total'),unattributed=Math.max(0,(task.tokens||0)-recorded)
+  const cached=sum('cached'),unknownCacheInput=records.filter(record=>record.cached===null).reduce((total,record)=>total+record.input,0)
+  // Never subtract more verified cache than the recorded task counter can support.
+  const total=Math.max(task.tokens||0,recorded)
+  const counted=task.limits?.tokenBasis==='uncached_output'?total-cached:total
+  const warningMilestone=Math.floor(counted/1000000)
+  return {warningMilestone,warningInterval:1000000,tokenPolicy:'warning_only',stages,input:sum('input'),uncached:sum('uncached'),cached,output:sum('output'),total,unattributed,unknownCacheInput,
+    budgetTokens:counted,
+    tokenBasis:task.limits?.tokenBasis||'total'}
+}
+export const budgetTokens=task=>taskUsage(task).budgetTokens

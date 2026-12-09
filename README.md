@@ -1,0 +1,157 @@
+# Engineer Factory
+
+Engineer Factory is a local dashboard that turns a pull request or issue into a reviewable engineering activity. Connect a Git checkout, bring in the context, and review the evidence before anything ships. Each developer uses their own accounts. The local dashboard supports **Portuguese (`PT-BR`)** and **English (`EN`)** via a sidebar language toggle.
+
+**Project-owned workflows.** The Factory itself runs on Node.js, but your project does not have to. Each repository owns its architecture, commands, tests, skills, and hooks. A workflow still needs the project-specific setup and tools it uses.
+
+Select **Codex** (primary/default), **Gemini through Google Antigravity (`agy`)**, **Claude Code**, or an **OpenAI-compatible** endpoint (Ollama / vLLM) as the Factory worker. Each activity can override the default for the entire flow or for individual stages. **Codex, Gemini (`agy`) and Claude Code are validated in live usage; local Ollama (`openai-compatible`) is partially validated live (`readiness`, structured `test-triage`, and read-only `question` on `qwen2.5-coder:7b`, while heavier multi-stage `plan`/`execute`/`code-review` flows are best kept on Codex/Gemini or larger-context models).**
+
+![Engineer Factory animated architecture flow showing feature delivery with digest-bound human approvals and read-only GitHub PR review.](docs/assets/engineer-factory-flow.gif)
+
+*Engineer Factory at a glance: feature delivery flows from Jira/Linear issues or local Git checkouts through frozen instructions, isolated worktrees, Bubblewrap (`bwrap`) sandboxes, digest-bound human approvals, and pluggable subscription workers; read-only PR reviews (`Revisar`) run Quality and independent Code Review on a pinned snapshot without modifying files or posting to GitHub. Also available as a [static SVG diagram](docs/assets/engineer-factory-architecture.svg) and [MP4 video](docs/assets/engineer-factory-flow.mp4).*
+
+## Two ways to use it
+
+### Review a GitHub pull request
+
+![GitHub PR link enters the Factory, passes through Quality and independent Code Review, and produces a review report.](docs/assets/pr-review-flow.svg)
+
+Import the PR link and any connected issue context you want the review to consider. Use **Revisar** for a read-only activity. **Quality** checks correctness, scope, contracts and available evidence; **Code Review** checks regressions and consumer impact. Read the consolidated findings in the dashboard or export an HTML report. This flow does not change the reviewed files, post comments, approve the PR, or merge it.
+
+### Take a Jira or Linear issue to human review
+
+![A Jira or Linear issue enters the Factory, moves through planning and approved code changes, then goes to Quality, Code Review, and a human handoff.](docs/assets/feature-delivery-flow.svg)
+
+Import an issue with a configured Jira or Linear connection, select the project, and start **Implementar**. Approve the plan, review the proposed changes before they are applied to the worktree, and inspect the final diff and evidence after the quality checks and code review. The handoff is **ready for human review**, not a merge or release.
+
+> **Backlog triage across projects:** You can also import 1–10 Jira or Linear links into **Triar backlog** (`backlog-triage`) against any project's configured base branch, see which cards are already covered vs ready to implement, and promote selected or ready cards straight onto the activity pipeline with one click (`task.triage-promote`).
+
+## Dashboard previews
+
+| Activities & bespoke stage visuals (`EN` / `PT-BR`) | Digest-bound diff approval gate |
+| --- | --- |
+| ![Activities dashboard with EN/PT-BR switcher and Engineer Factory stage visuals.](docs/assets/dashboard-activities.png) | ![Digest-bound diff approval modal showing the Worktree & Digest Forge stage banner and exact before/after patch.](docs/assets/dashboard-digest-gate.png) |
+
+![Read-only PR review handoff modal showing the Quality and Independent Code Review Lab stage banner and validation gaps.](docs/assets/dashboard-pr-review.png)
+
+*Real dashboard captures generated against a synthetic demo project (`acme-payments-api`). You can also inspect a [sample exported HTML PR review report](docs/assets/sample-pr-review-report.html).*
+
+## Start with a coding assistant
+
+This repository ships an interactive [`/install-factory`](skills/install-factory/SKILL.md) skill (also wired under `.claude/skills/install-factory/SKILL.md`). Open **Codex, Gemini (`agy`), or Claude Code inside this Engineer Factory checkout** and run `/install-factory`, or paste:
+
+> Help me set up Engineer Factory and configure my projects. Read README.md and docs/HOW_TO_USE.md, check prerequisites, detect which primary worker I already have installed/connected (defaulting to Codex if available, or using Gemini/Claude/Ollama as my primary), install dependencies accordingly, start the local dashboard, and configure Connections (primary worker, optional local Ollama/OpenAI-compatible endpoint, and GitHub/Jira/Linear connectors). Then ask which local Git projects I want to register, inspect them read-only (`AGENTS.md`, skills under `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, or `skills/`, worktree scripts, and unit/integration test suites), and help me configure the projects, custom activities, and focused test recipes. Let me review and approve every proposed change before anything is modified.
+
+### Try a read-only PR review in 60 seconds
+
+You do not need to modify a target repository to try Engineer Factory:
+
+1. Start the dashboard (`pnpm start` or `npm start`) and open **http://127.0.0.1:4328** (switch to **EN** in the sidebar if preferred).
+2. Select your worker under **Connections** (`Codex` or `Gemini (agy)`).
+3. Register any local Git checkout under **Projects**, then open **Factory Reviews** (or start **Revisar** with a GitHub PR link) to inspect the pinned snapshot and generate a consolidated review report + HTML export — with zero writes to the repository and nothing posted to GitHub.
+
+## Start the dashboard yourself
+
+Use Linux, Git, Node.js 24+ and pnpm 12.21.0. Install the official CLI for your selected worker. Linux features such as isolated lint, project hooks and script calculators also use Bubblewrap (`bwrap`).
+
+```sh
+pnpm install --frozen-lockfile
+pnpm start
+```
+
+**Linux is validated.** The [platform guide](docs/VALIDATION.md#platform-setup) documents two additional setups: Windows with WSL 2 and macOS with a Linux VM. Both await testing on their respective hosts.
+
+Alternatively, use `npm ci` and `npm start`. Open **http://127.0.0.1:4328**. To check the running server from a second terminal, run `node scripts/http-smoke.mjs`.
+
+## Connect your first project
+
+1. Clone your project locally and check out the branch you want to prepare. It needs at least one commit.
+2. In **Projetos → Adicionar projeto**, enter the project's checkout root.
+3. **First time using the Factory in this repo?** For an external instruction source, enter its existing directory under **Pasta externa das instruções e skills**. Select **Preparar este repositório para a Factory**. This registers the current local folder and opens a preparation request. Review the goal, create the activity and start it. Approve the proposed instructions you want. Use the project's normal Git workflow to commit the approved files.
+4. **Already have project instructions?** Select the local instruction branch (for example `main` or `develop`) and the activity base under **Opções do projeto**. Click **Conferir branch** to see the exact revision and missing procedures. For a prepared folder registration, open that same project's configuration and choose **Usar instruções de uma branch**. Plain Git worktrees are the default when the branch has no wrapper. Missing stage skills appear in the preview and can be added when your team needs those activities. A project with a custom wrapper uses its verified procedure. Save the displayed configuration.
+5. Open **Atividades → Nova atividade**, choose **Entender** or **Implementar**, describe the outcome and create the activity. The detail page shows its next action. **Ver o que falta configurar** checks available flows without a model call.
+
+To ask the assistant for a custom wrapper, select **Propor scripts/worktree.cjs** in **Preparar projeto**. Describe which local templates, dependencies or generated files a fresh worktree needs. Review the proposed copy rules, commit the approved wrapper through your project workflow and check the branch again to enable it.
+
+The preview checks `AGENTS.md`, the project skills and the worktree procedure. Each project owns its architecture, tests, dependency setup and delivery rules. Keep local state and credentials in the private data directory (default `.data/`). Use `ENGINEER_FACTORY_DATA` for another private directory and `ENGINEER_FACTORY_PORT` for another port.
+
+For a complete step-by-step walkthrough (starting from scratch, onboarding an existing repo with `AGENTS.md`/skills, configuring GitHub CLI / Jira MCP / Linear MCP / Ollama, and running deterministic focused tests), see the **[How to Use guide](docs/HOW_TO_USE.md)**.
+
+For assistant or CLI access, run `node factory/cli.mjs --help` and use the running server's application commands. See [how to use](docs/HOW_TO_USE.md), [operations](docs/OPERATIONS.md), the [command contract](docs/API_CONTRACT.md), [validation](docs/VALIDATION.md), and the [workflow diagrams](docs/workflow-diagrams.md).
+
+## How to get the most out of Engineer Factory
+
+Engineer Factory shines most when you treat it as a **parallel engineering control plane** rather than a single-turn chat box.
+
+### 1. Dashboard vs. opening your coding assistant inside `engineer-factory`
+- **Use your preferred assistant (`Codex`, `Gemini / agy`, or `Claude Code`) inside this folder** for **setup and batch operations**: initial installation (`/install-factory`), inspecting repositories read-only to configure `project.test-recipes`, binding existing skills (`project.bind-skill`), building custom flows (`project.custom-activities`), or driving batch CLI commands via `node factory/cli.mjs`.
+- **Use the local dashboard (`http://127.0.0.1:4328`)** for **daily execution and review**: running multiple activities concurrently (default up to 10 stages in parallel, configurable to unlimited), approving plans/diffs, inspecting consolidated PR reports, and running contextual Q&A on findings.
+
+### 2. Recommended daily loop: Triage → Auto-Conduct → Human Review
+1. **Start with Backlog Triage (`Triar backlog`):** Paste 1–10 Jira or Linear links against the project's base branch. Factory checks what is already covered, what needs a product decision, and what is ready — then use **Queue ready cards in pipeline** (`task.triage-promote`) to create isolated `feature/<CARD>` activities in one click.
+2. **Enable `autoConduct` to run almost hands-free after plan approval:**
+   - **What runs automatically with `autoConduct` enabled:** once you approve the initial **`plan`** (locking the exact file allowlist and post-execute stages), the server automatically applies verified in-scope proposals, runs isolated `bwrap` ESLint, runs Quality + Code Review, and auto-remediates required in-scope findings (up to `maxRemediationRounds`) until the activity reaches **`ready_for_manual_review`**.
+   - **What always stays human-gated (by design):** the initial **`plan`** approval, any blocking product/architecture question or scope expansion, and every Git delivery step (commit, push, PR publication).
+   - **Turn on desktop notifications** (`settings.notifications`) so you can run 3–5 independent activities in parallel across separate worktrees and only step in when notified.
+3. **Keep lean tasks fast without weakening production code:** On plan approval, Factory automatically recommends a lean route (`execute → ESLint → review`, skipping redundant stages) for **`test_only`** and **`docs_only`** changes, while keeping the full pipeline pre-selected for any production code edit — and automatically re-enabling `documentation-check` + `quality` if `execute` touches production files unexpectedly.
+
+### 3. Mix workers and deterministic tests for higher quality at lower cost
+- **Cross-model PR reviews:** In **Factory Reviews** (`Reviews da Factory`) or per-stage routing (`stageProviders`), run **Quality** on one worker family (for example **Codex**) and **Code Review** on another (**Gemini `agy`**). Independent models inspecting the same frozen snapshot catch more regressions than a single pass.
+- **Zero-token passing tests + local failure triage:** Configure `project.test-recipes` (`isolated` in `bwrap` for unit tests and `integration` with explicit operator confirmation for Docker/DB suites). Passing runs spend **0 AI tokens**; failing runs can route `test-triage` to a local **Ollama (`openai-compatible`)** model (such as `qwen2.5-coder:7b`) or a low-effort worker so your primary model only receives compact failure causes instead of raw logs.
+- **Keep your strongest primary worker on heavy stages:** Use **Codex** or **Gemini (`agy`)** for `plan`, `execute`, and `review`, and reserve local 7B models for lightweight stages (`test-triage`, `question`).
+
+### 4. Compound quality over time
+- **Reuse skills you already have:** Open **Projects → Skills & flows** to turn existing skills in `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, or `skills/` into 1-click activities or reusable multi-step project pipelines.
+- **Track and eliminate rework:** Check **Factory Improvements** (`product.improvements`) periodically to monitor `firstPassHandoffs` and `reworkCauses`, and use **Improve project instructions** (`improvement`) on triaged findings to turn recurring review comments into crisp project rules.
+
+## Context, custom project skills and PR drafts
+
+- **Multi-directory project skills & custom activities:** Engineer Factory discovers project-owned `SKILL.md` files across `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, and `skills/` from the configured instruction source (read-only discovery; no scripts are executed). In **Projects → Skills & flows** (or via `project.custom-activities` and `project.bind-skill`), operators can convert any discovered skill into a 1-click activity, bind an existing skill to a standard stage (`plan`, `review`, `draft-pr`, etc.), or compose reusable **project custom activities** chaining built-in stages and `skill:<name>` stages in any order (with optional per-step provider/model/effort). Read-only skill stages cannot propose edits; write skill stages always require an approved `plan` stage beforehand and route every file edit through digest-bound human proposals.
+- **Context builder:** If the project provides a context builder, open **Ver o que falta configurar → Gerar contexto do repositório**. For a registered worktree, open the activity form, choose the worktree, select `repo-agent-context` under **Escolher skill especializada** and click **Gerar contexto no checkout selecionado**. The result lists the private directory and generated files. This action runs locally without starting an activity.
+- **PR drafts:** Open **Ver o que falta configurar** to see the selected template or the reason it could not be selected. New activities freeze the template together with the PR skill. Projects with an inline PR format can keep using it.
+
+## Subscription and local workers
+
+| Worker | CLI / SDK / Endpoint | Validation status | Notes |
+| --- | --- | --- | --- |
+| **Codex** | OpenAI Codex SDK | **Validated (primary)** | Default worker; installed with `npm ci` / `pnpm install`; supports native hooks. |
+| **Gemini (Antigravity)** | `agy` CLI | **Validated** | Sign in interactively with `agy`. Runs headless with a pinned Gemini model (`useG1Credits: false`), text-only streaming input (attached images are omitted with an explicit notice and validation gap rather than blocking the flow), and workspace hooks. |
+| **Claude Code** | `claude` CLI | **Validated** | Validated live across all activity profiles, delivery planning, test triage and Factory Reviews. Requires `claude auth login` with extra usage disabled on Linux file-backed OAuth sessions, supports approved PNG/JPEG/WebP attachments, and uses native hook settings. |
+| **OpenAI-compatible** | Ollama / vLLM / HTTP | **Partially validated (Ollama)** | Live-validated on local Ollama (`qwen2.5-coder:7b`) for `readiness`, structured `test-triage`, and read-only `question`; full multi-stage `plan`/`execute`/`code-review` flows require larger context windows than Ollama's 4096-token default and stronger models than 7B (recommended for lightweight stages while keeping Codex/Gemini as primary). Configure in **Connections → Local / OpenAI-compatible endpoint** (or via `ENGINEER_FACTORY_OPENAI_BASE_URL`, `ENGINEER_FACTORY_OPENAI_MODEL`, and optional `ENGINEER_FACTORY_OPENAI_API_KEY`). Requires HTTPS or loopback HTTP, runs read-only with tools disabled. |
+
+### Installation and routing
+
+- **Optional dependencies:** Install with `npm ci --omit=optional` for a Gemini-only or Claude-only setup; a normal `npm ci` also installs the Codex SDK.
+- **Default and per-stage overrides:** Set the Factory default worker under **Conexões** before preparing your first project. New activities freeze their worker selections at creation: stage overrides take precedence over the flow selection, which inherits the Factory default. Saved flow templates can store both.
+- **CLI commands:** Use `factory.provider` (for example `{"provider":"gemini"}`) and `task.create` with optional `provider` and `stageProviders` (for example `{"provider":"gemini","stageProviders":{"review":"codex"}}`). Existing activities keep their saved routing.
+- **Folder-based preparation:** **Adicionar projeto → Usar arquivos de uma pasta local** accepts separate absolute paths for the Git checkout and its project-owned instruction directory (which can start empty). Run **Preparar projeto**, review the proposed files, and approve their displayed digest.
+- **Read-only model boundary and hooks:** Model stages receive frozen instructions and bounded source evidence with tools disabled. Project hooks run inside a private per-stage workspace through the read-only Bubblewrap dispatcher and require callback evidence before a result is accepted. See [operations](docs/OPERATIONS.md) and the [command contract](docs/API_CONTRACT.md) for provider-specific hook and authentication details.
+
+## Contributing
+
+Contributions, bug fixes, and workflow improvements are welcome — and we strongly encourage **dogfooding Engineer Factory on itself** to build, review, and measure your change before opening a PR:
+
+1. **Register your local `engineer-factory` checkout in Engineer Factory:**
+   - Start your local Factory instance (`pnpm start`) and register the `engineer-factory` repo under **Projects → Add project** (using `AGENTS.md`, `docs/`, and the bundled `.codex/skills/`).
+   - Because write activities always run inside a **private isolated clone or separate Git worktree**, working on Engineer Factory through Engineer Factory never mutates the live checkout serving your dashboard and never self-restarts or auto-commits.
+   - All core profiles (**Implementar**, **Corrigir**, **Revisar**, **Entender**, **Rascunho de PR**, and **Plano de commits**) work out of the box via the bundled `.codex/skills/` — and you can also configure focused test recipes (`project.test-recipes` with `node --test {paths}`) or compose custom flows under **Projects → Skills & flows**.
+2. **Prove your fix or improvement with behavioral tests and Factory metrics:**
+   - Add or update behavioral tests with `makeSut` in `tests/` covering state transitions, stale digests, filesystem boundaries, or recovery paths (see [AGENTS.md](AGENTS.md)).
+   - Run standalone validation and include the output in your PR:
+     ```sh
+     pnpm test
+     node scripts/http-smoke.mjs
+     ```
+   - Include **evidence and metrics from Engineer Factory** in your PR description:
+     - Activity summary from `task.inspect` (stages run, timing, token usage, and consolidated Quality / Code Review verdict or exported HTML highlights);
+     - For reliability or workflow improvements, include before/after operational signals from **Factory Improvements** (`node factory/cli.mjs product.improvements` — `firstPassHandoffs`, `reworkCauses`, `deliveryChecks`, and failure/retry counts).
+3. **Keep PRs clean and product-independent:**
+   - Follow [AGENTS.md](AGENTS.md): keep Engineer Factory independent of any target project's ORM, framework, or validation rules; never commit `.data/`, credentials, or local machine paths; report real-provider validation honestly.
+
+## License
+
+Engineer Factory is **source-available** under the [Functional Source License, Version 1.1, MIT Future License (`FSL-1.1-MIT`)](LICENSE).
+
+- **Permitted:** You may use, copy, modify, and redistribute the software for internal use (personal or inside an organization), non-commercial education, non-commercial research, and non-competing professional services.
+- **Restricted:** You may not offer the software to others as a competing commercial product or service.
+- **Future open-source conversion:** Each released version automatically converts to the MIT License two years after it is made available.

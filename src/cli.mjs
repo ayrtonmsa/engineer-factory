@@ -1,0 +1,33 @@
+import { activityProgress, watchTask } from './activity-progress.mjs'
+import { resolve, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { readFileSync } from 'node:fs'
+
+const root = resolve(process.env.ENGINEER_FACTORY_DATA || process.env.ENGINEER_LOOP_DATA || join(dirname(fileURLToPath(import.meta.url)), '..', '.data'))
+const [command, file, cwd] = process.argv.slice(2)
+if (!command || command === '--help') {
+  process.stdout.write('Engineer Factory CLI\nUse: node src/cli.mjs <command> [input.json]\nThe local server must be running. CLI and browser use the same authorization and state transitions.\nSkill lookup: node src/cli.mjs skill.resolve repo-name /absolute/checkout\nCommands: factory.provider, settings.notifications, source.import, lint.preflight, skill.resolve, skill.context-build, skill.calculate, overview, project.hooks-preview, project.hooks-enable, project.hooks-disable, project.prepare, project.setup-preview, project.setup, project.save, project.worktree.configure, project.diagnose, project.readiness, workspace.create, workspace.existing, workspace.register, proposal.transfer-preview, proposal.transfer, workspace.recover, task.create, split.preview, split.approve, split.keep, split.answer, split.advance-preview, split.advance, task.organize, task.review-response, task.start, task.resume-output, task.retry-rejected, task.continue-plan, task.model, task.inspect, task.progress, task.watch, task.stop, task.approve-plan, task.findings, task.integrate, proposal.hunks, proposal.revise, proposal.decide, task.reconcile-instructions, feedback.save, history.import, connector.save, connector.connect, connector.read, decisions.status, decisions.configure, decisions.key, decisions.verify, decisions.calibrate, decisions.advise, project.skills, git.prepare, git.prepare-progress, git.prepare-imported-pr, git.checkout, task.scope-preview, task.scope-amend, task.delegation, task.triage-effort, task.lint-report, task.revise-plan, task.documentation-omit-preview, task.omit-documentation, task.documentation-retry-preview, task.retry-documentation, task.recovery-preview, task.recover-delivery, task.budget, question.research, question.resolve, question.cancel, question.reuse, findings.select, dependencies.prepare, dependencies.approve, findings.scope-preview, findings.scope-approve, artifact.path-preview, artifact.path-approve, artifact.import, artifact.approve, validation.failure, proposal.reverse, proposal.recover, context.promote, review.ask-finding, task.review-html, task.report, project.enable-skill-catalog, git.suggest, git.replan-preview, git.replan, git.correct-hook, pr.draft, pr.draft-file-preview, pr.save-draft, git.plan, git.commit, git.publish-plan, git.publish, pr.plan, pr.publish, agent.ask.\n')
+} else {
+  const session = JSON.parse(readFileSync(join(root, 'session.json'), 'utf8'))
+  const input = command === 'skill.resolve' && cwd ? {skill:file,cwd:resolve(cwd)} : file ? JSON.parse(readFileSync(resolve(file), 'utf8')) : {}
+  const request = command => fetch(session.origin + '/api/command', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Engineer-Token': session.token }, body: JSON.stringify({ command, input }) })
+  if (command === 'task.watch') {
+    await watchTask(async () => {
+      const response = await request('task.progress')
+      const view = await response.json()
+      if (!response.ok) throw new Error(view.error || 'Unable to read activity progress.')
+      return view
+    }, state => process.stdout.write(state + '\n'))
+  } else {
+    const response = await request(command)
+    let result = await response.json()
+    if (response.ok && command === 'task.progress' && result.progress === undefined) {
+      const inspection = await request('task.inspect')
+      if (!inspection.ok) throw new Error('Unable to inspect activity progress.')
+      const { task, events, proposals } = await inspection.json()
+      result = {status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, lastEvent:events.at(-1)||null, progress:activityProgress(task,events,proposals)}
+    }
+    if (!response.ok) { process.stderr.write(result.error + '\n'); process.exitCode = 1 }
+    else process.stdout.write(JSON.stringify(result, null, 2) + '\n')
+  }
+}

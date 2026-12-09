@@ -1,0 +1,26 @@
+node_modules/
+.data/
+.env*
+!.env.example
+preservation/
+/.worktrees/
+
+# Local credentials and machine configuration
+.aws/
+.npmrc
+.codex/auth.json
+.codex/config.toml
+auth.json
+credentials.json
+*.pem
+*.key
+# Generated diagnostics and editor/OS files
+*.log
+coverage/
+dist/
+.DS_Store
+Thumbs.db
+__pycache__/
+
+# Runtime data can be shared through a private directory link during migration.
+/.data

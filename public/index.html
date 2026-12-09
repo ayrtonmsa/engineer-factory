@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Engineer Factory</title><link rel="stylesheet" href="/styles.css"></head>
+<body>
+  <aside><a class="brand" href="#projects">◈ Engineer Factory<span>Seu trabalho, com contexto.</span></a><nav aria-label="Navegação principal"><a href="#projects">Projetos</a><a href="#tasks">Atividades</a><a href="#factory">Reviews da Factory</a><a href="#improvements">Melhorias do Engineer Factory</a><a href="#connections">Conexões</a></nav><div class="locale-switch" role="group" aria-label="Idioma / Language"><button type="button" data-locale="pt-BR" aria-pressed="true">PT-BR</button><button type="button" data-locale="en" aria-pressed="false">EN</button></div><div class="aside-note">Execução local<br>Instruções por projeto<br>Decisões sob seu controle</div></aside>
+  <main><header><div><span class="eyebrow">ESPAÇO DE ENGENHARIA</span><h1 id="heading">Projetos</h1></div><div class="project-picker"><label for="project">Projeto ativo</label><select id="project"><option value="">Selecione um projeto</option></select><button id="refresh" class="quiet">Atualizar</button></div></header>
+    <section id="attention" class="attention" aria-label="Atenção em todos os projetos" hidden>
+      <details id="attention-details"><summary id="attention-summary">Atividades precisam de atenção</summary><p class="muted">Todos os projetos · abra uma atividade para responder ou continuar.</p><div id="attention-list"></div></details>
+      <p id="attention-status" class="muted" role="status" aria-live="polite" aria-atomic="true"></p>
+    </section>
+    <div id="notice" role="status" hidden></div><section id="view" aria-live="polite"></section>
+  </main>
+  <dialog id="dialog"><form method="dialog"><button class="close" aria-label="Fechar">×</button></form><div id="dialog-content"></div></dialog>
+  <script type="module" src="/app.js"></script>
+</body></html>
