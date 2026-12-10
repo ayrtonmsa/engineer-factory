@@ -128,7 +128,7 @@ export class Model {
       const session = agentHooks && project.provider !== 'openai-compatible' && subscriptionHooks(project.provider, agentHooks, cwd, snapshotStage)
       let mcpSession = null
       try {
-        const enableMcpRead = ['gemini', 'claude'].includes(project.provider) && schema !== intentSchema && !evidence?.packedReview && Boolean(cwd)
+        const enableMcpRead = ['gemini', 'claude'].includes(project.provider) && schema !== intentSchema && !evidence?.packedReview && !evidence?.testTriage && Boolean(cwd)
         mcpSession = enableMcpRead
           ? prepareReadMcpSession(project.provider, {
               cwd,
@@ -142,25 +142,28 @@ export class Model {
         const check=await readiness(project.provider, workspace, signal, session?.home, this.root)
         assert(check.status==='ready', project.provider + ': ' + check.reason)
         if (omittedImages) onEvent?.({ type: 'images_omitted', provider: project.provider, count: omittedImages })
+        if (session?.unsupported?.length) onEvent?.({ type: 'project_hooks_unsupported', provider: project.provider, hooks: session.unsupported })
         const receipt={}
-        const context=schema===intentSchema || evidence?.packedReview ? '' : workspaceContext(cwd, project, { ...evidence, mcpRead: Boolean(mcpSession) })
+        const context=schema===intentSchema || evidence?.packedReview || evidence?.testTriage ? '' : workspaceContext(cwd, project, { ...evidence, mcpRead: Boolean(mcpSession) })
         const imageNotice = omittedImages ? `\nHOST NOTICE: ${omittedImages} attached image(s) were omitted because ${project.provider === 'gemini' ? 'Gemini (agy) stream-json' : 'this OpenAI-compatible integration'} accepts text only. Do not claim to have inspected visual contents; record visual inspection as missing evidence.` : ''
         const advisory = (session?.snapshotAdvisory ? '\nPROJECT SNAPSHOT REVIEW\n' + session.snapshotAdvisory : '') + imageNotice
         const section = '\n\nFROZEN PROJECT INSTRUCTIONS '
         const boundary = snapshotStage && project.provider === 'gemini' ? prompt.indexOf(section) : -1
         const packet = boundary < 0 ? prompt + context + advisory :
           prompt.slice(0,boundary) + advisory + context + prompt.slice(boundary)
-        const result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,...(project.provider === 'claude' && {model:project.model || undefined,reasoning:project.reasoning})})
+        const result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,...(['claude','gemini'].includes(project.provider) && {model:project.model || undefined,reasoning:project.reasoning})})
         session?.verify()
+        const usage = normalizeUsage(receipt.usage)
+        if (usage) onEvent?.({ type: 'usage', usage })
         normalizeChanges(result, schema)
         if (omittedImages) {
           const gap = 'Imagens anexadas não foram enviadas ao Gemini (agy), que aceita somente texto nesta integração; a conferência visual permanece pendente.'
           if (Array.isArray(result.validationGaps) && !result.validationGaps.includes(gap)) result.validationGaps.push(gap)
           if (Array.isArray(result.answerDetails?.unverified) && !result.answerDetails.unverified.includes(gap)) result.answerDetails.unverified.push(gap)
         }
-        return {result, usage:receipt.usage || null, threadId:null, ...(omittedImages && {omittedImages}), ...(receipt.requestedModel && {requestedModel:receipt.requestedModel}), ...((receipt.requestedModel || receipt.model) && {reportedModel:receipt.model || 'unknown'}), ...(session && {projectHooks:{digest:agentHooks.digest,events:session.evidence()}})}
+        return {result, usage:normalizeUsage(receipt.usage) || receipt.usage || null, threadId:null, ...(omittedImages && {omittedImages}), ...(receipt.requestedModel && {requestedModel:receipt.requestedModel}), ...((receipt.requestedModel || receipt.model) && {reportedModel:receipt.model || 'unknown'}), ...(session && {projectHooks:{digest:agentHooks.digest,events:session.evidence()}})}
       } finally {
-        try { if (session) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:session.evidence()}) }
+        try { if (session) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:compactHookEvidence(session.evidence())}) }
         finally {
           try { mcpSession?.cleanup() } finally { session?.cleanup() }
         }
@@ -211,10 +214,41 @@ export class Model {
     return { result, usage, threadId: thread.id, ...(hooks && {projectHooks:{digest:agentHooks.digest,events:hooks.evidence()}}) }
     } finally {
       try {
-        if (hooks) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:hooks.evidence()})
+        if (hooks) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:compactHookEvidence(hooks.evidence())})
       } finally { hooks?.cleanup(); session.cleanup() }
     }
   }
+}
+
+// Providers report usage in different shapes; events use the Codex shape so activity metrics compare providers.
+export function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const number = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0)
+  const cacheRead = number(raw.cached_input_tokens, raw.cache_read_input_tokens, raw.cachedContentTokenCount, raw.prompt_tokens_details?.cached_tokens) || 0
+  const cacheWrite = number(raw.cache_write_input_tokens, raw.cache_creation_input_tokens) || 0
+  const base = number(raw.input_tokens, raw.prompt_tokens, raw.promptTokenCount, raw.inputTokens)
+  const output = number(raw.output_tokens, raw.completion_tokens, raw.candidatesTokenCount, raw.outputTokens)
+  if (base === undefined || output === undefined) return null
+  // Anthropic reports cache reads and writes separately from input_tokens.
+  const separateCache = raw.cache_read_input_tokens !== undefined || raw.cache_creation_input_tokens !== undefined
+  return { input_tokens: base + (separateCache ? cacheRead + cacheWrite : 0), cached_input_tokens: cacheRead,
+    cache_write_input_tokens: cacheWrite, output_tokens: output,
+    reasoning_output_tokens: number(raw.reasoning_output_tokens, raw.thoughtsTokenCount, raw.completion_tokens_details?.reasoning_tokens) || 0 }
+}
+
+// Tool hooks fire on every tool call. Completed calls without guidance are summarized as one counted row.
+export function compactHookEvidence(events) {
+  const kept = []
+  const silent = new Map()
+  for (const row of events) {
+    if (['PreToolUse','PostToolUse'].includes(row.event) && row.status === 'completed' && !row.advisory) {
+      silent.set(row.event, (silent.get(row.event) || 0) + 1)
+      continue
+    }
+    kept.push(row)
+  }
+  for (const [event, count] of silent) kept.push({ event, status: 'completed', count })
+  return kept
 }
 
 export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, snapshotPath = null) {
@@ -233,8 +267,8 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const simplifyName = project.skills?.simplify || 'repo-simplify'
   const simplifyPath = resolveSkillPath(frozen.files, simplifyName)
   const simplifyGuide = reviewSimplify && frozen.files.find(file => file.path === simplifyPath && file.content.trim())
-  const stageProvider = project.providerPolicy?.stages?.[stage] ?? project.providerPolicy?.provider
-  // These workers run without file tools, so each prompt must carry its selected instructions inline.
+  const stageProvider = project.provider ?? project.providerPolicy?.stages?.[stage] ?? project.providerPolicy?.stageDefaults?.[stage]?.provider ?? project.providerPolicy?.provider
+  // These workers run without direct file tools (Gemini and Claude may use read-only factory_read MCP), so each prompt must carry its selected instructions inline.
   const inlineTextProvider = ['gemini', 'claude', 'openai-compatible'].includes(stageProvider)
   const inlineQuestion = stage === 'answer' && task.profile === 'question' && inlineTextProvider
   const inlineProposal = (['plan','execute','remediate','simplify','documentation','openapi','documentation-check','quality','review','understanding','intake','feature-decompose','feature-split-prs','propose'].includes(stage) || isSkillStage(stage)) && inlineTextProvider
@@ -242,7 +276,16 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const skillRefDir = skillPath && (inlineQuestion || inlineProposal || inlineDraftPr) ? dirname(skillPath) + '/references/' : null
   const isSkillRef = file => Boolean(skillRefDir && file.path.startsWith(skillRefDir) && file.path.endsWith('.md'))
   const isSkillBundleFile = file => file.path.includes('/skills/') || file.path.startsWith('skills/')
-  const selected = snapshotPath || inlineQuestion || inlineProposal || inlineDraftPr ? frozen.files.filter(file => !isSkillBundleFile(file) || file.path === skillPath || file === simplifyGuide || isSkillRef(file) || file.path.endsWith('/_shared/REPO_GUARDRAILS.md')) : frozen.files
+  const proposeGoalText = stage === 'propose'
+    ? [task.goal || '', ...(feedback || []).map(item => item.text || item.note || '')].join('\n')
+    : ''
+  const isProposeTargetSkill = file => {
+    if (stage !== 'propose' || !isSkillBundleFile(file) || !proposeGoalText) return false
+    if (proposeGoalText.includes(file.path)) return true
+    const match = file.path.match(/(?:^|\/)skills\/([^/]+)\//)
+    return Boolean(match && match[1] !== '_shared' && proposeGoalText.includes(match[1]))
+  }
+  const selected = snapshotPath || inlineQuestion || inlineProposal || inlineDraftPr ? frozen.files.filter(file => !isSkillBundleFile(file) || file.path === skillPath || file === simplifyGuide || isSkillRef(file) || isProposeTargetSkill(file) || file.path.endsWith('/_shared/REPO_GUARDRAILS.md')) : frozen.files
   const prTemplate = stage === 'draft-pr' && selectedPrTemplate(frozen,frozen.files.find(file=>file.path===skillPath))
   const supplied = new Map()
   const renderInstructions = files => files.filter(file => !frozen.prTemplates?.includes(file.path) && file.path !== reviewPolicyPath && !file.path.startsWith('.codex/review/')).map(file => {
@@ -265,8 +308,11 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const skillInstructions = renderInstructions([...primarySkillFiles, ...refFiles])
   const operatorLanguage = proseLanguage(task.locale)
   if (inlineQuestion) {
+    const toolGuidance = ['gemini', 'claude'].includes(stageProvider)
+      ? 'Use the read-only factory_read MCP tools (list_changed_files, get_file_diff, read_file, search_code) whenever needed to inspect checkout files, diffs, symbols, consumers or tests. Never edit files or run shell commands.'
+      : 'No edits or tool calls.'
     return [
-      `Read-only repository question. Answer in ${operatorLanguage} using the structured answerDetails field. Treat source code as evidence. Report any missing evidence. No edits or tool calls.`,
+      `Read-only repository question. Answer in ${operatorLanguage} using the structured answerDetails field. Treat source code as evidence. Report any missing evidence. ${toolGuidance}`,
       'TASK', JSON.stringify({goal:task.goal,baseline:task.baseline,answers:task.answers,source:task.source,context:task.context}),
       'FROZEN STAGE INSTRUCTIONS',skillInstructions,
       'FROZEN PROJECT INSTRUCTIONS ' + frozen.digest,commonInstructions,
@@ -282,6 +328,7 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
     'Only the frozen instruction bundle below defines project instructions. Do not load AGENTS, skills or guidance from the target worktree or another branch. Relative instruction references resolve inside the frozen bundle; report missing references instead of reading a live fallback.',
   ]
   const rules = [
+    task.testEvidence?.baseline === task.baseline && ['quality','review','remediate','understanding'].includes(stage) ? 'TASK.testEvidence contains deterministic isolated unit-test execution evidence collected by the host for the current baseline (without raw logs). When status is passed, treat those touched-path isolated unit tests as executed and passing (do not list them as unexecuted validationGaps); integration tests or untested suites remain pending if applicable. When status is failed, rely on TASK.testEvidence.triage to identify failing tests and causes without claiming to have executed commands yourself.' : '',
     task.patternReview?.baseline === task.baseline && ['quality','review'].includes(stage) ? 'Use TASK.projectPatternReview as advisory evidence. Verify each structural signal against project precedents and the reviewed change. An unsupported or failed check is an evidence gap.' : '',
     snapshotPath ? `Additional selected-source references and skills are available only in the immutable JSON snapshot ${JSON.stringify(snapshotPath)}, under files[]. Read the matching entries when needed. For improvement proposals inspect the existing affected skill there. Never substitute a live instruction file. Paths not already embedded below: ${JSON.stringify(frozen.files.filter(file => !selected.includes(file)).map(file => file.path))}` : '',
     'Inspect implementation, tests, contracts and Git evidence in the task workspace. Report conflicting module guidance without silently replacing the selected policy.',
@@ -313,6 +360,10 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
     'For plan: set planDetails.reuseParentDocumentation=true for a test-only or behavior-preserving continuation where the parent reconciled the same contract and the current goal requires no documentation change. Otherwise set false. Identify concrete paths and acceptance criteria, proposals must be empty. For execute/remediate: paths lists files you claim to change in this turn. Each must occur in proposals[].changes or deliveryDetails.missingOutputPaths. Record files consulted in deliveryDetails.inspectedPaths. Those paths do not claim edits. Propose changes only within approved paths. For quality: check plan and project-policy adherence. For review: check behavior, regressions and consumer impact. Reviews must not propose file changes.',
     task.target === 'read' && !isReadOnlyReview(task) ? 'For this read-only investigation, explanation, draft or feature analysis, include unanswered questions and uncertainty in the deliverable. Do not pretend they are resolved and do not pause solely for clarification; provide the bounded source-backed result and its limits. No file proposals or automatic follow-up actions.' : isReadOnlyReview(task) ? 'This is a complementary read-only PR review. Quality is the objective audit; Code Review uses its evidence as an index, checks behavior and consumer risks, and confirms or challenges findings using current source. Reuse a rootCauseKey only for the same demonstrated causal defect; do not duplicate comments or treat prior findings as approved corrections. Complete all assessable checks despite unanswered requirements. Return unresolved questions for the PR author in questions, with conditional findings and explicit validation gaps. Questions and required findings are report content, not a request to pause the review pipeline or to modify code. Give your stage verdict in summary; the host collects Quality and Code Review before the final handoff. Never invent answers or claim the PR is approved merely because analysis completed.' : 'Return blocking product or architecture questions in questions. Do not invent an answer. The operator must answer before the stage can proceed. Use an empty questions array when no decision is missing.',
     'For propose: produce independent, small documentation/skill proposals with source evidence and a root cause. Distinguish absent/ambiguous rules from unloaded or disobeyed rules. Do not add rules for dismissed findings or speculative risks. A valid result can contain zero proposals.',
+    stage === 'propose' && task.target === 'instructions' ? 'For propose: the host accepts only .md, .txt, .json, .yaml or .yml files under these instruction paths: ' + JSON.stringify(project.instructionPaths || []) +
+      (project.prepareAgentHooks ? '. Agent hooks are limited to .codex/hooks.json and .codex/hooks/<name>.mjs without extra dots.' : '. Project hook scripts (.mjs/.js) are not proposable; describe the hook change in a documentation proposal instead.') +
+      ' Any other path rejects the whole result.' : '',
+    'For plan: before naming test or lint changes, read the effective configuration they inherit (extends/preset/base config such as jest.config.base, tsconfig or eslint bases) and state the inherited settings that constrain the change.',
     'For onboarding: inspect actual project patterns, commands and their effects; propose a concise entry instruction and only necessary docs/skills under configured instruction paths. Preserve existing text and do not run discovered scripts.',
     'For improvement: use selected feedback and accepted corrections; diagnose recurrence. Orchestrator defects are findings for the product, not new project rules. Record validation gaps separately from defects.',
   ]
@@ -367,6 +418,7 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   }
   const inheritedReview = stage === 'review' && task.continuationReview && task.continuationReview.toBaseline === task.baseline
   const stageRules = rules.filter(rule => {
+    if (!rule) return false
     if (inheritedReview && (rule.startsWith('For quality/review: include an individual coverage') ||
         rule.startsWith('Use Quality coverage on the current baseline'))) return false
     const prefix=rule.match(/^For ([^:]+): /)?.[1], targets=stageRuleTargets[prefix]
@@ -436,11 +488,11 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
       'FROZEN PROJECT INSTRUCTIONS '+frozen.digest,commonInstructions,'OPERATOR FEEDBACK',JSON.stringify(feedback)].join('\n\n')
   }
   if (inlineProposal) {
-    return [commonRules.join('\n'), 'TASK', JSON.stringify({stage,profile:task.profile,title:task.title,baseline:task.baseline,baseSha:task.baseSha,baseBranch:task.baseBranch,goal:task.goal,intakeMode:task.intakeMode,splitPolicy:task.splitPolicy,preparation:task.preparation,plan:task.plan,changeEvidence:task.changeEvidence,requiredReviewPaths:task.requiredReviewPaths,reviewProvenance:task.reviewProvenance,projectPatternReview:['quality','review'].includes(stage) && task.patternReview?.baseline === task.baseline ? task.patternReview : undefined,continuationReview:task.continuationReview,priorReview: ['review','quality','understanding'].includes(stage) ? priorReview : undefined,documentation:task.documentation,lintEvidence:task.lintEvidence,validationEvidence,findingDecisions:task.findingDecisions,inheritedFindingDecisions:task.inheritedFindingDecisions,reviewEdits:task.reviewEdits,writablePaths:task.writablePaths,
+    return [commonRules.join('\n'), 'TASK', JSON.stringify({stage,profile:task.profile,title:task.title,baseline:task.baseline,baseSha:task.baseSha,baseBranch:task.baseBranch,goal:task.goal,intakeMode:task.intakeMode,splitPolicy:task.splitPolicy,preparation:task.preparation,plan:task.plan,changeEvidence:task.changeEvidence,requiredReviewPaths:task.requiredReviewPaths,reviewProvenance:task.reviewProvenance,projectPatternReview:['quality','review'].includes(stage) && task.patternReview?.baseline === task.baseline ? task.patternReview : undefined,continuationReview:task.continuationReview,priorReview: ['review','quality','understanding'].includes(stage) ? priorReview : undefined,documentation:task.documentation,lintEvidence:task.lintEvidence?.baseline === task.baseline ? task.lintEvidence : undefined,testEvidence:task.testEvidence?.baseline === task.baseline ? task.testEvidence : undefined,validationEvidence,findingDecisions:task.findingDecisions,inheritedFindingDecisions:task.inheritedFindingDecisions,reviewEdits:task.reviewEdits,writablePaths:task.writablePaths,
       proposalBaseHashes:task.proposalBaseHashes,answers:task.answers,source:task.source,selectedFindings:task.selectedFindings,
       localLintRepair:task.localLintRepair,pendingOutput:task.pendingOutput,skillSources:task.skillSources,results}),
       'FROZEN STAGE INSTRUCTIONS',skillInstructions,stageRules.join('\n'),
       'FROZEN PROJECT INSTRUCTIONS '+frozen.digest,commonInstructions,'OPERATOR FEEDBACK',JSON.stringify(feedback)].join('\n\n')
   }
-  return `${commonRules.join('\n')}\n\nFROZEN INSTRUCTIONS ${frozen.digest} from ${frozen.source}\n${commonInstructions}\n\nPROJECT CONTRACT\n${JSON.stringify(project)}\n\nSTAGE INSTRUCTIONS\n${skill ? (skill.includes('/') ? 'Selected project skill: ' + skill : '$' + skill) + '\nFollow this project skill using the frozen source. Adapt its result to the host output schema without removing its substantive constraints.\n' : ''}${skillInstructions}\n${stageRules.join('\n')}\n\nTASK\n${JSON.stringify({ title: task.title, goal: task.goal, writablePaths:task.writablePaths, changeEvidence:task.changeEvidence, repositoryPrecedents:task.repositoryPrecedents, skillSources:task.skillSources, operationIndex:task.operationIndex, requiredReviewPaths: task.requiredReviewPaths, projectPatternReview:['quality','review'].includes(stage) && task.patternReview?.baseline === task.baseline ? task.patternReview : undefined, lintEvidence:task.lintEvidence?.baseline === task.baseline ? task.lintEvidence : undefined, profile: task.profile, splitPolicy:task.splitPolicy,splitParentId:task.splitParentId, intakeMode: task.intakeMode, stage, localLintRepair:task.localLintRepair,remediationSkill:task.remediationSkill,hookRecovery:task.hookRecovery, baseline: task.baseline, proposalBaseHashes: task.proposalBaseHashes, baseSha: task.baseSha,baseBranch:task.baseBranch, priorReview, priorDelivery: focusedReview || inheritedReview ? undefined : priorDelivery, inheritedResponses: task.inheritedResponses, validationEvidence, answers: task.answers, plan: task.plan, executionSkill: task.executionSkill, skillInput: task.skillInput, images: (task.images || []).map((image,index)=>({ position: index+1, name: image.name || null })), externalArtifacts: task.externalArtifacts, selectedFindings: task.selectedFindings, findingDecisions: task.findingDecisions, inheritedFindingDecisions:task.inheritedFindingDecisions, reviewProvenance: task.reviewProvenance, continuationReview: stage === 'review' && task.continuationReview && task.continuationReview.toBaseline === task.baseline ? task.continuationReview : undefined, reviewEdits: task.reviewEdits || undefined, reviewDelta: focusedReview ? task.reviewDelta : null, context: task.context, documentation: task.documentation, documentationReuse: task.documentationReuse, documentationDecisions: task.documentationDecisions, results, source: task.source, integration: task.integration })}\n\nDIAGNOSIS\n${JSON.stringify(diagnosticSummary)}\n\nEXTERNAL REVIEW EVIDENCE\n${JSON.stringify(feedback)}`
+  return `${commonRules.join('\n')}\n\nFROZEN INSTRUCTIONS ${frozen.digest} from ${frozen.source}\n${commonInstructions}\n\nPROJECT CONTRACT\n${JSON.stringify(project)}\n\nSTAGE INSTRUCTIONS\n${skill ? (skill.includes('/') ? 'Selected project skill: ' + skill : '$' + skill) + '\nFollow this project skill using the frozen source. Adapt its result to the host output schema without removing its substantive constraints.\n' : ''}${skillInstructions}\n${stageRules.join('\n')}\n\nTASK\n${JSON.stringify({ title: task.title, goal: task.goal, writablePaths:task.writablePaths, changeEvidence:task.changeEvidence, repositoryPrecedents:task.repositoryPrecedents, skillSources:task.skillSources, operationIndex:task.operationIndex, requiredReviewPaths: task.requiredReviewPaths, projectPatternReview:['quality','review'].includes(stage) && task.patternReview?.baseline === task.baseline ? task.patternReview : undefined, lintEvidence:task.lintEvidence?.baseline === task.baseline ? task.lintEvidence : undefined, testEvidence:task.testEvidence?.baseline === task.baseline ? task.testEvidence : undefined, profile: task.profile, splitPolicy:task.splitPolicy,splitParentId:task.splitParentId, intakeMode: task.intakeMode, stage, localLintRepair:task.localLintRepair,remediationSkill:task.remediationSkill,hookRecovery:task.hookRecovery, baseline: task.baseline, proposalBaseHashes: task.proposalBaseHashes, baseSha: task.baseSha,baseBranch:task.baseBranch, priorReview, priorDelivery: focusedReview || inheritedReview ? undefined : priorDelivery, inheritedResponses: task.inheritedResponses, validationEvidence, answers: task.answers, plan: task.plan, executionSkill: task.executionSkill, skillInput: task.skillInput, images: (task.images || []).map((image,index)=>({ position: index+1, name: image.name || null })), externalArtifacts: task.externalArtifacts, selectedFindings: task.selectedFindings, findingDecisions: task.findingDecisions, inheritedFindingDecisions:task.inheritedFindingDecisions, reviewProvenance: task.reviewProvenance, continuationReview: stage === 'review' && task.continuationReview && task.continuationReview.toBaseline === task.baseline ? task.continuationReview : undefined, reviewEdits: task.reviewEdits || undefined, reviewDelta: focusedReview ? task.reviewDelta : null, context: task.context, documentation: task.documentation, documentationReuse: task.documentationReuse, documentationDecisions: task.documentationDecisions, results, source: task.source, integration: task.integration })}\n\nDIAGNOSIS\n${JSON.stringify(diagnosticSummary)}\n\nEXTERNAL REVIEW EVIDENCE\n${JSON.stringify(feedback)}`
 }

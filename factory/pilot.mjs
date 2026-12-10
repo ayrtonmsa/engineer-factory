@@ -236,7 +236,7 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         answer=parseFinalAnswer(result)
         } finally {rmSync(sessionHome,{recursive:true,force:true})}
       }else if(provider==='gemini'){
-        record.requestedModel='gemini-4-neon-medium'
+        record.requestedModel=model || 'gemini-4-neon-medium'
         const permissions=mcpRead
           ? {allow:['mcp(factory_read/*)'],deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)']}
           : {deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','mcp(*)']}

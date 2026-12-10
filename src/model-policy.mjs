@@ -13,6 +13,51 @@ export function activityModelSettings(value) {
 }
 // One policy for execution and operator previews; provider defaults remain unknown.
 export const modelStages = ['backlog-triage','commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','simplify','documentation-check','openapi','documentation','quality','review','remediate','test-triage','understanding','answer','propose','draft-pr']
+
+// Model tiers per provider: fast (cheapest new model), standard (balanced workhorse), strong (deep reasoning/review).
+export const PROVIDER_TIERS = {
+  codex: {
+    fast: { model: 'gpt-6.2-sol', reasoning: 'low' },
+    standard: { model: 'gpt-6.2-sol', reasoning: 'medium' },
+    strong: { model: 'gpt-6.2-astra', reasoning: 'high' },
+  },
+  gemini: {
+    fast: { model: 'gemini-4-hydrogen-low', reasoning: 'low' },
+    standard: { model: 'gemini-4-neon-medium', reasoning: 'medium' },
+    strong: { model: 'gemini-4-neon-high', reasoning: 'high' },
+  },
+  claude: {
+    fast: { model: 'haiku', reasoning: 'low' },
+    standard: { model: 'sonnet', reasoning: 'medium' },
+    strong: { model: 'opus', reasoning: 'high' },
+  },
+  'openai-compatible': {
+    fast: { model: null, reasoning: 'low' },
+    standard: { model: null, reasoning: 'medium' },
+    strong: { model: null, reasoning: 'medium' },
+  },
+}
+
+export function cheapestModelForProvider(provider, localModel = null) {
+  if (provider === 'openai-compatible') return { model: localModel || null, reasoning: 'low' }
+  const tier = PROVIDER_TIERS[provider]?.fast
+  return tier ? { model: tier.model, reasoning: tier.reasoning } : { model: null, reasoning: 'low' }
+}
+
+export function modelProviderHint(model) {
+  if (typeof model !== 'string' || !model.trim()) return null
+  const value = model.trim().toLowerCase()
+  if (/^gemini(?:$|-|\.)/.test(value)) return 'gemini'
+  if (/^(?:claude(?:$|-|\.)|haiku(?:$|-)|sonnet(?:$|-)|opus(?:$|-))/.test(value)) return 'claude'
+  if (/^(?:gpt-|o[134](?:$|-)|codex(?:$|-))/.test(value)) return 'codex'
+  return null
+}
+
+function compatibleModel(provider, model) {
+  if (!model) return null
+  const hint = modelProviderHint(model)
+  return hint && hint !== provider ? null : model
+}
 function automaticSelection(stage, risk, task) {
   if (stage === 'test-triage') {
     return {model:'gpt-6.2-sol', effort:'low', reason:'test-triage'}
@@ -56,37 +101,78 @@ function automaticSelection(stage, risk, task) {
 
 export function stagePolicy(project, stage, risk = 'yellow', decisions = {}, task) {
   const customStep = currentCustomStep(task, stage)
-  const provider = customStep?.provider ?? project.providerPolicy?.stages[stage] ?? project.providerPolicy?.provider
+  const stageDefault = project.providerPolicy?.stageDefaults?.[stage] || null
+  const provider = customStep?.provider ?? project.providerPolicy?.stages?.[stage] ?? stageDefault?.provider ?? project.providerPolicy?.provider
+  // Routed model and effort belong to the routed provider; another selected provider must not inherit them.
+  const routedDefault = stageDefault && stageDefault.provider === (provider || 'codex') ? stageDefault : null
+  const settings = activityModelSettings(project.activityModel || {})
   if (provider && provider !== 'codex') {
-    return { stage, provider, model: customStep?.model || null, reasoning: customStep?.reasoning || 'default', source: customStep?.provider || customStep?.model ? 'custom_step' : 'executor', project: { ...project, provider, model: customStep?.model || null, reasoning: customStep?.reasoning || 'default' } }
+    const stageOverride = project.stageModels?.[stage]
+    const activityModel = compatibleModel(provider, settings.model)
+    const stepModel = compatibleModel(provider, customStep?.model)
+    const stageModel = compatibleModel(provider, stageOverride?.model)
+    const routedModel = compatibleModel(provider, routedDefault?.model)
+    const projectModel = compatibleModel(provider, project.model)
+    const activityReasoning = !settings.model || activityModel ? settings.reasoning : null
+    const stageReasoning = !stageOverride?.model || stageModel ? stageOverride?.reasoning : null
+    const cheapTriage = stage === 'test-triage' && !stepModel && !activityModel && !stageModel && !routedModel && !projectModel
+      ? cheapestModelForProvider(provider)
+      : null
+    const model = activityModel || stepModel || stageModel || routedModel || cheapTriage?.model || projectModel || null
+    const reasoning = activityReasoning || customStep?.reasoning || stageReasoning || routedDefault?.reasoning || cheapTriage?.reasoning || 'default'
+    const source = activityModel ? 'activity' : customStep?.provider || stepModel ? 'custom_step' : stageModel || stageReasoning ? 'stage' : routedDefault ? 'factory_routing' : cheapTriage ? 'automatic' : projectModel ? 'project' : 'executor'
+    const reason = cheapTriage ? 'test-triage' : routedDefault ? 'factory-routing' : undefined
+    return {
+      stage,
+      provider,
+      model,
+      reasoning,
+      source,
+      ...(reason ? { reason } : {}),
+      project: { ...project, provider, model, reasoning },
+    }
   }
   const automatic = project.automaticRouting && automaticSelection(stage, risk, task)
   const override = project.stageModels?.[stage]
+  const overrideModel = compatibleModel('codex', override?.model)
+  const overrideReasoning = !override?.model || overrideModel ? override?.reasoning : null
   const protectedStage = risk !== 'green' && ['quality','review','remediate','simplify'].includes(stage)
-  const riskModel = protectedStage && project.riskModel
-  const model = riskModel || customStep?.model || override?.model || automatic?.model || project.model
-  const source = riskModel ? 'risk' : customStep?.model ? 'custom_step' : override?.model ? 'stage' : automatic ? 'automatic' : project.model ? 'project' : 'executor'
-  let reasoning = customStep?.reasoning || override?.reasoning || project.reasoning || 'medium'
+  const riskModel = protectedStage && compatibleModel('codex', project.riskModel)
+  const stepModel = compatibleModel('codex', customStep?.model)
+  const projectModel = compatibleModel('codex', project.model)
+  const codexSettingsModel = compatibleModel('codex', settings.model)
+  const codexSettings = codexSettingsModel
+    ? settings
+    : !settings.model && settings.reasoning ? { reasoning: settings.reasoning } : {}
+  const routedCodex = !riskModel && !stepModel && !overrideModel && routedDefault?.provider === 'codex' ? routedDefault : null
+  const cheapCodexTriage = stage === 'test-triage' && !riskModel && !stepModel && !overrideModel && !routedCodex && !automatic && !projectModel
+    ? cheapestModelForProvider('codex')
+    : null
+  const model = riskModel || stepModel || overrideModel || routedCodex?.model || automatic?.model || cheapCodexTriage?.model || projectModel
+  const source = riskModel ? 'risk' : stepModel ? 'custom_step' : overrideModel ? 'stage' : routedCodex ? 'factory_routing' : automatic ? 'automatic' : cheapCodexTriage ? 'automatic' : projectModel ? 'project' : 'executor'
+  let reasoning = customStep?.reasoning || overrideReasoning || routedCodex?.reasoning || project.reasoning || 'medium'
   if (automatic && (!project.reasoning || project.reasoning === 'auto')) {
-    reasoning = customStep?.reasoning || override?.reasoning || automatic.effort
+    reasoning = customStep?.reasoning || overrideReasoning || routedCodex?.reasoning || automatic.effort
+  } else if (cheapCodexTriage && !overrideReasoning && !customStep?.reasoning && !routedCodex?.reasoning) {
+    reasoning = cheapCodexTriage.reasoning
   } else if (project.reasoning === 'auto') {
     let recommended = 'medium'
     if (risk === 'red' && stage === 'review') recommended = 'xhigh'
     else if (risk === 'red' && ['plan','feature-decompose','feature-split-prs','quality','remediate'].includes(stage)) recommended = 'high'
     else if (risk === 'yellow' && stage === 'review') recommended = 'high'
-    reasoning = customStep?.reasoning || override?.reasoning || recommended
+    reasoning = customStep?.reasoning || overrideReasoning || routedCodex?.reasoning || recommended
   } else if (riskModel) {
     reasoning = customStep?.reasoning || 'high'
   }
-  const settings = activityModelSettings(project.activityModel || {})
   if (stage === 'backlog-triage') {
-    const effective = { ...project, model:'gpt-6.2-sol', reasoning:'medium', ...override, ...settings, serviceTier:'default' }
-    return { stage, model:effective.model, reasoning:effective.reasoning, source:settings.model ? 'activity' : override?.model ? 'stage' : 'automatic',
+    const effective = { ...project, model: routedCodex?.model || 'gpt-6.2-sol', reasoning: routedCodex?.reasoning || 'medium', ...(overrideModel ? { model: overrideModel } : {}), ...(overrideReasoning ? { reasoning: overrideReasoning } : {}), ...codexSettings, serviceTier:'default' }
+    return { stage, model:effective.model, reasoning:effective.reasoning, source:codexSettings.model ? 'activity' : overrideModel ? 'stage' : routedCodex ? 'factory_routing' : 'automatic',
       serviceTier:effective.serviceTier, escalation:null, project:effective }
   }
-  const effective = { ...project, model, reasoning, ...settings, serviceTier:'default' }
+  const effective = { ...project, model, reasoning, ...codexSettings, serviceTier:'default' }
   const escalation = !effective.model && stage !== 'plan' && decisions.enabled && decisions.mode === 'active' && decisions.operations?.includes('model_routing') ? decisions.escalatedModel || null : null
-  return { stage, model: effective.model || null, reasoning: effective.reasoning || 'medium', source: settings.model ? 'activity' : source, ...(source === 'automatic' && !settings.model ? { reason: automatic.reason } : {}), serviceTier:effective.serviceTier, escalation, project: effective }
+  const reason = automatic && !codexSettings.model && !routedCodex ? automatic.reason : cheapCodexTriage && !codexSettings.model ? 'test-triage' : routedCodex && !codexSettings.model ? 'factory-routing' : undefined
+  return { stage, model: effective.model || null, reasoning: effective.reasoning || 'medium', source: codexSettings.model ? 'activity' : source, ...(reason ? { reason } : {}), serviceTier:effective.serviceTier, escalation, project: effective }
 }
 export function modelPreview(project, risk, decisions, task) {
   return modelStages.map(stage => { const { project: _, ...record } = stagePolicy(project, stage, risk, decisions, task); return record })

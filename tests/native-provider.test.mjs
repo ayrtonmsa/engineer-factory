@@ -131,9 +131,11 @@ for(const provider of ['claude','gemini']) test(provider+' requires observed san
   await assert.rejects(run(),/hook verification failed.*Missing:/)
   assert.equal(existsSync(readFileSync(join(root,'fixture-workspace'),'utf8')),false)
   if(provider==='gemini'){
-    const before=readFileSync(record,'utf8')
-    await assert.rejects(model.run({project:{provider},agentHooks:{...agentHooks,hooks:{...hooks,PreCompact:hooks.Stop}},cwd}),/PreCompact/)
-    assert.equal(readFileSync(record,'utf8'),before)
+    rmSync(join(root,'omit-callbacks'),{force:true})
+    // agy has no compaction event: the hook is reported as unsupported instead of failing the stage.
+    const unsupported=[]
+    await model.run({project:{provider},agentHooks:{...agentHooks,hooks:{...hooks,PreCompact:hooks.Stop}},cwd,schema:intentSchema,prompt:'Synthetic prompt',onEvent:e=>unsupported.push(e)})
+    assert.deepEqual(unsupported.find(e=>e.type==='project_hooks_unsupported')?.hooks,[{event:'PreCompact',reason:'event'}])
     const notices=[]
     writeFileSync(join(root,'reply.json'),JSON.stringify({summary:'Text only',paths:[],questions:[],proposals:[],findings:[],validationGaps:[],answerDetails:{shortAnswer:'Done',evidence:[],assumptions:[],unverified:[],recommendation:'Inspect visually'}}))
     const withImages=await model.run({project:{provider},cwd,images:['fixture.png'],prompt:'Inspect issue',onEvent:e=>notices.push(e)})
@@ -505,5 +507,50 @@ for (const provider of ['gemini','claude']) test(provider+' wires ephemeral fact
   } else {
     assert.equal(packedArgs[packedArgs.indexOf('--mcp-config')+1],'{"mcpServers":{}}')
     assert.ok(!packedArgs.includes('--allowedTools'))
+  }
+})
+
+test('inline question prompts allow factory_read MCP for Gemini and Claude and forbid tools for openai-compatible',async()=>{
+  const {stagePrompt}=await import('../src/model.mjs')
+  const frozen={digest:'fixture',files:[
+    {path:'.codex/skills/repo-qna/SKILL.md',content:'Answer from evidence'},
+    {path:'AGENTS.md',content:'Project rules'},
+  ]}
+  const task={profile:'question',goal:'Where are linked and unlinked defined?'}
+  for (const provider of ['gemini','claude']) {
+    const direct=stagePrompt(task,{skills:{answer:'repo-qna'},providerPolicy:{provider}},frozen,'answer',{},[])
+    assert.match(direct,/factory_read/)
+    assert.match(direct,/search_code/)
+    assert.doesNotMatch(direct,/No edits or tool calls\./)
+
+    const viaStageDefaults=stagePrompt(task,{skills:{answer:'repo-qna'},providerPolicy:{stageDefaults:{answer:{provider}}}},frozen,'answer',{},[])
+    assert.match(viaStageDefaults,/factory_read/)
+    assert.doesNotMatch(viaStageDefaults,/No edits or tool calls\./)
+  }
+  const openaiCompatible=stagePrompt(task,{skills:{answer:'repo-qna'},providerPolicy:{provider:'openai-compatible'}},frozen,'answer',{},[])
+  assert.match(openaiCompatible,/No edits or tool calls\./)
+  assert.doesNotMatch(openaiCompatible,/factory_read/)
+})
+
+test('propose stagePrompt embeds frozen target skill files referenced by goal for inline providers without unrelated skills',async()=>{
+  const {stagePrompt}=await import('../src/model.mjs')
+  const frozen={digest:'fixture',files:[
+    {path:'AGENTS.md',content:'Project rules'},
+    {path:'.codex/skills/repo-commit/SKILL.md',content:'Commit skill body'},
+    {path:'.codex/skills/repo-commit/references/scope-splitting.md',content:'Scope splitting body'},
+    {path:'.codex/skills/repo-unrelated/SKILL.md',content:'Unrelated skill body'},
+  ]}
+  for (const provider of ['gemini','claude']) {
+    const prompt=stagePrompt(
+      {profile:'onboarding',results:[],goal:'Update repo-commit to group cohesive commits'},
+      {providerPolicy:{provider}},
+      frozen,
+      'propose',
+      {},
+      []
+    )
+    assert.match(prompt,/Commit skill body/)
+    assert.match(prompt,/Scope splitting body/)
+    assert.doesNotMatch(prompt,/Unrelated skill body/)
   }
 })

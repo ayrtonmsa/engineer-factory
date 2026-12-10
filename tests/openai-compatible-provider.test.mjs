@@ -96,7 +96,7 @@ test('openai-compatible dispatches read-only structured JSON without tools and n
   assert.deepEqual(output.result, { message: 'Local structured answer', tasks: [] })
   assert.equal(output.requestedModel, 'qwen3-coder')
   assert.equal(output.reportedModel, 'qwen3-coder-local')
-  assert.deepEqual(output.usage, { prompt_tokens: 42, completion_tokens: 18, total_tokens: 60 })
+  assert.deepEqual(output.usage, { input_tokens: 42, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 18, reasoning_output_tokens: 0 })
   assert.equal(JSON.stringify(output).includes(secret), false)
   assert.equal(requests.find(r => r.url === '/v1/chat/completions')?.auth, `Bearer ${secret}`)
 })

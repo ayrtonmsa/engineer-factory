@@ -118,14 +118,15 @@ export function subscriptionHooks(provider, pkg, cwd, snapshotStage = false) {
   const gemini = provider === 'gemini'
   const snapshot = gemini && snapshotStage && pkg.scripts.some(file => file.path === '.codex/hooks/snapshot-review.mjs')
   const compact = event => ['PreCompact','PostCompact'].includes(event)
+  // agy lacks compaction events and matchers on lifecycle events. These hooks never apply to a
+  // single fresh read-only invocation, so they are recorded as unsupported instead of failing the stage.
+  const unsupported = []
+  const supportedGroup = (event,group) => !gemini || ['PreToolUse','PostToolUse','SessionStart'].includes(event) ||
+    !group.matcher || group.matcher === '*'
   if (gemini) {
     for (const [event,groups] of Object.entries(pkg.hooks)) {
-      if (snapshot && compact(event)) continue
-      assert(!compact(event), 'O agy não oferece o evento ' + event + '.')
-      if (!['PreToolUse','PostToolUse'].includes(event)) {
-        assert(groups.every(group => !group.matcher || group.matcher === '*' || event === 'SessionStart'),
-          'O agy não oferece esse filtro para ' + event + '.')
-      }
+      if (compact(event)) { if (!snapshot) unsupported.push({event,reason:'event'}); continue }
+      groups.forEach((group,index) => { if (!supportedGroup(event,group)) unsupported.push({event,index,reason:'matcher'}) })
     }
   }
   const directory = mkdtempSync(join(tmpdir(),'factory-subscription-hooks-'))
@@ -155,8 +156,9 @@ export function subscriptionHooks(provider, pkg, cwd, snapshotStage = false) {
     for (const [event,groups] of Object.entries(pkg.hooks)) {
       const toolEvent = ['PreToolUse','PostToolUse'].includes(event)
       const name = gemini && event === 'UserPromptSubmit' ? 'PreInvocation' : event
-      if (snapshot && compact(event)) continue
+      if ((snapshot || gemini) && compact(event)) continue
       hooks[name] = groups.flatMap((group,index) => {
+        if (!supportedGroup(event,group)) return []
         // This CLI invocation always starts a fresh conversation.
         if (gemini && event === 'SessionStart' && group.matcher && group.matcher !== '*' && !new RegExp(group.matcher).test('startup')) return []
         const handler = {type:'command',command:command+' '+quote(event)+' '+index,timeout:group.hooks[0].timeout}
@@ -172,10 +174,11 @@ export function subscriptionHooks(provider, pkg, cwd, snapshotStage = false) {
       const path = join(directory,'events.jsonl')
       return existsSync(path) ? readFileSync(path,'utf8').trim().split('\n').map(line=>JSON.parse(line)) : []
     }
-    return {home,workspace,hooks,cleanup,evidence,snapshotAdvisory,verify() {
+    return {home,workspace,hooks,cleanup,evidence,snapshotAdvisory,unsupported,verify() {
       const events=evidence()
-      const required=['SessionStart','UserPromptSubmit','Stop'].flatMap(event=>(pkg.hooks[event]||[]).flatMap((group,index)=>
-        !group.matcher || group.matcher==='*' || new RegExp(group.matcher).test(event==='SessionStart'?'startup':'') ? [{event,index}] : []))
+      // agy does not reliably dispatch Stop after a print-mode answer; its absence is not evidence of a failed hook.
+      const required=['SessionStart','UserPromptSubmit',...(gemini?[]:['Stop'])].flatMap(event=>(pkg.hooks[event]||[]).flatMap((group,index)=>
+        supportedGroup(event,group) && (!group.matcher || group.matcher==='*' || new RegExp(group.matcher).test(event==='SessionStart'?'startup':'')) ? [{event,index}] : []))
       verifyHookEvidence(required, events)
     }}
   } catch(error) {cleanup();throw error}
