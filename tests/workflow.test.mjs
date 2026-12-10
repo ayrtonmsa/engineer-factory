@@ -161,6 +161,9 @@ test('incomplete execution cannot silently advance or create proposals',async t=
   const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Bounded implementation'})
   sut.workflows.enqueue(task.id);const plan=await settled(sut,task.id,'awaiting_plan_approval');sut.workflows.approvePlan(task.id,plan.plan.digest,'Approve bounded fixture')
   const stopped=await settled(sut,task.id,'revision_required');assert.equal(stopped.stage,'execute');assert.equal(stopped.proposalIds.length,0)
+  const event = sut.store.events(task.id).find(item => item.type === 'delivery_incomplete')
+  assert.equal(event?.status, 'revision_required')
+  assert.deepEqual(event.data, { stage: 'execute', remainingWork: ['Finish required behavior'] })
   assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
 })
 
@@ -763,6 +766,22 @@ test('omitted approved files are requested without regenerating valid proposal g
   assert.equal(pending.proposalIds.length,2)
   assert.match(sut.prompts.at(-1),/Resume only the missing output files listed here: \["next.txt"\]/)
   assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+})
+
+test('inconsistent transport output records missing paths and empty remaining work for revision', async t => {
+  const paths = ['file.txt', 'next.txt']
+  const deliveryDetails = { completedItems: ['Prepared first file'], deviations: [], remainingWork: [], missingOutputPaths: ['next.txt'] }
+  const sut = makeSut(t, [result({ paths }), result({ paths, deliveryDetails, proposals: [change('file.txt', 'after')] })])
+  const task = await startPlanned(sut, 'hotfix')
+  const stopped = await settled(sut, task.id, 'revision_required')
+  assert.equal(stopped.stage, 'execute')
+  assert.equal(stopped.proposalIds.length, 0)
+  assert.equal(sut.store.list('proposals').length, 0)
+  const events = sut.store.events(task.id)
+  const event = events.find(item => item.type === 'delivery_incomplete')
+  assert.equal(event?.status, 'revision_required')
+  assert.deepEqual(event.data, { stage: 'execute', remainingWork: [], missingOutputPaths: ['next.txt'] })
+  assert.equal(events.some(item => item.type === 'output_incomplete'), false)
 })
 
 test('a transport-only interruption retains completed proposals and resumes only missing files under the same approval', async t => {

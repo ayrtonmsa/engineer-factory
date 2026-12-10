@@ -786,7 +786,9 @@ export class Workflows {
         if (result.questions?.length || result.uncertainties?.length || result.findings?.length ||
             (result.deliveryDetails.remainingWork.length > 0) !== (transportPaths.length > 0)) {
           task.status = 'revision_required'; task.error = 'Revise as pendências da execução antes de continuar.'
-          this.save(task, 'delivery_incomplete'); return
+          this.save(task, 'delivery_incomplete', {
+            stage: task.stage, remainingWork: result.deliveryDetails.remainingWork, missingOutputPaths: transportPaths,
+          }); return
         }
         if (previous) assert(reported.length === previous.missing.length &&
           reported.every(path => previous.missing.includes(path)), 'Return only the missing files from the approved plan.')
@@ -807,7 +809,10 @@ export class Workflows {
       // the writing stage from that impact, so restating those edits as remaining work is not a hold.
       const scheduledDocumentation = task.stage === 'documentation-check' && result.documentation &&
         ['openApi','other'].some(key => result.documentation[key]?.status === 'required' && result.documentation[key].paths?.length)
-      if (result.deliveryDetails?.remainingWork.length && !scheduledDocumentation) { task.status = 'revision_required'; task.error = 'A etapa informou trabalho pendente. Confira os desvios e crie uma continuação.'; this.save(task, 'delivery_incomplete'); return }
+      if (result.deliveryDetails?.remainingWork.length && !scheduledDocumentation) {
+        task.status = 'revision_required'; task.error = 'A etapa informou trabalho pendente. Confira os desvios e crie uma continuação.'
+        this.save(task, 'delivery_incomplete', { stage: task.stage, remainingWork: result.deliveryDetails.remainingWork }); return
+      }
       if (result.reviewAssessment?.objectiveGate === 'partial' && task.target !== 'read') { task.status = 'revision_required'; task.error = 'Inspeção estática incompleta. Confira as verificações pendentes antes de continuar.'; this.save(task, 'review_incomplete'); return }
       if (result.questions?.length && task.target !== 'read') {
         assert(result.questions.every(question => typeof question === 'string'), 'Invalid blocking questions.')

@@ -197,6 +197,8 @@ Preparation seeds an independent bare repository from the latest available snaps
 
 ## Per-activity execution and partial delivery
 
+- `task.inspect.events` includes `delivery_incomplete` when a stage requires revision due to incomplete delivery. The event's `data.stage` identifies the stage, and `data.remainingWork` contains the array reported by that stage, which may be empty. When execution requires revision while evaluating proposal output transmission, `data.missingOutputPaths` also lists the missing proposal paths and may be empty. Historical `delivery_incomplete` events can have empty `data`. The separate `output_incomplete` event tracks partial proposal output and whether transmission will be retried.
+
 - Feature and hotfix creation accepts a descriptive branch such as `feature/TEST-123-add-content` with or without a card import. With an imported card the branch must match its key and activity profile.
 - `task.continue-plan {id,digest,workspaceId?}` prepares a linked activity for fresh plan approval when the original plan awaits approval or execution failed before any retained proposal. It verifies the target checkout, original commit, baseline, scope and frozen instructions before reuse. The default target is the original workspace.
 - The provider receives path-keyed operations for bounded mixed batches of anchored edits and full-content writes. Approval, storage and application still use the canonical change list.
