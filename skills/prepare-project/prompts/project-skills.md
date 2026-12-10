@@ -13,3 +13,5 @@ For PR writing, inspect the team's existing template and preserve its labels and
     PR template: `docs/reviews/change.md`
 
 Use the readiness check to verify that the template was captured from the configured source.
+
+For commit planning (`repo-commit`), group changes into cohesive, semantically indivisible functional units ordered by dependency (for example, contract and configuration together, implementation with its registration and unit tests, or consumer with its integration tests) rather than splitting files that do not make sense on their own. Preserve scope classification, mutating-hook file atomicity, project commit message rules, and explicit operator approval before staging or committing.

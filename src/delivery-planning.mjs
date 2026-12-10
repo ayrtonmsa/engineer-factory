@@ -37,7 +37,7 @@ export class DeliveryPlanning {
       assert(task.finalDigest===draft.baseline && task.baseline===workspaceDigest(task.cwd) &&
         draft.instructionDigest===this.store.get('snapshots',task.snapshotId).digest &&
         draft.hookKey===hookInspectionKey(task,draft.instructionDigest),'Early commit evidence changed.')
-      task.commitPlanning=this.commitPlan(task,draft.value,draft.instructionDigest,draft.hookKey,draft.deliveryKey)
+      task.commitPlanning=this.commitPlan(task,draft.value,draft.instructionDigest,draft.hookKey,draft.deliveryKey,draft.notes||'')
       task.deliveryUsage ||= []
       if (!task.deliveryUsage.some(item => item.draftId===draft.deliveryKey)) {
         task.deliveryUsage.push({...draft.usage,draftId:draft.deliveryKey})
@@ -49,10 +49,10 @@ export class DeliveryPlanning {
     this.store.put('commit-drafts',draft)
     this.store.event(task,'early_commit_plan_'+draft.status,{baseline:draft.baseline})
   }
-  commitPlan(task,value,instructionDigest,hookKey,draftId){
+  commitPlan(task,value,instructionDigest,hookKey,draftId,notes=''){
     assert(Array.isArray(value.questions)&&value.questions.every(question=>typeof question==='string'),'Invalid commit questions.')
     const questions=commitScopeQuestions(value.questions)
-    const plan={...value,questions,approvalRequests:value.questions.filter(question=>!questions.includes(question)),baseline:task.finalDigest,instructionDigest,at:now()}
+    const plan={...value,questions,approvalRequests:value.questions.filter(question=>!questions.includes(question)),baseline:task.finalDigest,instructionDigest,hookKey,notes,at:now()}
     if (!questions.length) plan.deliveryId=this.gitDelivery.plan({taskId:task.id,groups:value.groups,excluded:value.excluded,summary:value.summary},{instructionDigest,hookKey,draftId}).id
     return plan
   }
@@ -96,6 +96,15 @@ export class DeliveryPlanning {
       this.finishDraft(task)
       if (early || this.draft(task.id).status==='completed') return {...task,earlyCommitStatus:this.draft(task.id).status}
     }
+    // An unchanged, still pending commit plan is reused instead of paying another model turn.
+    const retained=task.commitPlanning
+    if (kind==='commits' && !early && input.refresh!==true && retained?.deliveryId && retained.baseline===baseline &&
+        retained.instructionDigest===frozen.digest && retained.hookKey===hookKey && (retained.notes||'')===notes &&
+        !commitScopeQuestions(retained.questions||[]).length && existsSync(this.store.path('deliveries',retained.deliveryId)) &&
+        this.store.get('deliveries',retained.deliveryId).status==='pending') {
+      this.store.event(task,'delivery_preparation_reused',{kind,deliveryId:retained.deliveryId})
+      return task
+    }
     const cached=hookKey && existsSync(this.store.path('hook-inspections',hookKey)) && this.store.get('hook-inspections',hookKey)
     const controller=new AbortController(),release=early ? null : this.workflows.resourceLock(task.cwd)
     if (early) this.planners.set(task.cwd,controller)
@@ -132,7 +141,7 @@ export class DeliveryPlanning {
       const skillDir = dirname(path)
       const commitSkillFiles = frozen.files.filter(file=>file.path===path||file.path.endsWith('/_shared/REPO_GUARDRAILS.md')||(file.path.startsWith(skillDir+'/references/')&&file.path.endsWith('.md')))
       const prompt=(kind==='commits'?`$${name}\nFollow the frozen project skill for a read-only planning turn. Do not load live instructions. Additional references exist only in files[] of ${this.store.path('snapshots',frozen.id)}.\nFROZEN INSTRUCTIONS ${frozen.digest}\n${commitSkillFiles.map(file=>`SOURCE ${file.path}\n${file.content}`).join('\n\n')}\n\nTASK\n${JSON.stringify(scope)}\n\nDIAGNOSIS\n{}`:stagePrompt(query,project,frozen,stage,{},[],this.store.path('snapshots',frozen.id)))+'\n\n'+(kind==='commits'?
-        'Read-only commit planning. Inspect the entire worktree diff. Git runs hooks and their installed tools from the registered principal repository with the target worktree as cwd. Use the supplied hook inspection and TASK.inventory.hookEvidence when available. Use TASK.inventory for detected hooks, tool versions and worktree status. Inspect only unresolved script behavior and effective configuration for staged paths. Return hookInspection with a concise summary. Mark reusable only if all inputs are covered by the tracked hook scripts under .husky, selected hook files, package manifests, lockfiles, installed tool versions and lint-staged/commitlint configs. Mark dynamic or external dependencies non-reusable. Record unverified hook behavior as pending. Classify scope using the approved task, TASK.reviewedWorkspacePaths (paths approved and reviewed across open activities on this worktree at the same HEAD) and operator notes. Propose ordered prefix-only Conventional Commit subjects, whole-file paths, ordering reasons and explicit excluded files with reasons. Every changed file must appear exactly once in groups or excluded. Mutating-hook files are atomic. Return concrete questions if scope is ambiguous, never stage, commit, run hooks or validations. The host will show this exact plan for approval. The host approval button satisfies the skill approval requirement. Never put approval requests such as yes/no into questions; questions are only unresolved scope or ownership decisions. A complete plan awaiting approval must have questions=[].':
+        'Read-only commit planning. Inspect the entire worktree diff. Git runs hooks and their installed tools from the registered principal repository with the target worktree as cwd. Use the supplied hook inspection and TASK.inventory.hookEvidence when available. Use TASK.inventory for detected hooks, tool versions and worktree status. Inspect only unresolved script behavior and effective configuration for staged paths. Return hookInspection with a concise summary. Mark reusable only if all inputs are covered by the tracked hook scripts under .husky, selected hook files, package manifests, lockfiles, installed tool versions and lint-staged/commitlint configs. Mark dynamic or external dependencies non-reusable. Record unverified hook behavior as pending. Classify scope using the approved task, TASK.reviewedWorkspacePaths (paths approved and reviewed across open activities on this worktree at the same HEAD) and operator notes. Propose ordered prefix-only Conventional Commit subjects grouped into cohesive, semantically indivisible functional units (unless the frozen project commit skill explicitly requires another granularity), whole-file paths, ordering reasons and explicit excluded files with reasons. Every changed file must appear exactly once in groups or excluded. Mutating-hook files are atomic. Return concrete questions if scope is ambiguous, never stage, commit, run hooks or validations. The host will show this exact plan for approval. The host approval button satisfies the skill approval requirement. Never put approval requests such as yes/no into questions; questions are only unresolved scope or ownership decisions. A complete plan awaiting approval must have questions=[].':
         'Draft from the committed branch range, current diff and recorded validation. Do not publish or write files. Return pullRequest title/body; the host provides a separate explicit Markdown save action.')+'\nOperator notes: '+notes+(kind==='pr'?'\nCommitted evidence: '+JSON.stringify(inventory):'')+(cached?'\nVerified hook inspection for these paths and configuration: '+cached.summary:'')
       const prInputs = kind === 'pr' ? digest([baseline,prompt]) : null
       if (prInputs && task.prDraft?.inputDigest === prInputs) return task
@@ -158,7 +167,7 @@ export class DeliveryPlanning {
       task.deliveryUsage ||= [];task.deliveryUsage.push({stage,requestedRuntime,usage:outcome.usage||null,at:now()});task.tokens+=(outcome.usage?.input_tokens||0)+(outcome.usage?.output_tokens||0)
       const value=outcome.result
       if(kind==='commits'){
-        task.commitPlanning=this.commitPlan(task,value,frozen.digest,hookKey)
+        task.commitPlanning=this.commitPlan(task,value,frozen.digest,hookKey,undefined,notes)
       }else{
         assert(!value.proposals?.length&&value.pullRequest?.title?.trim()&&value.pullRequest.body?.trim(),'Return a read-only PR draft.')
         task.prDraft={...value.pullRequest,inputDigest:prInputs,baseline:task.finalDigest,head:git(task.cwd,['rev-parse','HEAD']),instructionDigest:frozen.digest,at:now()}
@@ -169,7 +178,7 @@ export class DeliveryPlanning {
       if (early) this.store.event(task,'early_commit_plan_failed',{error:error.message})
       else {
         task.deliveryPreparation={...task.deliveryPreparation,kind,status:'failed',error:error.message,at:now()}
-        this.workflows.save(task,'delivery_preparation_failed')
+        this.workflows.save(task,'delivery_preparation_failed',{kind,error:error.message})
       }
       throw error
     } finally {
