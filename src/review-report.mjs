@@ -144,6 +144,7 @@ export function handoffSummary(task) {
   const records = ['quality', 'review'].map(stage =>
     task.results.findLast(record => record.stage === stage && record.baseline === task.finalDigest)?.result).filter(Boolean)
   const lint = task.lintEvidence?.baseline === task.finalDigest ? task.lintEvidence : null
+  const tests = task.testEvidence?.baseline === task.finalDigest ? task.testEvidence : null
   const pending = new Set()
   for (const result of records) {
     for (const gap of [...(result.validationGaps || []), ...(result.reviewAssessment?.remainingChecks || [])]) pending.add(gap)
@@ -154,6 +155,17 @@ export function handoffSummary(task) {
     baseline: task.finalDigest, lint: lint ? {
       status: lint.status, onChangedLines: lint.onChangedLines,
       errorsOnChangedLines: lint.diagnostics?.length >= lint.errors + lint.warnings ? lint.diagnostics.filter(item => item.changed && item.severity === 2).length : null,
+    } : null,
+    tests: tests ? {
+      status: tests.status,
+      mode: tests.mode,
+      exitCode: tests.exitCode,
+      durationMs: tests.durationMs,
+      pathsCount: tests.paths?.length || 0,
+      triageSummary: tests.triage?.summary || null,
+      failureCount: tests.triage?.failures?.length || 0,
+      triageProvider: tests.triageMeta?.provider || null,
+      triageModel: tests.triageMeta?.model || null,
     } : null,
     pending: [...pending], reviews: records.map(result => result.reviewAssessment?.verdict).filter(Boolean),
   }

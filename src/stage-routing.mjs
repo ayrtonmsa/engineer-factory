@@ -67,6 +67,8 @@ export function recommendStageRoute(task, plan = task?.plan) {
   }
 
   const lintBeforeReview = classification === 'docs_only' ? false : task.lintBeforeReview !== false
+  const hasIsolatedTests = Boolean(task.project?.testRecipes?.isolated)
+  const testBeforeReview = classification === 'docs_only' ? false : hasIsolatedTests && task.testBeforeReview !== false
   return {
     classification,
     label: classificationLabels[classification].pt,
@@ -75,6 +77,7 @@ export function recommendStageRoute(task, plan = task?.plan) {
     recommendedStages: details.filter(item => item.recommended).map(item => item.stage),
     skippedStages: details.filter(item => !item.recommended).map(item => item.stage),
     lintBeforeReview,
+    testBeforeReview,
     details,
   }
 }
@@ -83,7 +86,8 @@ export function applyApprovedStageSelection(task, selection) {
   if (!selection || typeof selection !== 'object') return null
   const hasStages = selection.useRecommended === true || Array.isArray(selection.selectedStages)
   const hasLint = typeof selection.lintBeforeReview === 'boolean'
-  if (!hasStages && !hasLint) return null
+  const hasTests = typeof selection.testBeforeReview === 'boolean'
+  if (!hasStages && !hasLint && !hasTests) return null
 
   const route = task.recommendedStageRoute || recommendStageRoute(task)
   if (!route) return null
@@ -107,6 +111,8 @@ export function applyApprovedStageSelection(task, selection) {
   task.stages = [...prefix, ...ordered]
   if (hasLint) task.lintBeforeReview = selection.lintBeforeReview
   else if (selection.useRecommended === true) task.lintBeforeReview = route.lintBeforeReview
+  if (hasTests) task.testBeforeReview = selection.testBeforeReview && Boolean(task.project?.testRecipes?.isolated)
+  else if (selection.useRecommended === true) task.testBeforeReview = route.testBeforeReview
 
   const skippedStages = allowed.filter(stage => !ordered.includes(stage))
   task.stageSelection = {
@@ -115,6 +121,7 @@ export function applyApprovedStageSelection(task, selection) {
     selectedStages: ordered,
     skippedStages,
     lintBeforeReview: task.lintBeforeReview !== false,
+    testBeforeReview: Boolean(task.testBeforeReview && task.project?.testRecipes?.isolated),
     escalated: false,
     decidedAt: now(),
   }
@@ -149,7 +156,10 @@ export function checkAppliedDiffEscalation(task, appliedPaths = []) {
   selection.restoredStages = mustRestore
   selection.selectedStages = nextPost
   selection.skippedStages = selection.originalStages.filter(stage => !nextPost.includes(stage))
-  if (selection.classification === 'docs_only') task.lintBeforeReview = true
+  if (selection.classification === 'docs_only') {
+    task.lintBeforeReview = true
+    if (task.project?.testRecipes?.isolated) task.testBeforeReview = true
+  }
 
   return {
     escalated: true,

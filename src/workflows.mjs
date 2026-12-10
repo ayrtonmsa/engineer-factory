@@ -11,6 +11,7 @@ import { collectRepositoryPrecedents } from './repository-precedents.mjs'
 import { changeEvidence, operationIndex, skillSourceIndex } from './change-evidence.mjs'
 import { captureContinuation, continuationReview } from './continuation-review.mjs'
 import { assessActivityLint } from './activity-lint.mjs'
+import { compactTestEvidence, previewFocusedTests, runFocusedTests } from './focused-tests.mjs'
 import { preparationGuides } from './preparation-guides.mjs'
 import { reviewEdits } from './proposal-hunks.mjs'
 import { stagePolicy, activityModelSettings } from './model-policy.mjs'
@@ -34,9 +35,9 @@ import { exportReviewHtml } from './review-html.mjs'
 import { isReadOnlyReview, reviewReport } from './review-report.mjs'
 
 export class Workflows {
-  constructor(store, projects, model, concurrency = 10, decisions = null) {
+  constructor(store, projects, model, concurrency = 10, decisions = null, { focusedTestRunner = null } = {}) {
     this.store = store; this.projects = projects; this.model = model; this.concurrency = concurrency
-    this.runtime = runtimeIdentity(); this.decisions = decisions
+    this.runtime = runtimeIdentity(); this.decisions = decisions; this.focusedTestRunner = focusedTestRunner
     this.active = new Map(); this.reserved = new Set()
     for (const task of store.list('tasks')) {
       if (task.currentResearch) { task.currentResearch = null; store.put('tasks',task); store.event(task,'question_research_interrupted_on_restart') }
@@ -163,9 +164,13 @@ export class Workflows {
     assert(!parent || parent.projectId === project.id, 'Continuation belongs to another project.')
     const inherited = parent?.project.providerPolicy
     project.providerPolicy = providerPolicy(this.store, {
-      provider:input.provider ?? inherited?.provider ?? (parent ? 'codex' : undefined),
-      stageProviders:input.stageProviders ?? inherited?.stages,
+      provider: input.provider ?? inherited?.provider ?? (parent ? 'codex' : undefined),
+      stageProviders: input.stageProviders ?? inherited?.stages,
+      ...(input.useFactoryRouting === true ? { useFactoryRouting: true } : {}),
     })
+    if (!input.provider && !input.stageProviders && inherited?.stageDefaults && !project.providerPolicy.stageDefaults) {
+      project.providerPolicy.stageDefaults = inherited.stageDefaults
+    }
     const feedbackIds = input.feedbackIds?.length ? input.feedbackIds : input.profile === 'improvement' ? this.store.list('feedback').filter(value => value.projectId === project.id && (!input.since || value.at >= input.since) && (!input.until || value.at <= input.until)).map(value => value.id) : []
     for (const key of feedbackIds) assert(this.store.get('feedback', key).projectId === project.id, 'Feedback belongs to another project.')
     let createdWorkspace = null
@@ -191,7 +196,9 @@ export class Workflows {
         } catch {}
       }
     }
-    const task = { ...(autoConduct && {autoConduct:true}), ...(input.lintBeforeReview !== false && spec.target === 'workspace' && {lintBeforeReview:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
+    const hasIsolatedTests = Boolean(project.testRecipes?.isolated)
+    const testBeforeReview = spec.target === 'workspace' && hasIsolatedTests && input.testBeforeReview !== false
+    const task = { ...(autoConduct && {autoConduct:true}), ...(input.lintBeforeReview !== false && spec.target === 'workspace' && {lintBeforeReview:true}), ...(testBeforeReview && {testBeforeReview:true}), ...(input.delegateLintFixes === true && spec.target === 'workspace' && {delegateLintFixes:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
       splitPolicy:input.splitPolicy!==false, splitParentId:input.splitParentId||null, baseBranch, profile: spec.id, target: spec.target, risk: input.risk || 'yellow', intakeMode: input.intakeMode || 'compact', title: String(input.title || (customActivity ? `${customActivity.label} · ${input.goal.slice(0, 50)}` : input.goal.slice(0, 80))), goal: input.goal,
       ...(customActivity ? { customActivity: { id: customActivity.id, label: customActivity.label, description: customActivity.description, target: customActivity.target }, customSteps: resolvedCustomSteps } : {}),
       stages: customActivity ? [...stages] : spec.id==='review-fix'?['review','plan','execute','simplify','documentation-check','quality','review','understanding']:spec.target === 'workspace' ? [...stages.slice(0, 2), 'simplify', 'documentation-check', ...stages.slice(2), 'understanding'] : [...stages], stage: stages[0], stageIndex: 0, status: 'draft', createdAt: now(), updatedAt: now(), snapshotId: frozen.id,
@@ -302,6 +309,7 @@ export class Workflows {
   }
   conduct(task) {
     if (this.closing) return
+    if (this.conductLintFixes(task)) return
     if (!task.autoConduct || !task.delegateProposals || !task.plan?.approval ||
         this.active.has(task.id) || this.reserved.has(task.cwd) || task.automaticHold || task.organization?.state === 'archived' ||
         task.plan.approval.digest !== task.plan.digest) return
@@ -410,7 +418,7 @@ export class Workflows {
           task.proposalIds.push(proposal.id)
           task.lintProposalId = proposal.id
           task.status = 'awaiting_changes_approval'
-          this.save(task,'lint_fixes_proposed',{proposalId:proposal.id,evidence})
+          this.save(task,'lint_fixes_proposed',{proposalId:proposal.id,evidence,delegated:!!task.delegateLintFixes})
           return
         }
         const localErrors = evidence.diagnostics.filter(item => item.changed && item.severity === 2)
@@ -427,6 +435,40 @@ export class Workflows {
         }
         delete task.lintVerification
         this.save(task,'lint_assessed',{evidence})
+      }
+      if (task.testBeforeReview && task.project?.testRecipes?.isolated && ['quality','review'].includes(task.stage) && task.testEvidence?.baseline !== task.baseline) {
+        const preview = previewFocusedTests(task, 'isolated')
+        if (!preview.paths.length) {
+          const evidence = compactTestEvidence({
+            mode: 'isolated',
+            scope: preview.scope,
+            status: 'skipped_no_paths',
+            exitCode: 0,
+            durationMs: 0,
+            paths: [],
+            ranAt: now(),
+            triage: null,
+            triageMeta: null,
+          }, task.baseline)
+          task.testEvidence = evidence
+          this.save(task, 'focused_tests_assessed', { evidence })
+        } else {
+          const testStart = performance.now()
+          const testLocale = task.locale || factoryLocale(this.store)
+          const outcome = await runFocusedTests(
+            task,
+            { mode: 'isolated', digest: preview.digest, runTriage: true, locale: testLocale },
+            { model: this.model, signal: controller.signal, runner: this.focusedTestRunner, includeFullReport: true }
+          )
+          assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during isolated tests.')
+          this.store.event(task, 'delivery_check_measured', { operation: 'tests', durationMs: Math.round(performance.now() - testStart), status: outcome.status })
+          const reportId = digest([task.id, task.baseline, 'isolated'])
+          const { fullReport, ...storedOutcome } = outcome
+          this.store.put('test-reports', { id: reportId, taskId: task.id, baseline: task.baseline, ...storedOutcome, stdout: fullReport?.stdout || '', stderr: fullReport?.stderr || '' })
+          const evidence = compactTestEvidence(storedOutcome, task.baseline, reportId)
+          task.testEvidence = evidence
+          this.save(task, 'focused_tests_assessed', { evidence })
+        }
       }
       if (task.stage === 'quality' && task.stages[task.stageIndex + 1] === 'review' && !task.fullReviewReason) {
         const focus = documentationFocus || continuationReview(this.store, task)
@@ -527,6 +569,16 @@ export class Workflows {
         const evidence = task.lintEvidence
         promptTask = {...promptTask, lintEvidence:{...evidence, diagnostics:evidence.diagnostics.filter(item => item.changed).slice(0,50),
           fullReport:this.store.path('lint-reports',evidence.reportId)}}
+      }
+      if (task.testEvidence?.baseline === task.baseline && ['quality','review','remediate','understanding'].includes(task.stage)) {
+        const evidence = task.testEvidence
+        promptTask = {
+          ...promptTask,
+          testEvidence: {
+            ...evidence,
+            ...(evidence.reportId ? { fullReport: this.store.path('test-reports', evidence.reportId) } : {}),
+          },
+        }
       }
       if (triage) schema = triageSchema(task.source.items)
       if (['simplify','quality','review'].includes(task.stage) || (task.stage === 'execute' && task.profile === 'simplify')) {
@@ -645,6 +697,18 @@ export class Workflows {
           }
           if (planning) {
             correction = '\n\nHOST PLAN VALIDATION: '+error.message+'. Correct this plan while preserving its objective and authorized scope.'
+            continue
+          }
+          if (!documentationCheck) {
+            // Repeating the same prompt reproduced the same omission; name the exact contract breach instead.
+            const delivered = (outcome.result.proposals || []).flatMap(item => item.changes.map(change => change.path))
+            const missing = error instanceof MissingProposalPathsError
+              ? [...new Set([...priorClaims, ...(outcome.result.paths || [])])].filter(path => !delivered.includes(path)) : []
+            const repeated = [...new Set(delivered.filter((path, index) => delivered.indexOf(path) !== index))]
+            correction = '\n\nHOST OUTPUT VALIDATION: Your prior ' + task.stage + ' result was rejected: ' + error.message + '.' +
+              (missing.length ? ' Each of these claimed paths needs exactly one full-content proposal change, or move it to deliveryDetails.missingOutputPaths with a reason: ' + missing.join(', ') + '.' : '') +
+              (repeated.length ? ' Each path may appear in only one proposal change; merge the edits for: ' + repeated.join(', ') + '.' : '') +
+              ' List in top-level paths only files you actually propose. Keep the approved scope.'
             continue
           }
           correction = '\n\nHOST OUTPUT VALIDATION: Your prior documentation assessment was rejected: ' + error.message +
@@ -1081,6 +1145,24 @@ export class Workflows {
     task.answers.push({ questions: task.questions, text, at: now() }); task.questions = []; task.status = 'queued'
     this.save(task, 'questions_answered'); this.pump(); return task
   }
+  // Deterministic ESLint fixes on changed lines of approved paths, pre-authorized by the operator for this activity.
+  conductLintFixes(task) {
+    if (!task?.delegateLintFixes || task.status !== 'awaiting_changes_approval' || !task.lintProposalId ||
+        this.active.has(task.id) || this.reserved.has(task.cwd) || task.automaticHold || task.organization?.state === 'archived' ||
+        !task.plan?.approval || task.plan.approval.digest !== task.plan.digest) return false
+    const pending = task.proposalIds.map(id => this.store.get('proposals', id)).filter(p => p.status === 'pending')
+    if (pending.length !== 1 || pending[0].id !== task.lintProposalId) return false
+    const proposal = pending[0]
+    try {
+      this.decide(proposal.id, {decision:'approve', delegated:'lint', digest:proposal.digest, planDigest:task.plan.digest,
+        note:'Server applied deterministic ESLint fixes on changed lines under the operator lint delegation.'})
+    } catch (error) {
+      const current = this.store.get('tasks', task.id)
+      current.automaticHold = error.message
+      this.save(current, 'automatic_action_held', {reason:error.message})
+    }
+    return true
+  }
   configureDelegation(input) {
     const task = this.store.get('tasks',input.id)
     this.assertRuntime(task)
@@ -1091,10 +1173,14 @@ export class Workflows {
       assert(typeof input.autoConduct === 'boolean', 'Invalid automatic activity setting.')
       task.autoConduct = input.autoConduct
     }
+    if (input.lintFixes !== undefined) {
+      assert(typeof input.lintFixes === 'boolean', 'Invalid lint delegation setting.')
+      task.delegateLintFixes = input.lintFixes
+    }
     if (!input.enabled) task.autoConduct = false
     delete task.automaticHold
     task.delegateProposals = input.enabled
-    this.save(task,'proposal_delegation_changed',{enabled:input.enabled,autoConduct:!!task.autoConduct,planDigest:input.planDigest}); queueMicrotask(() => this.conduct(this.store.get('tasks',task.id)))
+    this.save(task,'proposal_delegation_changed',{enabled:input.enabled,autoConduct:!!task.autoConduct,lintFixes:!!task.delegateLintFixes,planDigest:input.planDigest}); queueMicrotask(() => this.conduct(this.store.get('tasks',task.id)))
     return task
   }
   recordInstructionVersion(task, proposal) {
@@ -1141,16 +1227,28 @@ export class Workflows {
     }
     const release = this.resourceLock(proposal.root)
     try {
-      if (input.delegated) {
+      if (input.delegated === 'lint') {
+        assert(input.decision==='approve' && task.delegateLintFixes && task.target==='workspace' && proposal.target==='workspace' &&
+          proposal.status==='pending' && proposal.id===task.lintProposalId && proposal.digest===proposalDigest(proposal) &&
+          task.plan?.approval?.digest===input.planDigest && task.plan.digest===input.planDigest &&
+          proposal.changes.every(change=>proposalPaths(task).includes(change.path)), 'Lint delegation requires the pending ESLint proposal within the approved plan.')
+      } else if (input.delegated) {
         assert(input.decision==='approve' && task.delegateProposals && task.target==='workspace' && proposal.target==='workspace' &&
           proposal.status==='pending' && task.proposalIds.includes(key) && task.plan?.approval?.digest===input.planDigest && task.plan.digest===input.planDigest &&
           proposal.changes.every(change=>task.plan.paths.includes(change.path)), 'Delegated approval requires a pending in-scope proposal and the current approved plan digest.')
       }
-      const result = decideProposal(this.store, proposal, input.decision, input.digest, input.note, input.delegated?'delegated_agent':'local_operator')
+      const result = decideProposal(this.store, proposal, input.decision, input.digest, input.note, input.delegated==='lint'?'delegated_lint':input.delegated?'delegated_agent':'local_operator')
       if (result.status === 'applied' && task.target === 'workspace' && task.project.agentHookDigest) {
         const pkg = this.store.get('snapshots',task.snapshotId).agentHooks
         const evidence = pkg && projectChangeHook(pkg,task.cwd,this.store.root,result)
         if (evidence) {
+          // The same impact guidance repeats on every applied proposal; keep only lines new to this activity.
+          const seen = new Set((task.projectChangeHooks || []).flatMap(item => (item.advisory || '').split('\n')))
+          if (evidence.advisory) {
+            const fresh = evidence.advisory.split('\n').filter(line => line && !seen.has(line))
+            evidence.repeatedAdvisory = evidence.advisory.split('\n').length - fresh.length
+            evidence.advisory = fresh.join('\n')
+          }
           task.projectChangeHooks ||= []
           task.projectChangeHooks.push(evidence)
           this.store.event(task,'project_change_hook',evidence)

@@ -181,7 +181,25 @@ async function executeIntegration(cwd, command, args, timeoutMs, signal) {
   }
 }
 
-export async function runFocusedTests(task, input = {}, { model = null, signal = undefined, runner = null } = {}) {
+export function compactTestEvidence(result, baseline, reportId = null) {
+  const hasTriage = Boolean(result.triage && (result.triage.summary || result.triage.failures?.length))
+  return {
+    baseline,
+    ...(reportId ? { reportId } : {}),
+    mode: result.mode,
+    scope: result.scope,
+    status: result.status,
+    exitCode: result.exitCode,
+    durationMs: result.durationMs,
+    paths: result.paths || [],
+    ranAt: result.ranAt,
+    triage: result.triage || null,
+    triageMeta: result.triageMeta || null,
+    ...(result.status === 'failed' && !hasTriage && result.excerpt ? { excerpt: result.excerpt.slice(0, 2000) } : {}),
+  }
+}
+
+export async function runFocusedTests(task, input = {}, { model = null, signal = undefined, runner = null, includeFullReport = false } = {}) {
   const mode = input.mode || 'isolated'
   const preview = previewFocusedTests(task, mode)
   assert(input.digest === preview.digest, 'O preview de testes focados expirou. Gere um novo preview antes de executar.')
@@ -202,8 +220,20 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
   if (!passed && input.runTriage !== false && model) {
     const overrideProvider = input.triageProvider ? providerName(input.triageProvider) : null
     const overrideReasoning = input.triageReasoning || null
+    const currentPolicy = task.project.providerPolicy || { provider: 'codex', stages: {} }
+    const nextStageDefaults = currentPolicy.stageDefaults ? { ...currentPolicy.stageDefaults } : undefined
+    if (overrideProvider && nextStageDefaults?.['test-triage'] && nextStageDefaults['test-triage'].provider !== overrideProvider) {
+      delete nextStageDefaults['test-triage']
+    }
     const baseProject = overrideProvider
-      ? { ...task.project, providerPolicy: { provider: task.project.providerPolicy?.provider || 'codex', stages: { ...(task.project.providerPolicy?.stages || {}), 'test-triage': overrideProvider } } }
+      ? {
+          ...task.project,
+          providerPolicy: {
+            provider: currentPolicy.provider || 'codex',
+            stages: { ...(currentPolicy.stages || {}), 'test-triage': overrideProvider },
+            ...(nextStageDefaults && Object.keys(nextStageDefaults).length ? { stageDefaults: nextStageDefaults } : {}),
+          },
+        }
       : task.project
     const policy = stagePolicy(baseProject, 'test-triage', task.risk || 'green', {}, task)
     const projectForStage = overrideReasoning ? { ...policy.project, reasoning: overrideReasoning } : policy.project
@@ -226,6 +256,7 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
     try {
       const response = await model.run({
         project: projectForStage,
+        evidence: { testTriage: true },
         cwd: task.cwd || task.project.repository,
         prompt,
         schema: testTriageSchema,
@@ -248,7 +279,7 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
     }
   }
 
-  return {
+  const outcome = {
     status: passed ? 'passed' : 'failed',
     mode: preview.mode,
     scope: preview.scope,
@@ -264,4 +295,5 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
     triageMeta,
     excerpt: passed ? '' : [stderr, stdout].filter(Boolean).join('\n').slice(0, 4000),
   }
+  return includeFullReport ? { ...outcome, fullReport: { stdout, stderr } } : outcome
 }

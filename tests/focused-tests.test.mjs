@@ -15,7 +15,11 @@ async function makeSut(t, { ollamaHandler = null, modelStub = null } = {}) {
   const repo = join(root, 'repo')
   mkdirSync(join(repo, 'src'), { recursive: true })
   mkdirSync(join(repo, 'tests'), { recursive: true })
+  mkdirSync(join(repo, '.codex/skills/repo-simplify'), { recursive: true })
+  mkdirSync(join(repo, '.codex/skills/repo-delivery-understanding'), { recursive: true })
   writeFileSync(join(repo, 'AGENTS.md'), '# Sample repo\n')
+  writeFileSync(join(repo, '.codex/skills/repo-simplify/SKILL.md'), 'Simplify safely\n')
+  writeFileSync(join(repo, '.codex/skills/repo-delivery-understanding/SKILL.md'), 'Explain delivery\n')
   writeFileSync(join(repo, 'src', 'calc.mjs'), 'export const add = (a, b) => a + b\n')
   writeFileSync(join(repo, 'tests', 'calc.test.mjs'), "import assert from 'node:assert/strict'\nassert.equal(1 + 1, 2)\n")
   execFileSync('git', ['init', '-b', 'develop'], { cwd: repo, stdio: 'ignore' })
@@ -74,7 +78,7 @@ async function makeSut(t, { ollamaHandler = null, modelStub = null } = {}) {
     repository: repo,
     instructionsRoot: repo,
     entryInstruction: 'AGENTS.md',
-    instructionPaths: ['AGENTS.md'],
+    instructionPaths: ['AGENTS.md', '.codex/skills'],
     baseBranch: 'develop',
   })
 
@@ -313,4 +317,342 @@ test('task.tests.preview and task.tests.run persist focused test evidence throug
   assert.equal(inspected.task.focusedTests.length, 1)
   assert.equal(inspected.task.focusedTests[0].status, 'passed')
   assert.ok(inspected.events.some(ev => ev.type === 'focused_tests'))
+
+  const report = await app.command('task.test-report', { taskId: task.id, mode: 'integration' })
+  assert.equal(report.status, 'passed')
+  assert.equal(report.exitCode, 0)
+})
+
+test('automatic testBeforeReview gate runs isolated tests before quality/review without leaking raw logs into primary models or watcher', async t => {
+  const rawSecretLog = 'RAW_VERBOSE_JEST_STDOUT_LINE_DO_NOT_LEAK_TO_PRIMARY_OR_WATCHER'
+  const promptsByStage = {}
+  let triageModelSeen = null
+  let testRunnerCalls = 0
+  let failTest = true
+
+  const modelStub = {
+    async run({ project, evidence, prompt }) {
+      if (evidence?.testTriage) {
+        triageModelSeen = { provider: project.provider, model: project.model, reasoning: project.reasoning }
+        assert.ok(prompt.includes(rawSecretLog), 'test-triage stage receives redacted test stdout')
+        return {
+          result: {
+            summary: '1 unit test failed in tests/calc.test.mjs.',
+            failures: [{
+              testName: 'add sums numbers',
+              file: 'tests/calc.test.mjs',
+              line: '2',
+              error: 'Expected 3, got 2',
+              suspectedCause: 'Broken add expectation',
+            }],
+          },
+          requestedModel: project.model,
+          reportedModel: project.model || 'cheap-triage',
+          usage: { input: 50, output: 20, total: 70 },
+        }
+      }
+      const parsedTask = JSON.parse(prompt.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS\n')[0])
+      promptsByStage[parsedTask.stage] = parsedTask
+      if (parsedTask.stage === 'plan') {
+        return {
+          result: {
+            splitAssessment: null,
+            planDetails: {
+              acceptanceCriteria: ['Update calc'],
+              steps: [{ description: 'Edit calc', paths: ['src/calc.mjs'], validation: 'unit' }],
+              risks: ['low'],
+              stopConditions: ['none'],
+              assumptions: ['none'],
+              exclusions: ['No unrelated edits'],
+              rollbackPlan: 'revert',
+              evidence: ['src/calc.mjs'],
+              deletionPaths: [],
+              reuseParentDocumentation: false,
+              patternChecks: [{ path: 'src/calc.mjs', classification: 'existing_pattern', precedentPath: 'src/calc.mjs', reason: 'same file', evidence: ['src/calc.mjs'] }],
+            },
+            answerDetails: null,
+            deliveryDetails: null,
+            reviewAssessment: null,
+            understanding: null,
+            externalArtifacts: [],
+            uncertainties: [],
+            pullRequest: null,
+            documentation: {
+              openApi: { status: 'not_applicable', reason: 'no api', paths: [], targets: [], evidence: ['src/calc.mjs'] },
+              other: { status: 'not_applicable', reason: 'no docs', paths: [], targets: [], evidence: ['src/calc.mjs'] },
+            },
+            summary: 'Plan calc update',
+            paths: ['src/calc.mjs'],
+            questions: [],
+            proposals: [],
+            findings: [],
+            validationGaps: [],
+          },
+          usage: { input: 10, output: 10, total: 20 },
+        }
+      }
+      if (parsedTask.stage === 'execute') {
+        return {
+          result: {
+            splitAssessment: null,
+            planDetails: null,
+            answerDetails: null,
+            deliveryDetails: { completedItems: ['src/calc.mjs'], deviations: [], remainingWork: [], inspectedPaths: ['src/calc.mjs'], missingOutputPaths: [] },
+            reviewAssessment: null,
+            understanding: null,
+            externalArtifacts: [],
+            uncertainties: [],
+            pullRequest: null,
+            documentation: null,
+            summary: 'Implemented calc update',
+            paths: ['src/calc.mjs'],
+            questions: [],
+            proposals: [{
+              title: 'Update calc',
+              reason: 'Apply planned edit',
+              cause: 'requested',
+              evidence: ['src/calc.mjs'],
+              changes: [{ path: 'src/calc.mjs', content: 'export const add = (a, b) => a + b + 0\n' }],
+            }],
+            findings: [],
+            validationGaps: [],
+          },
+          usage: { input: 10, output: 10, total: 20 },
+        }
+      }
+      if (parsedTask.stage === 'simplify') {
+        return {
+          result: {
+            splitAssessment: null,
+            planDetails: null,
+            answerDetails: null,
+            deliveryDetails: { completedItems: [], deviations: [], remainingWork: [], inspectedPaths: ['src/calc.mjs'], missingOutputPaths: [] },
+            reviewAssessment: null,
+            understanding: null,
+            externalArtifacts: [],
+            uncertainties: [],
+            pullRequest: null,
+            documentation: null,
+            summary: 'No simplification needed.',
+            paths: [],
+            questions: [],
+            proposals: [],
+            findings: [],
+            validationGaps: [],
+          },
+          usage: { input: 10, output: 10, total: 20 },
+        }
+      }
+      if (parsedTask.stage === 'documentation-check') {
+        return {
+          result: {
+            splitAssessment: null,
+            planDetails: null,
+            answerDetails: null,
+            deliveryDetails: null,
+            reviewAssessment: null,
+            understanding: null,
+            externalArtifacts: [],
+            uncertainties: [],
+            pullRequest: null,
+            documentation: {
+              openApi: { status: 'not_applicable', reason: 'no api', paths: [], targets: [], evidence: ['src/calc.mjs'] },
+              other: { status: 'not_applicable', reason: 'no docs', paths: [], targets: [], evidence: ['src/calc.mjs'] },
+            },
+            summary: 'Docs current.',
+            paths: [],
+            questions: [],
+            proposals: [],
+            findings: [],
+            validationGaps: [],
+          },
+          usage: { input: 10, output: 10, total: 20 },
+        }
+      }
+      if (['quality', 'review'].includes(parsedTask.stage)) {
+        // Primary review models MUST NOT receive raw test logs, only structured triage!
+        assert.equal(JSON.stringify(parsedTask.testEvidence).includes(rawSecretLog), false)
+        return {
+          result: {
+            splitAssessment: null,
+            planDetails: null,
+            answerDetails: null,
+            deliveryDetails: null,
+            reviewAssessment: {
+              reviewedBaseline: parsedTask.baseline,
+              verdict: 'approved_with_conditions',
+              objectiveGate: 'pass',
+              remainingChecks: [],
+              gates: ['scope', 'architecture', 'security', 'reliability', 'contracts', 'tests', 'design'].map(name => ({
+                name, status: name === 'tests' ? 'pending' : 'pass', reason: 'checked', evidence: ['src/calc.mjs'],
+              })),
+              coverage: (parsedTask.requiredReviewPaths || ['src/calc.mjs']).map(path => ({
+                path, behavior: 'calc add', evidence: [path], gaps: [],
+              })),
+              priorFindings: [],
+            },
+            understanding: null,
+            externalArtifacts: [],
+            uncertainties: [],
+            pullRequest: null,
+            documentation: null,
+            summary: `${parsedTask.stage} ok`,
+            paths: ['src/calc.mjs'],
+            questions: [],
+            proposals: [],
+            findings: [],
+            validationGaps: [],
+          },
+          usage: { input: 10, output: 10, total: 20 },
+        }
+      }
+      return {
+        result: {
+          splitAssessment: null,
+          planDetails: null,
+          answerDetails: null,
+          deliveryDetails: null,
+          reviewAssessment: null,
+          understanding: {
+            objective: 'obj', changes: 'src/calc.mjs', decisions: 'none', flow: 'add',
+            troubleshooting: 'none', validation: 'isolated tests ran', risks: 'none', questions: 'none',
+          },
+          externalArtifacts: [],
+          uncertainties: [],
+          pullRequest: null,
+          documentation: null,
+          summary: 'Understanding complete.',
+          paths: ['src/calc.mjs'],
+          questions: [],
+          proposals: [],
+          findings: [],
+          validationGaps: [],
+        },
+        usage: { input: 10, output: 10, total: 20 },
+      }
+    },
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'ef-auto-test-gate-'))
+  const data = join(root, 'data')
+  const repo = join(root, 'repo')
+  mkdirSync(join(repo, 'src'), { recursive: true })
+  mkdirSync(join(repo, 'tests'), { recursive: true })
+  mkdirSync(join(repo, '.codex/skills/repo-simplify'), { recursive: true })
+  mkdirSync(join(repo, '.codex/skills/repo-delivery-understanding'), { recursive: true })
+  writeFileSync(join(repo, 'AGENTS.md'), '# Sample repo\n')
+  writeFileSync(join(repo, '.codex/skills/repo-simplify/SKILL.md'), 'Simplify safely\n')
+  writeFileSync(join(repo, '.codex/skills/repo-delivery-understanding/SKILL.md'), 'Explain delivery\n')
+  writeFileSync(join(repo, 'src', 'calc.mjs'), 'export const add = (a, b) => a + b\n')
+  writeFileSync(join(repo, 'tests', 'calc.test.mjs'), "import assert from 'node:assert/strict'\nassert.equal(1 + 1, 2)\n")
+  execFileSync('git', ['init', '-b', 'develop'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Fixture'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'fixture@example.com'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' })
+
+  const app = application({
+    root: data,
+    origin: 'http://127.0.0.1:4328',
+    model: modelStub,
+    focusedTestRunner: async () => {
+      testRunnerCalls++
+      return failTest
+        ? { exitCode: 1, durationMs: 33, stdout: rawSecretLog, stderr: 'FAIL calc.test.mjs' }
+        : { exitCode: 0, durationMs: 12, stdout: rawSecretLog, stderr: '' }
+    },
+  })
+  t.after(() => { app.close(); rmSync(root, { recursive: true, force: true }) })
+
+  const project = await app.command('project.save', {
+    name: 'gate-repo',
+    repository: repo,
+    instructionsRoot: repo,
+    entryInstruction: 'AGENTS.md',
+    instructionPaths: ['AGENTS.md', '.codex/skills'],
+    baseBranch: 'develop',
+  })
+  await app.command('project.test-recipes', {
+    id: project.id,
+    isolated: { command: process.execPath, args: ['--test', '{paths}'], pathPattern: '\\.mjs$' },
+  })
+
+  const waitIdle = async (id) => {
+    for (let i = 0; i < 200; i++) {
+      const p = await app.command('task.progress', { id })
+      if (!['queued', 'running'].includes(p.status)) return p
+      await new Promise(r => setTimeout(r, 15))
+    }
+    throw new Error('Timed out waiting for task')
+  }
+
+  // Case 1: failing isolated unit test triggers cheap test-triage without leaking raw stdout to quality/review/watcher
+  const task = await app.command('task.create', {
+    projectId: project.id,
+    profile: 'hotfix',
+    createWorkspace: true,
+    lintBeforeReview: false,
+    title: 'Fix add',
+    goal: 'Update calc.mjs',
+  })
+  assert.equal(task.testBeforeReview, true)
+  await app.command('task.start', { id: task.id })
+  await waitIdle(task.id)
+  const planned = await app.command('task.inspect', { id: task.id })
+  assert.equal(planned.task.recommendedStageRoute.testBeforeReview, true)
+  await app.command('task.approve-plan', { id: task.id, digest: planned.task.plan.digest, note: 'Approve plan' })
+  await waitIdle(task.id)
+  const executed = await app.command('task.inspect', { id: task.id })
+  const prop = executed.proposals[0]
+  await app.command('proposal.decide', { id: prop.id, digest: prop.digest, decision: 'approve', note: 'Approve edit' })
+  const finalProgress = await waitIdle(task.id)
+  const debugTask = await app.command('task.inspect', { id: task.id })
+  assert.equal(finalProgress.status, 'ready_for_manual_review', `stage=${debugTask.task.stage} error=${debugTask.task.error}`)
+  assert.equal(testRunnerCalls, 1)
+  assert.equal(triageModelSeen.model, 'gpt-6.2-sol')
+  assert.equal(triageModelSeen.reasoning, 'low')
+  // Watcher/progress never leaks raw test logs
+  assert.equal(JSON.stringify(finalProgress).includes(rawSecretLog), false)
+  // Quality and review receive compact structured triage (no raw stdout!)
+  assert.equal(promptsByStage.quality.testEvidence.status, 'failed')
+  assert.equal(promptsByStage.quality.testEvidence.triage.failures.length, 1)
+  assert.equal(promptsByStage.quality.testEvidence.excerpt, undefined)
+  assert.equal(promptsByStage.review.testEvidence.status, 'failed')
+
+  const inspected = await app.command('task.inspect', { id: task.id })
+  assert.equal(inspected.task.handoff.tests.status, 'failed')
+  assert.equal(inspected.task.handoff.tests.failureCount, 1)
+  assert.equal(inspected.task.testEvidence.excerpt, undefined)
+  assert.equal(JSON.stringify(inspected.events).includes(rawSecretLog), false)
+
+  // Full redacted log is available strictly on demand via task.test-report
+  const fullReport = await app.command('task.test-report', { taskId: task.id })
+  assert.equal(fullReport.status, 'failed')
+  assert.ok(fullReport.stdout.includes(rawSecretLog))
+
+  // Case 2: passing isolated unit test spends ZERO model calls for tests
+  failTest = false
+  triageModelSeen = null
+  const task2 = await app.command('task.create', {
+    projectId: project.id,
+    profile: 'hotfix',
+    createWorkspace: true,
+    lintBeforeReview: false,
+    title: 'Passing add',
+    goal: 'Update calc.mjs with passing tests',
+  })
+  await app.command('task.start', { id: task2.id })
+  await waitIdle(task2.id)
+  const planned2 = await app.command('task.inspect', { id: task2.id })
+  await app.command('task.approve-plan', { id: task2.id, digest: planned2.task.plan.digest, note: 'Approve' })
+  await waitIdle(task2.id)
+  const executed2 = await app.command('task.inspect', { id: task2.id })
+  await app.command('proposal.decide', { id: executed2.proposals[0].id, digest: executed2.proposals[0].digest, decision: 'approve', note: 'Approve' })
+  await waitIdle(task2.id)
+  const inspected2 = await app.command('task.inspect', { id: task2.id })
+  assert.equal(inspected2.task.status, 'ready_for_manual_review')
+  assert.equal(triageModelSeen, null, 'Passing tests must spend zero model calls')
+  assert.equal(inspected2.task.handoff.tests.status, 'passed')
+  assert.equal(promptsByStage.quality.testEvidence.status, 'passed')
+  assert.equal(promptsByStage.quality.testEvidence.triage, null)
 })

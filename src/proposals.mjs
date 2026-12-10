@@ -9,7 +9,7 @@ export function assertProposalPath(project, target, name, allowedPaths) {
   if (target === 'instructions') {
     const agentHook = project.prepareAgentHooks && (name === '.codex/hooks.json' || /^\.codex\/hooks\/[a-zA-Z0-9_/-]+\.mjs$/.test(name))
     const wrapper = project.prepareWorktreeWrapper === true && name === 'scripts/worktree.cjs'
-    assert(agentHook || wrapper || /\.(md|txt|json|ya?ml)$/.test(name), 'Instruction proposals must be text documentation or configuration.')
+    assert(agentHook || wrapper || /\.(md|txt|json|ya?ml)$/.test(name), 'Instruction proposals must be text documentation or configuration: ' + name)
     assert(agentHook || project.instructionPaths.some(path => name === path || name.startsWith(path + '/')), 'Proposal is outside configured instruction paths: ' + name)
   } else assert(allowedPaths.includes(name), 'File is outside the approved plan: ' + name)
 }
