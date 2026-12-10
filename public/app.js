@@ -59,6 +59,7 @@ const EN_MAP = {
   'Perguntas para o autor':'Questions for author','Validações pendentes':'Pending validations',
   'Sem diff de proposta registrado':'No proposal diff recorded',
   'Triagem de testes':'Test triage','Endpoint local / OpenAI-compatible (Ollama / vLLM)':'Local / OpenAI-compatible endpoint (Ollama / vLLM)',
+  'Endpoint local salvo.':'Local endpoint saved.',
   'Salvar endpoint local':'Save local endpoint','URL base (ex.: http://127.0.0.1:11434/v1)':'Base URL (e.g. http://127.0.0.1:11434/v1)',
   'Modelo (ex.: qwen3:8b)':'Model (e.g. qwen3:8b)','Variável de ambiente da chave (opcional)':'API key env var name (optional)',
   'Executar testes focados':'Run focused tests','Testes focados (isolado / integração)':'Focused tests (isolated / integration)',
@@ -1954,7 +1955,7 @@ function connectionsPage(){
   localEndpoint.append(el('p','Aceita HTTPS ou loopback (127.0.0.1 / localhost). Apenas o nome da variável da chave é salvo; o segredo nunca entra em logs ou overview.','muted'))
   localEndpoint.append(button('Salvar endpoint local',async()=>{
     await api('factory.openai-compatible',{baseUrl:baseUrl.value,model:localModel.value,apiKeyEnv:apiKeyEnv.value})
-    notice('Endpoint local salvo.');await refresh()
+    await refresh();notice('Endpoint local salvo.')
   },'quiet'))
   const settings=data.localIntegrations||{codex:{mode:'isolated'},github:{mode:'isolated'}}
   const hasLocal=Object.values(settings).some(item=>item.mode==='local')

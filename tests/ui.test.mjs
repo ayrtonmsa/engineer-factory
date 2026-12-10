@@ -81,6 +81,29 @@ test('editing a deletion can turn it into a reviewed text update', async t => {
   assert.equal(sut.calls.some(call => call.command === 'proposal.decide'), false)
 })
 
+for (const [locale, saveLabel, confirmation] of [
+  ['pt-BR', 'Salvar endpoint local', 'Endpoint local salvo.'],
+  ['en', 'Save local endpoint', 'Local endpoint saved.'],
+]) {
+  test('local endpoint confirmation survives refresh in ' + locale, async t => {
+    const sut = await makeSut(t, {
+      state: { settings: { concurrency: 2, locale } },
+      commands: { 'factory.openai-compatible': input => { sut.state.openaiCompatible = input; return input } },
+    })
+    await sut.navigate('connections')
+    const baseUrl = sut.document.querySelector('[name=openaiBaseUrl]')
+    baseUrl.value = 'http://127.0.0.1:11434/v1'
+    sut.document.querySelector('[name=openaiModel]').value = 'fixture-model'
+    await sut.click(saveLabel)
+    const savedUrl = sut.document.querySelector('[name=openaiBaseUrl]')
+    assert.notEqual(savedUrl, baseUrl)
+    assert.equal(savedUrl.value, 'http://127.0.0.1:11434/v1')
+    const notice = sut.document.querySelector('#notice')
+    assert.equal(notice.hidden, false)
+    assert.equal(notice.textContent, confirmation)
+  })
+}
+
 test('connector authorization is shown as an operator link, not automatically followed', async t => {
   const sut = await makeSut(t, { state: { connectors: [{ id: 'connector', name: 'Fixture MCP', kind: 'mcp', endpoint: 'https://provider.example/mcp', readTools: [] }] } })
   await sut.navigate('connections'); await sut.click('Verificar / autorizar')
