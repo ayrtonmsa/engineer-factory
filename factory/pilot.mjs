@@ -70,9 +70,18 @@ async function invoke(provider,args,env,cwd,signal,input,timeoutMs){
     throw error
   }
 }
+const geminiStderrTailBytes=8192
+const geminiLimitReached=/\b(?:(?<!\bdisk\s+)quota(?: limit)?|usage limit)\s*:?\s*(?:(?:is|has been)\s+)?(?:exhausted|exceeded|reached|depleted)\b|\b(?:hit|reached|exceeded|exhausted)\s+(?:(?:your|the)\s+)?(?:(?:weekly|daily|monthly)\s+)?(?:quota|usage limit)\b|\bhit your limit\b|\bout of quota\b/i
+
 // Stream NDJSON events line by line so multi-turn MCP tool reads never hit execFile maxBuffer.
 async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
-  const child=spawn(executable('gemini'),args,{env,cwd,signal,stdio:['pipe','pipe','ignore']})
+  const child=spawn(executable('gemini'),args,{env,cwd,signal,stdio:['pipe','pipe','pipe']})
+  let stderrTail=Buffer.alloc(0)
+  child.stderr.on('data',chunk=>{
+    const tail=chunk.subarray(-geminiStderrTailBytes)
+    const overflow=Math.max(0,stderrTail.length+tail.length-geminiStderrTailBytes)
+    stderrTail=Buffer.concat([stderrTail.subarray(overflow),tail])
+  })
   const timer=setTimeout(()=>child.kill('SIGKILL'),510000)
   const closed=new Promise(resolve=>{
     child.once('error',err=>resolve({ok:false,code:err?.code}))
@@ -81,6 +90,7 @@ async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
   child.stdin.on('error',()=>{})
   child.stdin.end(input)
   let result=null
+  let status
   try {
     for await (const line of createInterface({input:child.stdout})) {
       if (!line.trim()) continue
@@ -94,22 +104,22 @@ async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
       }
       if (event.event==='result') result=event.result
     }
-    const status=await closed
-    if (!status.ok) {
-      const error=new Error('gemini CLI failed.')
-      error.code=status.code
-      throw error
-    }
-    return result
+    status=await closed
   } catch (cause) {
     child.kill('SIGKILL')
-    if (cause?.message==='gemini CLI failed.') throw cause
     const error=new Error('gemini CLI failed.')
     error.code=cause?.code
     throw error
   } finally {
     clearTimeout(timer)
   }
+  if (!status.ok) {
+    const limited=Number.isInteger(status.code) && geminiLimitReached.test(stderrTail.toString('utf8'))
+    const error=new Error(limited ? 'Gemini usage limit reached. Retry after it resets.' : 'gemini CLI failed.')
+    error.code=status.code
+    throw error
+  }
+  return result
 }
 // Verbose streaming can echo image blocks far larger than the result limit.
 // Consume each event as it arrives and retain only the final structured result.

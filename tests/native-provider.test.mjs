@@ -50,6 +50,22 @@ for(const provider of ['gemini','claude']) test(provider+' dispatches through it
   }
 })
 
+test('Gemini classifies failures from the bounded stderr tail without exposing it',async t=>{
+  const {model,root}=makeSut(t,'gemini')
+  const events=[]
+  const run=()=>model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt',onEvent:event=>events.push(event)})
+  const failurePath=join(root,'gemini-failure.json')
+  const filler='x'.repeat(128 * 1024)+'\n'
+  const marker='SYNTHETIC_STDERR_SECRET'
+  writeFileSync(failurePath,JSON.stringify({code:17,chunks:[filler,marker+'\nWeekly quo','ta exhausted\n']}))
+  await assert.rejects(run,{code:17,message:'Gemini usage limit reached. Retry after it resets.'})
+  writeFileSync(failurePath,JSON.stringify({code:23,chunks:['Weekly quota exhausted\n',filler,marker+'\nConnection closed\n']}))
+  await assert.rejects(run,{code:23,message:'gemini CLI failed.'})
+  writeFileSync(failurePath,JSON.stringify({code:1,chunks:['Disk quota exceeded\n']}))
+  await assert.rejects(run,{code:1,message:'gemini CLI failed.'})
+  assert.doesNotMatch(JSON.stringify(events),/SYNTHETIC_STDERR_SECRET/)
+})
+
 test('Claude reuses a recent billing confirmation only while the usage endpoint is rate limited',async t=>{
   const {root}=makeSut(t,'claude')
   const home=join(root,'home')

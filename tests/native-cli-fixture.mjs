@@ -29,6 +29,17 @@ export function installFixtureCli(t,provider,root) {
       const answer=scripted?JSON.parse(fs.readFileSync(answerPath,'utf8')):{message:'Synthetic answer',tasks:[]}
       const settings=JSON.parse(args[args.indexOf('--settings')+1])
       const gemini=process.argv[1].endsWith('agy')
+      const failurePath=${JSON.stringify(join(root,'gemini-failure.json'))}
+      if(gemini && fs.existsSync(failurePath)) {
+        const {code,chunks}=JSON.parse(fs.readFileSync(failurePath,'utf8'))
+        process.exitCode=code
+        const writeChunk=index=>{
+          if(index===chunks.length)return
+          process.stderr.write(chunks[index],()=>setTimeout(writeChunk,10,index+1))
+        }
+        writeChunk(0)
+        return
+      }
       fs.writeFileSync(${JSON.stringify(join(root,'fixture-workspace'))},process.cwd())
       const hooks=gemini && fs.existsSync('.agents/hooks.json')?JSON.parse(fs.readFileSync('.agents/hooks.json'))['factory-project']:settings.hooks
       if(hooks && !fs.existsSync(${JSON.stringify(join(root,'omit-callbacks'))})) {

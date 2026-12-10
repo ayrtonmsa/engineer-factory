@@ -8,6 +8,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { assert, safePath } from './files.mjs'
+import { skillRootPrefixes } from './skill-paths.mjs'
 import { isBlockedInstructionPath, prioritizeReviewPaths, protectedPath, secret } from './workspace-context.mjs'
 
 const MAX_RESPONSE_BYTES = 48_000
@@ -52,20 +53,26 @@ function runGitBuffer(cwd, args) {
   })
 }
 
-function assertPolicyAllowed(relPath, instructionPaths) {
-  assert(!isBlockedInstructionPath(relPath, instructionPaths), `Access denied for worktree instruction path (use the frozen instructions embedded in the prompt): ${relPath}`)
-  assert(!protectedPath.test(relPath), `Access denied for protected path: ${relPath}`)
+function assertPolicyAllowed(relPath, instructionPaths, reviewPath = null) {
+  const instruction = isBlockedInstructionPath(relPath, instructionPaths)
+  const reviewInstruction = instruction && relPath === reviewPath
+  assert(!instruction || reviewInstruction, `Access denied for worktree instruction path (use the frozen instructions embedded in the prompt): ${relPath}`)
+  // Exempt only the leading dot of a recognized skill root from the hidden-path filter.
+  const hiddenSkillRoot = reviewInstruction && relPath.startsWith('.') && skillRootPrefixes.some(prefix => relPath.startsWith(prefix))
+  const candidate = hiddenSkillRoot ? relPath.slice(1) : relPath
+  const protectedReviewName = reviewInstruction && /(?:^|\/)(?:auth\.json|node_modules)(?:\/|$)/i.test(relPath)
+  assert(!protectedPath.test(candidate) && !protectedReviewName, `Access denied for protected path: ${relPath}`)
 }
 
-function assertRealHeadPath(rootReal, cwd, relPath, instructionPaths) {
-  assertPolicyAllowed(relPath, instructionPaths)
+function assertRealHeadPath(rootReal, cwd, relPath, instructionPaths, reviewPath = null) {
+  assertPolicyAllowed(relPath, instructionPaths, reviewPath)
   const target = safePath(cwd, relPath)
   const stat = lstatSync(target, { throwIfNoEntry: false })
   assert(stat, `File not found: ${relPath}`)
   const resolved = realpathSync(target)
   assert(isInsideRoot(rootReal, resolved), `Symlink target outside checkout is forbidden: ${relPath}`)
   const realRel = relative(rootReal, resolved).split(sep).join('/')
-  assertPolicyAllowed(realRel, instructionPaths)
+  assertPolicyAllowed(realRel, instructionPaths, reviewPath)
   const realStat = lstatSync(resolved, { throwIfNoEntry: false })
   assert(realStat?.isFile(), `Path is not a regular file: ${relPath}`)
   return { resolved, realRel }
@@ -245,9 +252,9 @@ export function createReadOnlyTools(config) {
   function readFile(args = {}) {
     const relPath = normalizeRelPath(args.path)
     const ref = args.ref === 'base' ? 'base' : 'head'
-    assertPolicyAllowed(relPath, instructionPaths)
     let bytes
     if (ref === 'base') {
+      assertPolicyAllowed(relPath, instructionPaths)
       assert(baseSha, 'No pinned baseSha is configured for base reads.')
       try {
         bytes = runGitBuffer(cwd, ['show', `${baseSha}:${relPath}`])
@@ -255,7 +262,9 @@ export function createReadOnlyTools(config) {
         throw new Error(`File not found at base ${baseSha.slice(0, 8)}: ${relPath}`)
       }
     } else {
-      const { resolved } = assertRealHeadPath(rootReal, cwd, relPath, instructionPaths)
+      const isHeadRequest = args.ref === undefined || args.ref === 'head'
+      const reviewPath = isHeadRequest && args.path === relPath && declaredPaths.includes(relPath) ? relPath : null
+      const { resolved } = assertRealHeadPath(rootReal, cwd, relPath, instructionPaths, reviewPath)
       const stat = lstatSync(resolved)
       assert(stat.size <= 2 * 1024 * 1024, `File exceeds 2 MiB read limit: ${relPath}`)
       bytes = readFileSync(resolved)

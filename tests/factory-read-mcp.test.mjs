@@ -25,6 +25,7 @@ function makeSut(t) {
   }
   write('AGENTS.md', 'Worktree instructions that must never replace frozen instructions\n')
   write('.codex/skills/repo-code-review/SKILL.md', 'Worktree skill fallback\n')
+  write('.codex/skills/repo-worktree/SKILL.md', 'Base worktree skill\n')
   write('.env', 'DATABASE_URL=postgres://secret\n')
   write('src/service.ts', 'export function greet(name: string) {\n  return `hi ${name}`\n}\n')
   write('src/service.spec.ts', 'import { greet } from "./service"\n// spec\n')
@@ -126,6 +127,46 @@ test('factory-read MCP reads head, base, diffs, and search results while enforci
   // Audit log records only metadata, never secret payloads
   const auditLines = readFileSync(auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
   assert.ok(auditLines.some(entry => entry.tool === 'read_file' && entry.path === 'src/service.ts'))
+})
+
+test('factory-read MCP reads only explicitly declared head instruction files as review evidence', t => {
+  const { repo, baseSha, instructionPaths, write } = makeSut(t)
+  const skill = '.codex/skills/repo-worktree/SKILL.md'
+  const sibling = '.codex/skills/repo-code-review/SKILL.md'
+  const link = '.codex/skills/repo-worktree/link.md'
+  const secret = '.codex/skills/repo-worktree/secret-example.md'
+  const binary = '.codex/skills/repo-worktree/binary.md'
+  const large = '.codex/skills/repo-worktree/large.md'
+  const protectedFiles = ['.env', '.codex/skills/repo-worktree/.env', '.codex/skills/repo-worktree/auth.json', '.codex/skills/repo-worktree/example.pem']
+  write(skill, 'Uncommitted worktree skill\n')
+  write(sibling, 'Modified sibling skill\n')
+  write('AGENTS.md', 'Uncommitted entry guide\n')
+  write(secret, '-----BEGIN PRIVATE KEY-----\nsynthetic fixture\n')
+  write(binary, Buffer.from([0]))
+  write(large, Buffer.alloc(2 * 1024 * 1024 + 1, 'x'))
+  for (const path of protectedFiles) write(path, 'Protected fixture\n')
+  symlinkSync(join(repo, skill), join(repo, link))
+  const config = { cwd: repo, baseSha, instructionPaths }
+  const tools = createReadOnlyTools({ ...config, paths: [skill, 'AGENTS.md', link, secret, binary, large, ...protectedFiles] })
+
+  for (const args of [{ path: skill }, { path: skill, ref: 'head' }]) {
+    const result = tools.call('read_file', args)
+    assert.equal(result.ref, 'head')
+    assert.match(result.content, /1: Uncommitted worktree skill/)
+  }
+  assert.match(tools.call('read_file', { path: 'AGENTS.md' }).content, /1: Uncommitted entry guide/)
+  assert.throws(() => tools.call('read_file', { path: sibling }), /instruction path/i)
+  assert.throws(() => tools.call('read_file', { path: './' + skill }), /instruction path/i)
+  const directoryOnly = createReadOnlyTools({ ...config, paths: ['.codex/skills/repo-worktree'] })
+  assert.throws(() => directoryOnly.call('read_file', { path: skill }), /instruction path/i)
+  assert.throws(() => tools.call('read_file', { path: skill, ref: 'base' }), /instruction path/i)
+  assert.throws(() => tools.call('get_file_diff', { path: skill }), /instruction path/i)
+  assert.equal(tools.call('search_code', { query: 'Uncommitted worktree skill' }).count, 0)
+  for (const path of protectedFiles) assert.throws(() => tools.call('read_file', { path }), /protected path/i)
+  assert.throws(() => tools.call('read_file', { path: link }), /Symbolic links are not supported/i)
+  assert.throws(() => tools.call('read_file', { path: secret }), /secret pattern/i)
+  assert.throws(() => tools.call('read_file', { path: binary }), /Binary/i)
+  assert.throws(() => tools.call('read_file', { path: large }), /2 MiB read limit/i)
 })
 
 test('factory-read MCP server speaks stdio protocol end-to-end and cleans session files', async t => {
