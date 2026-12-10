@@ -224,7 +224,7 @@ export class Model {
 export function normalizeUsage(raw) {
   if (!raw || typeof raw !== 'object') return null
   const number = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0)
-  const cacheRead = number(raw.cached_input_tokens, raw.cache_read_input_tokens, raw.cachedContentTokenCount, raw.prompt_tokens_details?.cached_tokens) || 0
+  const cacheRead = number(raw.cached_input_tokens, raw.cache_read_input_tokens, raw.cachedContentTokenCount, raw.prompt_tokens_details?.cached_tokens, raw.cache_read_tokens) || 0
   const cacheWrite = number(raw.cache_write_input_tokens, raw.cache_creation_input_tokens) || 0
   const base = number(raw.input_tokens, raw.prompt_tokens, raw.promptTokenCount, raw.inputTokens)
   const output = number(raw.output_tokens, raw.completion_tokens, raw.candidatesTokenCount, raw.outputTokens)
@@ -233,7 +233,7 @@ export function normalizeUsage(raw) {
   const separateCache = raw.cache_read_input_tokens !== undefined || raw.cache_creation_input_tokens !== undefined
   return { input_tokens: base + (separateCache ? cacheRead + cacheWrite : 0), cached_input_tokens: cacheRead,
     cache_write_input_tokens: cacheWrite, output_tokens: output,
-    reasoning_output_tokens: number(raw.reasoning_output_tokens, raw.thoughtsTokenCount, raw.completion_tokens_details?.reasoning_tokens) || 0 }
+    reasoning_output_tokens: number(raw.reasoning_output_tokens, raw.thoughtsTokenCount, raw.completion_tokens_details?.reasoning_tokens, raw.thinking_tokens) || 0 }
 }
 
 // Tool hooks fire on every tool call. Completed calls without guidance are summarized as one counted row.

@@ -18,6 +18,15 @@ test('Gemini and OpenAI-compatible usage use the Codex shape', () => {
   assert.equal(normalizeUsage(undefined), null)
 })
 
+test('agy usage preserves input and output totals and maps cache and thinking tokens', () => {
+  const { normalizeUsage } = makeSut()
+  const usage = { input_tokens: 300, output_tokens: 40, thinking_tokens: 7, cache_read_tokens: 200 }
+  const canonical = { input_tokens: 300, cached_input_tokens: 200, cache_write_input_tokens: 0, output_tokens: 40, reasoning_output_tokens: 7 }
+  assert.deepEqual(normalizeUsage(usage), canonical)
+  assert.deepEqual(normalizeUsage({ ...usage, cached_input_tokens: 0, reasoning_output_tokens: 0 }),
+    { ...canonical, cached_input_tokens: 0, reasoning_output_tokens: 0 })
+})
+
 test('silent tool hooks are summarized while guidance and failures stay visible', () => {
   const { compactHookEvidence } = makeSut()
   const events = [{ event: 'SessionStart', status: 'completed', advisory: 'context' },
