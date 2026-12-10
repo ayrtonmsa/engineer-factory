@@ -1634,3 +1634,97 @@ test('project Skills e fluxos modal promotes discovered skills and lets taskForm
   assert.equal(created.input.profile, 'custom')
   assert.equal(created.input.customActivityId, 'skill-security-audit')
 })
+
+test('EN locale translates lint delegation, test-before-review, per-stage routing and re-run analysis strings while keeping PT-BR default', async t => {
+  const routingPreview = {
+    digest: 'routing-digest',
+    availableCount: 2,
+    defaultProvider: 'codex',
+    availableProviders: ['codex', 'gemini'],
+    detected: { codex: { ok: true }, gemini: { ok: true } },
+    stages: { plan: { provider: 'codex', model: 'gpt-5', reasoning: 'medium', reason: 'Primary planner' } },
+  }
+  const sut = await makeSut(t, {
+    commands: {
+      'task.test-report': () => ({ exitCode: 0, stdout: 'ok' }),
+      'task.delegation': input => { sut.task.delegateLintFixes = Boolean(input.lintFixes); return sut.task },
+      'factory.routing.preview': () => routingPreview,
+      'factory.routing.apply': () => { sut.state.factoryRouting = routingPreview; return routingPreview },
+      'factory.routing.clear': () => { sut.state.factoryRouting = null; return { cleared: true } },
+    },
+  })
+  const project = sut.state.projects[0]
+  project.testRecipes = { isolated: 'npm test' }
+  sut.task.project = project
+  sut.task.target = 'workspace'
+  sut.task.status = 'awaiting_plan_approval'
+  sut.task.plan = { digest: 'plan-digest', paths: ['file.txt'] }
+  sut.task.recommendedStageRoute = {
+    label: 'Fluxo padrão',
+    labelEn: 'Standard route',
+    lintBeforeReview: true,
+    testBeforeReview: true,
+    details: [{ stage: 'quality', recommended: true, reason: 'Qualidade', reasonEn: 'Quality check' }],
+  }
+  sut.state.tasks = [sut.task]
+
+  await sut.navigate('tasks')
+  assert.equal(sut.document.documentElement.lang, 'pt-BR')
+  await sut.click('Nova funcionalidade')
+  let dialogText = sut.document.querySelector('dialog').textContent
+  assert.ok(dialogText.includes('Executar testes unitários isolados (bwrap) antes da revisão'))
+  assert.ok(dialogText.includes('Aplicar automaticamente correções determinísticas do ESLint nas linhas alteradas do plano'))
+  sut.document.querySelector('dialog').close()
+
+  await sut.click('EN')
+  await sut.click('New feature')
+  dialogText = sut.document.querySelector('dialog').textContent
+  assert.ok(dialogText.includes('Run isolated unit tests (bwrap) before review'))
+  assert.ok(dialogText.includes('Automatically apply deterministic ESLint fixes on changed lines in the plan'))
+  sut.document.querySelector('dialog').close()
+
+  await sut.click('Open activity')
+  dialogText = sut.document.querySelector('dialog').textContent
+  assert.ok(dialogText.includes('Isolated unit tests before review (bwrap, 0 tokens if passing)'))
+  sut.document.querySelector('dialog').close()
+
+  sut.task.status = 'awaiting_changes_approval'
+  sut.task.plan.approval = { digest: 'plan-digest', actor: 'local_operator' }
+  sut.task.testEvidence = { status: 'passed', reportId: 'test-report-1', baseline: 'baseline', mode: 'isolated' }
+  sut.task.delegateLintFixes = false
+  await sut.navigate('tasks')
+  await sut.click('Review changes')
+  dialogText = sut.document.querySelector('dialog').textContent
+  assert.ok(dialogText.includes('Unit tests before review'))
+  assert.ok(dialogText.includes('View full test report'))
+  assert.ok(dialogText.includes('Apply ESLint fixes automatically'))
+  await sut.click('View full test report')
+  assert.ok(sut.document.querySelector('dialog').textContent.includes('Full isolated test output'))
+  await sut.click('Apply ESLint fixes automatically')
+  assert.ok(sut.document.querySelector('dialog').textContent.includes('Revoke automatic ESLint fixes'))
+  sut.document.querySelector('dialog').close()
+
+  sut.task.status = 'ready_for_manual_review'
+  sut.task.commitPlanning = { groups: [{ message: 'fix', paths: ['file.txt'] }] }
+  await sut.navigate('tasks')
+  await sut.click('Open activity')
+  await sut.click('Preparar commits com o agente')
+  assert.ok(sut.document.querySelector('dialog').textContent.includes('Re-run analysis'))
+  sut.document.querySelector('dialog').close()
+
+  await sut.navigate('connections')
+  let viewText = sut.document.querySelector('#view').textContent
+  assert.ok(viewText.includes('Automatic per-stage routing'))
+  assert.ok(viewText.includes('Detects which of the 4 providers'))
+  assert.ok(viewText.includes('No automatic per-stage routing saved. New activities use only the default provider selected above.'))
+  await sut.click('Analyze providers and suggest defaults')
+  viewText = sut.document.querySelector('#view').textContent
+  assert.ok(viewText.includes('Detected providers (2/4 working)'))
+  assert.ok(viewText.includes('Suggested routing for your working providers'))
+  await sut.click('Apply suggested defaults to Factory')
+  assert.equal(sut.document.querySelector('#notice').textContent, 'Routing defaults applied to Factory.')
+  viewText = sut.document.querySelector('#view').textContent
+  assert.ok(viewText.includes('Active Factory per-stage defaults'))
+  await sut.click('Clear per-stage routing')
+  assert.equal(sut.document.querySelector('#notice').textContent, 'Per-stage routing removed.')
+})

@@ -1,9 +1,10 @@
 import { factoryLocale, normalizeLocale, proseLanguage, validateLocale } from './locale.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { builtInCustomStages, customActivityFromSkill, validateCustomActivities, validateCustomActivity } from './custom-activities.mjs'
-import { factoryProvider, providerName, providerPolicy } from './provider-policy.mjs'
+import { factoryProvider, factoryRouting, providerName, providerPolicy } from './provider-policy.mjs'
+import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting } from './provider-routing.mjs'
 import { readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
-import { previewFocusedTests, runFocusedTests, validateTestRecipes } from './focused-tests.mjs'
+import { compactTestEvidence, previewFocusedTests, runFocusedTests, validateTestRecipes } from './focused-tests.mjs'
 import { buildAgentContext } from './agent-context.mjs'
 import { DashboardCache, dashboardTask } from './dashboard-cache.mjs'
 import { ScopeDecisions } from './scope-decisions.mjs'
@@ -49,7 +50,7 @@ import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
 import { assert, id, now, digest } from './files.mjs'
 
-export function application({ root, origin, model, notifyDesktop = sendDesktopAlert }) {
+export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, providerReadiness = null }) {
   const store = new Store(root)
   const dashboard = new DashboardCache()
   store.onRecordSaved = collection => {
@@ -73,7 +74,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   configureNotifications()
   const decisions = new Decisions(store)
-  const workflows = new Workflows(store, projects, model, settings.concurrency, decisions)
+  const workflows = new Workflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner })
   const splits = new SplitWorkflows(store, workflows, projects)
   const projectSetup = new ProjectSetup(store, projects, workflows)
   const recovery = new TaskRecovery(store, workflows)
@@ -119,12 +120,13 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     const proposals = task.status === 'awaiting_changes_approval' ? task.proposalIds.map(id => store.get('proposals', id)) : []
     return activityProgress(task, events || (task.status === 'running' ? store.events(task.id) : []), proposals)
   }
+  const routingPreviews = new Map()
   async function command(name, input = {}) {
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
     if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
-    if (!['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.tests.preview','auth.inspect','question.cancel'].includes(name)) assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
-    if (affectedTask && !['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.tests.preview','task.organize','auth.inspect','question.cancel'].includes(name)) {
+    if (!['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.test-report','task.tests.preview','auth.inspect','question.cancel'].includes(name)) assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
+    if (affectedTask && !['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.test-report','task.tests.preview','task.organize','auth.inspect','question.cancel'].includes(name)) {
       const task = store.list('tasks').find(item => item.id === affectedTask)
       const afterCommit = task?.organization?.state === 'closed' && task.organization.deliveryId &&
         (name === 'git.commit' && input.id === task.organization.deliveryId ||
@@ -149,6 +151,12 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const baseline=input.baseline || task.baseline
         return store.get('lint-reports',digest([task.id,baseline]))
       }
+      case 'task.test-report': {
+        const task = store.get('tasks', input.taskId || input.id)
+        const baseline = input.baseline || task.baseline
+        const mode = input.mode || 'isolated'
+        return store.get('test-reports', digest([task.id, baseline, mode]))
+      }
       case 'task.triage-effort': return updateTriageEffort(store,input)
       case 'task.triage-promote': return promoteTriagedCards(store, workflows, input)
       case 'task.delegation': return workflows.configureDelegation(input)
@@ -167,11 +175,13 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const checkout = path => compact ? dashboard.checkout(path) : checkoutReference(path)
         const decisionStatus = decisions.status()
         const defaultProvider = factoryProvider(store)
+        const activeRouting = factoryRouting(store)
+        const defaultPolicy = providerPolicy(store, {})
         const projectViews = store.list('projects').map(project => {
           const currentCheckout = checkout(project.repository)
           const readiness = compact ? dashboard.readiness(project,currentCheckout) : projectReadiness(project,false,currentCheckout)
           return {...project,readiness,currentCheckout,modelPreviews:Object.fromEntries(['green','yellow','red'].map(risk =>
-            [risk,modelPreview({...project,providerPolicy:{provider:defaultProvider,stages:{}}},risk,decisionStatus)]))}
+            [risk,modelPreview({...project,providerPolicy:defaultPolicy},risk,decisionStatus)]))}
         })
         const tasks = store.list('tasks').map(task => {
           const usage = taskUsage(task,store.stageUsageEvents(task.id))
@@ -179,12 +189,35 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
             timing:activityTiming(task,store.timingEvents(task.id)),usage:compact ? {warningMilestone:usage.warningMilestone} : usage}
         })
         return {projects:projectViews,workspaces:store.list('workspaces').map(workspace=>({...workspace,currentCheckout:checkout(workspace.path)})),tasks,profiles,settings,defaultProvider,
+        factoryRouting: activeRouting,
         openaiCompatible: readSavedOpenAiCompatible(root),
         connectors: store.list('connectors'), conversations: store.list('conversations'), history: store.list('history'),
         decisions: decisionStatus, localIntegrations: local.status(), connectionStatus: local.connectionStatus(),
         auth: { codex: local.settings().codex.mode==='local' ? 'local_selected_not_verified' : existsSync(join(root, 'codex', 'auth.json')) ? 'credentials_present_not_verified' : 'login_required' } }
       }
       case 'factory.provider': return store.put('settings', {id:'provider', provider:providerName(input.provider)})
+      case 'factory.routing.preview': {
+        const preview = await previewFactoryRouting(store, root, input, { cwd: root, probe: providerReadiness })
+        routingPreviews.set(preview.digest, { preview, at: Date.now() })
+        if (routingPreviews.size > 20) {
+          const oldest = routingPreviews.keys().next().value
+          if (oldest) routingPreviews.delete(oldest)
+        }
+        return preview
+      }
+      case 'factory.routing.apply': {
+        let payload = input
+        if (input.digest && !input.stages) {
+          const cached = routingPreviews.get(input.digest)
+          assert(cached && Date.now() - cached.at <= 10 * 60_000, 'O preview de roteamento expirou. Execute uma nova análise antes de aplicar.')
+          payload = cached.preview
+        } else if (input.digest && input.stages) {
+          const cached = routingPreviews.get(input.digest)
+          assert(cached && Date.now() - cached.at <= 10 * 60_000, 'O preview de roteamento expirou. Execute uma nova análise antes de aplicar.')
+        }
+        return saveFactoryRouting(store, payload)
+      }
+      case 'factory.routing.clear': return clearFactoryRouting(store)
       case 'factory.locale': {
         settings = store.put('settings', { ...settings, locale: validateLocale(input.locale) })
         return settings
@@ -209,11 +242,17 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       }
       case 'task.tests.run': {
         const task = store.get('tasks', input.id)
-        const result = await runFocusedTests(task, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model })
-        const history = [...(task.focusedTests || []).slice(-19), result]
-        store.put('tasks', { ...task, focusedTests: history, updatedAt: now() })
-        store.event(task, 'focused_tests', { mode: result.mode, status: result.status, exitCode: result.exitCode, durationMs: result.durationMs, paths: result.paths, triage: result.triage, triageMeta: result.triageMeta })
-        return result
+        const outcome = await runFocusedTests(task, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model, runner: focusedTestRunner, includeFullReport: true })
+        const { fullReport, ...result } = outcome
+        const baseline = task.baseline || task.baseSha || ''
+        const reportId = digest([task.id, baseline, result.mode])
+        store.put('test-reports', { id: reportId, taskId: task.id, baseline, ...result, stdout: fullReport?.stdout || '', stderr: fullReport?.stderr || '' })
+        const compact = compactTestEvidence(result, baseline, reportId)
+        const history = [...(task.focusedTests || []).slice(-19), compact]
+        const nextTask = { ...task, focusedTests: history, ...(result.mode === 'isolated' && baseline ? { testEvidence: compact } : {}), updatedAt: now() }
+        store.put('tasks', nextTask)
+        store.event(task, 'focused_tests', { mode: result.mode, status: result.status, exitCode: result.exitCode, durationMs: result.durationMs, paths: result.paths, reportId, triage: result.triage, triageMeta: result.triageMeta })
+        return { ...compact, confirmedDependencies: result.confirmedDependencies, digest: result.digest }
       }
       case 'pr.plan': return pullRequests.plan(input)
       case 'pr.publish': return pullRequests.publish(input)
@@ -493,8 +532,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         return { status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent:events.at(-1) || null }
       }
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
-        (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.useRecommended !== undefined)
-          ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, useRecommended: input.useRecommended }
+        (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
+          ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, testBeforeReview: input.testBeforeReview, useRecommended: input.useRecommended }
           : undefined)
       case 'task.answer': return workflows.answer(input.id, input.text)
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)

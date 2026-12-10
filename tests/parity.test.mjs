@@ -1203,3 +1203,62 @@ test('a missing project policy enables no repair and mismatched verifier bytes s
   assert.equal(evidence.status,'unverified_script')
   assert.equal(evidence.verifierDigest,digest('changed'))
 })
+
+test('an unchanged pending commit plan is reused and refresh asks the model again',async t=>{
+  const plan={summary:'One coherent change',questions:[],groups:[{message:'fix: update fixture',paths:['file.txt'],reason:'Behavior'}],excluded:[]}
+  const sut=makeSut(t,[plan,plan]);deliverySkill(sut,'repo-commit')
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  const first=await sut.app.command('git.suggest',{taskId:task.id,notes:'Same notes'})
+  const reused=await sut.app.command('git.suggest',{taskId:task.id,notes:'Same notes'})
+  assert.equal(sut.calls.length,1);assert.equal(reused.commitPlanning.deliveryId,first.commitPlanning.deliveryId)
+  assert.ok(sut.app.store.events(task.id).some(event=>event.type==='delivery_preparation_reused'))
+  await sut.app.command('git.suggest',{taskId:task.id,notes:'Same notes',refresh:true})
+  assert.equal(sut.calls.length,2)
+})
+
+async function idle(sut){await new Promise(r=>setTimeout(r,20));while(sut.app.workflows.active.size)await new Promise(r=>setTimeout(r,20))}
+function lintProposal(sut,{delegate=true,path='file.txt'}={}) {
+  writeFileSync(join(sut.workspace.path,'file.txt'),'after')
+  const task=paused(sut,'awaiting_changes_approval');task.plan.digest=task.plan.approval.digest='plan';task.stage='quality'
+  task.delegateLintFixes=delegate
+  const proposal=prepareProposal(sut.app.store,task,task.project,task.cwd,{title:'ESLint fixes on changed lines',reason:'Fixture lint fix',
+    changes:[{path,content:'after;\n'}]},[path])
+  task.proposalIds=[proposal.id];task.lintProposalId=proposal.id;sut.app.store.put('tasks',task)
+  return {task,proposal}
+}
+
+test('lint delegation applies only the verified pending ESLint proposal',async t=>{
+  const sut=makeSut(t);const {task,proposal}=lintProposal(sut)
+  sut.app.workflows.conduct(sut.app.store.get('tasks',task.id))
+  await idle(sut)
+  const applied=sut.app.store.get('proposals',proposal.id)
+  assert.equal(applied.status,'applied');assert.equal(applied.decision.actor,'delegated_lint')
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'after;\n')
+})
+
+test('lint fixes wait for the operator without delegation or outside the approved plan',async t=>{
+  const sut=makeSut(t);const {task,proposal}=lintProposal(sut,{delegate:false})
+  sut.app.workflows.conduct(sut.app.store.get('tasks',task.id))
+  assert.equal(sut.app.store.get('proposals',proposal.id).status,'pending')
+  const stored=sut.app.store.get('tasks',task.id);stored.delegateLintFixes=true;stored.plan.paths=['migration.sql'];sut.app.store.put('tasks',stored)
+  sut.app.workflows.conduct(sut.app.store.get('tasks',task.id))
+  assert.equal(sut.app.store.get('proposals',proposal.id).status,'pending')
+  assert.match(sut.app.store.get('tasks',task.id).automaticHold,/Lint delegation/)
+})
+
+test('lint delegation skips when the workspace cwd is reserved or the activity is archived',async t=>{
+  const sut=makeSut(t);const {task,proposal}=lintProposal(sut)
+  sut.app.workflows.reserved.add(task.cwd)
+  assert.equal(sut.app.workflows.conductLintFixes(sut.app.store.get('tasks',task.id)),false)
+  sut.app.workflows.conduct(sut.app.store.get('tasks',task.id))
+  assert.equal(sut.app.store.get('proposals',proposal.id).status,'pending')
+  assert.equal(sut.app.store.get('tasks',task.id).automaticHold,undefined)
+  sut.app.workflows.reserved.delete(task.cwd)
+  const stored=sut.app.store.get('tasks',task.id)
+  stored.organization={...(stored.organization||{}),state:'archived'}
+  sut.app.store.put('tasks',stored)
+  assert.equal(sut.app.workflows.conductLintFixes(sut.app.store.get('tasks',task.id)),false)
+  sut.app.workflows.conduct(sut.app.store.get('tasks',task.id))
+  assert.equal(sut.app.store.get('proposals',proposal.id).status,'pending')
+  assert.equal(sut.app.store.get('tasks',task.id).automaticHold,undefined)
+})
