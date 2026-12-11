@@ -50,6 +50,20 @@ for(const provider of ['gemini','claude']) test(provider+' dispatches through it
   }
 })
 
+test('Gemini emits and returns usage including separately reported agy cache reads',async t=>{
+  const {model,root}=makeSut(t,'gemini')
+  writeFileSync(join(root,'gemini-usage.json'),JSON.stringify({
+    input_tokens:2061, output_tokens:562, thinking_tokens:476, cache_read_tokens:7358, total_tokens:2623,
+  }))
+  const events=[]
+  const {usage}=await model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt',onEvent:event=>events.push(event)})
+  const expected={
+    input_tokens:9419, cached_input_tokens:7358, cache_write_input_tokens:0, output_tokens:562, reasoning_output_tokens:476,
+  }
+  assert.deepEqual(usage,expected)
+  assert.deepEqual(events.filter(event=>event.type==='usage'),[{type:'usage',usage:expected}])
+})
+
 test('Gemini classifies failures from the bounded stderr tail without exposing it',async t=>{
   const {model,root}=makeSut(t,'gemini')
   const events=[]

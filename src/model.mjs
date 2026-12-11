@@ -153,15 +153,15 @@ export class Model {
           prompt.slice(0,boundary) + advisory + context + prompt.slice(boundary)
         const result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,...(['claude','gemini'].includes(project.provider) && {model:project.model || undefined,reasoning:project.reasoning})})
         session?.verify()
-        const usage = normalizeUsage(receipt.usage)
-        if (usage) onEvent?.({ type: 'usage', usage })
+        const usage = normalizeUsage(receipt.usage, project.provider)
+        if (usage) onEvent?.({ type: 'usage', usage: { ...usage } })
         normalizeChanges(result, schema)
         if (omittedImages) {
           const gap = 'Imagens anexadas não foram enviadas ao Gemini (agy), que aceita somente texto nesta integração; a conferência visual permanece pendente.'
           if (Array.isArray(result.validationGaps) && !result.validationGaps.includes(gap)) result.validationGaps.push(gap)
           if (Array.isArray(result.answerDetails?.unverified) && !result.answerDetails.unverified.includes(gap)) result.answerDetails.unverified.push(gap)
         }
-        return {result, usage:normalizeUsage(receipt.usage) || receipt.usage || null, threadId:null, ...(omittedImages && {omittedImages}), ...(receipt.requestedModel && {requestedModel:receipt.requestedModel}), ...((receipt.requestedModel || receipt.model) && {reportedModel:receipt.model || 'unknown'}), ...(session && {projectHooks:{digest:agentHooks.digest,events:session.evidence()}})}
+        return {result, usage:usage || receipt.usage || null, threadId:null, ...(omittedImages && {omittedImages}), ...(receipt.requestedModel && {requestedModel:receipt.requestedModel}), ...((receipt.requestedModel || receipt.model) && {reportedModel:receipt.model || 'unknown'}), ...(session && {projectHooks:{digest:agentHooks.digest,events:session.evidence()}})}
       } finally {
         try { if (session) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:compactHookEvidence(session.evidence())}) }
         finally {
@@ -221,17 +221,20 @@ export class Model {
 }
 
 // Providers report usage in different shapes; events use the Codex shape so activity metrics compare providers.
-export function normalizeUsage(raw) {
+export function normalizeUsage(raw, provider) {
   if (!raw || typeof raw !== 'object') return null
   const number = (...values) => values.find(value => Number.isSafeInteger(value) && value >= 0)
-  const cacheRead = number(raw.cached_input_tokens, raw.cache_read_input_tokens, raw.cachedContentTokenCount, raw.prompt_tokens_details?.cached_tokens, raw.cache_read_tokens) || 0
+  const reportedCacheRead = number(raw.cached_input_tokens, raw.cache_read_input_tokens, raw.cachedContentTokenCount, raw.prompt_tokens_details?.cached_tokens)
+  const cacheRead = reportedCacheRead ?? number(raw.cache_read_tokens) ?? 0
+  const agyCacheRead = provider === 'gemini' && reportedCacheRead === undefined ? cacheRead : 0
   const cacheWrite = number(raw.cache_write_input_tokens, raw.cache_creation_input_tokens) || 0
   const base = number(raw.input_tokens, raw.prompt_tokens, raw.promptTokenCount, raw.inputTokens)
   const output = number(raw.output_tokens, raw.completion_tokens, raw.candidatesTokenCount, raw.outputTokens)
   if (base === undefined || output === undefined) return null
-  // Anthropic reports cache reads and writes separately from input_tokens.
-  const separateCache = raw.cache_read_input_tokens !== undefined || raw.cache_creation_input_tokens !== undefined
-  return { input_tokens: base + (separateCache ? cacheRead + cacheWrite : 0), cached_input_tokens: cacheRead,
+  // Anthropic reports cache reads and writes separately. agy reports only cache reads separately.
+  const anthropicCache = raw.cache_read_input_tokens !== undefined || raw.cache_creation_input_tokens !== undefined
+  const additionalInput = anthropicCache ? cacheRead + cacheWrite : agyCacheRead
+  return { input_tokens: base + additionalInput, cached_input_tokens: cacheRead,
     cache_write_input_tokens: cacheWrite, output_tokens: output,
     reasoning_output_tokens: number(raw.reasoning_output_tokens, raw.thoughtsTokenCount, raw.completion_tokens_details?.reasoning_tokens, raw.thinking_tokens) || 0 }
 }
