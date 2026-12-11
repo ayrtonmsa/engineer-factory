@@ -205,7 +205,7 @@ export class Projects {
       else assert(/^[a-z][a-z0-9-]+$/.test(name), 'Invalid project skill name.')
     }
     const project = { id: input.id || id(), name: String(input.name || repository.split('/').at(-1)).slice(0, 100), repository, instructionsRoot, instructionPaths, requiredInstructionPaths, entryInstruction,
-      skills, instructionsRef:input.instructionsRef||null, stageModels: input.stageModels || {}, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? previous.reasoning || 'medium' : 'auto'), createdAt: now(), contractVersion: 1 }
+      skills, instructionsRef:input.instructionsRef||null, stageModels: input.stageModels || {}, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? previous.reasoning || 'medium' : 'auto'), createdAt: previous?.createdAt ?? now(), contractVersion: 1 }
     project.autoConduct = input.autoConduct ?? (input.id ? previous.autoConduct ?? false : false)
     assert(typeof project.autoConduct === 'boolean', 'Invalid automatic activity setting.')
     project.automaticRouting = input.automaticRouting ?? (input.id ? previous.automaticRouting ?? false : !input.model)

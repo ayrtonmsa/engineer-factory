@@ -221,6 +221,28 @@ test('guided setup migrates local instructions with relative paths to a branch',
   assert.deepEqual(readFileSync(entryFile), entryBytes)
 })
 
+test('saving a project edit preserves its original creation time', async t => {
+  const { app, repository } = makeSut(t)
+  const first = new Date('2026-01-01T12:00:00.000Z')
+  const second = new Date('2026-01-02T12:00:00.000Z')
+  t.mock.timers.enable({ apis: ['Date'], now: first })
+  const config = { repository, instructionsRoot: repository }
+  const project = await app.command('project.save', config)
+  assert.equal(project.createdAt, first.toISOString())
+
+  t.mock.timers.setTime(second.getTime())
+  const updated = await app.command('project.save', { ...config, id: project.id, name: 'Edited project' })
+  assert.equal(updated.createdAt, first.toISOString())
+  assert.equal(updated.name, 'Edited project')
+  const persisted = app.store.get('projects', project.id)
+  assert.equal(persisted.createdAt, first.toISOString())
+  assert.equal(persisted.name, 'Edited project')
+
+  const another = await app.command('project.save', { ...config, name: 'Another project' })
+  assert.notEqual(another.id, project.id)
+  assert.equal(another.createdAt, second.toISOString())
+})
+
 test('reconfiguring a project preserves ordered selections and explicit requirements', async t => {
   const { app, repository, input } = makeSut(t)
   writeFileSync(join(repository, 'PROJECT.md'), 'Entry instructions')
