@@ -2,6 +2,7 @@ import { readFileSync, statSync, writeFileSync, mkdirSync, existsSync, renameSyn
 import { dirname, join } from 'node:path'
 import { isUtf8 } from 'node:buffer'
 import { assert, safePath, digest, textFile, id, now } from './files.mjs'
+import { instructionPathKey, matchesSelectedInstructionPath } from './projects.mjs'
 
 const blockedPath = /(^|\/)(\.git|node_modules|\.env[^/]*|\.npmrc|auth\.json|credentials|\.ssh)(\/|$)/i
 export function assertProposalPath(project, target, name, allowedPaths) {
@@ -10,8 +11,15 @@ export function assertProposalPath(project, target, name, allowedPaths) {
     const agentHook = project.prepareAgentHooks && (name === '.codex/hooks.json' || /^\.codex\/hooks\/[a-zA-Z0-9_/-]+\.mjs$/.test(name))
     const wrapper = project.prepareWorktreeWrapper === true && name === 'scripts/worktree.cjs'
     assert(agentHook || wrapper || /\.(md|txt|json|ya?ml)$/.test(name), 'Instruction proposals must be text documentation or configuration: ' + name)
-    assert(agentHook || project.instructionPaths.some(path => name === path || name.startsWith(path + '/')), 'Proposal is outside configured instruction paths: ' + name)
-  } else assert(allowedPaths.includes(name), 'File is outside the approved plan: ' + name)
+    const key = instructionPathKey(project, name)
+    assert(agentHook || project.instructionPaths.some(path => {
+      const selected = instructionPathKey(project, path)
+      return matchesSelectedInstructionPath(project, key, selected)
+    }), 'Proposal is outside configured instruction paths: ' + name)
+    return key
+  }
+  assert(allowedPaths.includes(name), 'File is outside the approved plan: ' + name)
+  return name
 }
 
 // Hints save a worker round trip. Proposal validation still reads the current file.
@@ -75,9 +83,9 @@ export function buildProposal(task, project, root, suggestion, allowedPaths = []
   assert(Array.isArray(suggestion.changes) && suggestion.changes.length > 0 && suggestion.changes.length <= 50, 'Proposal must contain 1 to 50 changes.')
   const seen = new Set()
   const changes = suggestion.changes.map(change => {
-    assertProposalPath(project, task.target, change.path, allowedPaths)
-    assert(!seen.has(change.path), 'Duplicate file in proposal.')
-    seen.add(change.path)
+    const key = assertProposalPath(project, task.target, change.path, allowedPaths)
+    assert(!seen.has(key), 'Duplicate file in proposal.')
+    seen.add(key)
     const path = safePath(root, change.path)
     const deleting = Object.hasOwn(change, 'deleteFile')
     if (deleting) assert(change.deleteFile === true && !Object.hasOwn(change, 'edits') && !Object.hasOwn(change, 'content'), 'Choose an explicit deletion or file edits.')

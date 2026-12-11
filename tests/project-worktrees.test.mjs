@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { application } from '../src/application.mjs'
 import { git } from '../src/files.mjs'
+import { GitDelivery } from '../src/git-delivery.mjs'
 
 function makeSut(t){
   const root=mkdtempSync(join(tmpdir(),'engineer-linked-')),repository=join(root,'repository')
@@ -22,10 +23,19 @@ function makeSut(t){
 }
 
 test('linked environments are visible in the project, registered with Git, and preserve legacy clones',async t=>{
-  const sut=makeSut(t),legacy=sut.app.projects.workspace(sut.project.id,'develop')
+  const sut=makeSut(t)
+  mkdirSync(join(sut.repository,'graphify-out'))
+  writeFileSync(join(sut.repository,'graphify-out','graph.json'),'{}')
+  git(sut.repository,['add','graphify-out/graph.json'])
+  git(sut.repository,['commit','-m','Add graph fixture'])
+  const legacy=sut.app.projects.workspace(sut.project.id,'develop')
   await sut.configure()
   const task=await sut.app.command('task.create',{projectId:sut.project.id,profile:'feature',goal:'Bounded change',createWorkspace:true,workspaceBranch:'feature/TEST-999-add-content',revision:'develop'})
   assert.equal(task.cwd,join(sut.repository,'.worktrees/feature-TEST-999-add-content'))
+  assert.ok(existsSync(join(task.cwd,'graphify-out','graph.json')))
+  assert.deepEqual(sut.app.store.get('workspaces',task.workspaceId).context,{
+    source:sut.project.instructionsRoot, mode:'explicit_source',
+  })
   assert.equal(git(task.cwd,['symbolic-ref','--short','HEAD']),'feature/TEST-999-add-content')
   assert.match(git(sut.repository,['worktree','list','--porcelain']),/feature-TEST-999/)
   assert.equal(git(sut.repository,['symbolic-ref','--short','HEAD']),'develop')
@@ -79,6 +89,48 @@ test('prepared remote review becomes a separate project worktree at its pinned h
   assert.equal(git(sut.repository,['symbolic-ref','--short','HEAD']),'develop')
 })
 
+test('a confirmed pull creates its automatic worktree and binds an explicit branch to the preview', async t => {
+  const { root, repository, app, project, configure } = makeSut(t)
+  await configure()
+  const remote = join(root, 'origin.git')
+  git(repository, ['clone', '--bare', repository, remote])
+  git(repository, ['remote', 'add', 'origin', remote])
+  const baseSha = git(repository, ['rev-parse', 'develop'])
+  git(repository, ['checkout', '-b', 'repair'])
+  git(repository, ['commit', '--allow-empty', '-m', 'Pull head'])
+  const headSha = git(repository, ['rev-parse', 'HEAD'])
+  git(repository, ['push', 'origin', 'HEAD:refs/pull/42/head'])
+  git(repository, ['checkout', 'develop'])
+
+  const url = 'https://github.com/org/repo/pull/42'
+  const pull = { base: { ref: 'develop', sha: baseSha }, head: { ref: 'repair', sha: headSha } }
+  const sourceImportId = 'pull-import'
+  app.store.put('source-imports', { id: sourceImportId, projectId: project.id, errors: [], items: [{ provider: 'github', kind: 'pull', url, pull }] })
+  const delivery = new GitDelivery(app.store, app.projects, app.workflows)
+  const snapshot = await delivery.prepare({ projectId: project.id, baseBranch: 'develop', headBranch: 'repair' },
+    { headRef: 'refs/pull/42/head', expected: pull, pullUrl: url, sourceImportId })
+  const input = { projectId: project.id, profile: 'hotfix', goal: 'Repair the imported pull', sourceImportId,
+    gitSnapshotId: snapshot.id, gitSnapshotDigest: snapshot.digest }
+  await assert.rejects(app.command('task.create', input), /Confirm the base selection/)
+  const choice = await app.command('task.base-preview', input)
+  assert.equal(choice.workspaceBranch, null)
+  const confirmed = { ...input, baseChoiceDigest: choice.digest, baseOverrideNote: 'Keep the imported repair commit' }
+  const named = { ...input, workspaceBranch: 'fix/TEST-42' }
+  const namedChoice = await app.command('task.base-preview', named)
+  await assert.rejects(app.command('task.create', { ...confirmed, baseChoiceDigest: namedChoice.digest,
+    workspaceBranch: 'fix/TEST-43' }), /base selection changed/)
+  assert.equal(app.store.list('workspaces').length, 0)
+  const task = await app.command('task.create', confirmed)
+  assert.equal(task.implementationBase.digest, choice.digest)
+  assert.equal(task.implementationBase.workspaceBranch, null)
+  assert.equal(git(task.cwd, ['symbolic-ref', '--short', 'HEAD']), 'review/PR-42-' + task.id.slice(0, 8))
+  assert.equal(git(task.cwd, ['rev-parse', 'HEAD']), headSha)
+  const explicit = await app.command('task.create', { ...confirmed, ...named, baseChoiceDigest: namedChoice.digest })
+  assert.equal(explicit.implementationBase.workspaceBranch, named.workspaceBranch)
+  assert.equal(git(explicit.cwd, ['symbolic-ref', '--short', 'HEAD']), named.workspaceBranch)
+  assert.equal(git(explicit.cwd, ['rev-parse', 'HEAD']), headSha)
+})
+
 test('existing worktree registration binds the displayed checkout and preserves local files', async t => {
   const { app, project, repository, configure } = makeSut(t)
   await configure()
@@ -99,7 +151,7 @@ test('existing worktree registration binds the displayed checkout and preserves 
 test('transfer binds the reviewed content and destination, rejects conflicts and tolerates retries', async t => {
   const { app, project, repository, configure } = makeSut(t)
   await configure()
-  const task = await app.command('task.create',{projectId:project.id,createWorkspace:true,profile:'feature',goal:'Reviewed change'})
+  const task = await app.command('task.create',{projectId:project.id,createWorkspace:true,revision:'develop',profile:'feature',goal:'Reviewed change'})
   const { prepareProposal, decideProposal } = await import('../src/proposals.mjs')
   const paths = ['file.txt','new.txt']
   const proposed = prepareProposal(app.store,task,task.project,task.cwd,{title:'Reviewed',reason:'Test',changes:paths.map(path=>({path,content:'after'}))},paths)

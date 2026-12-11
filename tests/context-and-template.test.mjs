@@ -78,6 +78,26 @@ test('Gemini questions prioritize the cited worktree file and frozen answer skil
   assert.doesNotMatch(prompt,/Unrelated skill material/)
 })
 
+test('question evidence excludes a selected ref instruction and keeps a similarly named file', async t => {
+  const { app, repo, write } = makeSut(t)
+  const { workspaceContext } = await import('../src/workspace-context.mjs')
+  const project = app.projects.save({
+    repository: repo, instructionsRoot: repo, instructionsRef: 'main', instructionPaths: ['./AGENTS.md'],
+  })
+  write('AGENTS.md', 'Checkout-only instructions')
+  write('AGENTS.md.example', 'Public example')
+  const frozen = snapshot(project)
+  assert.equal(frozen.files.find(file => file.path === 'AGENTS.md').content, 'Fixture')
+
+  const packet = workspaceContext(repo, project, {
+    snapshotQuestion: true, questionGoal: 'Compare AGENTS.md and AGENTS.md.example',
+  })
+  assert.deepEqual(JSON.parse(packet.split('\n').at(-1)).files, [
+    { path: 'AGENTS.md.example', content: 'Public example' },
+  ])
+  assert.doesNotMatch(packet, /Checkout-only instructions/)
+})
+
 test('planning keeps the source a cited README describes while questions stay on the cited file',async t=>{
   const {repo,write,project}=makeSut(t)
   const {workspaceContext}=await import('../src/workspace-context.mjs')

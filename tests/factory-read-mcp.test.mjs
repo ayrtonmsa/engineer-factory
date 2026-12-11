@@ -36,6 +36,7 @@ function makeSut(t) {
   const baseSha = git(repo, ['rev-parse', 'HEAD'])
 
   // Head changes
+  write('AGENTS.md', 'Worktree instructions changed after the base commit\n')
   write('src/service.ts', 'export function greet(name: string) {\n  const clean = name.trim()\n  return `hello ${clean}`\n}\n')
   write('src/service.spec.ts', 'import { greet } from "./service"\n// updated spec for greet\n')
   write('prisma/migrations/001_init/migration.sql', 'ALTER TABLE users ADD COLUMN last_seen TIMESTAMPTZ;\n')
@@ -47,7 +48,7 @@ function makeSut(t) {
   symlinkSync(join(repo, 'AGENTS.md'), join(repo, 'src/instructions-link.ts'))
   symlinkSync(join(repo, '.env'), join(repo, 'src/env-link.ts'))
 
-  const instructionPaths = ['AGENTS.md', '.codex/skills']
+  const instructionPaths = ['./AGENTS.md', './.codex/skills/']
   const auditPath = join(root, 'audit.jsonl')
   const tools = createReadOnlyTools({
     cwd: repo,

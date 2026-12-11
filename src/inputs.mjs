@@ -1,6 +1,5 @@
 import { contextRecipe } from './agent-context.mjs'
 import { calculatorRecipe } from './skill-calculator.mjs'
-import { legacySkillDescriptors } from './skill-descriptors.mjs'
 import { analysisSkills } from './feature-analysis.mjs'
 import { mkdirSync, readFileSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -34,14 +33,21 @@ function parseSkillFrontmatter(content = '') {
 
 export function skillDefinitions(frozen) {
   const descriptor = frozen.files.find(item => item.path === '.codex/skill-catalog.json')
-  const legacy=frozen.files.find(item=>item.path==='.codex/engineer-loop/src/skill-catalog.mts')
-  const definitions = descriptor ? JSON.parse(descriptor.content) : legacy?legacySkillDescriptors(legacy.content):[]
+  const definitions = descriptor ? JSON.parse(descriptor.content) : []
   assert(Array.isArray(definitions), 'Project skill catalog must be an array.')
   return definitions
 }
 
+function skillAccess(name, declaredAccess, hasFrozenLegacyCatalog) {
+  const builtInReadOnly = ['repo-qna','repo-feature-brainstorm','repo-quality','repo-code-review','repo-qa','repo-delivery-understanding','repo-prompt-audit'].includes(name)
+  if (builtInReadOnly) return 'read-only'
+  if (hasFrozenLegacyCatalog && declaredAccess !== 'workspace-write') return 'read-only'
+  return declaredAccess || (name.startsWith('repo-') ? 'workspace-write' : 'read-only')
+}
+
 export function skillCatalog(frozen) {
   const definitions = skillDefinitions(frozen)
+  const hasFrozenLegacyCatalog = frozen.files.some(file => file.path === '.codex/engineer-loop/src/skill-catalog.mts')
   const byName = new Map()
   const candidates = []
   for (const file of frozen.files) {
@@ -64,11 +70,9 @@ export function skillCatalog(frozen) {
     const frontmatter = parseSkillFrontmatter(file.content)
     const fields = custom.fields || [{ name: 'scope', label: 'Escopo e parâmetros da skill', required: true }]
     assert(fields.every(item => /^[a-zA-Z][a-zA-Z0-9_]*$/.test(item.name) && typeof item.label === 'string' && typeof item.required === 'boolean'), 'Invalid skill field descriptor.')
-    const isRepoSkill = name.startsWith('repo-')
-    const builtInReadOnly = ['repo-qna','repo-feature-brainstorm','repo-quality','repo-code-review','repo-qa','repo-delivery-understanding','repo-prompt-audit'].includes(name)
     const frontmatterAccess = ['read-only', 'workspace-write'].includes(frontmatter.access) ? frontmatter.access : null
-    const readOnly = builtInReadOnly || custom.access === 'read-only' || (!custom.access && (frontmatterAccess === 'read-only' || (!frontmatterAccess && !isRepoSkill)))
-    const access = readOnly ? 'read-only' : custom.access || frontmatterAccess || 'workspace-write'
+    const access = skillAccess(name, custom.access || frontmatterAccess, hasFrozenLegacyCatalog)
+    const readOnly = access === 'read-only'
     const recipe = calculatorRecipe(frozen, name)
     const context = name === 'repo-agent-context' && contextRecipe(frozen)
     const description = frontmatter.description || file.content.match(/^description:\s*(.+)$/m)?.[1]?.trim().replace(/^['"]|['"]$/g, '') || ''

@@ -138,7 +138,7 @@ function createLockedWorktree(store, project, revision, sourceRepository, branch
     const dependenciesPrepared = ['installed','seeded','reused'].includes(preparation?.nodeModules)
     workspace.bootstrap = project.worktree.createScript && environment === 'prepared' && dependenciesPrepared ? 'wrapper_completed' : 'operator_pending'
     if(preparation)workspace.preparation={nodeModules:preparation.nodeModules||null,environment,envTest:preparation.envTest||null,codexContext:preparation.codexContext||null}
-    workspace.context = { source:project.instructionsRoot, mode:'explicit_source', graph:existsSync(join(directory,'graphify-out','graph.json')) ? 'present' : 'missing' }
+    workspace.context = { source:project.instructionsRoot, mode:'explicit_source' }
     return store.put('workspaces',workspace)
   } catch {
     // User-visible worktrees are never auto-removed after a partial bootstrap or task failure.

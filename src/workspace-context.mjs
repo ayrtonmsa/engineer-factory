@@ -1,15 +1,22 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { isUtf8 } from 'node:buffer'
 import { git, safePath } from './files.mjs'
+import { instructionPathKey } from './projects.mjs'
 
 export const protectedPath = /(^|\/)(\.|node_modules\/|credentials|secrets)|\.(pem|key|p12|lock)$/i
 export const secret = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:ghp_|github_pat_|sk-proj-)[a-zA-Z0-9_-]{16,}/
 const stopWords = new Set(['this','that','with','from','into','when','where','what','which','about','should','would','could','there','their','these','those','para','como','pelo','pela','isso','esse','essa','mais','pode','fazer','faca','criar','alterar','atualizar','revisar','verificar','projeto','branch','feature','issue','card','task'])
 
+// Checkout evidence uses Git paths regardless of where the instructions were captured.
+function checkoutPathKey(value) {
+  const path = String(value || '').replace(/^\/+/, '')
+  return path && instructionPathKey({ instructionsRef: 'HEAD' }, path).replace(/\/+$/, '')
+}
+
 export function isBlockedInstructionPath(path, instructionPaths = []) {
-  const normalized = String(path || '').replace(/^\/+/, '').replace(/\/+$/, '')
+  const normalized = checkoutPathKey(path)
   return (instructionPaths || []).some(entry => {
-    const clean = String(entry || '').replace(/^\/+/, '').replace(/\/+$/, '')
+    const clean = checkoutPathKey(entry)
     return Boolean(clean) && (normalized === clean || normalized.startsWith(clean + '/'))
   })
 }

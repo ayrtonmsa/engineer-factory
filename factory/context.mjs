@@ -1,12 +1,19 @@
 import {posix} from 'node:path'
+import {skillPath} from '../src/skill-paths.mjs'
+import { instructionPathKey } from '../src/projects.mjs'
 export function reviewRules(project,files){
   const byPath=new Map(files.map(f=>[f.path,f]))
-  const queue=[project.entryInstruction||'AGENTS.md',...(project.requiredInstructionPaths||[]).filter(p=>p.endsWith('.md'))]
-  if(byPath.has('.codex/rules.md'))queue.push('.codex/rules.md')
-  for(const stage of ['quality','review']){
-    const skill=project.skills?.[stage]||('repo-'+(stage==='review'?'code-review':'quality'))
-    const path=skill.includes('/')?skill:'.codex/skills/'+skill+'/SKILL.md'
-    if(project.skills?.[stage]||byPath.has(path))queue.push(path)
+  const queue = [project.entryInstruction || 'AGENTS.md', ...(project.requiredInstructionPaths || []).filter(path => path.endsWith('.md'))]
+    .map(path => instructionPathKey(project, path))
+  for (const selectedPath of project.instructionPaths || []) {
+    const key = instructionPathKey(project, selectedPath)
+    const path = project.instructionsRef ? key.replace(/\/$/, '') : key
+    if (/\.md$/i.test(path) && byPath.has(path)) queue.push(path)
+  }
+  for (const [stage, defaultSkill] of [['quality', 'repo-quality'], ['review', 'repo-code-review']]) {
+    const configuredSkill = project.skills?.[stage]
+    const path = skillPath(byPath, configuredSkill || defaultSkill)
+    if (configuredSkill || byPath.has(path)) queue.push(path)
   }
   const seen=new Set(),rules=[],missing=[]
   for(let index=0;index<queue.length;index++){

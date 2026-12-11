@@ -2,7 +2,7 @@
 
 ## Automated checks
 
-Use Node.js 24+ and Git:
+The full Factory suite requires Node.js 24+, Git, and a Linux host where Bubblewrap (`bwrap`) can create the required namespaces. The cases in `tests/host-sandbox.test.mjs` start Bubblewrap themselves. Run the full suite from the host outside the Factory's isolated test sandbox.
 
 ```sh
 npm ci

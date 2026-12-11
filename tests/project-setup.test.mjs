@@ -1,14 +1,19 @@
 import {DashboardCache} from "../src/dashboard-cache.mjs"
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync,symlinkSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {application} from '../src/application.mjs'
 import {git,workspaceDigest} from '../src/files.mjs'
-import {assertProposalPath} from '../src/proposals.mjs'
+import {assertProposalPath,buildProposal,frozenBaseHashes} from '../src/proposals.mjs'
 import {snapshot} from '../src/projects.mjs'
 const skills=['repo-plan','repo-execute','repo-quality','repo-code-review','repo-qna','repo-commit','repo-pr-write','repo-worktree','repo-openapi-docs','repo-feature-brainstorm','repo-feature-decompose','repo-feature-split-prs','repo-simplify','repo-delivery-understanding']
+const expectedInstructionPaths = [
+  'AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md', 'CONTRIBUTING.md',
+  '.codex/skills', '.claude/skills', '.agents/skills', '.gemini/skills', 'skills',
+  'docs/ARCHITECTURE.md', 'docs/CONVENTIONS.md', 'docs/TESTING.md', 'docs/API_CONTRACT.md',
+]
 function makeSut(t,preparation={environment:"operator_pending",nodeModules:"missing"}){
   const root=mkdtempSync(join(tmpdir(),'engineer-setup-')),repository=join(root,'repository');mkdirSync(repository)
   t.after(()=>rmSync(root,{recursive:true,force:true}));git(repository,['init','-b','develop']);git(repository,['config','user.name','Fixture']);git(repository,['config','user.email','fixture@example.invalid'])
@@ -28,6 +33,241 @@ test('guided registration discovers committed skills and creates worktrees only 
   const project=await s.save();assert.equal(project.instructionsRef,'develop');assert.equal(project.skills['commit-plan'],'repo-commit');assert.equal(project.worktree.createScript,'scripts/worktree.cjs');assert.equal(workspaceDigest(s.repository),before)
   const task=await s.app.command('task.create',{projectId:project.id,profile:'feature',goal:'Fixture change',createWorkspace:true,revision:'develop',workspaceBranch:'feature/TEST-1'})
   assert.ok(task.cwd.startsWith(join(s.repository,'.worktrees')));assert.equal(git(task.cwd,['rev-parse','HEAD']),p.revision);assert.equal(s.app.store.get('workspaces',task.workspaceId).bootstrap,'operator_pending');assert.equal(task.status,'draft')
+})
+
+test('new local and branch registrations use the same optional defaults', async t => {
+  const { app, repository, preview, save } = makeSut(t)
+  const claude = join(repository, 'CLAUDE.md')
+  writeFileSync(claude, 'Optional instructions')
+  git(repository, ['add', 'CLAUDE.md'])
+  git(repository, ['commit', '-m', 'Add optional instructions'])
+
+  const local = await app.command('project.save', { repository, instructionsRoot: repository })
+  assert.deepEqual(local.instructionPaths, expectedInstructionPaths)
+  assert.deepEqual(local.requiredInstructionPaths, ['AGENTS.md'])
+  const packet = await preview()
+  assert.deepEqual(packet.instructionPaths, expectedInstructionPaths)
+  assert.deepEqual(packet.missing, [])
+  const branch = await save()
+  assert.deepEqual(branch.instructionPaths, expectedInstructionPaths)
+  assert.deepEqual(branch.requiredInstructionPaths, ['AGENTS.md'])
+
+  for (const project of [local, branch]) {
+    assert.ok(snapshot(project).files.some(file => file.path === 'CLAUDE.md'))
+  }
+  git(repository, ['rm', 'CLAUDE.md'])
+  git(repository, ['commit', '-m', 'Remove optional instructions'])
+  for (const project of [local, branch]) {
+    assert.equal(snapshot(project).files.some(file => file.path === 'CLAUDE.md'), false)
+  }
+})
+
+for (const instructionsRef of [null, 'develop']) test(`direct reselection from ${instructionsRef || 'a folder'} rejects excluded requirements before saving and captures the new entry`, async t => {
+  const { app, repository } = makeSut(t)
+  const source = { repository, instructionsRoot: repository, instructionsRef }
+  const project = await app.command('project.save', source)
+  mkdirSync(join(repository, 'docs'))
+  writeFileSync(join(repository, 'CLAUDE.md'), 'New entry')
+  writeFileSync(join(repository, 'docs/guide.md'), 'Required guide')
+  if (instructionsRef) {
+    git(repository, ['add', 'CLAUDE.md', 'docs/guide.md'])
+    git(repository, ['commit', '-m', 'Add replacement instructions'])
+  }
+  const edit = { ...source, id: project.id, entryInstruction: 'CLAUDE.md', instructionPaths: ['CLAUDE.md', 'docs'] }
+  await assert.rejects(app.command('project.save', edit), /instruction selection: AGENTS\.md/)
+  await assert.rejects(app.command('project.save', { ...edit, instructionPaths: ['docs'], requiredInstructionPaths: [] }), /instruction selection: CLAUDE\.md/)
+  assert.deepEqual(app.store.get('projects', project.id), project)
+  const saved = await app.command('project.save', { ...edit, requiredInstructionPaths: ['docs/guide.md'] })
+  assert.deepEqual(saved.requiredInstructionPaths, ['docs/guide.md'])
+  assert.equal(saved.entryInstruction, 'CLAUDE.md')
+  const files = snapshot(app.store.get('projects', project.id)).files
+  assert.deepEqual(files.map(({ path, content }) => [path, content]), [['CLAUDE.md', 'New entry'], ['docs/guide.md', 'Required guide']])
+})
+
+test('guided setup reads optional instructions from the selected ref through confirmation', async t => {
+  const { app, repository } = makeSut(t)
+  const input = { repository }
+  const before = await app.command('project.setup-preview', input)
+  symlinkSync('AGENTS.md', join(repository, 'CLAUDE.md'))
+  const preview = await app.command('project.setup-preview', input)
+  assert.equal(preview.digest, before.digest)
+  assert.deepEqual(preview.missing, [])
+  assert.deepEqual(preview.localMismatch, [])
+  const project = await app.command('project.setup', { ...input, digest: preview.digest })
+  const frozen = snapshot(project)
+  assert.equal(frozen.digest, preview.instructionDigest)
+  assert.equal(frozen.files.some(file => file.path === 'CLAUDE.md'), false)
+
+  await assert.rejects(app.command('project.save', { repository, instructionsRoot: repository }), /Symbolic links are not supported/)
+  await assert.rejects(app.command('project.setup-preview', { ...input, instructionPaths: ['AGENTS.md', '../outside.md'] }), /Path escapes its owner/)
+  git(repository, ['add', 'CLAUDE.md'])
+  git(repository, ['commit', '-m', 'Version the optional link'])
+  await assert.rejects(app.command('project.setup-preview', input), /Unsupported selected instruction path: CLAUDE\.md/)
+})
+
+test('guided setup rejects an automatically captured requirement outside the selection', async t => {
+  const { app, repository, input } = makeSut(t)
+  const policy = '.codex/review-policy.json'
+  writeFileSync(join(repository, policy), JSON.stringify({ version: 1 }))
+  git(repository, ['add', '--', policy])
+  git(repository, ['commit', '-m', 'Add project review policy'])
+  const config = { ...input, instructionPaths: ['AGENTS.md'], requiredInstructionPaths: [policy] }
+  const error = /instruction selection: \.codex\/review-policy\.json/
+  await assert.rejects(app.command('project.setup-preview', config), error)
+  await assert.rejects(app.command('project.save', { ...config, instructionsRoot: repository }), error)
+  assert.equal(app.store.list('projects').length, 0)
+
+  const selected = { ...config, instructionPaths: [...config.instructionPaths, policy] }
+  const preview = await app.command('project.setup-preview', selected)
+  assert.deepEqual(preview.missing, [])
+  const saved = await app.command('project.setup', { ...selected, digest: preview.digest })
+  assert.deepEqual(saved.requiredInstructionPaths, [policy])
+})
+
+test('ref registration accepts equivalent selection paths and preserves their spelling', async t => {
+  const { app, repository, input } = makeSut(t)
+  mkdirSync(join(repository, 'docs'))
+  writeFileSync(join(repository, 'docs/guide.md'), 'Required guide')
+  git(repository, ['add', 'docs/guide.md'])
+  git(repository, ['commit', '-m', 'Add required guide'])
+
+  const instructionPaths = ['./docs//', './AGENTS.md']
+  const config = {
+    ...input, instructionsRoot: repository, instructionPaths,
+    entryInstruction: 'AGENTS.md', requiredInstructionPaths: ['docs/guide.md'],
+  }
+  await assert.rejects(app.command('project.save', { ...config, instructionPaths: ['./docs//', './AGENTS.md/'] }),
+    /instruction selection: AGENTS\.md/)
+  const project = await app.command('project.save', config)
+  assert.deepEqual(project.instructionPaths, instructionPaths)
+
+  const guided = { ...input, id: project.id }
+  const packet = await app.command('project.setup-preview', guided)
+  assert.deepEqual(packet.instructionPaths, instructionPaths)
+  assert.deepEqual(packet.missing, [])
+  assert.equal(snapshot(project).digest, packet.instructionDigest)
+  await assert.rejects(app.command('project.setup', {
+    ...guided, instructionPaths: ['docs', 'AGENTS.md'], digest: packet.digest,
+  }), /configuração mudou/)
+  const saved = await app.command('project.setup', { ...guided, digest: packet.digest })
+  assert.deepEqual(saved.instructionPaths, instructionPaths)
+  assert.equal(snapshot(saved).digest, packet.instructionDigest)
+  assert.doesNotThrow(() => assertProposalPath(saved, 'instructions', 'docs/guide.md', []))
+  assert.throws(() => assertProposalPath(saved, 'instructions', 'docs-extra/guide.md', []), /outside configured instruction paths/)
+})
+
+test('guided setup migrates local instructions with relative paths to a branch', async t => {
+  const { app, repository, input } = makeSut(t)
+  mkdirSync(join(repository, 'docs'))
+  writeFileSync(join(repository, 'docs/guide.md'), 'Required guide')
+  git(repository, ['add', 'docs/guide.md'])
+  git(repository, ['commit', '-m', 'Add required guide'])
+
+  const entryInstruction = './AGENTS.md'
+  const requiredInstructionPaths = ['./docs/guide.md', entryInstruction]
+  const instructionPaths = [...requiredInstructionPaths, '.codex/skills/repo-qna']
+  const project = await app.command('project.save', {
+    repository, instructionsRoot: repository, instructionPaths, entryInstruction, requiredInstructionPaths,
+  })
+  assert.equal(project.instructionsRef, null)
+  const guided = { ...input, id: project.id }
+  const entryFile = join(repository, 'AGENTS.md')
+  const entryBytes = readFileSync(entryFile)
+  writeFileSync(entryFile, 'Uncommitted local instructions')
+  const mismatched = await app.command('project.setup-preview', guided)
+  assert.deepEqual(mismatched.localMismatch, ['AGENTS.md'])
+  await assert.rejects(app.command('project.setup', { ...guided, digest: mismatched.digest }), /checkout local dos scripts difere/)
+  writeFileSync(entryFile, entryBytes)
+
+  const packet = await app.command('project.setup-preview', guided)
+  assert.deepEqual(packet.missing, [])
+  assert.deepEqual(packet.localMismatch, [])
+  assert.equal(packet.worktree.skillPath, 'AGENTS.md')
+  const saved = await app.command('project.setup', { ...guided, digest: packet.digest })
+  assert.equal(saved.id, project.id)
+  assert.equal(saved.instructionsRef, 'develop')
+  for (const record of [packet, saved]) {
+    assert.deepEqual(record.instructionPaths, instructionPaths)
+    assert.deepEqual(record.requiredInstructionPaths, requiredInstructionPaths)
+    assert.equal(record.entryInstruction, entryInstruction)
+  }
+  const frozen = snapshot(saved)
+  assert.deepEqual(frozen.files.map(file => file.path).sort(), ['.codex/skills/repo-qna/SKILL.md', 'AGENTS.md', 'docs/guide.md'])
+  assert.equal(frozen.digest, packet.instructionDigest)
+  assert.equal(saved.worktree.skillPath, 'AGENTS.md')
+  assert.equal(saved.worktree.skillDigest, frozen.files.find(file => file.path === 'AGENTS.md').digest)
+  const diagnosis = await app.command('project.diagnose', { id: saved.id })
+  assert.equal(diagnosis.readiness.implementation, true)
+
+  const readiness = await app.command('project.readiness', { id: saved.id })
+  assert.equal(readiness.activities.find(activity => activity.id === 'question').available, true)
+  assert.deepEqual(readiness.inventory.documents, [
+    { path: './AGENTS.md', status: 'present' },
+    { path: './docs/guide.md', status: 'present' },
+  ])
+
+  const task = await app.command('task.create', { projectId: saved.id, profile: 'onboarding', goal: 'Clarify the entry guide' })
+  const hashes = frozenBaseHashes(app.store.get('snapshots', task.snapshotId))
+  const before = entryBytes.toString('utf8')
+  const after = 'Clarified instructions'
+  const change = { path: 'AGENTS.md', baseSha256: hashes['AGENTS.md'], edits: [{ search: before, replacement: after, startLine: null }] }
+  const prepare = changes => buildProposal(task, task.project, repository, { title: 'Clarify entry', reason: 'Update the guide', changes })
+  const proposal = prepare([change])
+  assert.equal(proposal.status, 'pending')
+  assert.deepEqual(proposal.changes, [{ path: 'AGENTS.md', before, after }])
+  assert.throws(() => prepare([{ ...change, path: 'docs/other.md' }]), /outside configured instruction paths/)
+  assert.throws(() => prepare([{ ...change, baseSha256: '0'.repeat(64) }]), /File changed since the edit was prepared/)
+  assert.throws(() => prepare([change, { ...change, path: entryInstruction }]), /Duplicate file in proposal/)
+  assert.deepEqual(readFileSync(entryFile), entryBytes)
+})
+
+test('reconfiguring a project preserves ordered selections and explicit requirements', async t => {
+  const { app, repository, input } = makeSut(t)
+  writeFileSync(join(repository, 'PROJECT.md'), 'Entry instructions')
+  writeFileSync(join(repository, 'GUIDANCE.md'), 'Required instructions')
+  git(repository, ['add', 'PROJECT.md', 'GUIDANCE.md'])
+  git(repository, ['commit', '-m', 'Add custom instructions'])
+  const instructionPaths = ['GUIDANCE.md', 'PROJECT.md']
+  const config = { repository, instructionsRoot: repository, instructionPaths, entryInstruction: 'PROJECT.md', requiredInstructionPaths: ['GUIDANCE.md'] }
+  const project = await app.command('project.save', config)
+  const updated = await app.command('project.save', { id: project.id, repository, instructionsRoot: repository })
+  const guided = { ...input, id: updated.id }
+  const packet = await app.command('project.setup-preview', guided)
+  assert.deepEqual(packet.instructionPaths, instructionPaths)
+  assert.deepEqual(packet.requiredInstructionPaths, config.requiredInstructionPaths)
+  assert.equal(packet.entryInstruction, config.entryInstruction)
+  assert.equal(packet.skills.includes('repo-worktree'), false)
+  assert.equal(packet.worktree.skillPath, config.entryInstruction)
+  assert.deepEqual(packet.missing, [])
+  await assert.rejects(app.command('project.setup', {
+    ...guided, instructionPaths: [...instructionPaths].reverse(), digest: packet.digest,
+  }), /configuração mudou/)
+  const saved = await app.command('project.setup', { ...guided, digest: packet.digest })
+  assert.equal(saved.worktree.skillPath, config.entryInstruction)
+  assert.equal(saved.worktree.skillDigest, snapshot(saved).files.find(file => file.path === config.entryInstruction).digest)
+  for (const record of [updated, saved]) {
+    assert.deepEqual(record.instructionPaths, instructionPaths)
+    assert.deepEqual(record.requiredInstructionPaths, config.requiredInstructionPaths)
+    assert.equal(record.entryInstruction, config.entryInstruction)
+    assert.equal(snapshot(record).digest, packet.instructionDigest)
+  }
+  git(repository, ['rm', 'GUIDANCE.md'])
+  git(repository, ['commit', '-m', 'Remove required instructions'])
+  assert.deepEqual((await app.command('project.setup-preview', guided)).missing, ['GUIDANCE.md'])
+  assert.throws(() => snapshot(saved), /Required selected-source instruction is missing: GUIDANCE\.md/)
+})
+
+test('guided registration validates the optional hotfix base before confirmation', async t => {
+  const { app, input } = makeSut(t)
+  await assert.rejects(app.command('project.setup-preview', { ...input, hotfixBaseBranch: 'release.lock' }), /Invalid hotfix base branch/)
+  assert.equal(app.store.list('projects').length, 0)
+
+  const selection = { ...input, hotfixBaseBranch: 'release/stable' }
+  const preview = await app.command('project.setup-preview', selection)
+  assert.equal(preview.baseBranch, 'develop')
+  assert.equal(preview.effectiveHotfixBaseBranch, selection.hotfixBaseBranch)
+  const project = await app.command('project.setup', { ...selection, digest: preview.digest })
+  assert.equal(project.hotfixBaseBranch, selection.hotfixBaseBranch)
 })
 
 test('branch instructions exclude dirty/untracked files and follow the ref independently of target checkout',async t=>{
@@ -84,7 +324,10 @@ test('local source captures newly authored skills and audits references in the s
   const instructionsRoot = join(sut.root, 'local-instructions')
   mkdirSync(instructionsRoot)
   writeFileSync(join(instructionsRoot, 'AGENTS.md'), 'Local rules')
-  const project = await sut.app.command('project.save', { repository: sut.repository, instructionsRoot })
+  const project = await sut.app.command('project.save', {
+    repository: sut.repository, instructionsRoot,
+    instructionPaths: ['AGENTS.md', '.codex/skills', '.codex/skill-catalog.json'],
+  })
   const create = () => sut.app.command('task.create', { projectId: project.id, profile: 'onboarding', goal: 'Check instructions' })
   const previous = await create()
   const directory = join(instructionsRoot, '.codex/skills/repo-quality')
@@ -129,6 +372,47 @@ test('dashboard cache expires folder and checkout observations and follows commi
   const next=cache.readiness(project,original)
   assert.notEqual(next.revision,committed.revision)
   assert.ok(next.activities.some(item=>item.missing.some(m=>m.path===skill)))
+})
+
+test('historical instruction and worktree records remain readable after source removal', async t => {
+  const { app, repository } = makeSut(t)
+  const catalogPath = '.codex/engineer-loop/src/skill-catalog.mts'
+  mkdirSync(join(repository, '.codex/engineer-loop/src'), { recursive: true })
+  writeFileSync(join(repository, catalogPath), 'Invalid historical catalog')
+  writeFileSync(join(repository, 'RTK.md'), 'Historical shell instructions')
+  const instructionPaths = ['AGENTS.md', 'RTK.md', catalogPath, '.codex/skills']
+  const project = await app.command('project.save', {
+    repository, instructionsRoot: repository, instructionPaths, requiredInstructionPaths: ['AGENTS.md', 'RTK.md', catalogPath],
+  })
+  await app.command('project.worktree.configure', { projectId: project.id })
+  await assert.rejects(app.command('project.enable-skill-catalog', { id: project.id }), /Unknown application command/)
+  assert.ok((await app.command('project.skills', { id: project.id })).some(skill => skill.name === 'repo-plan'))
+  const task = await app.command('task.create', {
+    projectId: project.id, profile: 'feature', goal: 'Historical workspace fixture',
+    createWorkspace: true, workspaceBranch: 'feature/HIST-1', revision: 'develop',
+  })
+  const workspace = app.store.get('workspaces', task.workspaceId)
+  workspace.context.graph = 'present'
+  app.store.put('workspaces', workspace)
+  const storedProject = app.store.get('projects', project.id)
+  const frozen = app.store.get('snapshots', task.snapshotId)
+  assert.ok(frozen.files.some(file => file.path === catalogPath && file.content === 'Invalid historical catalog'))
+  for (const path of ['RTK.md', catalogPath]) rmSync(join(repository, path))
+
+  for (const input of [{}, { view: 'dashboard' }]) {
+    const overview = await app.command('overview', input)
+    assert.deepEqual(overview.projects.find(item => item.id === project.id).instructionPaths, instructionPaths)
+    assert.deepEqual(overview.workspaces.find(item => item.id === workspace.id).context, workspace.context)
+    assert.equal(overview.tasks.find(item => item.id === task.id).id, task.id)
+  }
+  const inspected = await app.command('task.inspect', { id: task.id })
+  assert.deepEqual(inspected.task.project.instructionPaths, instructionPaths)
+  assert.equal(inspected.instructions.digest, frozen.digest)
+  assert.equal(inspected.instructions.changed, true)
+  assert.match(inspected.instructions.error, /Required selected-source instruction is missing: RTK\.md/)
+  assert.deepEqual(app.store.get('projects', project.id), storedProject)
+  assert.deepEqual(app.store.get('workspaces', workspace.id), workspace)
+  assert.deepEqual(app.store.get('snapshots', task.snapshotId), frozen)
 })
 
 test('compact dashboard preserves detail commands and manual refresh bypasses cached checkouts', async t=>{

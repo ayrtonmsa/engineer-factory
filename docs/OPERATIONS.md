@@ -56,11 +56,20 @@ Existing private clones, older activity records and legacy evidence imports rema
 2. In **Projetos → Adicionar projeto**, enter the local repository path. Set **Branch das instruções** to that branch.
 3. Select **Conferir branch**. Check the commit, recognized skills, missing prerequisites and the procedure that will create worktrees.
 4. Select **Cadastrar projeto**. No activity, bootstrap, model request or project command is started by registration.
-5. Start an activity. The activity's base branch is independent: a hotfix can use `main` while its instructions come from `develop`.
+5. Configure `baseBranch` for features and hotfixes. It defaults to `develop`. If the project uses a separate hotfix base, explicitly set `hotfixBaseBranch` to the exact branch name. The instruction branch is selected independently.
+
+### Base preparation and promotion recovery
+
+- If a fetch fails, retry remote preparation or explicitly switch the selection to a local revision. For the local choice, clear the snapshot fields, resolve the revision in a new preview and confirm the full SHA. Creation requires a valid selection before allocating a workspace.
+- If a base choice is rejected as stale or the pinned objects are unavailable, prepare or preview the current selection again and review the expected branch, comparison and starting refs, and their full SHAs. If a ref differs from the convention, correct the selection and preview again or provide a justification for the displayed digest. Inspect `implementationBase` on the draft to confirm the saved origin and any exception.
+- If card promotion is interrupted, preview the same selection again and confirm any still-pending cards. Existing children are reused by identity, including a child saved before its promotion link. To resume enqueueing a recovered draft, repeat with `start: true` when the original promotion requested start. A child originally created as a draft can be started explicitly with `task.start`.
+- Before starting or confirming immediate promotion, check the effective delegation in the preview. The operator approves the plan digest, and automation stops for human review at `ready_for_manual_review`. Authorize delivery separately.
 
 Projects without a custom wrapper default to native Git. A worktree skill is optional.
 
-The guided setup discovers versioned `repo-*` skills and `scripts/worktree.cjs` with the explicit branch/base/start-ref/path interface. It pins the wrapper and its statically imported local dependencies. It does not depend on the legacy runner or its TypeScript skill catalog. Optional `.codex/skill-catalog.json` descriptors remain supported for specialized input fields; otherwise a scope field is provided.
+The guided setup discovers versioned `repo-*` skills and `scripts/worktree.cjs` with the explicit branch/base/start-ref/path interface. It pins the wrapper and its statically imported local dependencies. Include `.codex/skill-catalog.json` in the configured instruction selection to supply specialized input fields. Without a descriptor, the Factory provides a scope field. The Factory does not read descriptors from historical TypeScript catalogs. When `.codex/engineer-loop/src/skill-catalog.mts` is present in the frozen instruction snapshot, eligible skills are read-only unless `access: workspace-write` is declared in `SKILL.md` frontmatter or in the selected JSON descriptor. If the file is absent from the snapshot, including when its path is still selected, the Factory uses the skill's declared access or its usual default. By default, `repo-*` skills have `workspace-write` access and other skills are read-only. Built-in read-only skills remain read-only.
+
+Existing registrations keep their saved instruction paths, and existing activities retain their frozen snapshots. Stored workspace context remains readable, including historical `context.graph` values. New worktrees record the instruction source and mode. If an existing registration requires `RTK.md`, update its selected and required instruction paths when that file is removed from the configured source, before creating new snapshots.
 
 To select an editable instruction directory, choose **Usar arquivos de uma pasta local** in project configuration. Each new activity captures the current files, including uncommitted and untracked instructions under the selected paths. Existing activities keep their original bundle. **Preparar projeto** checks this bundle for stage skills, selected documents and Markdown references, including project-specific test guidance.
 
@@ -91,6 +100,8 @@ Feature decomposition and PR splitting are conditional: cohesive work and hotfix
 Commit planning invokes `repo-commit` in the reviewed worktree. Commits/hooks, branch publication and PR publication remain separate approvals. No publishing occurs merely by finishing an activity. Static review or content equality does not establish project CI or production behavior.
 
 ## CLI and development
+
+For the Factory's `isolated` recipe, use `project.test-recipes` to add `tests/host-sandbox.test.mjs` to the `pathPattern` exclusions while preserving existing exclusions. This file contains four tests that start Bubblewrap themselves and require a host that permits the needed namespaces. The full `npm test` suite includes the file, and `tests/parity.test.mjs` remains eligible for isolated runs.
 
 ```sh
 node src/cli.mjs --help
@@ -145,7 +156,7 @@ For a registered workspace, `factory.disk-preview WORKSPACE_ID` inventories comm
 
 For frontend test data, send `factory.preview-start` with `workspaceId`, `directory` equal to `build` or `dist` and `approveTestData:true` through the authenticated application boundary. It serves an existing static build on a unique loopback origin. Use `factory.preview-list` and `factory.preview-stop {id}` to inspect and close only an owned listener. A service restart closes its own previews. User projects keep control over how builds are produced.
 
-Review context follows the configured quality/review bindings and local Markdown references starting from the frozen instruction entry and required documents. Missing references remain visible in the preview and prevent a complete report. The Factory sends the context shown for that run to the explicitly selected providers only.
+Review context follows the configured quality/review bindings and follows local Markdown references from the frozen instruction entry, required documents and selected optional Markdown files present in the snapshot. The initial selection skips absent optional files. A local reference to an absent file from an included document still appears as missing in the preview. Missing references remain visible in the preview and prevent a complete report. The Factory sends the context shown for that run to the explicitly selected providers only.
 
 In eligible Gemini and Claude sessions, the `factory_read` MCP tool `read_file` can read the current worktree copy of an instruction file, including uncommitted edits, when its exact relative file path is declared in the session's review paths. Use `ref: "head"` or omit `ref`. A directory declaration grants no access to its children, and appearing in a diff grants no access. Other instruction paths remain blocked, and protected paths and secret checks still apply. The exception applies only to this worktree read. The activity's frozen instruction bundle remains authoritative, and the worktree copy serves as review evidence.
 

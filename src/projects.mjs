@@ -5,13 +5,24 @@ import { hookPackage, hookPaths } from './agent-hooks.mjs'
 import { reviewPolicy, reviewPolicyPath } from './project-pattern-review.mjs'
 import { createProjectWorktree, assertProjectWorktree, ownershipMarker } from './project-worktrees.mjs'
 import { rmSync, existsSync, readdirSync, lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs'
-import { join, isAbsolute } from 'node:path'
+import { join, isAbsolute, posix, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { assert, git, gitRoot, digest, id, now, safePath, inside, readJson } from './files.mjs'
 
-export const defaultInstructionPaths = ['AGENTS.md', 'RTK.md', '.codex/skill-catalog.json', '.codex/engineer-loop/src/skill-catalog.mts', '.codex/rules.md', '.codex/COMMANDS.md', '.codex/agents', '.codex/policies', '.codex/skills', '.claude/skills', '.agents/skills', '.gemini/skills', 'skills', 'docs/RULES_SUMMARY.md', 'docs/ARCHITECTURE.md', 'docs/CONVENTIONS.md', 'docs/TESTING.md', 'docs/TOUR.md', 'docs/API_CONTRACT.md']
+export const defaultInstructionPaths = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.github/copilot-instructions.md', 'CONTRIBUTING.md', '.codex/skills', '.claude/skills', '.agents/skills', '.gemini/skills', 'skills', 'docs/ARCHITECTURE.md', 'docs/CONVENTIONS.md', 'docs/TESTING.md', 'docs/API_CONTRACT.md']
 export const defaultStageSkills = { 'commit-plan':'repo-commit',intake:'repo-feature-brainstorm', 'feature-decompose': 'repo-feature-decompose', 'feature-split-prs': 'repo-feature-split-prs', simplify: 'repo-simplify', understanding: 'repo-delivery-understanding', plan: 'repo-plan', execute: 'repo-execute', remediate: 'repo-execute', quality: 'repo-quality', review: 'repo-code-review', answer: 'repo-qna', 'draft-pr': 'repo-pr-write', openapi: 'repo-openapi-docs' }
 const forbidden = /(^|\/)(node_modules|\.git|\.env[^/]*|\.npmrc|credentials|auth\.json|runs)(\/|$)/i
+
+export const maxWorkspaceBranchLength = 150
+
+export function instructionPathKey(project, path) {
+  return project.instructionsRef ? posix.normalize(path) : path
+}
+
+export function matchesSelectedInstructionPath(project, pathKey, selectedKey) {
+  const prefix = project.instructionsRef && selectedKey.endsWith('/') ? selectedKey : selectedKey + '/'
+  return pathKey === selectedKey || pathKey.startsWith(prefix)
+}
 
 export function instructionRevision(project) {
   if(!project.instructionsRef)return null
@@ -78,8 +89,16 @@ export function snapshot(project, allowEmpty = false) {
     files.sort((a,b)=>a.path.localeCompare(b.path))
     assert(files.reduce((sum,file)=>sum+Buffer.byteLength(file.content),0)<=3*1024*1024,'Instruction selection exceeds 3 MB.')
   }
-  assert(allowEmpty || files.some(file => file.path === project.entryInstruction), 'Selected instruction entry is missing. Prepare the project first. No worktree fallback is permitted.')
-  if (!allowEmpty) for (const path of project.requiredInstructionPaths || []) assert(files.some(file => file.path === path), 'Required selected-source instruction is missing: ' + path)
+  if (!allowEmpty) {
+    const hasInstruction = path => {
+      const key = instructionPathKey(project, path)
+      return files.some(file => file.path === key)
+    }
+    assert(hasInstruction(project.entryInstruction), 'Selected instruction entry is missing. Prepare the project first. No worktree fallback is permitted.')
+    for (const path of project.requiredInstructionPaths || []) {
+      assert(hasInstruction(path), 'Required selected-source instruction is missing: ' + path)
+    }
+  }
   let revision = null
   try { revision = pinned||git(project.instructionsRoot, ['rev-parse', 'HEAD']) } catch {}
   let agentHooks
@@ -87,7 +106,7 @@ export function snapshot(project, allowEmpty = false) {
     agentHooks = inspectProjectHooks(project, pinned)
     assert(agentHooks?.digest === project.agentHookDigest, 'Project hooks changed. Review the new package before starting an activity.')
   }
-  return { ...(prTemplates.length && {prTemplates}), ...(agentHooks && {agentHooks}), id: id(), at: now(), source: project.instructionsRoot, ref:project.instructionsRef||null, revision, digest: agentHooks ? digest([files,agentHooks.digest]) : digest(files), files }
+  return { ...(prTemplates.length && {prTemplates}), ...(agentHooks && {agentHooks}), id: id(), at: now(), source: project.instructionsRoot, ref:project.instructionsRef||null, revision, instructionPaths: [...project.instructionPaths], digest: agentHooks ? digest([files,agentHooks.digest]) : digest(files), files }
 }
 
 export function checkoutReference(directory) {
@@ -102,7 +121,8 @@ export function diagnose(project, files = instructionFiles(project)) {
   const manifestPath = join(project.repository, 'package.json')
   const manifest = existsSync(manifestPath) ? readJson(manifestPath) : {}
   const deps = { ...manifest.dependencies, ...manifest.devDependencies }
-  const hasInstructions = files.some(file => file.path === project.entryInstruction)
+  const entryKey = instructionPathKey(project, project.entryInstruction)
+  const hasInstructions = files.some(file => file.path === entryKey)
   const scripts = Object.entries(manifest.scripts ?? {}).map(([name, command]) => ({ name, command, executable: false,
     risk: /pkill|killall|rm\s+-|migrat|--fix|docker|deploy|push/i.test(command) ? 'requires_explicit_review' : 'not_authorized' }))
   return { projectId: project.id, at: now(), stack: { language: deps.typescript ? 'TypeScript' : manifestPath && existsSync(manifestPath) ? 'JavaScript' : 'detect_from_source', persistence: deps.prisma || deps['@prisma/client'] ? 'prisma' : deps.typeorm ? 'typeorm' : deps.sequelize ? 'sequelize' : 'unknown' },
@@ -112,21 +132,71 @@ export function diagnose(project, files = instructionFiles(project)) {
     dirty: Boolean(git(project.repository, ['status', '--porcelain'])), revision: git(project.repository, ['rev-parse', 'HEAD']) }
 }
 
+export function expectedImplementationBranch({ baseBranch, hotfixBaseBranch }, profile) {
+  if (profile === 'hotfix' && hotfixBaseBranch) return hotfixBaseBranch
+  return baseBranch || 'develop'
+}
+
+export function projectBaseBranches(input, previous) {
+  const baseBranch = input.baseBranch || previous?.baseBranch || 'develop'
+  const hotfixBaseBranch = input.hotfixBaseBranch === undefined ? previous?.hotfixBaseBranch ?? null : input.hotfixBaseBranch
+  const valid = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(value) && !value.includes('..')
+  assert(valid(baseBranch), 'Invalid default base branch.')
+  assert(hotfixBaseBranch === null || valid(hotfixBaseBranch), 'Invalid hotfix base branch.')
+  if (input.hotfixBaseBranch !== undefined && hotfixBaseBranch !== null) {
+    assert(hotfixBaseBranch.length <= 151, 'Invalid hotfix base branch.')
+    try {
+      git(input.repository || previous?.repository, ['check-ref-format', '--branch', hotfixBaseBranch])
+    } catch {
+      throw new Error('Invalid hotfix base branch.')
+    }
+  }
+  return { baseBranch, hotfixBaseBranch }
+}
+
+function assertLocalRevision(revision) {
+  assert(typeof revision === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,150}$/.test(revision), 'Select a local revision.')
+}
+
+export function revisionCommit(repository, revision) {
+  assertLocalRevision(revision)
+  return git(repository, ['rev-parse', '--verify', revision + '^{commit}'])
+}
+
+export function projectInstructionSelection(input, previous, instructionsRoot) {
+  const instructionPaths = input.instructionPaths ?? previous?.instructionPaths ?? defaultInstructionPaths
+  const entryInstruction = input.entryInstruction || previous?.entryInstruction || 'AGENTS.md'
+  const requiredInstructionPaths = input.requiredInstructionPaths ?? previous?.requiredInstructionPaths ?? [entryInstruction]
+  assert(Array.isArray(instructionPaths) && instructionPaths.length > 0 && instructionPaths.length < 100, 'Select instruction paths.')
+  assert(Array.isArray(requiredInstructionPaths), 'Required instruction paths must be an array.')
+  for (const path of [...instructionPaths, entryInstruction, ...requiredInstructionPaths]) {
+    if (input.instructionsRef) {
+      assert(typeof path === 'string' && path.length > 0 && !isAbsolute(path) && !path.includes('\\') && !path.includes('\0'), 'Invalid relative path.')
+      const target = resolve(instructionsRoot, path)
+      assert(target !== instructionsRoot && inside(instructionsRoot, target), 'Path escapes its owner.')
+    } else {
+      safePath(instructionsRoot, path)
+    }
+  }
+  const selectedPaths = instructionPaths.map(path => instructionPathKey(input, path))
+  const requiredPaths = new Set([entryInstruction, ...requiredInstructionPaths])
+  for (const path of requiredPaths) {
+    const key = instructionPathKey(input, path)
+    assert(selectedPaths.some(selected => matchesSelectedInstructionPath(input, key, selected)),
+      'Include the required file in the instruction selection: ' + path)
+  }
+  return { instructionPaths, entryInstruction, requiredInstructionPaths }
+}
+
 export class Projects {
   constructor(store) { this.store = store; for (const workspace of store.list('workspaces')) if (workspace.kind === 'project-worktree' && workspace.readiness === 'preparing') store.put('workspaces', {...workspace, readiness:'needs_attention'}) }
   save(input) {
     const repository = gitRoot(input.repository)
     assert(isAbsolute(input.instructionsRoot), 'Instruction source must be an absolute directory.')
     const instructionsRoot = realpathSync(input.instructionsRoot)
-    const instructionPaths = input.instructionPaths ?? defaultInstructionPaths
-    assert(Array.isArray(instructionPaths) && instructionPaths.length > 0 && instructionPaths.length < 100, 'Select instruction paths.')
-    instructionPaths.forEach(path => safePath(instructionsRoot, path))
-    const entryInstruction = input.entryInstruction || 'AGENTS.md'
-    safePath(instructionsRoot, entryInstruction)
+    const previous = input.id ? this.store.get('projects', input.id) : null
+    const { instructionPaths, entryInstruction, requiredInstructionPaths } = projectInstructionSelection(input, previous, instructionsRoot)
     const selectedFiles=input.instructionsRef?instructionFiles({instructionsRoot,instructionsRef:input.instructionsRef,instructionPaths}):null
-    const requiredInstructionPaths = input.requiredInstructionPaths ?? [...new Set([entryInstruction, ...instructionPaths.filter(name => selectedFiles?selectedFiles.some(file=>file.path===name):existsSync(safePath(instructionsRoot, name)) && lstatSync(safePath(instructionsRoot, name)).isFile())])]
-    assert(Array.isArray(requiredInstructionPaths), 'Required instruction paths must be an array.')
-    requiredInstructionPaths.forEach(path => safePath(instructionsRoot, path))
     const skills = input.skills ?? Object.fromEntries(Object.entries(defaultStageSkills).filter(([, name]) => selectedFiles?selectedFiles.some(file=>file.path===resolveSkillPath(selectedFiles,name)):skillRootPrefixes.some(prefix=>existsSync(safePath(instructionsRoot, prefix+name+'/SKILL.md')))))
     assert(skills && typeof skills === 'object' && !Array.isArray(skills), 'Skill bindings must be an object.')
     for (const [stage, name] of Object.entries(skills)) {
@@ -135,18 +205,17 @@ export class Projects {
       else assert(/^[a-z][a-z0-9-]+$/.test(name), 'Invalid project skill name.')
     }
     const project = { id: input.id || id(), name: String(input.name || repository.split('/').at(-1)).slice(0, 100), repository, instructionsRoot, instructionPaths, requiredInstructionPaths, entryInstruction,
-      skills, instructionsRef:input.instructionsRef||null, baseBranch: input.baseBranch || 'develop', stageModels: input.stageModels || {}, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? this.store.get('projects', input.id).reasoning || 'medium' : 'auto'), createdAt: now(), contractVersion: 1 }
-    project.autoConduct = input.autoConduct ?? (input.id ? this.store.get('projects', input.id).autoConduct ?? false : false)
+      skills, instructionsRef:input.instructionsRef||null, stageModels: input.stageModels || {}, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? previous.reasoning || 'medium' : 'auto'), createdAt: now(), contractVersion: 1 }
+    project.autoConduct = input.autoConduct ?? (input.id ? previous.autoConduct ?? false : false)
     assert(typeof project.autoConduct === 'boolean', 'Invalid automatic activity setting.')
-    project.automaticRouting = input.automaticRouting ?? (input.id ? this.store.get('projects', input.id).automaticRouting ?? false : !input.model)
+    project.automaticRouting = input.automaticRouting ?? (input.id ? previous.automaticRouting ?? false : !input.model)
     assert(typeof project.automaticRouting === 'boolean', 'Invalid automatic model routing.')
     for (const [stage, value] of Object.entries(project.stageModels)) {
       assert((['backlog-triage','commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','quality','review','remediate','test-triage','answer','propose','openapi','documentation','documentation-check','draft-pr','simplify','understanding'].includes(stage) || isSkillStage(stage)) && value && (value.model !== undefined || value.reasoning !== undefined) && (value.model === undefined || typeof value.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value.model)) && (value.reasoning === undefined || ['low','medium','high','xhigh'].includes(value.reasoning)), 'Invalid per-stage model configuration.')
     }
-    const previous = input.id ? this.store.get('projects', input.id) : null
     project.customActivities = input.customActivities !== undefined ? validateCustomActivities(input.customActivities) : (previous?.customActivities || [])
     if (previous?.testRecipes && input.testRecipes === undefined) project.testRecipes = previous.testRecipes
-    assert(/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(project.baseBranch) && !project.baseBranch.includes('..'), 'Invalid default base branch.')
+    Object.assign(project, projectBaseBranches(input, previous))
     assert(!project.riskModel || /^[a-zA-Z0-9._-]{1,100}$/.test(project.riskModel), 'Invalid protected-stage model.')
     assert(['auto', 'low', 'medium', 'high', 'xhigh'].includes(project.reasoning), 'Unknown reasoning effort.')
     if (previous) {
@@ -157,9 +226,10 @@ export class Projects {
   }
   workspace(projectId, revision, sourceRepository = null, branchName = null, isolatedClone = false) {
     const project = this.store.get('projects', projectId)
-    assert(typeof revision === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,150}$/.test(revision), 'Select a local revision.')
+    assertLocalRevision(revision)
     if (branchName && !(project.worktree && /^review\/PR-[0-9]+-[a-f0-9]{8}$/.test(branchName))) {
-      assert(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$/.test(branchName)&&!branchName.includes('..'),'Invalid branch name.');git(project.repository,['check-ref-format','--branch',branchName])
+      assert(branchName.length <= maxWorkspaceBranchLength && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branchName) && !branchName.includes('..'), 'Invalid branch name.')
+      git(project.repository,['check-ref-format','--branch',branchName])
       assert(!this.store.list('workspaces').some(item => item.projectId === projectId && item.branch === branchName), 'Já existe um ambiente para esta branch. Selecione o ambiente existente.')
       for (const ref of ['refs/heads/' + branchName, 'refs/remotes/origin/' + branchName]) {
         assert(!git(project.repository, ['for-each-ref', '--format=%(refname)', ref]).trim(), 'Esta branch já existe no repositório. Selecione um ambiente existente ou outra atividade.')

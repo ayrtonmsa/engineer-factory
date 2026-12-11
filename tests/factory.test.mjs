@@ -10,27 +10,12 @@ test('comparison binds findings to supplied evidence and keeps denied reads inco
  }
 })
 
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs'
-import {join} from 'node:path'
-import {tmpdir} from 'node:os'
+import {readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {dirname,join} from 'node:path'
 import {git} from '../src/files.mjs'
-import {factoryApplication} from '../factory/application.mjs'
+import { snapshot } from '../src/projects.mjs'
 import {coverage} from '../factory/review.mjs'
-function makeSut(t){
-  const root=mkdtempSync(join(tmpdir(),'factory-snapshot-'))
-  t.after(()=>rmSync(root,{recursive:true,force:true}))
-  git(root,['init','-b','develop'])
-  function revision(name,value){
-    writeFileSync(join(root,name),value);git(root,['add','--',name])
-    git(root,['-c','user.name=Test','-c','user.email=test@example.invalid','commit','-m','Fixture'])
-    return git(root,['rev-parse','HEAD'])
-  }
-  const base=revision('AGENTS.md','Review behavior using literal evidence.')
-  const head=revision('limit.js','export const valid = count => count <= 3\n')
-  const app=factoryApplication({root:join(root,'state'),origin:'http://localhost'})
-  t.after(()=>app.close())
-  return {root,base,head,app}
-}
+import { makeFactorySut as makeSut } from './parity-fixture.mjs'
 test('a Factory review pins both recipients, rules and changes before a decision',async t=>{
   const {app,root,base,head}=makeSut(t)
   const p=await app.command('project.save',{name:'Synthetic',repository:root,instructionsRoot:root,instructionPaths:['AGENTS.md']})
@@ -78,6 +63,130 @@ test('disk inventory retains protected content and template revisions retain man
   const a=templateRevision({name:'Initial',profile:'workspace',stages:['plan','execute']})
   assert.notEqual(a.id,templateRevision({...a.value,name:'Copy'}).id)
 })
+test('snapshot reviews include present optional documents without requiring them on later previews', async t => {
+  const { root, app, base, head } = makeSut(t)
+  const path = 'docs/CONVENTIONS.md'
+  mkdirSync(join(root, 'docs'))
+  writeFileSync(join(root, path), 'Check project conventions.')
+  mkdirSync(join(root, 'skills/helper'), { recursive: true })
+  writeFileSync(join(root, 'skills/helper/SKILL.md'), 'Unrelated helper')
+  const project = await app.command('project.save', { repository: root, instructionsRoot: root })
+  assert.deepEqual(project.requiredInstructionPaths, ['AGENTS.md'])
+  const preview = () => app.command('factory.preview', { projectId: project.id, base, head, quality: 'gemini', review: 'codex' })
+  const first = await preview()
+  assert.deepEqual(first.packet.rules.map(rule => rule.path), ['AGENTS.md', path])
+  assert.equal(first.packet.rules[1].content, 'Check project conventions.')
+  assert.deepEqual(first.packet.missingRuleReferences, [])
+  rmSync(join(root, path))
+  const next = await preview()
+  assert.deepEqual(next.packet.rules.map(rule => rule.path), ['AGENTS.md'])
+  assert.deepEqual(next.packet.missingRuleReferences, [])
+  assert.notEqual(next.digest, first.digest)
+})
+
+test('snapshot reviews include .codex/rules.md when explicitly selected', async t => {
+  const { root, app, base, head } = makeSut(t)
+  const path = '.codex/rules.md'
+  const content = 'Check the selected review rules.'
+  mkdirSync(join(root, '.codex'))
+  writeFileSync(join(root, path), content)
+
+  const entryPath = 'AGENTS.md'
+  const entry = { path: entryPath, content: readFileSync(join(root, entryPath), 'utf8') }
+  const instructionPaths = [entryPath, '.codex']
+  const registration = { repository: root, instructionsRoot: root, requiredInstructionPaths: [entryPath] }
+  const project = await app.command('project.save', { ...registration, instructionPaths })
+  const preview = () => app.command('factory.preview', { projectId: project.id, base, head, quality: 'gemini', review: 'codex' })
+
+  const frozen = snapshot(project)
+  assert.equal(frozen.files.find(file => file.path === path)?.content, content)
+  const directorySelection = await preview()
+  assert.equal(directorySelection.packet.instructionDigest, frozen.digest)
+  assert.deepEqual(directorySelection.packet.rules, [entry])
+  assert.deepEqual(directorySelection.packet.missingRuleReferences, [])
+
+  await app.command('project.save', { ...registration, id: project.id, instructionPaths: [...instructionPaths, path] })
+  const explicitSelection = await preview()
+  assert.deepEqual(explicitSelection.packet.rules, [entry, { path, content }])
+  assert.deepEqual(explicitSelection.packet.missingRuleReferences, [])
+})
+
+test('snapshot reviews include optional documents selected by an equivalent ref path', async t => {
+  const { root, app, base, head } = makeSut(t)
+  const path = 'docs/guide.md'
+  const content = 'Check the frozen guide.'
+  mkdirSync(join(root, 'docs'))
+  writeFileSync(join(root, path), content)
+  git(root, ['add', '--', path])
+  git(root, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'Add review guide'])
+
+  const instructionPaths = ['AGENTS.md', './docs/guide.md']
+  const project = await app.command('project.save', {
+    repository: root, instructionsRoot: root, instructionsRef: 'develop', instructionPaths,
+  })
+  assert.deepEqual(project.instructionPaths, instructionPaths)
+  assert.deepEqual(project.requiredInstructionPaths, ['AGENTS.md'])
+  writeFileSync(join(root, path), 'Uncommitted guide.')
+  const preview = await app.command('factory.preview', { projectId: project.id, base, head, quality: 'gemini', review: 'codex' })
+  assert.deepEqual(preview.packet.rules.slice(1), [{ path, content }])
+  assert.deepEqual(preview.packet.missingRuleReferences, [])
+})
+
+test('snapshot reviews resolve required documents before and after migration to a ref', async t => {
+  const { root, app, base, head } = makeSut(t)
+  const guide = 'Check the frozen guide.'
+  writeFileSync(join(root, 'GUIDE.md'), guide)
+  git(root, ['add', '--', 'GUIDE.md'])
+  git(root, ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'Add required guide'])
+
+  const entry = readFileSync(join(root, 'AGENTS.md'), 'utf8')
+  const project = await app.command('project.save', {
+    repository: root, instructionsRoot: root, entryInstruction: './AGENTS.md',
+    instructionPaths: ['./AGENTS.md', './GUIDE.md'], requiredInstructionPaths: ['./GUIDE.md'],
+  })
+  const preview = () => app.command('factory.preview', { projectId: project.id, base, head, quality: 'gemini', review: 'codex' })
+  const local = await preview()
+  assert.deepEqual(local.packet.rules, [{ path: './AGENTS.md', content: entry }, { path: './GUIDE.md', content: guide }])
+  assert.deepEqual(local.packet.missingRuleReferences, [])
+
+  const migration = { id: project.id, instructionsRef: 'develop' }
+  const setup = await app.command('project.setup-preview', migration)
+  await app.command('project.setup', { ...migration, digest: setup.digest })
+  writeFileSync(join(root, 'GUIDE.md'), 'Uncommitted guide.')
+  const migrated = await preview()
+  assert.deepEqual(migrated.packet.rules, [{ path: 'AGENTS.md', content: entry }, { path: 'GUIDE.md', content: guide }])
+  assert.deepEqual(migrated.packet.missingRuleReferences, [])
+})
+
+test('the default snapshot review includes the API contract without requiring the README', async t => {
+  const { root, app, base, head } = makeSut(t)
+  const path = 'docs/API_CONTRACT.md'
+  mkdirSync(join(root, 'docs'))
+  writeFileSync(join(root, path), readFileSync(new URL('../docs/API_CONTRACT.md', import.meta.url)))
+  writeFileSync(join(root, 'README.md'), 'Registration guide')
+  const project = await app.command('project.save', { repository: root, instructionsRoot: root })
+  const preview = await app.command('factory.preview', { projectId: project.id, base, head, quality: 'gemini', review: 'codex' })
+  assert.deepEqual(preview.packet.rules.map(rule => rule.path), ['AGENTS.md', path])
+  assert.deepEqual(preview.packet.missingRuleReferences, [])
+})
+
+test('snapshot reviews resolve named skill bindings outside the Codex root', async t => {
+  const { root, app, base, head } = makeSut(t)
+  const skills = { quality: 'repo-quality', review: 'repo-code-review' }
+  const rules = [
+    { path: '.claude/skills/repo-quality/SKILL.md', content: 'Check project quality.' },
+    { path: 'skills/repo-code-review/SKILL.md', content: 'Review project behavior.' },
+  ]
+  for (const { path, content } of rules) {
+    mkdirSync(join(root, dirname(path)), { recursive: true })
+    writeFileSync(join(root, path), content)
+  }
+  const project = await app.command('project.save', { repository: root, instructionsRoot: root, skills })
+  const preview = await app.command('factory.preview', { projectId: project.id, base, head, quality: 'gemini', review: 'codex' })
+  assert.deepEqual(preview.packet.rules.slice(1), rules)
+  assert.deepEqual(preview.packet.missingRuleReferences, [])
+})
+
 import {reviewRules} from '../factory/context.mjs'
 test('rule references remain isolated per project and missing inputs are explicit',()=>{
   const a=[{path:'AGENTS.md',content:'[Reference](docs/rules.md)'},{path:'docs/rules.md',content:'A'}]
@@ -89,7 +198,7 @@ test('rule references remain isolated per project and missing inputs are explici
   assert.equal(reviewRules({},a).rules[1].content,'New A')
 })
 
-import {createHookCache,hookContext} from '../factory/hooks.mjs'
+import {createHookCache} from '../factory/hooks.mjs'
 
 test('hook evidence is reused only for the same approved comparison',()=>{
   let attempts=0
@@ -106,17 +215,4 @@ test('hook evidence is reused only for the same approved comparison',()=>{
   collect('repository',packet,{digest:'updated'})
   collect('another repository',packet,pkg)
   assert.equal(attempts,8)
-})
-
-test('approved snapshot entry point receives the comparison once in the hook sandbox',t=>{
-  const {root,base,head}=makeSut(t)
-  const packet={mergeBase:base,head,changes:[{path:'limit.js'}]}
-  const pkg={digest:'fixture',hooks:{SessionStart:[]},scripts:[{
-    path:'.codex/hooks/snapshot-review.mjs',
-    content:"import {readFileSync} from 'node:fs';const event=JSON.parse(readFileSync(0,'utf8'));process.stdout.write(JSON.stringify({systemMessage:event.hook_event_name+' '+event.paths.join(',')}))"
-  }]}
-  const evidence=hookContext(root,packet,pkg)
-  assert.equal(evidence.observations.length,1)
-  assert.equal(evidence.observations[0].advisory,'SnapshotReview limit.js')
-  assert.ok(evidence.observations[0].durationMs>=0 && evidence.setupMs>=0)
 })

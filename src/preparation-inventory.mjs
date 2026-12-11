@@ -1,6 +1,6 @@
 import { posix } from 'node:path'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
-import { defaultStageSkills } from './projects.mjs'
+import { defaultStageSkills, instructionPathKey } from './projects.mjs'
 import { skillDefinitions } from './inputs.mjs'
 import { profiles } from './profiles.mjs'
 
@@ -54,5 +54,5 @@ export function preparationInventory(project, frozen) {
     flow:flow.id,stage,path:missingByStage.get(stage),
   })))
   return { skills, skillScripts, flows, gaps, catalogError, improvementBinding: project.skills?.propose || null,
-    documents: [...documents].map(path => ({ path, status: status(path) })), references }
+    documents: [...documents].map(path => ({ path, status: status(instructionPathKey(project, path)) })), references }
 }

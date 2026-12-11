@@ -3,7 +3,7 @@ import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { skillCatalog } from './inputs.mjs'
 import { contextRecipe } from './agent-context.mjs'
 import { selectedPrTemplate } from './pr-template.mjs'
-import { snapshot, checkoutReference, defaultStageSkills } from './projects.mjs'
+import { snapshot, checkoutReference, defaultStageSkills, instructionPathKey } from './projects.mjs'
 import { preparationInventory } from './preparation-inventory.mjs'
 import { profiles } from './profiles.mjs'
 
@@ -12,7 +12,8 @@ export function projectReadiness(project, includeInventory = false, repository =
   let frozen, sourceError = null
   try { frozen = snapshot(project, true) } catch { sourceError = 'Não foi possível ler a fonte de instruções. Confira a pasta, a referência e os arquivos selecionados.' }
   const files = new Set((frozen?.files || []).filter(file => file.content.trim()).map(file => file.path))
-  const missingInstructions = [...new Set([project.entryInstruction, ...(project.requiredInstructionPaths || [])])].filter(path => path && !files.has(path))
+  const missingInstructions = [...new Set([project.entryInstruction, ...(project.requiredInstructionPaths || [])])]
+    .filter(path => path && !files.has(instructionPathKey(project, path)))
   const prBinding = project.skills?.['draft-pr'] || 'repo-pr-write'
   const prSkill = frozen?.files.find(file=>file.path===resolveSkillPath(frozen.files,prBinding))
   let prTemplate = null, prTemplateError = null
