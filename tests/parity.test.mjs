@@ -1084,6 +1084,68 @@ test('mutating pre-commit hooks are allowed only inside selected files and final
   assert.equal(committed.status,'completed');assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'formatted');assert.equal(committed.completed[0].subject,'fix: format fixture')
 })
 
+test('commit delivery accepts two approved multiline messages and a ticket in the subject', async t => {
+  const sut = makeSut(t)
+  const cwd = sut.workspace.path
+  const branch = 'feature/FIX-42'
+  git(cwd, ['switch', '-c', branch])
+  git(cwd, ['config', '--local', 'i18n.commitEncoding', 'UTF-8'])
+  git(cwd, ['config', '--local', 'i18n.logOutputEncoding', 'ISO-8859-1'])
+  writeFileSync(join(cwd, 'file.txt'), 'after')
+  writeFileSync(join(cwd, 'migration.sql'), 'select 1;\n')
+  const hook = join(sut.repository, '.git/hooks/commit-msg')
+  writeFileSync(hook, '#!/bin/sh\nsed -i "1s/^fix: /fix(FIX-42): /" "$1"\n')
+  chmodSync(hook, 0o755)
+  const task = paused(sut)
+  sut.app.store.put('tasks', { ...task, branch })
+  const trailer = 'Co-Authored-By: Fixture Contributor <coauthor@example.invalid>'
+  const firstBody = `\n\nExplain the café fixture change.\n  Preserve this indentation.\n\n${trailer}`
+  const secondMessage = `chore: add a migration\n\nExplain the second group.\n\n\n# Keep this comment in the approved message.\n\n${trailer}`
+  const plan = await sut.app.command('git.plan', { taskId: task.id, groups: [
+    { message: `fix: update fixture \t${firstBody}\n\n`, paths: ['file.txt'] },
+    { message: secondMessage, paths: ['migration.sql'] },
+  ] })
+  const delivery = await sut.app.command('git.commit', { id: plan.id, digest: plan.digest, note: 'Approve both fixture messages', hooksAuthorized: true })
+  assert.equal(delivery.status, 'completed', delivery.failureReason)
+  const shas = git(cwd, ['rev-list', '--reverse', `${plan.head}..HEAD`]).split('\n')
+  assert.equal(shas.length, 2)
+  assert.deepEqual(delivery.completed.map(commit => commit.sha), shas)
+  assert.deepEqual(delivery.completed.map(commit => commit.subject), ['fix(FIX-42): update fixture', 'chore: add a migration'])
+  assert.deepEqual(shas.map(sha => git(cwd, ['show', '-s', '--encoding=UTF-8', '--format=%B', sha])), [
+    `fix(FIX-42): update fixture${firstBody}`, secondMessage,
+  ])
+})
+
+test('a changed commit body blocks the next group and an approved retry', async t => {
+  const sut = makeSut(t)
+  const cwd = sut.workspace.path
+  writeFileSync(join(cwd, 'file.txt'), 'after')
+  writeFileSync(join(cwd, 'migration.sql'), 'select 1;\n')
+  const hook = join(sut.repository, '.git/hooks/commit-msg')
+  writeFileSync(hook, '#!/bin/sh\nsed -i "s/^Approved body\\.$/Changed body./" "$1"\n')
+  chmodSync(hook, 0o755)
+  const task = paused(sut)
+  const plan = await sut.app.command('git.plan', { taskId: task.id, groups: [
+    { message: 'fix: update fixture\n\nApproved body.', paths: ['file.txt'] },
+    { message: 'chore: add a migration', paths: ['migration.sql'] },
+  ] })
+  const commit = digest => sut.app.command('git.commit', { id: plan.id, digest, note: 'Approve fixture delivery', hooksAuthorized: true })
+  const failed = await commit(plan.digest)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.failureReason, 'Final commit body differs from the approved message.')
+  assert.equal(failed.completed.length, 1)
+  const [{ sha, subject }] = failed.completed
+  assert.equal(subject, 'fix: update fixture')
+  assert.equal(git(cwd, ['show', '-s', '--format=%B', sha]), 'fix: update fixture\n\nChanged body.')
+  await assert.rejects(commit(plan.digest), /exact commit/)
+  const retried = await commit(failed.digest)
+  assert.equal(retried.status, 'failed')
+  assert.equal(retried.failureReason, failed.failureReason)
+  assert.deepEqual(retried.completed, failed.completed)
+  assert.equal(git(cwd, ['rev-list', `${plan.head}..HEAD`]), sha)
+  assert.notEqual(sut.app.store.get('tasks', task.id).organization?.state, 'closed')
+})
+
 test('batch hook failure creates no commits and replanning preserves content while clearing only reviewed staging',async t=>{
   const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const hook=join(sut.repository,'.git/hooks/pre-commit');writeFileSync(hook,'#!/bin/sh\nexit 1\n');chmodSync(hook,0o755);const task=paused(sut)
   const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'fix: fixture',paths:['file.txt']}]})

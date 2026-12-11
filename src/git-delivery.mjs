@@ -15,6 +15,15 @@ function remoteUrl(value) {
   assert(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, 'Use a credential-free HTTPS or SSH remote.')
   return value
 }
+function normalizeCommitMessage(message) {
+  return message.replace(/[ \t\r\f\v]+(?=\n|$)/g, '').replace(/\n+$/, '')
+}
+function commitMessageParts(message) {
+  const normalized = normalizeCommitMessage(message)
+  const subject = normalized.split('\n', 1)[0]
+  return { subject, body: normalized.slice(subject.length) }
+}
+
 export class GitDelivery {
   constructor(store, projects, workflows, local = null) { this.preparations = new Map(); this.local = local; this.store = store; this.projects = projects; this.workflows = workflows }
   prepareImportedPull(input) {
@@ -162,6 +171,16 @@ export class GitDelivery {
       const inventory=()=>[...new Set([...git(task.cwd,['diff','--name-only','HEAD']).split('\n'),...git(task.cwd,['ls-files','--others','--exclude-standard']).split('\n')].filter(Boolean))].sort()
       const hashes=()=>Object.fromEntries(Object.keys(record.expectedFiles).map(path=>[path,digest(textFile(safePath(task.cwd,path)))]))
       const unchangedOutside=(before,allowed)=>{const after=hashes();assert(Object.entries(before).every(([path,hash])=>allowed.includes(path)||after[path]===hash),'Hook changed an unapproved file.');return after}
+      const ticket=(task.branch||task.codeReference?.branch||'').match(/[A-Z][A-Z0-9]*-\d+/)?.[0]
+      // The NUL marker keeps git() from trimming the message before normalization.
+      const readMessage = sha => commitMessageParts(git(task.cwd, ['show', '-s', '--encoding=UTF-8', '--format=%B%x00', sha]).slice(0, -1))
+      const verifyMessage = ({ subject, body }, group) => {
+        const approved = commitMessageParts(group.message)
+        const ticketSubject = ticket && approved.subject.replace(/^([^:]+): /, `$1(${ticket}): `)
+        assert(subject === approved.subject || subject === ticketSubject, 'Final commit subject differs from the approved message.')
+        assert(body === approved.body, 'Final commit body differs from the approved message.')
+      }
+      for (const { index, sha } of record.completed) verifyMessage(readMessage(sha), record.groups[index])
       const remaining=record.groups.slice(record.completed.length).flatMap(group=>group.paths)
       assert(!git(task.cwd,['diff','--cached','--name-only']),'Index must be empty before commit execution.')
       // Run the real configured hook once against the entire remaining batch before creating commits.
@@ -181,13 +200,14 @@ export class GitDelivery {
         const group=record.groups[index],before=hashes(),parent=git(task.cwd,['rev-parse','HEAD'])
         assert(JSON.stringify(inventory())===JSON.stringify([...record.groups.slice(index).flatMap(g=>g.paths),...excluded.map(item=>item.path)].sort()),'Remaining file inventory changed.')
         hookGit(task.cwd,record.hooks,['--literal-pathspecs','add','--',...group.paths])
-        measure('git_commit',['commit','-m',group.message],index)
-        const sha=git(task.cwd,['rev-parse','HEAD']),subject=git(task.cwd,['show','-s','--format=%s','HEAD'])
+        measure('git_commit',['commit','--cleanup=verbatim','-m',normalizeCommitMessage(group.message)],index)
+        const sha = git(task.cwd, ['rev-parse', 'HEAD'])
+        const message = readMessage(sha)
+        const { subject } = message
         const actual=git(task.cwd,['diff-tree','--no-commit-id','--name-only','-r','HEAD']).split('\n').filter(Boolean).sort()
         record.completed.push({index,sha,subject});this.store.put('deliveries',record)
         assert(git(task.cwd,['rev-parse','HEAD^'])===parent&&sha!==parent&&JSON.stringify(actual)===JSON.stringify([...group.paths].sort()),'Commit paths differ from the approved step.')
-        const ticket=(task.branch||task.codeReference?.branch||'').match(/[A-Z][A-Z0-9]*-\d+/)?.[0]
-        assert(subject===group.message||ticket&&subject===group.message.replace(/^([^:]+): /,`$1(${ticket}): `),'Final commit subject differs from the approved message.')
+        verifyMessage(message, group)
         unchangedOutside(before,group.paths)
         assert(digest(hookEvidence(task.project.repository))===digest(record.hooks),'Hook configuration changed.')
         assert(!git(task.cwd,['diff','--cached','--name-only']),'Hook left staged changes.')

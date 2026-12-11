@@ -2417,7 +2417,20 @@ function renderCommitPlan(parent,plan){
   const panel=el('section',undefined,'card section');panel.dataset.commitPlan=''
   const count=(plan.groups||[]).reduce((total,group)=>total+group.paths.length,0)
   append(panel,el('h3','Plano de commits · '+plan.groups.length+' commits · '+count+' arquivos'),el('p','Confira a ordem, as mensagens e os arquivos. Os commits serão criados somente após sua aprovação.'))
-  const list=el('ol');for(const group of plan.groups||[]){const item=el('li');append(item,el('strong',group.message),group.reason?el('p',group.reason):null);const files=advanced(item,'Arquivos deste commit ('+group.paths.length+')');const paths=el('ul');for(const path of group.paths)paths.append(el('li',path,'path'));files.append(paths);list.append(item)}panel.append(list)
+  const list=el('ol')
+  for(const group of plan.groups||[]){
+    const item=el('li')
+    const message=el('strong',undefined,'message')
+    message.style.overflowWrap='anywhere'
+    message.textContent=group.message
+    append(item,message,group.reason?el('p',group.reason):null)
+    const files=advanced(item,'Arquivos deste commit ('+group.paths.length+')')
+    const paths=el('ul')
+    for(const path of group.paths)paths.append(el('li',path,'path'))
+    files.append(paths)
+    list.append(item)
+  }
+  panel.append(list)
   if(plan.excluded?.length){append(panel,el('h4','Arquivos excluídos'));for(const item of plan.excluded)panel.append(el('p',item.path+' — '+item.reason))}
   if(plan.summary)code(panel,'Contexto e verificações do planejamento',plan.summary)
   parent.append(panel);return panel

@@ -1514,14 +1514,23 @@ test('commit preparation asks the agent instead of requiring operator messages a
   assert.equal(sut.calls.some(call=>call.command==='git.commit'),false)
 })
 
-test('pending commit messages are visible before a digest-bound approval in the same panel',async t=>{
-  const delivery={id:'delivery',status:'pending',digest:'shown-plan',groups:[{message:'fix: first group',paths:['first.ts'],reason:'Independent behavior'},{message:'fix: second group',paths:['second.ts'],reason:'Depends on first'}],excluded:[]}
+test('pending commit messages preserve formatting before digest-bound approval',async t=>{
+  const longIdentifier='0123456789abcdef'.repeat(16)
+  const message=`fix: first group\n\n  Explain the change.\n  ${longIdentifier}\n\nCo-Authored-By: Fixture Contributor <coauthor@example.invalid>`
+  const delivery={id:'delivery',status:'pending',digest:'shown-plan',groups:[{message,paths:['first.ts'],reason:'Independent behavior'},{message:'fix: second group',paths:['second.ts'],reason:'Depends on first'}],excluded:[]}
   const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'/instructions'},deliveries:[delivery]}),'git.commit':()=>{delivery.status='completed';return delivery}}})
   Object.assign(sut.task,{status:'ready_for_manual_review',target:'workspace'});sut.state.tasks=[sut.task]
   await sut.navigate('tasks');await sut.click('Abrir atividade')
   const panel=sut.document.querySelector('[data-commit-plan]')
   assert.equal(panel.closest('details'),null);assert.match(panel.textContent,/2 commits · 2 arquivos/)
-  assert.deepEqual([...panel.querySelectorAll('ol>li>strong')].map(node=>node.textContent),['fix: first group','fix: second group'])
+  const messages=[...panel.querySelectorAll('ol>li>strong')]
+  assert.deepEqual(messages.map(node=>node.textContent),[message,'fix: second group'])
+  const style=sut.document.createElement('style')
+  style.textContent=readFileSync(new URL('../public/styles.css',import.meta.url),'utf8')
+  sut.document.head.append(style)
+  const messageStyle=sut.dom.window.getComputedStyle(messages[0])
+  assert.equal(messageStyle.whiteSpace,'pre-wrap')
+  assert.equal(messageStyle.overflowWrap,'anywhere')
   assert.equal(sut.calls.some(call=>call.command==='git.commit'),false)
   await sut.click('Aprovar commits e hooks')
   assert.equal(sut.calls.find(call=>call.command==='git.commit').input.digest,'shown-plan')
