@@ -49,3 +49,19 @@ test('relevant stages use base candidates as leads and ask for an observable tes
     assert.deepEqual(JSON.parse(text.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS')[0]).repositoryPrecedents,repositoryPrecedents)
   }
 })
+
+test('planning and review distinguish requirements from examples and flag planned boundaries', () => {
+  const task = {profile:'feature', results:[], plan:{details:{patternChecks:[
+    {path:'public/shape.txt', classification:'boundary_change'},
+    {path:'local/brush.txt', classification:'existing_pattern'},
+  ]}}}
+  const prompt = stage => stagePrompt(task, {}, {files:[]}, stage, {}, [])
+  assert.match(prompt('plan'), /Separate explicit requirements from illustrative examples/)
+  assert.match(prompt('plan'), /which consumer needs the broader change/)
+  const review = prompt('review')
+  assert.equal(review.split('\n').find(line => line.startsWith('Planned boundary changes')),
+    'Planned boundary changes to verify against the diff: ["public/shape.txt"]')
+  delete task.plan
+  assert.match(prompt('review'), /Inspect the actual diff for public contract and shared component changes/)
+  assert.doesNotMatch(prompt('review'), /Planned boundary changes/)
+})
