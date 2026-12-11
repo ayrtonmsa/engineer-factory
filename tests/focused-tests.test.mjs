@@ -85,6 +85,29 @@ async function makeSut(t, { ollamaHandler = null, modelStub = null } = {}) {
   return { app, root, data, repo, project, baseUrl }
 }
 
+test('focused results carry assertion, environment and uncertain failure causes', async t => {
+  const {app,project} = await makeSut(t)
+  const workspace = app.projects.workspace(project.id,'HEAD')
+  const task = app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Record focused outcomes'})
+  task.project.testRecipes = {integration:{command:'node',args:[]}}
+  const preview = previewFocusedTests(task,'integration')
+  for (const [raw,kind,reason] of [
+    [{exitCode:1,stderr:'AssertionError: expected a different value'},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:'ECONNREFUSED'},'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:'ECONNREFUSED',stdout:'AssertionError: expected a different value'},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:'Fixture log mentioned ECONNREFUSED while another test exited'},'unknown','cause_not_recorded'],
+    [{exitCode:null,failureKind:'environment',reason:'process_interrupted',stdout:'AssertionError'},'environment','process_interrupted'],
+    [{exitCode:1,stderr:'Command returned a nonzero status'},'unknown','cause_not_recorded'],
+    [{exitCode:null,failureKind:'not_started',reason:'test_executable_unavailable'},'not_started','test_executable_unavailable'],
+  ]) {
+    const result = await runFocusedTests(task,{mode:'integration',digest:preview.digest,confirmDependenciesReady:true,runTriage:false},
+      {runner:async()=>({durationMs:1,...raw})})
+    assert.equal(result.status,'failed')
+    assert.equal(result.failureKind,kind)
+    assert.equal(result.reason,reason)
+  }
+})
+
 test('factory.openai-compatible persists validated endpoint metadata without exposing secret values', async t => {
   const secretValue = 'sk-local-ollama-secret-999999999'
   process.env.FIXTURE_OLLAMA_TOKEN = secretValue
@@ -280,6 +303,14 @@ test('failed focused tests redact secrets and run pluggable test-triage via save
   assert.ok(receivedPrompt.includes('[redacted]'))
 })
 
+test('saving another project setting preserves the focused recipe and its digest',async t=>{
+  const {app,project} = await makeSut(t)
+  const config = await app.command('project.test-recipes',{id:project.id,isolated:{command:'node',args:['--test','{paths}']}})
+  const edited = await app.command('project.save',{id:project.id,name:'Renamed fixture',repository:project.repository,instructionsRoot:project.instructionsRoot})
+  assert.deepEqual(edited.testRecipes,config.testRecipes)
+  assert.equal(edited.testRecipesDigest,config.testRecipesDigest)
+})
+
 test('task.tests.preview and task.tests.run persist focused test evidence through the application boundary', async t => {
   const { app, project } = await makeSut(t)
   await app.command('project.test-recipes', {
@@ -321,6 +352,25 @@ test('task.tests.preview and task.tests.run persist focused test evidence throug
   const report = await app.command('task.test-report', { taskId: task.id, mode: 'integration' })
   assert.equal(report.status, 'passed')
   assert.equal(report.exitCode, 0)
+
+  const output = 'Fixture subprocess output should stay in the report'
+  app.workflows.focusedTestRunner = async()=>({exitCode:1,durationMs:1,stderr:output})
+  const failed = await app.command('task.tests.run',{
+    id:task.id,mode:'integration',digest:preview.digest,confirmDependenciesReady:true,runTriage:false,
+  })
+  assert.equal(failed.status,'failed')
+  const failureReport = await app.command('task.test-report',{id:task.id,mode:'integration',attemptReportId:failed.attemptReportId})
+  assert.equal(failureReport.stderr,output)
+  const {events} = await app.command('task.inspect',{id:task.id})
+  const event = events.findLast(item=>item.type==='focused_tests')
+  assert.equal(event.data.baseline,failed.baseline)
+  assert.equal(event.data.reportId,failed.reportId)
+  assert.equal(event.data.attemptReportId,failed.attemptReportId)
+  assert.equal(event.data.validationIdentity,failed.validationIdentity)
+  assert.equal(event.data.failureKind,'unknown')
+  assert.equal(event.data.reason,'cause_not_recorded')
+  assert.equal('excerpt' in event.data,false)
+  assert.equal(JSON.stringify(events).includes(output),false)
 })
 
 test('automatic testBeforeReview gate runs isolated tests before quality/review without leaking raw logs into primary models or watcher', async t => {
@@ -555,6 +605,7 @@ test('automatic testBeforeReview gate runs isolated tests before quality/review 
     root: data,
     origin: 'http://127.0.0.1:4328',
     model: modelStub,
+    focusedSandboxProbe: async () => true,
     focusedTestRunner: async () => {
       testRunnerCalls++
       return failTest
@@ -631,7 +682,7 @@ test('automatic testBeforeReview gate runs isolated tests before quality/review 
   assert.equal(fullReport.status, 'failed')
   assert.ok(fullReport.stdout.includes(rawSecretLog))
 
-  // Case 2: passing isolated unit test spends ZERO model calls for tests
+  // A passing manual run needs no triage and is reused by the automatic gate.
   failTest = false
   triageModelSeen = null
   const task2 = await app.command('task.create', {
@@ -649,9 +700,28 @@ test('automatic testBeforeReview gate runs isolated tests before quality/review 
   await app.command('task.approve-plan', { id: task2.id, digest: planned2.task.plan.digest, note: 'Approve' })
   await waitIdle(task2.id)
   const executed2 = await app.command('task.inspect', { id: task2.id })
-  await app.command('proposal.decide', { id: executed2.proposals[0].id, digest: executed2.proposals[0].digest, decision: 'approve', note: 'Approve' })
+  app.workflows.closing = true
+  let manual
+  try {
+    await app.command('proposal.decide', { id: executed2.proposals[0].id, digest: executed2.proposals[0].digest, decision: 'approve', note: 'Approve' })
+    const preview = await app.command('task.tests.preview',{id:task2.id})
+    manual = await app.command('task.tests.run',{id:task2.id,digest:preview.digest})
+    assert.equal(manual.status,'passed')
+    assert.ok(manual.validationIdentity)
+    assert.equal(testRunnerCalls,2)
+  } finally {
+    app.workflows.closing = false
+  }
+  app.workflows.pump()
   await waitIdle(task2.id)
   const inspected2 = await app.command('task.inspect', { id: task2.id })
+  assert.equal(testRunnerCalls,2,'Quality and Code Review reuse the manual run')
+  assert.equal(inspected2.task.testEvidence.validationIdentity,manual.validationIdentity)
+  assert.equal(inspected2.task.testEvidence.reportId,manual.reportId)
+  const manualReport = await app.command('task.test-report',{id:task2.id,attemptReportId:manual.attemptReportId})
+  assert.equal(manualReport.baseline,inspected2.task.baseline)
+  assert.equal(manualReport.validationIdentity,manual.validationIdentity)
+  assert.equal(manualReport.reportId,manual.reportId)
   assert.equal(inspected2.task.status, 'ready_for_manual_review')
   assert.equal(triageModelSeen, null, 'Passing tests must spend zero model calls')
   assert.equal(inspected2.task.handoff.tests.status, 'passed')

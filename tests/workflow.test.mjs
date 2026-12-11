@@ -12,6 +12,7 @@ import { Store } from '../src/store.mjs'
 import { Projects } from '../src/projects.mjs'
 import { Workflows } from '../src/workflows.mjs'
 import { assessActivityLint } from '../src/activity-lint.mjs'
+import { validateTestRecipes } from '../src/focused-tests.mjs'
 import { ScopeDecisions } from '../src/scope-decisions.mjs'
 import { TaskRecovery } from '../src/task-recovery.mjs'
 import { handoffSummary, reviewReport } from '../src/review-report.mjs'
@@ -365,14 +366,83 @@ test('newly discovered documentation files cannot inherit implementation write a
 
 test('custom flow cannot omit the mandatory assessment even when optional reviews are disabled', async t => {
   const sut = makeSut(t, [result({ paths: ['file.txt'] }), result(), result()])
+  const manifest = JSON.stringify({devDependencies:{eslint:'8.0.0'}})
+  for (const root of [sut.repository,sut.workspace.path]) writeFileSync(join(root,'package.json'),manifest)
   const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'workspace', stages: ['plan', 'execute'], goal: 'Bounded implementation' })
   sut.workflows.enqueue(task.id)
   const planned = await settled(sut, task.id, 'awaiting_plan_approval')
   sut.workflows.approvePlan(task.id, planned.plan.digest, 'Approve scope')
   const done = await settled(sut, task.id, 'ready_for_manual_review')
   assert.deepEqual(done.results.map(item => item.stage), ['plan', 'execute', 'documentation-check', 'understanding'])
+  assert.deepEqual(done.workspaceValidation.checks.eslint,{status:'missing_binary',reason:'binary_not_found'})
+  assert.equal(sut.store.events(task.id).some(event=>event.type==='workspace_validation_blocked'),false)
 })
 
+
+test('an unavailable isolated recipe gates execute only for matching paths',async t=>{
+  const missing = './fixture-missing-runner'
+  for (const path of ['file.txt','tests/fixture.test.mjs']) {
+    await t.test(path,async t=>{
+      const sut = makeSut(t,[result({paths:[path]}),result({proposals:[change(path,'after')]}),result(),result(),result()])
+      const {recipes,digest} = validateTestRecipes({isolated:{command:missing,args:['{paths}'],pathPattern:'^tests/'}})
+      sut.store.put('projects',{...sut.project,testRecipes:recipes,testRecipesDigest:digest})
+      sut.workflows.focusedTestRunner = async()=>assert.fail('The unavailable recipe must never run.')
+      const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Check focused test path applicability'})
+      sut.workflows.enqueue(task.id)
+      const planned = await settled(sut,task.id,'awaiting_plan_approval')
+      sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve scope')
+
+      if (path.startsWith('tests/')) {
+        const blocked = await settled(sut,task.id,'blocked')
+        assert.equal(blocked.attempts,planned.attempts)
+        assert.equal(blocked.workspaceValidation.checks.isolated.reason,'binary_not_found')
+        assert.equal(sut.prompts.length,1)
+        return
+      }
+
+      const pending = await approveNext(sut,task.id)
+      assert.equal(pending.attempts,planned.attempts+1)
+      assert.equal(pending.workspaceValidation.checks.isolated.reason,'binary_not_found')
+      const done = await settled(sut,task.id,'ready_for_manual_review')
+      assert.ok(done.results.some(entry=>entry.stage==='quality'))
+      assert.equal(done.testEvidence.status,'skipped_no_paths')
+      assert.deepEqual(done.testEvidence.paths,[])
+      assert.equal(sut.store.events(task.id).some(event=>event.type==='workspace_validation_blocked'),false)
+    })
+  }
+})
+
+test('a package-less target can execute and use an independent recipe despite principal inventory errors',async t=>{
+  const sut = makeSut(t,[result({paths:['file.txt']}),result({proposals:[change('file.txt','after')]}),result(),result(),result()])
+  writeFileSync(join(sut.repository,'package.json'),'{"private":true}')
+  writeFileSync(join(sut.repository,'pnpm-workspace.yaml'),'packages: &members ["packages/*"]\n')
+  const {recipes,digest} = validateTestRecipes({isolated:{command:'node',args:['{paths}']}})
+  sut.store.put('projects',{...sut.project,testRecipes:recipes,testRecipesDigest:digest})
+  sut.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const calls = []
+  sut.workflows.focusedTestRunner = async(cwd,command,args)=>{
+    calls.push({cwd,command,args})
+    return {exitCode:0,durationMs:1,stdout:'',stderr:''}
+  }
+
+  const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Verify package-less target preparation'})
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve scope')
+  const pending = await approveNext(sut,task.id)
+  assert.equal(pending.attempts,planned.attempts+1)
+  assert.equal(pending.workspaceValidation.packages,'not_declared')
+  assert.equal(pending.workspaceValidation.dependencyOrigin,'none')
+  assert.deepEqual(pending.workspaceValidation.differences,[])
+  assert.equal(pending.workspaceValidation.canInstall,false)
+  assert.equal(pending.workspaceValidation.checks.eslint.status,'not_declared')
+  assert.equal(pending.workspaceValidation.checks.isolated.status,'ready')
+
+  const done = await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.testEvidence.status,'passed')
+  assert.deepEqual(calls,[{cwd:task.cwd,command:'node',args:['file.txt']}])
+  assert.equal(sut.store.events(task.id).some(event=>event.type==='workspace_validation_blocked'),false)
+})
 
 test('Blocking questions reach checkpoints without a second provider call', async t => {
   const sut = makeSut(t, [result({ questions: ['Which contract is intended?'] })])
@@ -1006,22 +1076,45 @@ test('requested lint proposes a changed-line fix before quality and shares verif
   const sut=makeSut(t,[result({paths:['new.ts']}),result({proposals:[change('new.ts','bad\n')]}),
     result(),result(),result()])
   const cwd=sut.workspace.path
-  writeFileSync(join(sut.repository,'package.json'),JSON.stringify({devDependencies:{eslint:'8.0.0'}}))
+  const manifest = JSON.stringify({devDependencies:{eslint:'8.0.0'}})
+  writeFileSync(join(sut.repository,'package.json'),manifest)
+  writeFileSync(join(cwd,'package.json'),manifest)
+  sut.waitAttempts = 500
+  writeFileSync(join(cwd,'fixture.ts'),'export const fixture = 1\n')
   writeFileSync(join(cwd,'.gitignore'),'node_modules\n')
+  const ignored = Array.from({length:11},(_,index)=>'00-ignored-' + index + '.ts')
+  for (const path of ignored) writeFileSync(join(cwd,path),'// ignored by the workspace configuration\n')
+  execFileSync('git',['-C',cwd,'add','--','.gitignore','package.json','fixture.ts',...ignored])
+  execFileSync('git',['-C',cwd,'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','core.hooksPath=/dev/null','commit','-m','Track lint probe fixtures'],{stdio:'ignore'})
   mkdirSync(join(sut.repository,'node_modules/eslint'),{recursive:true})
   mkdirSync(join(sut.repository,'node_modules/.bin'))
   writeFileSync(join(sut.repository,'node_modules/eslint/package.json'),'{"version":"8.0.0"}')
   writeFileSync(join(sut.repository,'node_modules/.bin/eslint'),`#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');
+if(process.argv[2]==='--print-config'){
+  console.log(process.argv[3].startsWith('00-ignored-')?'undefined':JSON.stringify({rules:{fixture:2}})); process.exit(0);
+}
 const file=path.resolve('new.ts'),source=fs.readFileSync(file,'utf8').trim(),bad=source!=='good';
 console.log(JSON.stringify([{filePath:file,errorCount:Number(bad),warningCount:0,messages:bad?[{line:1,severity:2,column:1,message:'Fixture reports a bad word',ruleId:'fixture',fix:{range:[0,source.length],text:source==='bad'?'intermediate':'good'}}]:[]}]))`)
   execFileSync('chmod',['+x',join(sut.repository,'node_modules/.bin/eslint')])
   const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Verify lint before review'})
+  assert.equal(task.workspaceValidation.status,'pending')
+  execFileSync('chmod',['-x',join(sut.repository,'node_modules/.bin/eslint')])
   sut.workflows.enqueue(task.id)
   const planned=await settled(sut,task.id,'awaiting_plan_approval')
   sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve')
-  await approveNext(sut,task.id)
+  const blocked=await settled(sut,task.id,'blocked')
+  assert.equal(blocked.attempts,planned.attempts)
+  assert.equal(blocked.plan.approval.digest,planned.plan.digest)
+  assert.equal(blocked.workspaceValidation.checks.eslint.reason,'permission_denied')
+  assert.ok(sut.store.events(task.id).some(event=>event.type==='workspace_validation_blocked'))
+  execFileSync('chmod',['+x',join(sut.repository,'node_modules/.bin/eslint')])
+  sut.workflows.enqueue(task.id)
+  const implementation=await approveNext(sut,task.id)
+  assert.equal(implementation.workspaceValidation.checks.eslint.status,'inconclusive')
+  assert.equal(implementation.workspaceValidation.checks.eslint.reason,'probe_limit_reached')
   const lint=await settled(sut,task.id,'awaiting_changes_approval')
+  assert.equal(lint.workspaceValidation.checks.eslint.path,'new.ts')
   assert.equal(lint.stage,'quality')
   assert.equal(lint.lintEvidence.onChangedLines,1)
   assert.equal(lint.lintEvidence.preview.errors,0)
@@ -1177,14 +1270,26 @@ test('changed shadowing gets one bounded low-effort repair before the first qual
   const sut = makeSut(t, [result({paths:['new.ts']}), result({proposals:[change('new.ts','shadowed\n')]}),
     result(), result(), result()], true, {remediate:[result({proposals:[change('new.ts','scoped\n')]})]})
   const modules = join(sut.repository,'node_modules')
-  writeFileSync(join(sut.repository,'package.json'),JSON.stringify({devDependencies:{eslint:'8.0.0'}}))
+  const manifest = JSON.stringify({devDependencies:{eslint:'8.0.0'}})
+  writeFileSync(join(sut.repository,'package.json'),manifest)
+  writeFileSync(join(sut.workspace.path,'package.json'),manifest)
+  writeFileSync(join(sut.workspace.path,'fixture.ts'),'export const fixture = 1\n')
+  sut.waitAttempts = 500
   mkdirSync(join(modules,'eslint'),{recursive:true})
   mkdirSync(join(modules,'.bin'))
   writeFileSync(join(modules,'eslint/package.json'),'{"version":"8.0.0"}')
   writeFileSync(join(modules,'.bin/eslint'),`#!/usr/bin/env node
-const filePath=require('node:path').resolve('new.ts')
-const bad=require('node:fs').readFileSync(filePath,'utf8').includes('shadowed')
-console.log(JSON.stringify([{filePath,errorCount:Number(bad),warningCount:0,messages:bad?[{ruleId:'no-shadow',line:1,column:1,severity:2,message:'Shadowed name'}]:[]}]))`,{mode:0o755})
+if (process.argv[2] === '--print-config') {
+  console.log(JSON.stringify({rules:{'no-shadow':2}}))
+  process.exit(0)
+}
+const fs = require('node:fs'), path = require('node:path')
+const report = process.argv.slice(5).map(name => {
+  const filePath = path.resolve(name)
+  const bad = fs.readFileSync(filePath,'utf8').includes('shadowed')
+  return {filePath,errorCount:Number(bad),warningCount:0,messages:bad?[{ruleId:'no-shadow',line:1,column:1,severity:2,message:'Shadowed name'}]:[]}
+})
+console.log(JSON.stringify(report))`,{mode:0o755})
   writeFileSync(join(sut.repository,'.codex/review-policy.json'),JSON.stringify({version:1,lintRepairRules:['no-shadow']}))
   sut.workflows.projects.save({...sut.project,automaticRouting:true,reasoning:'auto'})
   const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Verify repair routing',autoConduct:true})
@@ -1192,6 +1297,8 @@ console.log(JSON.stringify([{filePath,errorCount:Number(bad),warningCount:0,mess
   const planned=await settled(sut,task.id,'awaiting_plan_approval')
   sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve scoped edit')
   const done=await settled(sut,task.id,'ready_for_manual_review')
+  assert.equal(done.workspaceValidation.dependencyOrigin,'principal')
+  assert.equal(done.workspaceValidation.checks.eslint.status,'ready')
   assert.equal(done.lintEvidence.status,'passed')
   assert.equal(done.lintEvidence.baseline,done.finalDigest)
   assert.equal(done.results.filter(r=>r.stage==='quality').length,1)

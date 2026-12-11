@@ -1,5 +1,6 @@
 import { assert, digest, now, workspaceDigest } from './files.mjs'
 import { normalizeLocale } from './locale.mjs'
+import { focusedTestPaths, focusedTestRecipeDigest } from './focused-tests.mjs'
 
 export const isReadOnlyReview = task => task.target === 'read' && ['code-review', 'audit'].includes(task.profile)
 
@@ -138,13 +139,180 @@ export function recordReviewResponse(store, workflows, input) {
   return task
 }
 
-// Summarize evidence recorded for the final baseline, including older activities.
-export function handoffSummary(task) {
-  if (task.status !== 'ready_for_manual_review' || !task.finalDigest) return null
-  const records = ['quality', 'review'].map(stage =>
-    task.results.findLast(record => record.stage === stage && record.baseline === task.finalDigest)?.result).filter(Boolean)
-  const lint = task.lintEvidence?.baseline === task.finalDigest ? task.lintEvidence : null
-  const tests = task.testEvidence?.baseline === task.finalDigest ? task.testEvidence : null
+function validationConditions(records, baseline) {
+  const conditions = new Map()
+  for (const [stage, result] of records) {
+    const assessment = result.reviewAssessment
+    const staticReviewComplete = assessment?.reviewedBaseline === baseline &&
+      assessment.objectiveGate === 'pass' && !assessment.remainingChecks?.length
+    const entries = [
+      ...(result.validationGaps || []).map(text => [text, 'validation_gap']),
+      ...(assessment?.gates || []).filter(gate => gate.status === 'pending' && (gate.name === 'tests' || staticReviewComplete))
+        .map(gate => gate.name === 'tests' ? [gate.reason, 'tests_gate'] : [gate.reason, 'review_gate', gate.name]),
+      ...(result.findings || []).filter(finding => finding.disposition === 'external_evidence' ||
+        (!finding.disposition && finding.severity === 'validation_gap')).map(finding => [finding.title, 'external_finding']),
+    ]
+    for (const [rawText, kind, gate] of entries) {
+      const text = rawText?.trim()
+      if (!text) continue
+      const id = digest(['review-condition', baseline, text])
+      if (!conditions.has(id)) conditions.set(id, {id, text, sources: []})
+      const {sources} = conditions.get(id)
+      if (!sources.some(source => source.stage === stage && source.kind === kind && source.gate === gate)) {
+        sources.push(gate ? {stage, kind, gate} : {stage, kind})
+      }
+    }
+  }
+  return [...conditions.values()]
+}
+
+function localResult(evidence) {
+  const reason = evidence.reason || evidence.triageMeta?.reason
+  if (['passed','warnings'].includes(evidence.status)) return {status:'passed', reason}
+  if (evidence.status === 'errors' || evidence.failureKind === 'code') return {status:'failed_code', reason}
+  if (['not_declared','no_matching_files','skipped_no_paths'].includes(evidence.status)) {
+    return {status:'not_applicable', reason:reason || evidence.status}
+  }
+  if (evidence.failureKind === 'environment') return {status:'pending', reason:reason || 'process_interrupted'}
+  if (evidence.failureKind === 'not_started' || ['missing_binary','config_resolution_failed','no_verified_installation'].includes(evidence.status) ||
+      (evidence.status === 'failed' && evidence.triageMeta?.status === 'validation_unavailable')) {
+    return {status:'did_not_start', reason:reason || evidence.status}
+  }
+  return {status:'unknown', reason:reason || 'cause_not_recorded'}
+}
+
+function operatorResult(evidence) {
+  const status = evidence.status === 'failed'
+    ? ({code:'failed_code', environment:'pending', not_started:'did_not_start'}[evidence.failureKind] || 'unknown')
+    : evidence.status
+  let reason = null
+  if (status === 'did_not_start') {
+    reason = evidence.note || 'external_start_reason_not_recorded'
+  } else if (status === 'pending') {
+    reason = evidence.failureKind === 'environment'
+      ? evidence.note || 'process_interrupted'
+      : 'awaiting_external_result'
+  }
+  return {status, source:'operator', reason,
+    evidence:{id:evidence.id, status:evidence.status, at:evidence.at, actor:evidence.actor,
+      reference:evidence.id ? evidence.reference : undefined, suite:evidence.id ? evidence.suite : undefined,
+      environment:evidence.id ? evidence.environment : undefined, revision:evidence.revision, failureKind:evidence.failureKind,
+      ...(evidence.recipeDigest && {recipeDigest:evidence.recipeDigest})}}
+}
+
+function mergeChecks(task, baseline, conditions, lint, tests, {historical, testRecipesAtDelivery, observeWorkspace}) {
+  const matching = item => item?.baseline === baseline
+  const recipes = historical ? null : task.project?.testRecipes
+  const recipeDigests = new Map(['isolated','integration'].map(mode => [
+    mode, historical ? testRecipesAtDelivery?.[mode]?.recipeDigest : recipes?.[mode] && focusedTestRecipeDigest(recipes[mode]),
+  ]))
+  const matchesLocalRecipe = (item, recipeDigest) => {
+    if (!recipeDigest) return false
+    return item.recipeDigest
+      ? item.recipeDigest === recipeDigest
+      : !historical && !task.project.testRecipesDigest
+  }
+  const linkedEvidence = new Map()
+  const unlinked = new Map()
+  for (const item of task.validationEvidence || []) {
+    if (item.digest !== baseline) continue
+    if (item.validationItemId) {
+      const itemId = item.validationItemId
+      const matchesLinkedRecipe = !recipeDigests.has(itemId) ||
+        (item.recipeDigest && item.recipeDigest === recipeDigests.get(itemId))
+      if (item.coversItem === true && matchesLinkedRecipe) linkedEvidence.set(itemId, item)
+      continue
+    }
+    const id = digest(['external-run', baseline, item.category, item.suite, item.environment, item.reference])
+    unlinked.set(id, {id, kind:'external', scope:'external-run', baseline, ...operatorResult(item)})
+  }
+  const readiness = task.workspaceValidation?.baseline === baseline ? task.workspaceValidation : null
+  let verifiedWorkspace
+  const matchesReviewedContent = () => {
+    if (historical) return false
+    if (verifiedWorkspace === undefined) {
+      try { verifiedWorkspace = Boolean(task.cwd && observeWorkspace(task.cwd) === baseline) }
+      catch { verifiedWorkspace = false }
+    }
+    return verifiedWorkspace
+  }
+  const checks = []
+  for (const [name, evidence] of [['eslint', lint], ['isolated', tests], ['integration', null]]) {
+    const isLint = name === 'eslint'
+    const recipe = isLint ? null : recipes?.[name]
+    const recipeDigest = recipeDigests.get(name)
+    const manual = isLint ? null : (task.focusedTests || []).findLast(item =>
+      item.mode === name && matching(item) && matchesLocalRecipe(item, recipeDigest))
+    const recorded = evidence && (isLint || matchesLocalRecipe(evidence, recipeDigest)) ? evidence : null
+    const latest = manual && (!recorded || (manual.ranAt || '') >= (recorded.ranAt || '')) ? manual : recorded
+    const configured = isLint ? task.lintBeforeReview : Boolean(recipeDigest)
+    const useReadiness = isLint || (!historical && !recipe) || (recipeDigest && readiness?.recipeDigests?.[name] === recipeDigest)
+    const tool = useReadiness ? readiness?.checks?.[name] : null
+    const explicitlyUnconfigured = isLint ? task.lintBeforeReview === false
+      : historical ? testRecipesAtDelivery?.[name] === null : Boolean(recipes)
+    const notApplicable = tool?.status === 'not_declared' || explicitlyUnconfigured
+    const scope = isLint ? 'changed-files' : 'touched-' + name
+    let row = {id:name, kind:'local', scope, baseline, source:'none',
+      ...(recipeDigest && {recipeDigest}),
+      status:configured ? 'pending' : notApplicable ? 'not_applicable' : 'unknown'}
+    if (latest) {
+      row = {...row, ...localResult(latest), source:'factory', paths:latest.paths,
+        evidence:{status:latest.status, reportId:latest.reportId, attemptReportId:latest.attemptReportId,
+          validationIdentity:latest.validationIdentity, ...(latest.recipeDigest && {recipeDigest:latest.recipeDigest}),
+          at:latest.ranAt, exitCode:latest.exitCode, warnings:latest.warnings}}
+    } else if (configured) {
+      const paths = recipe && matchesReviewedContent() ? focusedTestPaths(task,recipe,{requireDiff:true}) : null
+      const hasMatchingFiles = historical ? testRecipesAtDelivery?.[name]?.hasMatchingFiles : paths && paths.length > 0
+      if (!isLint && hasMatchingFiles == null) {
+        row = {...row, status:'unknown'}
+      } else if (hasMatchingFiles === false) {
+        row = {...row, status:'not_applicable', reason:'no_matching_files', paths:[]}
+      } else if (tool && !['ready','inconclusive'].includes(tool.status)) {
+        row = {...row, source:'readiness', status:tool.status === 'not_declared' ? 'not_applicable' : 'did_not_start', reason:tool.reason}
+      }
+    }
+    const supplied = linkedEvidence.get(name)
+    if (supplied && (!latest || supplied.at >= (latest.ranAt || ''))) {
+      row = {...row, ...operatorResult(supplied)}
+    }
+    checks.push(row)
+  }
+  for (const condition of conditions) {
+    const row = {id:condition.id, kind:'condition', text:condition.text, scope:'review-condition', baseline,
+      source:'review', status:'pending', reason:'awaiting_external_result'}
+    const supplied = linkedEvidence.get(condition.id)
+    checks.push(supplied ? {...row, ...operatorResult(supplied)} : row)
+  }
+  checks.push(...unlinked.values())
+  const pendingCount = checks.filter(item => !['passed','not_applicable'].includes(item.status)).length
+  const status = ['failed_code','did_not_start','pending','unknown','passed'].find(value => checks.some(item => item.status === value)) || 'not_applicable'
+  return {baseline, status, pendingCount, checks}
+}
+
+// Keep mutable validation evidence outside the review report and its digest.
+export function handoffSummary(task, {reviewedBaseline, testRecipesAtDelivery, observeWorkspace = workspaceDigest} = {}) {
+  if (task.target !== 'workspace' || !['ready_for_manual_review','completed','awaiting_findings_decision'].includes(task.status)) return null
+  const baseline = reviewedBaseline || task.finalDigest || task.baseline
+  if (!baseline || (!task.finalDigest && task.status !== 'ready_for_manual_review')) return null
+  const entries = ['quality', 'review'].flatMap(stage => {
+    const record = (task.results || []).findLast(item => item.stage === stage && item.baseline === baseline)
+    return record?.result ? [[stage, record.result]] : []
+  })
+  const assessments = Object.fromEntries(entries.flatMap(([stage, result]) => {
+    const assessment = result.reviewAssessment
+    return assessment?.reviewedBaseline === baseline ? [[stage, assessment]] : []
+  }))
+  const conditions = validationConditions(entries, baseline)
+  const reviewStatus = {baseline, verdict:assessments.review?.verdict || 'unknown',
+    objectiveGate:assessments.review?.objectiveGate || null, remainingChecks:assessments.review?.remainingChecks || [],
+    quality:assessments.quality ? {verdict:assessments.quality.verdict, objectiveGate:assessments.quality.objectiveGate,
+      remainingChecks:assessments.quality.remainingChecks} : null, conditions}
+  const lint = task.lintEvidence?.baseline === baseline ? task.lintEvidence : null
+  const tests = task.testEvidence?.baseline === baseline ? task.testEvidence : null
+  const mergeValidation = mergeChecks(task, baseline, conditions, lint, tests, {
+    historical:Boolean(reviewedBaseline), testRecipesAtDelivery, observeWorkspace,
+  })
+  const records = entries.map(([, result]) => result)
   const pending = new Set()
   for (const result of records) {
     for (const gap of [...(result.validationGaps || []), ...(result.reviewAssessment?.remainingChecks || [])]) pending.add(gap)
@@ -152,7 +320,7 @@ export function handoffSummary(task) {
     for (const finding of result.findings || []) if (finding.severity !== 'optional') pending.add(finding.title)
   }
   return {
-    baseline: task.finalDigest, lint: lint ? {
+    baseline, reviewStatus, mergeValidation, lint: lint ? {
       status: lint.status, onChangedLines: lint.onChangedLines,
       errorsOnChangedLines: lint.diagnostics?.length >= lint.errors + lint.warnings ? lint.diagnostics.filter(item => item.changed && item.severity === 2).length : null,
     } : null,

@@ -105,13 +105,58 @@ To promote backlog cards, select the cards or use the ready selection, preview t
    - **Verify & Review:** Run isolated `bwrap` lint, optional deterministic focused tests (see Section 5), Quality, and independent Code Review. Triage actionable findings.
    - **Human Handoff & Explicit Delivery:** Inspect the final diff, explanation, and evidence. Commit planning, hook approval, branch push, and draft PR publication each remain separate explicit decisions.
 
+### Check workspace readiness
+
+1. After creating the draft, open the activity's **Workspace validation** (**Preparação do workspace**) panel. It shows each tool's status, the dependency source and any differing manifest or lockfile paths. Use **Recheck workspace** (**Verificar novamente**) if the initial check is pending or after correcting a diagnostic. You can start planning while resolving a readiness issue. A readiness failure can block implementation only when the approved route still includes Quality or Code Review and the failing check is enabled. An isolated test recipe can block only when it applies to at least one path in the approved plan or already changed in the worktree. If no paths match at review time, the activity records `skipped_no_paths`. A check marked `not_declared` allows implementation to proceed. ESLint can also report `inconclusive` if the configuration probe reaches its file limit. Implementation can proceed, and review can lint the actual changed files.
+2. If dependency inputs differ and the panel offers **Preview installation** (**Prévia da instalação**), check the manager and version, install arguments, lockfile SHA-256 and private destination. The command shown is the manager name followed by its install arguments. If the host uses a locally cached Corepack distribution for pnpm or Yarn, the displayed digest also binds the private launcher selected by the host. Select **Approve installation** (**Aprovar instalação**) and enter an approval note to authorize the displayed digest. A stale preview requires a fresh preview and approval. The panel shows the status while the request runs and offers **Cancel installation** (**Cancelar instalação**).
+3. After installation, review the refreshed checks even if the install status is `completed`. Fix any remaining issues and recheck. If implementation paused and the approved baseline still matches, use the activity's start/resume action to continue the approved stage. If workspace files changed the baseline, use a continuation. An integration recipe shown as ready still requires the separate confirmation in Section 5.
+
+From the CLI, pass `{ "id": "<activity-id>" }` in the JSON file for `task.inspect`, `task.validation-check` and `task.install-preview`. For `task.install-approve`, pass the same `id`, the exact `digest` from the preview and a nonempty `note`. While approval is pending, call `task.progress` from another terminal with the same `id` to check `workspaceInstall.status` and `workspaceValidation`. Use `task.stop` with that `id` to cancel the request. After approval completes, read the returned `validation.checks` or inspect the activity again. Resume a blocked stage with `task.start` using the activity ID.
+
+### Check merge validation after human review
+
+Open the activity detail and read **Review status** (**Status da revisão**) and **Merge validation** (**Validação de merge**) separately. For example, **Approved with conditions** can appear with **Isolated tests** marked **Passed** and a full-suite condition marked **Pending**. A check that could not start has its own state and readiness reason under merge validation, when recorded. Older activities may show a check as unknown or not recorded.
+
+- To retry local checks, select **Preview pending checks** (**Prévia das verificações pendentes**). Review the listed commands, files and prerequisites. Confirm that the required services are available if integration is listed. Enter an approval note and select **Run approved checks** (**Executar verificações aprovadas**). If the preview expires, open a fresh one. If the reviewed workspace changed, create a continuation.
+- Once the full suite has run on the reviewed content, select **Record external evidence** (**Registrar evidência externa**). Choose the full-suite condition under **Validation item**, enter the result and a plain run ID or credential-free HTTPS run URL without parameters or fragments, then confirm coverage of the entire item and save. A passing result closes that condition in **Merge validation**. The original verdict and condition text remain in the review record. Keep the condition pending if the run is still in progress or covered only part of the suite.
+- To record an external run for a configured test recipe, choose **Isolated tests** or **Integration tests** under **Validation item**. The form displays the recipe digest and includes it when you save. Confirm coverage only if the result covers the entire displayed recipe on the reviewed baseline. When a recipe is replaced, its previous result stays in the evidence history. The replacement needs its own result.
+- Use the same **Validation item** selector for other external review conditions. For example, if a Contracts gate asks for confirmation in an external environment after static review is complete, select that condition by its text. From the CLI, copy its ID from `mergeValidation.checks` into `validationItemId`.
+- If an external check could not start, choose **Did not start** (**Não iniciou**). If its environment interrupted the run, choose **Environment interrupted the run** (**Ambiente interrompeu a execução**). Enter the cause in **Notes** (**Observações**). **Merge validation** shows the reason with the state **Did not start** or **Pending**, respectively. From the CLI, send `status: "failed"`, `failureKind: "not_started"` or `"environment"`, and the reason in `note`.
+
+If a CI failure is sent for correction through `validation.failure`, the activity detail still shows the review verdict and conditions. Under **Merge validation**, the external check shows **Unknown or not recorded** because the failure cause is unclassified. The evidence records the run as failed. Use the activity's finding decision controls to address the findings before requesting a new preview. Selective retry is blocked while those findings await a decision.
+
+From the CLI, call `task.inspect` or `task.report` with `{ "id": "<activity-id>" }` in the JSON input file. Call `task.merge-validation-preview` with the same input. For `task.merge-validation-run`, pass the activity ID as `id`, the preview's exact `digest` and an approval `note`. Include `"confirmDependenciesReady": true` when the approved selection includes integration and its services are available.
+
+For an external result, copy the reviewed baseline from `mergeValidation.baseline` and the full-suite item ID from `mergeValidation.checks`. For example, pass the following input file to `node factory/cli.mjs task.evidence evidence.json` after the full suite passes.
+
+```json
+{
+  "id": "<activity-id>",
+  "digest": "<reviewed-baseline>",
+  "validationItemId": "<full-suite-item-id>",
+  "coversItem": true,
+  "category": "manual",
+  "status": "passed",
+  "reference": "https://ci.example/runs/42",
+  "suite": "Full test suite"
+}
+```
+
+For a result covering a configured focused-test recipe, use `validationItemId` set to `isolated` or `integration` with category `unit` or `integration`, respectively. Keep `coversItem` set to `true` and copy `recipeDigest` from that check in `mergeValidation.checks`. A missing or stale recipe digest is rejected.
+
+Open the activity detail again or call `task.report` to check the updated item. The `digest` in `task.evidence` identifies the reviewed workspace content. The digest for `task.merge-validation-run` identifies the preview you are approving.
+
+Record evidence while the activity is open and the workspace still matches the reviewed baseline. After commits close the activity, the dashboard still shows the original review, its conditions and the recorded evidence. When the displayed review belongs to a different baseline from the current activity baseline, the dashboard explains that HTML export is unavailable. To retrieve lint or test reports for that review, pass `mergeValidation.baseline` as `baseline` to `task.lint-report` or `task.test-report`. The activity's own baseline now identifies the post-commit checkout.
+
+If integration passed and its recipe was replaced before delivery, the earlier pass remains in the test report or external evidence history. The historical check shows the state of the replacement recipe at delivery. For older receipts with no recipe identity for that mode, the check shows **Unknown or not recorded**. If you reopen the activity, the historical review, conditions and evidence remain visible when the completed delivery receipt is available. If the post-commit baseline differs from the reviewed baseline, create a continuation before retrying validation or linking new evidence to a validation item on the post-commit baseline.
+
 ---
 
 ## 5. Deterministic focused tests & pluggable failure triage
 
 Instead of burning subscription tokens by running full test suites inside an AI agent loop, Engineer Factory separates **deterministic test execution** from **optional AI failure triage**:
 
-- **If tests pass (`exit 0`):** **0 AI tokens are spent.** Compact structured evidence (`status: "passed"`, `scope`, `paths`, `durationMs`) is saved directly on the activity for Quality and Code Review.
+- **If tests pass (`exit 0`):** **0 AI tokens are spent.** The activity records compact evidence, including `status`, `scope`, `paths` and `durationMs`. Quality and Code Review can reuse a manual isolated run when its baseline matches the activity and, on a prepared workspace, its validation identity matches the current readiness check.
 - **If tests fail (`exit != 0`):** Redacted logs (credentials stripped automatically) can be summarized by the read-only **`test-triage`** stage using **any worker and effort level you choose** — such as a local **Ollama** model (`openai-compatible`, zero subscription cost) or a low-effort subscription model (`codex` with `low` effort). The stronger model in `remediate` receives only compact structured failures instead of thousands of log lines.
 
 ### Two explicit project-owned test modes
@@ -140,6 +185,10 @@ node factory/cli.mjs project.test-recipes '{
 - **`isolated` (unit tests):** runs inside Bubblewrap (`bwrap --unshare-all`, read-only filesystem, no network, no credentials), passing only the touched files matching `pathPattern` via `{paths}` (or `{pathsJson}`).
 - **`integration` (DB / Docker / local network):** never runs automatically. In the activity detail dialog (**Other activity actions → Run focused tests**) or via CLI (`task.tests.preview` followed by `task.tests.run`), the operator inspects the exact command, focused paths, prerequisites, and digest, **explicitly confirms that local services (Docker/DB/network) are running**, and triggers the run.
 - Both modes label their evidence honestly (`touched-isolated` vs `touched-integration`) and never claim to replace full project CI.
+
+A manual test preview binds approval to the workspace content it observes. If you edit the workspace after previewing, generate a fresh preview. Each run is stored under the baseline it tested. Merge validation uses manual results from the reviewed baseline that match the current recipe for that mode. If you change the integration recipe after it passes, refresh readiness with `task.validation-check` and open a new merge validation preview. The previous pass remains available by attempt ID. The new recipe needs its own result if it has eligible paths.
+
+To look up a manual run on different content, use the `baseline` returned by `task.tests.run`. For example, call `task.test-report` with `{ "id": "<activity-id>", "baseline": "<baseline-from-run>", "mode": "integration" }`. Add `"attemptReportId": "<attempt-id-from-run>"` to retrieve a specific attempt. Keep the run's baseline and mode in the request.
 
 ---
 

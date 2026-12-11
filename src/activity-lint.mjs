@@ -1,31 +1,38 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { existsSync, realpathSync, statSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, statSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
-import { assert, git, safePath, textFile } from './files.mjs'
-import { dependencyMounts } from './git-hooks.mjs'
-import { lintPreflight } from './lint-preflight.mjs'
+import { assert, digest, git, now, safePath, textFile } from './files.mjs'
+import { lintPreflight, representativeLintFiles, validationSandbox } from './lint-preflight.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 import { proposalPaths } from './documentation.mjs'
 
 const exec = promisify(execFile)
+const lintProbeLimit = 10
+
+export function activityLintExecutionOptions(paths) {
+  return {args:['--format','json','--',...paths],timeoutMs:120_000}
+}
+
+function legacyLintAncestorPaths(cwd) {
+  const paths = []
+  for (let dir = dirname(cwd); dir !== dirname(dir); dir = dirname(dir)) {
+    const configs = ['.eslintrc','.eslintrc.yaml','.eslintrc.yml','.eslintrc.json','.eslintrc.js','.eslintrc.cjs','package.json']
+      .map(name=>join(dir,name)).filter(existsSync)
+    if (!configs.length) continue
+    paths.push(...configs)
+    const modules = join(dir,'node_modules')
+    if (existsSync(modules)) paths.push(modules)
+  }
+  return paths
+}
 
 // Only tools and project inputs are mounted. Project configuration can execute JS.
-async function eslintReport(cwd, installation, paths, signal, preview = []) {
-  const node = realpathSync(process.execPath)
-  const modules = join(installation.dependencyRoot,'node_modules')
-  const mounts = [...new Set(['/usr','/bin','/lib','/lib64',dirname(node),cwd,modules].filter(existsSync))]
-  // Legacy ESLint walks above linked worktrees. Preserve ancestor config resolution.
-  for (let dir=dirname(cwd);dir!==dirname(dir);dir=dirname(dir)) {
-    const configs=['.eslintrc','.eslintrc.yaml','.eslintrc.yml','.eslintrc.json','.eslintrc.js','.eslintrc.cjs','package.json']
-      .map(name=>join(dir,name)).filter(existsSync)
-    if (configs.length) mounts.push(...configs,...[join(dir,'node_modules')].filter(existsSync))
-  }
-  const args = ['--die-with-parent','--unshare-all','--new-session','--clearenv','--dev','/dev','--proc','/proc','--tmpfs','/tmp',
-    ...mounts.flatMap(path => path === cwd && cwd !== installation.dependencyRoot ? ['--overlay-src',cwd,'--tmp-overlay',cwd] : ['--ro-bind',path,path]),
-    ...dependencyMounts(cwd,installation.dependencyRoot),'--remount-ro',cwd,'--setenv','PATH',dirname(node)+':/usr/bin:/bin','--setenv','HOME','/tmp',
-    '--setenv','NODE_PATH',modules,'--chdir',cwd,installation.bin,'--format','json','--',...paths]
+async function eslintReport(cwd, installation, paths, signal, preview = [], printConfig = false) {
+  const additionalReadOnlyPaths = installation.legacy && !printConfig
+    ? [...legacyLintAncestorPaths(cwd),installation.binary?.absoluteLinkRoot].filter(Boolean)
+    : []
   const directory = preview.length ? mkdtempSync(join(tmpdir(),'loop-lint-')) : null
   try {
     const overlays = []
@@ -34,18 +41,52 @@ async function eslintReport(cwd, installation, paths, signal, preview = []) {
       writeFileSync(copy, change.content, {mode:0o600})
       overlays.push('--ro-bind',copy,safePath(cwd,change.path))
     }
-    args.splice(args.indexOf('--remount-ro'),0,...overlays)
+    const {args,timeoutMs} = printConfig
+      ? {args:['--print-config',paths[0]],timeoutMs:10_000}
+      : activityLintExecutionOptions(paths)
+    const sandboxArgs = [...validationSandbox(cwd,installation.modules,{additionalReadOnlyPaths,overlays}),installation.bin,...args]
     let output
     try {
-      output = (await exec('bwrap',args,{signal,timeout:120000,maxBuffer:32*1024*1024})).stdout
+      output = (await exec('bwrap',sandboxArgs,{signal,timeout:timeoutMs,maxBuffer:32*1024*1024})).stdout
     } catch (error) {
-      if (error.code !== 1 || !error.stdout || signal?.aborted) throw error
+      if (printConfig || error.code !== 1 || !error.stdout || signal?.aborted) throw error
       output = error.stdout
     }
+    if (printConfig && (!output.trim() || output.trim() === 'undefined')) return null
     return JSON.parse(output)
   } finally {
     if (directory) rmSync(directory,{recursive:true,force:true})
   }
+}
+
+export async function probeWorkspaceLint(task, installation, signal) {
+  if (installation.status === 'not_declared') return {status:'not_declared',reason:'eslint_not_declared'}
+  if (installation.status !== 'matched') {
+    const reason = installation.reason || 'unverified_packages'
+    return {status:reason === 'unverified_packages' ? 'config_resolution_failed' : 'missing_binary',reason}
+  }
+  const {cwd} = task
+  const preferredPaths = [...(task.plan?.paths || []),...changedReviewPaths(task)]
+  let firstIgnored
+  let attempts = 0
+  for (const path of representativeLintFiles(cwd,preferredPaths)) {
+    if (attempts++ === lintProbeLimit) return {status:'inconclusive',reason:'probe_limit_reached',path:firstIgnored}
+    try {
+      const config = await eslintReport(cwd,installation,[path],signal,[],true)
+      if (config && typeof config === 'object' && !Array.isArray(config) && Object.keys(config).length) {
+        return {status:'ready',reason:'eslint_config_resolved',path,configDigest:digest(config)}
+      }
+      firstIgnored ??= path
+    } catch (error) {
+      if (signal?.aborted) throw error
+      const stderr = String(error.stderr || '')
+      const reason = error.code === 'ENOENT' || /^bwrap:/m.test(stderr) ? 'sandbox_unavailable'
+        : /plugin|parser|cannot find module|cannot find package/i.test(stderr) ? 'plugin_resolution_failed' : 'eslint_config_failed'
+      return {status:'config_resolution_failed',reason,path}
+    }
+  }
+  return firstIgnored ? {status:'config_resolution_failed',reason:'ignored_file',path:firstIgnored}
+    : {status:'config_resolution_failed',reason:'no_representative_file'}
 }
 
 function changedLines(task,path) {
@@ -56,20 +97,42 @@ function changedLines(task,path) {
     ([,line,count]) => [Number(line),Number(count ?? 1)])
 }
 
-export async function assessActivityLint(task,signal,run = eslintReport) {
-  const paths = changedReviewPaths(task).filter(path => /\.[cm]?[jt]sx?$/.test(path) && statSync(safePath(task.cwd,path),{throwIfNoEntry:false})?.isFile())
-  const evidence = {baseline:task.baseline,paths,errors:0,warnings:0,onChangedLines:0,diagnostics:[]}
+export function activityLintPaths(task) {
+  return changedReviewPaths(task).filter(path => /\.[cm]?[jt]sx?$/.test(path) && statSync(safePath(task.cwd,path),{throwIfNoEntry:false})?.isFile())
+}
+
+export async function assessActivityLint(task,signal,run = eslintReport,prepared = null,{prepareFixes = true} = {}) {
+  const paths = activityLintPaths(task)
+  const evidence = {baseline:task.baseline,ranAt:now(),paths,errors:0,warnings:0,onChangedLines:0,diagnostics:[]}
   if (!paths.length) return {evidence:{...evidence,status:'no_matching_files'},changes:[]}
-  const installation = lintPreflight(task.cwd,task.project.repository)
-  if (installation.status !== 'matched') return {evidence:{...evidence,status:installation.status},changes:[]}
-  const allowed = task.plan?.approval ? proposalPaths({...task,stage:'simplify'}) : []
+  const check = prepared?.report?.checks.eslint
+  if (check && !['ready','inconclusive'].includes(check.status)) {
+    const status = check.reason === 'invalid_dependency_inputs' ? 'tool_failed' : check.status
+    return {evidence:{...evidence,status,failureKind:'not_started',reason:check.reason},changes:[]}
+  }
+  const legacy = !task.workspaceValidation
+  let installation
+  try {
+    installation = prepared?.context.installation || {...lintPreflight(task.cwd,task.project.repository,{legacy}),legacy}
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return {evidence:{...evidence,status:'tool_failed',failureKind:'not_started',reason:'invalid_dependency_inputs'},changes:[]}
+  }
+  if (installation.status !== 'matched') return {evidence:{...evidence,status:installation.status,
+    failureKind:'not_started',reason:installation.reason},changes:[]}
+  const allowed = prepareFixes && task.plan?.approval ? proposalPaths({...task,stage:'simplify'}) : []
   let report
   try { report = await run(task.cwd,installation,paths,signal) }
   catch (error) {
     if (signal?.aborted) throw error
-    const reason = /couldn't determine the plugin/i.test(error.stderr || '') ? 'conflicting_plugin_installations' :
-      error.code === 'ENOENT' ? 'sandbox_unavailable' : 'eslint_or_sandbox_failed'
-    return {evidence:{...evidence,status:'tool_failed',reason},changes:[]}
+    const stderr = String(error.stderr || '')
+    const unavailable = error.code === 'ENOENT' || /^bwrap:/m.test(stderr)
+    const interrupted = error.killed || error.signal
+    const configuration = error.code === 2 && /couldn't determine the plugin|cannot find (?:module|package)|configuration/i.test(stderr)
+    const reason = unavailable ? 'sandbox_unavailable' : interrupted ? 'process_interrupted' :
+      /couldn't determine the plugin/i.test(stderr) ? 'conflicting_plugin_installations' : 'eslint_or_sandbox_failed'
+    const failureKind = unavailable || configuration ? 'not_started' : interrupted ? 'environment' : 'unknown'
+    return {evidence:{...evidence,status:'tool_failed',failureKind,reason},changes:[]}
   }
   const candidates = new Map()
   evidence.installation = {eslint:installation.eslintVersion, packages:installation.packages}

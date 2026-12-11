@@ -214,7 +214,10 @@ export class Projects {
       assert((['backlog-triage','commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','quality','review','remediate','test-triage','answer','propose','openapi','documentation','documentation-check','draft-pr','simplify','understanding'].includes(stage) || isSkillStage(stage)) && value && (value.model !== undefined || value.reasoning !== undefined) && (value.model === undefined || typeof value.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value.model)) && (value.reasoning === undefined || ['low','medium','high','xhigh'].includes(value.reasoning)), 'Invalid per-stage model configuration.')
     }
     project.customActivities = input.customActivities !== undefined ? validateCustomActivities(input.customActivities) : (previous?.customActivities || [])
-    if (previous?.testRecipes && input.testRecipes === undefined) project.testRecipes = previous.testRecipes
+    if (previous?.testRecipes && input.testRecipes === undefined) {
+      project.testRecipes = previous.testRecipes
+      project.testRecipesDigest = previous.testRecipesDigest ?? null
+    }
     Object.assign(project, projectBaseBranches(input, previous))
     assert(!project.riskModel || /^[a-zA-Z0-9._-]{1,100}$/.test(project.riskModel), 'Invalid protected-stage model.')
     assert(['auto', 'low', 'medium', 'high', 'xhigh'].includes(project.reasoning), 'Unknown reasoning effort.')

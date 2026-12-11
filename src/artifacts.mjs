@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { assert, id, now, digest, safePath, textFile, workspaceDigest, git } from './files.mjs'
 import { prepareProposal, decideProposal } from './proposals.mjs'
+import { validationReference, validationText } from './merge-validation.mjs'
 
 export class Artifacts {
   constructor(store, workflows, projects) { this.store = store; this.workflows = workflows; this.projects = projects }
@@ -79,13 +80,17 @@ export class Artifacts {
   }
   validationFailure(input) {
     const task = this.task(input.taskId)
-    assert(input.digest === task.baseline && input.reference?.trim() && Array.isArray(input.failures) && input.failures.length && input.failures.length <= 100, 'Provide current CI/operator failure evidence.')
+    assert(input.digest === task.baseline && Array.isArray(input.failures) && input.failures.length && input.failures.length <= 100, 'Provide current CI/operator failure evidence.')
+    const reference = validationReference(input.reference)
     const findings = input.failures.map(item => {
-      assert(item.title?.trim() && item.recommendation?.trim() && Array.isArray(item.paths) && item.paths.every(path => task.plan.paths.includes(path)), 'Failure correction must be inside the approved scope.')
-      return { id: id(), rootCauseKey: digest([item.title,item.paths]), title: item.title, recommendation: item.recommendation, evidence: [input.reference,...item.paths], severity: 'required' }
+      const title = validationText(item.title,1000)
+      const recommendation = validationText(item.recommendation)
+      assert(title && recommendation && Array.isArray(item.paths) && item.paths.every(path => task.plan.paths.includes(path)), 'Failure correction must be inside the approved scope.')
+      return { id: id(), rootCauseKey: digest([item.title,item.paths]), title, recommendation, evidence: [reference,...item.paths], severity: 'required' }
     })
     task.results.push({ stage: 'quality', at: now(), result: { summary: 'External validation failures', findings, proposals: [], paths: [], questions: [], validationGaps: [] } })
-    task.validationEvidence ||= []; task.validationEvidence.push({ status: 'failed', category: 'external', reference: input.reference, digest: input.digest, at: now() })
+    task.validationEvidence ||= []; task.validationEvidence.push({id:id(), status:'failed', category:'external', reference,
+      digest:input.digest, at:now(), actor:'local_operator'})
     task.status = 'awaiting_findings_decision'; this.workflows.save(task, 'validation_failed'); return task
   }
   reverse(input) {

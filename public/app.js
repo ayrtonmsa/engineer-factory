@@ -206,8 +206,13 @@ function setLocale(next) {
   locale = next === 'en' ? 'en' : 'pt-BR'
   localStorage.setItem(LOCALE_KEY, locale)
   syncChromeLocale()
+  const panel = dialog.open ? content.querySelector('[data-workspace-validation]') : null
+  const mergePanel = dialog.open ? content.querySelector('[data-merge-validation]') : null
+  panel?.redraw()
+  mergePanel?.redraw()
+  if (dialog.open) content.querySelector('[data-historical-review-html]')?.redraw()
   if (data) {
-    renderAttention(); renderPage()
+    renderAttention(); renderPage({preserveDialog:Boolean(panel || mergePanel)})
     if (data.settings && Object.hasOwn(data.settings, 'locale') && data.settings.locale !== locale) {
       data.settings.locale = locale
       api('factory.locale', { locale }).catch(() => {})
@@ -292,7 +297,7 @@ function renderAttention(){
   }
   if(focused){const target=[...list.querySelectorAll('[data-attention-task]')].find(node=>node.dataset.attentionTask===focused);if(target)target.focus({preventScroll:true});else if(tasks.length)summary.focus()}
 }
-function renderPage() { clearNotice();if(dialog.open)dialog.close();viewGeneration++;modalGeneration++;const requested=location.hash.slice(1)||'projects',page=requested==='agent'?'tasks':requested;if(requested==='agent')window.history.replaceState(null,'','#tasks');document.querySelectorAll('nav a').forEach(node=>node.classList.toggle('active',node.hash==='#'+page));$('#heading').textContent=tr({projects:'Projetos',tasks:'Atividades',factory:'Reviews da Factory',improvements:'Melhorias do Engineer Factory',connections:'Conexões'}[page]||'Projetos');$('#project').hidden=page==='improvements';document.querySelector('label[for=project]').hidden=page==='improvements';view.replaceChildren();({projects:projectsPage,tasks:tasksPage,factory:factoryPage,improvements:improvementsPage,connections:connectionsPage}[page]||projectsPage)() }
+function renderPage({preserveDialog=false}={}) { if(!preserveDialog){clearNotice();if(dialog.open)dialog.close();viewGeneration++;modalGeneration++;}const requested=location.hash.slice(1)||'projects',page=requested==='agent'?'tasks':requested;if(requested==='agent')window.history.replaceState(null,'','#tasks');document.querySelectorAll('nav a').forEach(node=>node.classList.toggle('active',node.hash==='#'+page));$('#heading').textContent=tr({projects:'Projetos',tasks:'Atividades',factory:'Reviews da Factory',improvements:'Melhorias do Engineer Factory',connections:'Conexões'}[page]||'Projetos');$('#project').hidden=page==='improvements';document.querySelector('label[for=project]').hidden=page==='improvements';view.replaceChildren();({projects:projectsPage,tasks:tasksPage,factory:factoryPage,improvements:improvementsPage,connections:connectionsPage}[page]||projectsPage)() }
 function factoryPage(){void guard(async()=>{
   const state=await api('factory.overview')
   const names=[{id:'codex',label:'Codex'},{id:'gemini',label:'Gemini · Antigravity'},{id:'claude',label:'Claude'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'}]
@@ -702,9 +707,130 @@ function activityStation(stage, task) {
   return ''
 }
 
+const validationCopy = (pt,en) => locale === 'en' ? en : pt
+const validationNames = {
+  eslint:['ESLint','ESLint'], isolated:['Testes isolados','Isolated tests'], integration:['Testes de integração','Integration tests'],
+  external:['Evidência externa','External evidence'], condition:['Condição do parecer','Review condition'],
+}
+const validationStates = {
+  passed:['Passou','Passed'], failed_code:['Falhou no código','Code failed'], did_not_start:['Não iniciou','Did not start'],
+  pending:['Pendente','Pending'], not_applicable:['Não aplicável','Not applicable'], unknown:['Indeterminado ou sem registro','Unknown or not recorded'],
+}
+const reviewVerdicts = {
+  approved:['Aprovado','Approved'], approved_with_conditions:['Aprovado com condições','Approved with conditions'],
+  blocked:['Bloqueado','Blocked'], unknown:['Sem parecer registrado','No verdict recorded'],
+}
+const validationSources = {
+  factory:['Engineer Factory','Engineer Factory'], operator:['Operador','Operator'], readiness:['Prontidão do workspace','Workspace readiness'],
+  review:['Parecer','Review'], none:['Sem registro','Not recorded'],
+}
+function validationLabel(item) {
+  return item.text || validationCopy(...(validationNames[item.id] || validationNames[item.kind] || validationNames.external))
+}
+const mergeValidationReasons = {
+  awaiting_external_result:['Aguardando evidência externa ou CI.','Awaiting external evidence or CI.'],
+  external_executor_required:['Registre o resultado externo deste item.','Record the external result for this item.'],
+  external_start_reason_not_recorded:['Motivo da falha ao iniciar não registrado.','Start failure reason not recorded.'],
+  process_interrupted:['Execução interrompida.','Execution interrupted.'],
+  test_environment_unavailable:['Ambiente dos testes indisponível.','Test environment unavailable.'],
+  test_executable_unavailable:['Executável dos testes indisponível.','Test executable unavailable.'],
+  test_assertion_failed:['Os testes registraram falha de asserção.','Tests reported an assertion failure.'],
+  cause_not_recorded:['A causa da falha está indeterminada.','The failure cause is unknown.'],
+  validation_result_unavailable:['Resultado indisponível.','Result unavailable.'],
+  no_matching_files:['Nenhum arquivo aplicável.','No matching files.'],
+  skipped_no_paths:['Nenhum arquivo aplicável.','No matching files.'],
+  not_declared:['Ferramenta ou receita ausente.','Tool or recipe not declared.'],
+  no_verified_installation:['Instalação sem verificação.','No verified installation.'],
+  conflicting_plugin_installations:['Instalações de plugins em conflito.','Conflicting plugin installations.'],
+  eslint_or_sandbox_failed:['Falha do ESLint ou do sandbox.','ESLint or sandbox failed.'],
+}
+function validationReason(reason) {
+  const translation = Object.hasOwn(mergeValidationReasons, reason) ? mergeValidationReasons[reason]
+    : Object.hasOwn(workspaceReadinessReasons, reason) ? workspaceReadinessReasons[reason] : null
+  return translation ? validationCopy(...translation) : reason
+}
+function mergeValidationPanel(task) {
+  const panel = el('section',undefined,'handoff-summary')
+  panel.dataset.mergeValidation = ''
+  const {reviewStatus,mergeValidation} = task.handoff
+  let preview = null, approvalNote = '', confirmed = false, busy = false, errorText = ''
+  const copy = validationCopy
+  const act = async action => {
+    busy = true; errorText = ''; panel.redraw()
+    try { await action() }
+    catch (error) {
+      if (error instanceof ObsoleteResponse) return
+      errorText = error.message
+    } finally { busy = false; if (panel.isConnected) panel.redraw() }
+  }
+  panel.redraw = () => {
+    const verdict = reviewVerdicts[reviewStatus?.verdict] || reviewVerdicts.unknown
+    panel.replaceChildren(el('h3',copy('Status da revisão','Review status')),el('p',copy(...verdict)))
+    if (reviewStatus?.quality) panel.append(el('p','Quality · '+copy(...(reviewVerdicts[reviewStatus.quality.verdict] || reviewVerdicts.unknown))))
+    for (const check of reviewStatus?.remainingChecks || []) panel.append(el('p',check,'muted'))
+    panel.append(el('h3',copy('Validação de merge','Merge validation')),el('p',mergeValidation.baseline,'path'))
+    const list = el('ul')
+    for (const item of mergeValidation.checks) {
+      const state = validationStates[item.status] || validationStates.unknown
+      const source = validationSources[item.source] || validationSources.none
+      const details = [validationLabel(item), copy(...state), copy(...source), validationReason(item.reason), item.evidence?.reference].filter(Boolean)
+      const entry = el('li',details.join(' · ')); entry.dataset.validationItem = item.id; list.append(entry)
+    }
+    panel.append(list)
+    const continuation = copy('O workspace revisado mudou. Crie uma continuação.','The reviewed workspace changed. Create a continuation.')
+    if (errorText) panel.append(el('p',/create a continuation/i.test(errorText) ? continuation : errorText,'callout'))
+    if (['closed','archived'].includes(task.organization?.state)) return
+    if (mergeValidation.baseline !== task.baseline) {
+      panel.append(el('p',continuation,'callout'))
+      return
+    }
+    const load = button(copy('Prévia das verificações pendentes','Preview pending checks'),()=>act(async()=>{
+      preview = await api('task.merge-validation-preview',{id:task.id}); approvalNote = ''; confirmed = false
+    }),'quiet')
+    const record = button(copy('Registrar evidência externa','Record external evidence'),()=>evidenceForm(task),'quiet')
+    load.disabled = record.disabled = busy
+    panel.append(load,record)
+    if (!preview) return
+    panel.append(el('p',preview.digest,'path'))
+    for (const item of preview.excluded || []) panel.append(el('p',validationLabel(item)+' · '+validationReason(item.reason),'muted'))
+    if (!preview.checks.length) {
+      panel.append(el('p',copy('Nenhuma verificação local elegível.','No eligible local checks.')))
+      return
+    }
+    for (const check of preview.checks) {
+      panel.append(el('p',validationLabel(check)+' · '+[check.command,...check.args].join(' '),'path'))
+      if (check.prerequisites) panel.append(el('p',check.prerequisites,'muted'))
+      if (check.paths?.length) panel.append(el('p',check.paths.join(', '),'path'))
+    }
+    const needsConfirmation = preview.checks.some(check => check.requiresDependencyConfirmation)
+    if (needsConfirmation) {
+      const checkbox = field(panel,copy('Confirmo que os serviços de integração estão disponíveis','I confirm the integration services are available'),'confirmMergeDependencies','','checkbox')
+      checkbox.checked = confirmed; checkbox.onchange = () => {confirmed = checkbox.checked}
+    }
+    const note = field(panel,copy('Motivo da aprovação','Approval note'),'mergeValidationNote',approvalNote)
+    note.oninput = () => {approvalNote = note.value}
+    const approve = button(copy('Executar verificações aprovadas','Run approved checks'),async()=>{
+      if (!note.value.trim()) invalid(copy('Informe o motivo da aprovação.','Enter an approval note.'),note)
+      if (needsConfirmation && !confirmed) invalid(copy('Confirme os serviços de integração.','Confirm the integration services.'))
+      await act(async()=>{
+        await api('task.merge-validation-run',{id:task.id,digest:preview.digest,note:note.value,confirmDependenciesReady:confirmed})
+        await inspect(task.id)
+      })
+    })
+    approve.disabled = busy; panel.append(approve)
+  }
+  panel.redraw()
+  return panel
+}
+
 function renderHandoff(parent, task, compact = false) {
   const handoff=task.handoff
   if (!handoff) return
+  if (handoff.mergeValidation) {
+    if (!compact) parent.append(mergeValidationPanel(task))
+    else if (handoff.mergeValidation.pendingCount) parent.append(el('small',validationCopy('Pendências para merge','Open merge checks')+' · '+handoff.mergeValidation.pendingCount,'handoff-count'))
+    return
+  }
   const pending=handoff.pending || []
   const distinct=[...new Set(pending)]
   if (compact) {
@@ -777,7 +903,147 @@ function activityDetailHeader(body, task, next, history) {
   }
   header.append(links)
   next.prepend(header)
+  if (task.workspaceValidation) header.after(workspaceValidationPanel(task))
 }
+
+const workspaceReadinessReasons = {
+  eslint_config_resolved:['Configuração efetiva do workspace confirmada.','Effective workspace configuration confirmed.'],
+  eslint_not_declared:['ESLint não está declarado no manifesto.','ESLint is not declared in the manifest.'],
+  recipe_not_declared:['Configure uma receita no projeto se precisar deste modo.','Configure a project recipe if you need this mode.'],
+  binary_resolved:['Executável verificado no ambiente da receita.','Executable verified in the recipe environment.'],
+  binary_not_found:['Disponibilize o comando configurado e verifique novamente.','Make the configured command available and recheck.'],
+  permission_denied:['Confira a permissão de execução do binário.','Check the executable permission on the binary.'],
+  incompatible_dependencies:['Confira as diferenças ou gere uma prévia de instalação.','Review the differences or preview an installation.'],
+  unverified_packages:['Confira as versões instaladas de ESLint e seus plugins.','Check the installed versions of ESLint and its plugins.'],
+  no_representative_file:['Inclua um arquivo JavaScript ou TypeScript adequado no workspace.','Include a suitable JavaScript or TypeScript file in the workspace.'],
+  ignored_file:['Ajuste a configuração do ESLint para o arquivo escolhido.','Adjust the ESLint configuration for the selected file.'],
+  probe_limit_reached:['Limite de arquivos da sondagem atingido.','Probe file limit reached.'],
+  plugin_resolution_failed:['Confira se o parser e os plugins do alvo estão disponíveis.','Check that the target parser and plugins are available.'],
+  eslint_config_failed:['Confira a configuração do ESLint no workspace.','Check the workspace ESLint configuration.'],
+  sandbox_unavailable:['Confira o Bubblewrap e as montagens no host.','Check Bubblewrap and mounts on the host.'],
+  invalid_dependency_inputs:['Confira os manifestos e lockfiles dos dois checkouts.','Check manifests and lockfiles in both checkouts.'],
+}
+
+function workspaceValidationPanel(task) {
+  const panel = el('section',undefined,'callout')
+  panel.dataset.workspaceValidation = ''
+  let validation = task.workspaceValidation, installation = task.workspaceInstall, preview = null, busy = false, notice = null
+  let activityStatus = task.status, cancelling = false
+  panel.revision = 0
+  panel.approving = false
+  const copy = (pt,en) => locale === 'en' ? en : pt
+  const states = {
+    ready:['Pronto','Ready'], missing_binary:['Binário indisponível','Executable unavailable'],
+    config_resolution_failed:['Falha de configuração','Configuration failed'], not_declared:['Não declarado','Not declared'],
+    inconclusive:['Inconclusivo','Inconclusive'],
+    running:['Instalando','Installing'], interrupted:['Instalação interrompida','Installation interrupted'],
+    completed:['Instalação concluída','Installation completed'], failed:['Falha na instalação','Installation failed'],
+  }
+  const reasons = workspaceReadinessReasons
+  const actionTranslations = new Map([
+    ...Object.values(reasons).map(([pt,en])=>[en,pt]),
+    ['Declare ESLint in the workspace manifest if lint validation is needed.',
+      'Declare o ESLint no manifesto do workspace se precisar de validação de lint.'],
+    ['The ESLint probe reached its file limit. Review ignore rules and recheck, or let review lint the actual changed files.',
+      'A sondagem do ESLint atingiu o limite de arquivos. Revise as regras de exclusão e verifique novamente ou deixe a revisão executar o lint nos arquivos alterados.'],
+  ])
+  const changes = {added:['Adicionado','Added'],removed:['Removido','Removed'],changed:['Alterado','Changed']}
+  const sources = {none:['Nenhuma instalação selecionada','No installation selected'],principal:['Checkout principal','Principal checkout'],private_cache:['Cache privado da Factory','Factory private cache']}
+  const act = async action => {
+    busy = true; notice = null; panel.revision++; panel.redraw()
+    try { await action() }
+    finally { busy = false; panel.revision++; if (panel.isConnected) panel.redraw() }
+  }
+  panel.observe = progress => {
+    const nextValidation = progress.workspaceValidation ?? validation
+    const nextInstall = progress.workspaceInstall === undefined ? installation : progress.workspaceInstall
+    const nextStatus = progress.status ?? activityStatus
+    const changed = nextStatus !== activityStatus || nextValidation.status !== validation.status ||
+      nextValidation.identity !== validation.identity || JSON.stringify(nextValidation.actions) !== JSON.stringify(validation.actions) ||
+      JSON.stringify(nextInstall) !== JSON.stringify(installation)
+    validation = nextValidation
+    installation = nextInstall
+    activityStatus = nextStatus
+    if (changed) panel.redraw()
+  }
+  const refresh = async () => {
+    validation = await api('task.validation-check',{id:task.id})
+    preview = null
+  }
+  panel.redraw = () => {
+    panel.replaceChildren(el('h3',copy('Preparação do workspace','Workspace validation')))
+    if (validation.status === 'pending') panel.append(el('p',copy('Verificação pendente.','Check pending.')))
+    if (validation.packages === 'not_declared') panel.append(el('p',copy('O workspace não declara pacotes.','The workspace does not declare packages.')))
+    if (sources[validation.dependencyOrigin]) panel.append(el('p',copy(...sources[validation.dependencyOrigin])))
+    const list = el('ul')
+    const tools = {eslint:'ESLint',isolated:copy('Testes isolados','Isolated tests'),integration:copy('Testes de integração','Integration tests')}
+    for (const [name,check] of Object.entries(validation.checks || {})) {
+      const row = el('li')
+      const reason = reasons[check.reason] ? copy(...reasons[check.reason]) : check.reason
+      const action = validation.actions?.[name]
+      const guidance = copy(actionTranslations.get(action) ?? action,action)
+      row.textContent = [tools[name],copy(...(states[check.status] || [check.status,check.status])),check.path,reason,
+        guidance === reason ? null : guidance].filter(Boolean).join(' · ')
+      list.append(row)
+    }
+    for (const item of validation.differences || []) {
+      const row = el('li'); row.textContent = copy(...changes[item.change]) + ' · ' + item.path; list.append(row)
+    }
+    if (list.childNodes.length) panel.append(list)
+    if (states[installation?.status]) panel.append(el('p',copy(...states[installation.status])))
+    if (notice) panel.append(el('p',copy(...notice)))
+    if (['closed','archived'].includes(task.organization?.state)) return
+    const check = button(copy('Verificar novamente','Recheck workspace'),()=>act(refresh),'quiet')
+    check.disabled = busy || cancelling || ['queued','running'].includes(activityStatus) || installation?.status === 'running'
+    panel.append(check)
+    if (installation?.status === 'running') {
+      const cancel = button(copy('Cancelar instalação','Cancel installation'),async()=>{
+        cancelling = true; panel.revision++; panel.redraw()
+        try {
+          const stopped = await api('task.stop',{id:task.id})
+          installation = stopped.workspaceInstall
+        } finally {
+          cancelling = false; panel.revision++
+          if (panel.isConnected) panel.redraw()
+        }
+      },'quiet')
+      cancel.disabled = cancelling
+      panel.append(cancel)
+    } else if (validation.canInstall && !['queued','running'].includes(activityStatus)) {
+      const review = button(copy('Prévia da instalação','Preview installation'),()=>act(async()=>{
+        preview = await api('task.install-preview',{id:task.id})
+      }),'quiet')
+      review.disabled = busy; panel.append(review)
+    }
+    if (!preview) return
+    const details = el('pre')
+    details.textContent = [preview.manager + ' ' + preview.version,[preview.command,...preview.args].join(' '),
+      copy('Scripts desativados','Scripts disabled'),preview.lockfile + ' · ' + preview.lockfileDigest,preview.destination,preview.digest].join('\n')
+    panel.append(details)
+    const approve = button(copy('Aprovar instalação','Approve installation'),()=>{
+      const note = window.prompt(copy('Registre a aprovação da instalação exibida.','Record approval of the displayed installation.'))
+      if (!note?.trim()) return
+      const approved = preview.digest
+      panel.approving = true
+      return act(async()=>{
+        try {
+          const result = await api('task.install-approve',{id:task.id,digest:approved,note})
+          validation = result.validation; installation = {status:result.status,digest:approved}
+        } catch (error) {
+          if (error instanceof ObsoleteResponse) throw error
+          if (/cancelled/i.test(error.message)) installation = {status:'interrupted',digest:approved}
+          else notice = /expired/i.test(error.message)
+            ? ['A prévia expirou. Gere uma nova.','The preview expired. Generate a new one.']
+            : ['Confira a instalação e gere uma nova prévia.','Check the installation and generate a new preview.']
+        } finally { panel.approving = false; preview = null }
+      })
+    })
+    approve.disabled = busy || cancelling || installation?.status === 'running'; panel.append(approve)
+  }
+  panel.redraw()
+  return panel
+}
+
 function activityListPriority(task){
   const bucket=activityBucket(task)
   if(bucket==='closed'||bucket==='archived')return 3
@@ -1410,8 +1676,14 @@ function findingQuestions(card,task,report,finding){
 }
 function renderReviewReport(body,task,report){
   const panel=el('section',undefined,'card section');panel.dataset.reviewReport=''
-  append(panel,el('h3',report.complete?'Parecer consolidado':'Parecer parcial'),el('p',report.verdict),el('p',task.target==='read'?'Quality e Code Review registram dúvidas para o autor sem interromper a análise. Concluir a revisão não aprova o PR.':'Parecer das etapas de revisão. Correções e decisões continuam sujeitas às aprovações da atividade.','muted'))
-  if(report.stages?.some(stage=>stage.result)){
+  append(panel,el('h3',report.complete?'Parecer consolidado':'Parecer parcial'),task.handoff?.reviewStatus ? null : el('p',report.verdict),el('p',task.target==='read'?'Quality e Code Review registram dúvidas para o autor sem interromper a análise. Concluir a revisão não aprova o PR.':'Parecer das etapas de revisão. Correções e decisões continuam sujeitas às aprovações da atividade.','muted'))
+  const hasResults=report.stages?.some(stage=>stage.result)
+  if(hasResults&&report.baseline&&report.baseline!==task.baseline){
+    const message=el('p',undefined,'muted')
+    message.dataset.historicalReviewHtml=''
+    message.redraw=()=>{message.textContent=validationCopy('Exportação em HTML indisponível para este parecer histórico.','HTML export is unavailable for this historical review.')}
+    message.redraw();panel.append(message)
+  }else if(hasResults){
     const tools=el('div',undefined,'actions')
     const prepare=button('Relatório em HTML',async()=>{
       const file=await api('task.review-html',{id:task.id,includeHtml:true,locale})
@@ -2249,14 +2521,18 @@ await guard(async()=>{const response=await fetch('/api/session');token=(await re
 content.addEventListener('input',()=>{dialog.dataset.dirty='true'})
 content.addEventListener('change',()=>{dialog.dataset.dirty='true'})
 setInterval(async()=>{
-  if(polling||pendingActions)return
+  const panel = dialog.open ? content.querySelector('[data-workspace-validation]') : null
+  if(polling||(pendingActions&&!panel?.approving))return
   polling=true
   try{await guard(async()=>{
-    await refresh(false)
+    if(!pendingActions)await refresh(false)
     if(dialog.open){
       const key=dialog.dataset.taskId,generation=modalGeneration;if(!key)return
+      const revision = panel?.revision
       const progress=await api('task.progress',{id:key})
-      if(!dialog.open||dialog.dataset.taskId!==key||generation!==modalGeneration||pendingActions)return
+      if(!dialog.open||dialog.dataset.taskId!==key||generation!==modalGeneration)return
+      if(panel?.isConnected&&panel.revision===revision)panel.observe(progress)
+      if(pendingActions)return
       const changed=progress.status!==dialog.dataset.taskStatus||progress.stage!==dialog.dataset.taskStage||(progress.attempts!==undefined&&JSON.stringify([progress.attempts,progress.tokens])!==dialog.dataset.taskCounters)
       if(changed){
         if(dialog.dataset.dirty){
@@ -2285,7 +2561,58 @@ setInterval(async()=>{
   })}finally{polling=false}
 },4000)
 
-function evidenceForm(task){const body=modal('Evidência externa');const category=select(body,'Categoria',['unit','integration','typecheck','lint','migration','provider','manual'].map(id=>({id,label:id})));const status=select(body,'Resultado',[{id:'passed',label:'Passou'},{id:'failed',label:'Falhou'},{id:'pending',label:'Pendente'}]);const reference=field(body,'Referência da execução ou evidência','reference');const suite=field(body,'Suíte (opcional)','suite');const environment=field(body,'Ambiente da execução (opcional)','environment');const revision=field(body,'SHA testado (opcional)','revision');const note=field(body,'Observações','note','','textarea');body.append(button('Registrar para este diff',async()=>{await api('task.evidence',{id:task.id,category:category.value,status:status.value,reference:reference.value,suite:suite.value,environment:environment.value,revision:revision.value,note:note.value,digest:task.baseline});await inspect(task.id)}))}
+function evidenceForm(task) {
+  const copy = validationCopy
+  const body = modal(copy('Evidência externa','External evidence'))
+  const validation = task.handoff?.mergeValidation
+  const checks = validation && validation.baseline === task.baseline ? validation.checks || [] : []
+  const choices = checks.filter(item => item.kind === 'condition' ||
+    (item.kind === 'local' && item.status !== 'not_applicable' && (item.id === 'eslint' || item.recipeDigest)))
+  const target = choices.length ? select(body,copy('Item de validação','Validation item'),[
+    {id:'',label:copy('Registro avulso','Unlinked evidence')}, ...choices.map(item=>({id:item.id,label:validationLabel(item)})),
+  ]) : null
+  const category = select(body,copy('Categoria','Category'),['unit','integration','typecheck','lint','migration','provider','manual'].map(id=>({id,label:id})))
+  const status = select(body,copy('Resultado','Result'),[
+    {id:'passed',label:copy('Passou','Passed')}, {id:'code',label:copy('Falhou no código','Code failed')},
+    {id:'environment',label:copy('Ambiente interrompeu a execução','Environment interrupted the run')},
+    {id:'not_started',label:copy('Não iniciou','Did not start')}, {id:'unknown',label:copy('Falhou com causa indeterminada','Failed with unknown cause')},
+    {id:'pending',label:copy('Pendente','Pending')},
+  ])
+  const reference = field(body,copy('Identificador ou URL HTTPS da execução','Run ID or HTTPS run URL'),'reference')
+  const suite = field(body,copy('Suíte (opcional)','Suite (optional)'),'suite')
+  const environment = field(body,copy('Ambiente da execução (opcional)','Run environment (optional)'),'environment')
+  const revision = field(body,copy('SHA testado (opcional)','Tested SHA (optional)'),'revision')
+  const note = field(body,copy('Observações','Notes'),'note','','textarea')
+  const covers = target ? field(body,copy('Confirmo que o resultado cobre todo o item selecionado','I confirm the result covers the entire selected item'),'coversItem','','checkbox') : null
+  const selectedRecipeDigest = () => choices.find(item=>item.id===target?.value)?.recipeDigest
+  if (target) {
+    const recipe = el('p',undefined,'path')
+    body.append(recipe)
+    const update = () => {
+      covers.checked = false; covers.parentElement.hidden = !target.value
+      const expected = {eslint:'lint',isolated:'unit',integration:'integration'}[target.value]
+      category.disabled = Boolean(expected)
+      if (expected) category.value = expected
+      const recipeDigest = selectedRecipeDigest()
+      recipe.hidden = !recipeDigest
+      recipe.textContent = recipeDigest ? copy('Digest da receita','Recipe digest')+' · '+recipeDigest : ''
+    }
+    target.onchange = update; update()
+  }
+  if (task.baseline) body.append(el('p',task.baseline,'path'))
+  body.append(button(copy('Registrar para este diff','Record for this baseline'),async()=>{
+    if (target?.value && !covers.checked) invalid(copy('Confirme o escopo do resultado.','Confirm the result covers the item.'),covers)
+    const failed = !['passed','pending'].includes(status.value)
+    const recipeDigest = selectedRecipeDigest()
+    await api('task.evidence',{id:task.id,category:category.value,status:failed?'failed':status.value,
+      ...(failed ? {failureKind:status.value} : {}),
+      reference:reference.value,suite:suite.value,environment:environment.value,revision:revision.value,note:note.value,
+      digest:target?.value ? validation.baseline : task.baseline,
+      ...(target?.value ? {validationItemId:target.value,coversItem:true} : {}),
+      ...(recipeDigest ? {recipeDigest} : {})})
+    await inspect(task.id)
+  }))
+}
 
 function decisionsCard(){
   const status=data.decisions||{enabled:false,mode:'shadow',operations:[],maxCallsPerTask:12,escalatedModel:''}

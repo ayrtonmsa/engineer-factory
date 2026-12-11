@@ -4,7 +4,7 @@ import { acquireProcessLock } from '../src/process-lock.mjs'
 import { PullRequests } from '../src/pull-requests.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync, readFileSync, chmodSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -52,6 +52,11 @@ async function fixtureCli(t, { root, app }) {
 }
 
 const result = overrides => ({summary:'Source answer',paths:['file.txt'],questions:[],proposals:[],findings:[],validationGaps:[],...overrides})
+const reviewWithPendingSuite = baseline => ({stage:'review',baseline,result:result({
+  validationGaps:['Full suite pending'],
+  reviewAssessment:{reviewedBaseline:baseline,verdict:'approved_with_conditions',objectiveGate:'pass',
+    gates:[],coverage:[],remainingChecks:[],priorFindings:[]},
+})})
 
 test('administrative closure preserves incomplete evidence and blocks execution until restored',async t=>{
   const sut=makeSut(t)
@@ -387,6 +392,24 @@ test('a failed remote prepare requires selecting and confirming a local revision
 
 test('commit plan requires exact reviewed files, hook authorization and explicit publication',async t=>{
   const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
+  sut.app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)]})
+  const configureIntegration = name => sut.app.command('project.test-recipes',{id:task.projectId,recipes:{
+    integration:{command:process.execPath,args:[name,'{paths}']},
+  }})
+  await configureIntegration('delivered-integration')
+  await sut.app.command('task.validation-check',{id:task.id})
+  sut.app.workflows.focusedTestRunner = async()=>({exitCode:0,durationMs:1})
+  const testInput = {id:task.id,mode:'integration',confirmDependenciesReady:true,runTriage:false}
+  const testPreview = await sut.app.command('task.tests.preview',testInput)
+  const attempt = await sut.app.command('task.tests.run',{...testInput,digest:testPreview.digest})
+  const before = await sut.app.command('task.inspect',{id:task.id})
+  const integration = view => view.mergeValidation.checks.find(item=>item.id==='integration')
+  assert.equal(integration(before).status,'passed')
+  assert.equal(integration(before).recipeDigest,attempt.recipeDigest)
+  const condition = before.reviewStatus.conditions[0]
+  const evidence = {id:task.id,digest:task.baseline,validationItemId:condition.id,coversItem:true,
+    category:'manual',status:'passed',reference:'ci/fixture-full-suite'}
+  await sut.app.command('task.evidence',evidence)
   const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Update fixture',paths:['file.txt']}]})
   await assert.rejects(sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Yes'}),/hook/)
   const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve exact commit and fixture hooks',hooksAuthorized:true})
@@ -395,6 +418,30 @@ test('commit plan requires exact reviewed files, hook authorization and explicit
   assert.equal(closed.organization.state,'closed')
   assert.equal(closed.organization.deliveryId,plan.id)
   assert.equal(closed.status,'ready_for_manual_review')
+  assert.notEqual(closed.baseline,task.baseline)
+  const inspected = await sut.app.command('task.inspect',{id:task.id})
+  const reported = await sut.app.command('task.report',{id:task.id})
+  assert.equal(inspected.task.baseline,closed.baseline)
+  assert.equal(reported.baseline,closed.baseline)
+  await configureIntegration('replacement-integration')
+  const inspectedAfterChange = await sut.app.command('task.inspect',{id:task.id})
+  const reportedAfterChange = await sut.app.command('task.report',{id:task.id})
+  for (const view of [inspected,reported,inspectedAfterChange,reportedAfterChange]) {
+    assert.deepEqual(integration(view),integration(before))
+    assert.deepEqual(view.reviewStatus,before.reviewStatus)
+    assert.equal(view.reviewReport.digest,before.reviewReport.digest)
+    assert.equal(view.mergeValidation.baseline,task.baseline)
+    const checked = view.mergeValidation.checks.find(item=>item.id===condition.id)
+    assert.equal(checked.status,'passed')
+    assert.equal(checked.evidence.reference,evidence.reference)
+  }
+  const historicalAttempt = await sut.app.command('task.test-report',{
+    ...testInput,baseline:task.baseline,attemptReportId:attempt.attemptReportId,
+  })
+  assert.equal(historicalAttempt.recipeDigest,attempt.recipeDigest)
+  assert.equal(historicalAttempt.status,'passed')
+  await assert.rejects(sut.app.command('task.merge-validation-preview',{id:task.id}),/Reabra|open activity/)
+  await assert.rejects(sut.app.command('task.evidence',evidence),/Reabra/)
   const replay=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Same approval',hooksAuthorized:true})
   assert.deepEqual(replay.completed,committed.completed)
   assert.equal(sut.app.store.events(task.id).filter(event=>event.type==='commits_created').length,1)
@@ -405,6 +452,98 @@ test('commit plan requires exact reviewed files, hook authorization and explicit
   await assert.rejects(sut.app.command('git.publish',{id:publication.id,digest:'stale',note:'Send'}),/exact remote/)
   await sut.app.command('git.publish',{id:publication.id,digest:publication.digest,note:'Authorize fixture remote'})
   assert.equal(git(remote,['rev-parse','refs/heads/review/fixture']),publication.head)
+})
+
+test('commit receipts keep the recipes in effect at delivery and reopening requires a reviewed baseline',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)]})
+  const configure = attempt => app.command('project.test-recipes',{id:task.projectId,recipes:{
+    isolated:{command:process.execPath,args:[attempt + '-isolated','{paths}']},
+    integration:{command:process.execPath,args:[attempt + '-integration','{paths}']},
+  }})
+  const inspect = () => app.command('task.inspect',{id:task.id})
+  const check = (view,mode) => view.mergeValidation.checks.find(item=>item.id===mode)
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  await configure('original')
+  await app.command('task.validation-check',{id:task.id})
+  const testInput = {id:task.id,mode:'integration',confirmDependenciesReady:true,runTriage:false}
+  const testPreview = await app.command('task.tests.preview',testInput)
+  let runs = 0
+  app.workflows.focusedTestRunner = async()=>{
+    runs++
+    return {exitCode:0,durationMs:1}
+  }
+  const attempt = await app.command('task.tests.run',{...testInput,digest:testPreview.digest})
+  const recipeDigest = check(await inspect(),'isolated').recipeDigest
+  await app.command('task.evidence',{id:task.id,digest:task.baseline,validationItemId:'isolated',
+    coversItem:true,category:'unit',status:'passed',reference:'ci/original-isolated',recipeDigest})
+  const original = await inspect()
+  assert.equal(check(original,'isolated').status,'passed')
+  assert.equal(check(original,'integration').status,'passed')
+
+  const plan = await app.command('git.plan',{taskId:task.id,groups:[{message:'Update fixture',paths:['file.txt']}]})
+  await configure('replacement')
+  const preview = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(preview.checks.map(item=>item.id),['isolated','integration'])
+  const beforeClose = await inspect()
+  const delivered = await app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve fixture hooks',hooksAuthorized:true})
+  assert.equal(delivered.status,'completed')
+  const closed = await inspect()
+  assert.notEqual(closed.task.baseline,task.baseline)
+  assert.equal(closed.mergeValidation.baseline,task.baseline)
+  assert.deepEqual(closed.reviewStatus,original.reviewStatus)
+
+  await configure('original')
+  for (const view of [closed,await inspect(),await app.command('task.report',{id:task.id})]) {
+    for (const mode of ['isolated','integration']) {
+      assert.equal(check(view,mode).status,'pending')
+      assert.equal(check(view,mode).recipeDigest,check(beforeClose,mode).recipeDigest)
+      assert.notEqual(check(view,mode).recipeDigest,check(original,mode).recipeDigest)
+    }
+  }
+  const oldReport = await app.command('task.test-report',{...testInput,baseline:task.baseline,attemptReportId:attempt.attemptReportId})
+  assert.equal(oldReport.status,'passed')
+  assert.equal(oldReport.recipeDigest,check(original,'integration').recipeDigest)
+  assert.equal(closed.task.validationEvidence.at(-1).recipeDigest,recipeDigest)
+
+  // Older receipts still expose the review and attempts when the closing recipe is unknown.
+  const {testRecipesAtDelivery: _unrecorded, ...legacyReceipt} = delivered
+  app.store.put('deliveries',legacyReceipt)
+  const legacy = await inspect()
+  assert.deepEqual(legacy.reviewStatus,original.reviewStatus)
+  assert.equal(check(legacy,'integration').status,'unknown')
+  assert.equal(check(legacy,'isolated').status,'unknown')
+
+  app.store.put('deliveries',delivered)
+  const reopened = await app.command('task.organize',{id:task.id,action:'reopen',note:'Inspect the committed workspace'})
+  assert.equal(reopened.baseline,workspaceDigest(task.cwd))
+  assert.equal(reopened.organization.deliveryId,undefined)
+  for (const view of [await inspect(),await app.command('task.report',{id:task.id})]) {
+    assert.deepEqual(view.reviewStatus,original.reviewStatus)
+    assert.deepEqual(view.mergeValidation,closed.mergeValidation)
+    assert.equal(view.reviewReport.digest,original.reviewReport.digest)
+  }
+  const overview = await app.command('overview',{view:'dashboard'})
+  assert.deepEqual(overview.tasks.find(item=>item.id===task.id).handoff.mergeValidation,closed.mergeValidation)
+  const approval = {id:task.id,digest:preview.digest,note:'Retry validation',confirmDependenciesReady:true}
+  const postCommitEvidence = {id:task.id,digest:reopened.baseline,validationItemId:'integration',coversItem:true,
+    category:'integration',status:'passed',reference:'ci/post-commit',recipeDigest:check(original,'integration').recipeDigest}
+  const evidenceEvents = () => app.store.events(task.id).filter(item=>item.type==='validation_evidence_recorded')
+  const beforeRejectedEvidence = evidenceEvents()
+  await assert.rejects(app.command('task.evidence',postCommitEvidence),/create a continuation/i)
+  await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/create a continuation/i)
+  await assert.rejects(app.command('task.merge-validation-run',approval),/create a continuation/i)
+  app.store.put('tasks',{...reopened,results:[]})
+  await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/create a continuation/i)
+  await assert.rejects(app.command('task.evidence',postCommitEvidence),/create a continuation/i)
+  assert.deepEqual(evidenceEvents(),beforeRejectedEvidence)
+  assert.deepEqual(app.store.get('tasks',task.id).validationEvidence,reopened.validationEvidence)
+  assert.equal(app.store.get('tasks',task.id).mergeValidationApproval,undefined)
+  assert.equal(app.store.events(task.id).some(item=>item.type==='merge_validation_approved'),false)
+  assert.equal(runs,1)
+  assert.equal(sut.calls.length,0)
 })
 
 test('failed hook cannot be bypassed and retry uses the displayed new digest',async t=>{
@@ -479,11 +618,403 @@ test('artifact import preserves provenance and cannot write before exact approva
   assert.equal(applied.stage,'documentation-check');assert.equal(applied.externalArtifacts[0].sourceDigest,digest('CREATE TABLE fixture (id INT);'))
 })
 
+test('merge retry is selective, serialized, and preserves reviewed state after a partial attempt',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  const initialReadiness = await app.command('task.validation-check',{id:task.id})
+  assert.equal(initialReadiness.baseline,task.baseline)
+  assert.equal(initialReadiness.checks.integration.status,'not_declared')
+  const integrationTool = join(sut.root,'fixture-integration')
+  writeFileSync(integrationTool,'#!/bin/sh\nexit 0\n',{mode:0o700})
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    isolated:{command:process.execPath,args:['isolated','{paths}']},
+    integration:{command:integrationTool,args:['integration','{paths}'],prerequisites:'Fixture services'},
+  }})
+  app.store.put('tasks',{...app.store.get('tasks',task.id),lintBeforeReview:false,
+    results:[reviewWithPendingSuite(task.baseline)]})
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const seen = []
+  function holdIntegration() {
+    let start, release
+    const started = new Promise(resolve=>{start=resolve})
+    const barrier = new Promise(resolve=>{release=resolve})
+    t.after(release)
+    return {started,barrier,start,release}
+  }
+  let attempt = holdIntegration()
+  app.workflows.focusedTestRunner = async (_cwd,_command,args,_timeout,signal)=>{
+    seen.push(args[0])
+    if (args[0] === 'isolated') return {exitCode:0,durationMs:1}
+    attempt.start()
+    await attempt.barrier
+    signal.throwIfAborted()
+    return {exitCode:0,durationMs:1}
+  }
+  const before = await app.command('task.inspect',{id:task.id})
+  assert.equal(before.mergeValidation.checks.find(item=>item.id==='integration').status,'pending')
+  const afterConfig = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(afterConfig.checks.map(check=>check.id),['isolated','integration'])
+  const readiness = await app.command('task.validation-check',{id:task.id})
+  assert.equal(readiness.checks.integration.status,'ready')
+  const preview = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(preview.checks.map(check=>check.id),['isolated','integration'])
+  const [condition] = before.reviewStatus.conditions
+  assert.deepEqual(preview.excluded.find(item=>item.id===condition.id),{
+    id:condition.id, text:condition.text, reason:'external_executor_required',
+  })
+  const approval = {id:task.id,digest:preview.digest,note:'Run the listed checks'}
+  await assert.rejects(app.command('task.merge-validation-run',approval),/confirm/)
+  assert.deepEqual(seen,[])
+  const running = app.command('task.merge-validation-run',{...approval,confirmDependenciesReady:true})
+  await Promise.race([attempt.started,running.then(()=>assert.fail('Integration did not start'))])
+  try {
+    const during = await app.command('task.inspect',{id:task.id})
+    assert.equal(during.mergeValidation.checks.find(item=>item.id==='isolated').status,'passed')
+    await assert.rejects(app.command('task.merge-validation-run',{...approval,confirmDependenciesReady:true}),/active|busy/)
+    await app.command('task.stop',{id:task.id})
+  } finally { attempt.release() }
+  const outcome = await running
+  assert.equal(outcome.status,'interrupted')
+  assert.deepEqual(seen,['isolated','integration'])
+  const retry = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(retry.checks.map(check=>check.id),['integration'])
+  const after = await app.command('task.inspect',{id:task.id})
+  const report = await app.command('task.report',{id:task.id})
+  assert.equal(after.reviewReport.digest,before.reviewReport.digest)
+  assert.deepEqual(after.reviewStatus,before.reviewStatus)
+  assert.deepEqual(report.mergeValidation,after.mergeValidation)
+  assert.deepEqual(after.task.plan.approval,before.task.plan.approval)
+  assert.equal(after.task.status,'ready_for_manual_review')
+  assert.equal(after.task.attempts,before.task.attempts)
+  assert.equal(sut.calls.length,0)
+  const passed = after.task.testEvidence
+  const full = await app.command('task.test-report',{id:task.id,attemptReportId:passed.attemptReportId})
+  assert.equal(full.validationIdentity,passed.validationIdentity)
+  assert.equal(full.baseline,task.baseline)
+  await app.command('task.evidence',{id:task.id,digest:task.baseline,validationItemId:condition.id,coversItem:true,
+    category:'manual',status:'passed',reference:'https://ci.example/runs/42'})
+  await assert.rejects(app.command('task.merge-validation-run',{...approval,digest:retry.digest,confirmDependenciesReady:true}),/expired/)
+  const cli = await fixtureCli(t,sut)
+  const external = await cli('task.report',{id:task.id})
+  assert.equal(external.mergeValidation.checks.find(item=>item.id===condition.id).status,'passed')
+  assert.equal(external.mergeValidation.checks.find(item=>item.id==='integration').status,'pending')
+  assert.equal(external.reviewReport.digest,before.reviewReport.digest)
+
+  const beforeToolChange = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.ok(!beforeToolChange.excluded.some(item=>item.id===condition.id))
+  writeFileSync(integrationTool,'#!/bin/sh\nexit 0\n# Replacement fixture executable\n')
+  assert.equal(workspaceDigest(task.cwd),task.baseline)
+  await assert.rejects(app.command('task.merge-validation-run',{...approval,digest:beforeToolChange.digest,confirmDependenciesReady:true}),/expired/)
+  assert.deepEqual(seen,['isolated','integration'])
+
+  const beforeDrift = await app.command('task.merge-validation-preview',{id:task.id})
+  const priorReports = app.store.list('test-reports')
+  attempt = holdIntegration()
+  const drifting = app.command('task.merge-validation-run',{...approval,digest:beforeDrift.digest,confirmDependenciesReady:true})
+  await Promise.race([attempt.started,drifting.then(()=>assert.fail('Integration did not start'))])
+  try { writeFileSync(join(task.cwd,'file.txt'),'new bytes') }
+  finally { attempt.release() }
+  await assert.rejects(drifting,/create a continuation/i)
+  assert.deepEqual(app.store.list('test-reports'),priorReports)
+  const retained = await app.command('task.inspect',{id:task.id})
+  assert.equal(retained.task.testEvidence.reportId,passed.reportId)
+  assert.equal(retained.reviewReport.digest,before.reviewReport.digest)
+  assert.equal(retained.mergeValidation.checks.find(item=>item.id==='integration').status,'pending')
+  assert.deepEqual(seen,['isolated','integration','integration'])
+  assert.equal(sut.calls.length,0)
+  await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/create a continuation/i)
+})
+
+test('replacing one tested recipe opens only that check and keeps retry logs in its report',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const configure = (args, isolatedArgs = 'isolated') => app.command('project.test-recipes',{id:task.projectId,recipes:{
+    isolated:{command:process.execPath,args:[isolatedArgs,'{paths}']},
+    integration:{command:process.execPath,args:[args,'{paths}']},
+  }})
+  await configure('integration')
+  const marker = 'fixture subprocess output for the private test report'
+  const runs = []
+  app.workflows.focusedTestRunner = async (_cwd,_command,args)=>{
+    runs.push(args[0])
+    return args[0] === 'replacement'
+      ? {exitCode:1,durationMs:1,failureKind:'code',reason:'test_assertion_failed',stdout:marker}
+      : {exitCode:0,durationMs:1}
+  }
+  const history = []
+  for (const mode of ['isolated','integration']) {
+    const input = {id:task.id,mode,confirmDependenciesReady:true,runTriage:false}
+    const preview = await app.command('task.tests.preview',input)
+    history.push(await app.command('task.tests.run',{...input,digest:preview.digest}))
+  }
+  const inspect = () => app.command('task.inspect',{id:task.id})
+  const check = (view,mode) => view.mergeValidation.checks.find(item=>item.id===mode)
+  const before = await inspect()
+  assert.equal(check(before,'integration').status,'passed')
+
+  await configure('replacement')
+  const readiness = await app.command('task.validation-check',{id:task.id})
+  const current = await inspect()
+  assert.equal(current.task.baseline,task.baseline)
+  assert.equal(check(current,'isolated').status,'passed')
+  assert.equal(check(current,'integration').status,'pending')
+  const [isolated,original] = history
+  assert.equal(isolated.recipeDigest,readiness.recipeDigests.isolated)
+  assert.ok(original.recipeDigest)
+  assert.notEqual(original.recipeDigest,readiness.recipeDigests.integration)
+  const oldReport = await app.command('task.test-report',{id:task.id,mode:'integration',attemptReportId:original.attemptReportId})
+  assert.equal(oldReport.recipeDigest,original.recipeDigest)
+  assert.equal(oldReport.status,'passed')
+  assert.equal(current.task.focusedTests.at(-1).attemptReportId,original.attemptReportId)
+
+  const preview = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(preview.checks.map(item=>item.id),['integration'])
+  const retried = await app.command('task.merge-validation-run',{id:task.id,digest:preview.digest,note:'Run the replacement recipe',confirmDependenciesReady:true})
+  const [{evidence}] = retried.results
+  assert.equal(evidence.recipeDigest,readiness.recipeDigests.integration)
+  assert.equal(evidence.failureKind,'code')
+  const report = await app.command('task.test-report',{id:task.id,mode:'integration',attemptReportId:evidence.attemptReportId})
+  assert.equal(report.stdout,marker)
+  assert.equal(report.recipeDigest,evidence.recipeDigest)
+  const after = await inspect()
+  assert.equal(check(after,'integration').status,'failed_code')
+  assert.equal(after.task.focusedTests.at(-1).excerpt,undefined)
+  for (const view of [retried,after,await app.command('overview')]) {
+    assert.equal(JSON.stringify(view).includes(marker),false)
+  }
+  await configure('replacement','replacement')
+  const isolatedPreview = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(isolatedPreview.checks.map(item=>item.id),['isolated'])
+  const isolatedRun = await app.command('task.merge-validation-run',{id:task.id,digest:isolatedPreview.digest,note:'Run the replacement isolated recipe'})
+  const isolatedEvidence = (await inspect()).task.testEvidence
+  assert.equal(isolatedEvidence.attemptReportId,isolatedRun.results[0].evidence.attemptReportId)
+  assert.equal(isolatedEvidence.excerpt,undefined)
+  assert.equal(JSON.stringify(isolatedRun).includes(marker),false)
+  assert.equal((await app.command('task.test-report',{id:task.id,attemptReportId:isolatedEvidence.attemptReportId})).stdout,marker)
+  assert.deepEqual(runs,['isolated','integration','replacement','replacement'])
+  assert.equal(sut.calls.length,0)
+})
+
+test('linked operator results apply only to the confirmed test recipe on the reviewed baseline',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const configure = integration => app.command('project.test-recipes',{id:task.projectId,recipes:{
+    isolated:{command:process.execPath,args:['isolated','{paths}']},
+    integration:{command:process.execPath,args:[integration,'{paths}']},
+  }})
+  const inspect = () => app.command('task.inspect',{id:task.id})
+  const check = (view,mode) => view.mergeValidation.checks.find(item=>item.id===mode)
+  const input = {id:task.id,digest:task.baseline,coversItem:true,status:'passed',reference:'ci/recipe-run'}
+  await configure('original')
+  await app.command('task.validation-check',{id:task.id})
+  const original = await inspect()
+
+  const oldIntegration = {...input,category:'integration',validationItemId:'integration'}
+  await assert.rejects(app.command('task.evidence',{
+    ...oldIntegration,recipeDigest:check(original,'integration').recipeDigest,
+  }),/reviewed baseline/)
+  app.store.put('tasks',{...app.store.get('tasks',task.id),results:[reviewWithPendingSuite(task.baseline)]})
+  await assert.rejects(app.command('task.evidence',oldIntegration),/recipe digest/)
+  oldIntegration.recipeDigest = check(original,'integration').recipeDigest
+  assert.ok(oldIntegration.recipeDigest)
+  const recorded = await app.command('task.evidence',oldIntegration)
+  assert.equal(recorded.validationEvidence.at(-1).recipeDigest,oldIntegration.recipeDigest)
+  const event = app.store.events(task.id).findLast(item=>item.type==='validation_evidence_recorded')
+  assert.equal(event.data.recipeDigest,oldIntegration.recipeDigest)
+  await app.command('task.evidence',{...input,category:'unit',validationItemId:'isolated',
+    recipeDigest:check(original,'isolated').recipeDigest})
+  const passed = await inspect()
+  for (const mode of ['isolated','integration']) {
+    assert.equal(check(passed,mode).status,'passed')
+    assert.equal(check(passed,mode).evidence.recipeDigest,check(original,mode).recipeDigest)
+  }
+
+  await configure('replacement')
+  const changed = await inspect()
+  assert.equal(changed.mergeValidation.baseline,task.baseline)
+  assert.equal(check(changed,'isolated').status,'passed')
+  assert.equal(check(changed,'integration').status,'pending')
+  const newDigest = check(changed,'integration').recipeDigest
+  assert.ok(newDigest)
+  assert.notEqual(newDigest,oldIntegration.recipeDigest)
+  await assert.rejects(app.command('task.evidence',oldIntegration),/recipe digest/)
+  const history = (await app.command('task.report',{id:task.id})).validationEvidence
+  assert.deepEqual(history,passed.task.validationEvidence)
+  const {recipeDigest: _legacyRecipe, ...legacy} = history[0]
+  const saved = app.store.get('tasks',task.id)
+  app.store.put('tasks',{...saved,validationEvidence:[...history,{...legacy,id:'legacy-integration-result'}]})
+  assert.equal(check(await inspect(),'integration').status,'pending')
+
+  const preview = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(preview.checks.map(item=>item.id),['integration'])
+  await app.command('task.evidence',{...oldIntegration,recipeDigest:newDigest,reference:'ci/replacement-run'})
+  const updated = await inspect()
+  assert.equal(check(updated,'integration').status,'passed')
+  assert.equal(check(updated,'integration').evidence.recipeDigest,newDigest)
+  assert.equal(updated.task.validationEvidence[0].recipeDigest,oldIntegration.recipeDigest)
+  assert.equal(sut.calls.length,0)
+})
+
+test('compact overview reuses a workspace observation while detail and retry verify current content',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    integration:{command:process.execPath,args:['{paths}']},
+  }})
+  const status = validation => validation.checks.find(item=>item.id==='integration').status
+  const overview = async fresh => (await app.command('overview',{view:'dashboard',fresh}))
+    .tasks.find(item=>item.id===task.id).handoff.mergeValidation
+  assert.equal(status(await overview(true)),'pending')
+  writeFileSync(join(task.cwd,'file.txt'),'new bytes')
+  assert.equal(status(await overview(false)),'pending')
+  const detail = await app.command('task.inspect',{id:task.id})
+  assert.equal(status(detail.mergeValidation),'unknown')
+  await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/create a continuation/i)
+  assert.equal(status(await overview(true)),'unknown')
+})
+
+test('a reviewed recipe with no matching files and an explicit lint opt-out are inapplicable',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'guide.md'),'Documented fixture behavior')
+  const created = await app.command('task.create',{projectId:sut.project.id,workspaceId:sut.workspace.id,
+    profile:'feature',goal:'Document fixture without lint',lintBeforeReview:false})
+  assert.equal(created.lintBeforeReview,false)
+  const task = paused({...sut,task:created})
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    integration:{command:process.execPath,args:['{paths}'],pathPattern:'[.]test[.]mjs$'},
+  }})
+  const readiness = await app.command('task.validation-check',{id:task.id})
+  app.store.put('tasks',{...app.store.get('tasks',task.id),
+    workspaceValidation:{...readiness,checks:{...readiness.checks,eslint:{status:'ready'}}}})
+  const {mergeValidation} = await app.command('task.inspect',{id:task.id})
+  assert.equal(mergeValidation.checks.find(item=>item.id==='eslint').status,'not_applicable')
+  const integration = mergeValidation.checks.find(item=>item.id==='integration')
+  assert.equal(integration.status,'not_applicable')
+  assert.equal(integration.reason,'no_matching_files')
+  assert.equal(mergeValidation.pendingCount,0)
+  const preview = await app.command('task.merge-validation-preview',{id:task.id})
+  assert.deepEqual(preview.checks,[])
+  assert.ok(preview.excluded.some(item=>item.id==='integration' && item.reason==='no_matching_files'))
+})
+
+test('manual focused test reports follow the observed bytes and leave reviewed evidence intact',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  let runs = 0
+  app.workflows.focusedTestRunner = async()=>{ runs++; return {exitCode:0,durationMs:1} }
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    isolated:{command:process.execPath,args:['{paths}']},
+    integration:{command:process.execPath,args:['{paths}']},
+  }})
+  await app.command('task.validation-check',{id:task.id})
+  for (const mode of ['isolated','integration']) {
+    const input = {id:task.id,mode,confirmDependenciesReady:true,runTriage:false}
+    const reviewed = await app.command('task.tests.preview',input)
+    assert.equal(reviewed.baseline,task.baseline)
+    writeFileSync(join(task.cwd,'file.txt'),'new bytes')
+    await assert.rejects(app.command('task.tests.run',{...input,digest:reviewed.digest}),/preview expired/)
+    const revised = await app.command('task.tests.preview',input)
+    assert.notEqual(revised.baseline,task.baseline)
+    assert.deepEqual(revised.paths,reviewed.paths)
+    const ran = await app.command('task.tests.run',{...input,digest:revised.digest})
+    assert.equal(ran.status,'passed')
+    assert.equal(ran.baseline,revised.baseline)
+    const request = {id:task.id,mode,baseline:revised.baseline}
+    const report = await app.command('task.test-report',request)
+    assert.equal(report.baseline,revised.baseline)
+    assert.equal(report.attemptReportId,ran.attemptReportId)
+    await assert.rejects(app.command('task.test-report',{id:task.id,mode}),{code:'ENOENT'})
+    await assert.rejects(app.command('task.test-report',{id:task.id,mode,attemptReportId:ran.attemptReportId}),/does not belong/)
+    writeFileSync(join(task.cwd,'file.txt'),'reviewed bytes')
+  }
+  const inspected = await app.command('task.inspect',{id:task.id})
+  assert.equal(inspected.task.testEvidence,undefined)
+  for (const mode of ['isolated','integration']) {
+    assert.equal(inspected.mergeValidation.checks.find(item=>item.id===mode).status,'pending')
+  }
+  assert.equal(runs,2)
+  assert.equal(sut.calls.length,0)
+})
+
+test('evidence ingress rejects credential-bearing references and free text before saving',async t=>{
+  const sut = makeSut(t), {app} = sut, task = paused(sut)
+  const input = {id:task.id,digest:task.baseline,status:'passed',category:'manual',reference:'local run 42'}
+  await app.command('task.validation-check',{id:task.id})
+  const events = app.store.events(task.id)
+  for (const [evidence,message] of [
+    [{...input,reference:'https://operator:fixture-secret@ci.example/run/42'},/credential-free/],
+    [{...input,reference:'https://ci.example/run/42?signature=fixture-secret'},/credential-free/],
+    [{...input,reference:'file:///tmp/run-42'},/credential-free/],
+    [{...input,note:'token=fixture-secret'},/credential-free/],
+    [{...input,validationItemId:'isolated'},/Select a validation item/],
+  ]) await assert.rejects(app.command('task.evidence',evidence),error=>message.test(error.message) && !error.message.includes('fixture-secret'))
+  await assert.rejects(app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'https://ci.example/runs/1#Bearer',
+    failures:[{title:'Fixture failure',recommendation:'Check expected output',paths:['file.txt']}]}),/credential-free/)
+  assert.deepEqual(app.store.events(task.id),events)
+  assert.deepEqual(app.store.get('tasks',task.id).validationEvidence,task.validationEvidence)
+  const saved = await app.command('task.evidence',input)
+  assert.equal(saved.validationEvidence.at(-1).reference,'local run 42')
+  assert.equal(saved.validationEvidence.at(-1).actor,'local_operator')
+})
+
+test('external contract validation keeps its reported startup and interruption reasons',async t=>{
+  const sut = makeSut(t), task = paused(sut), {app} = sut
+  const review = reviewWithPendingSuite(task.baseline)
+  review.result.validationGaps = []
+  review.result.reviewAssessment.gates = [
+    {name:'contracts',status:'pending',reason:'Confirm the contract in CI',evidence:[]},
+  ]
+  app.store.put('tasks',{...task,results:[review]})
+  const before = await app.command('task.inspect',{id:task.id})
+  const [condition] = before.reviewStatus.conditions
+  const check = view => view.mergeValidation.checks.find(item=>item.id===condition.id)
+  assert.equal(check(before).status,'pending')
+  const input = {id:task.id,digest:task.baseline,validationItemId:condition.id,coversItem:true,
+    category:'manual',status:'failed',reference:'ci/contract-42'}
+  for (const [failureKind,note,status,reason] of [
+    ['not_started','CI runner image unavailable','did_not_start','CI runner image unavailable'],
+    ['not_started','','did_not_start','external_start_reason_not_recorded'],
+    ['environment','CI worker was terminated','pending','CI worker was terminated'],
+    ['environment','','pending','process_interrupted'],
+  ]) {
+    await app.command('task.evidence',{...input,failureKind,note})
+    for (const command of ['task.inspect','task.report']) {
+      const view = await app.command(command,{id:task.id})
+      assert.equal(check(view).status,status)
+      assert.equal(check(view).reason,reason)
+      assert.equal(check(view).evidence.reference,input.reference)
+      assert.deepEqual(view.reviewStatus,before.reviewStatus)
+      assert.equal(view.reviewReport.digest,before.reviewReport.digest)
+    }
+  }
+  await app.command('task.evidence',{...input,status:'passed',reference:'ci/contract-43'})
+  assert.equal(check(await app.command('task.report',{id:task.id})).status,'passed')
+})
+
 test('external validation failures become selectable findings bound to the reviewed workspace',async t=>{
-  const sut=makeSut(t),task=paused(sut)
-  await assert.rejects(sut.app.command('validation.failure',{taskId:task.id,digest:'stale',reference:'ci/1',failures:[]}),/current CI/)
-  const failed=await sut.app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/1',failures:[{title:'Contract failed',recommendation:'Fix bounded behavior',paths:['file.txt']}]})
+  const sut=makeSut(t),task=paused(sut),{app}=sut
+  app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)]})
+  const before = await app.command('task.inspect',{id:task.id})
+  await assert.rejects(app.command('validation.failure',{taskId:task.id,digest:'stale',reference:'ci/1',failures:[]}),/current CI/)
+  const failed=await app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/1',failures:[{title:'Contract failed',recommendation:'Fix bounded behavior',paths:['file.txt']}]})
   assert.equal(failed.status,'awaiting_findings_decision');assert.equal(failed.results.at(-1).result.findings[0].severity,'required')
+  for (const command of ['task.inspect','task.report']) {
+    const after = await app.command(command,{id:task.id})
+    assert.deepEqual(after.reviewStatus,before.reviewStatus)
+    assert.equal(after.mergeValidation.baseline,task.baseline)
+    const external = after.mergeValidation.checks.find(item=>item.kind==='external')
+    assert.equal(external.evidence.status,'failed')
+    assert.equal(external.evidence.reference,'ci/1')
+  }
+  await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/Resolve pending findings/)
 })
 
 test('partial proposal recovery requires a fresh digest and a new reviewed continuation',async t=>{
@@ -901,8 +1432,13 @@ test('a missing single-file output can be restored only against its recorded has
 
 test('retained delivery recovery preserves activity, evidence and counters and requires separate file approval',async t=>{
   const sut=makeSut(t),task=retainedDelivery(sut)
-  task.runtime={digest:'older-runner'};sut.app.store.put('tasks',task)
+  task.runtime={digest:'older-runner'}
+  task.workspaceValidation={version:1,status:'pending'}
+  sut.app.store.put('tasks',task)
   const packet=await sut.app.command('task.recovery-preview',{taskId:task.id})
+  const {report}=await sut.app.workflows.workspaceDependencies.check(sut.app.store.get('tasks',task.id))
+  assert.equal(report.status,'checked')
+  assert.equal((await sut.app.command('task.recovery-preview',{taskId:task.id})).digest,packet.digest)
   assert.equal(packet.runtimeChanged,true);assert.equal(packet.proposals[0].changes[0].before,'before')
   assert.equal(sut.app.store.list('proposals').length,0)
   await assert.rejects(sut.app.command('task.recover-delivery',{...recoveryInput(task,packet),acceptRuntime:false}),/runner change/)
@@ -1234,17 +1770,41 @@ test('plain and dollar-prefixed commit requests resolve only against a fresh fro
   await assert.rejects(resolve('use repo-commit'),/exact/)
 })
 
+test('lint preflight checks the root declaration before reading dependency inventory', async t => {
+  const {app,project,repository,workspace} = makeSut(t)
+  for (const [cwd,workspaceId] of [[repository,undefined],[workspace.path,workspace.id]]) {
+    const check = () => app.command('lint.preflight',{projectId:project.id,workspaceId})
+    const manifest = join(cwd,'package.json')
+    writeFileSync(join(cwd,'pnpm-workspace.yaml'),"{packages: ['apps/*']}\n")
+    writeFileSync(manifest,'{}')
+    assert.deepEqual(await check(),{status:'not_declared'})
+    writeFileSync(manifest,'{"devDependencies":{"eslint":"8.57.1"}}')
+    assert.deepEqual(await check(),{status:'no_verified_installation',reason:'invalid_dependency_inputs'})
+  }
+})
+
 test('lint preflight checks the declared plugin before selecting an ESLint executable', async t => {
   const sut=makeSut(t),cwd=sut.repository
+  const check=()=>sut.app.command('lint.preflight',{projectId:sut.project.id,workspaceId:sut.workspace.id})
+  assert.deepEqual(await check(),{status:'not_declared'})
   const put=(dir,file,data)=>{mkdirSync(join(cwd,dir),{recursive:true});writeFileSync(join(cwd,dir,file),data)}
   put('.','package.json',JSON.stringify({devDependencies:{eslint:'8.57.1','@typescript-eslint/parser':'7.18.0'}}))
+  writeFileSync(join(sut.workspace.path,'package.json'),readFileSync(join(cwd,'package.json')))
   put('node_modules/.bin','eslint','fixture')
+  chmodSync(join(cwd,'node_modules/.bin/eslint'),0o755)
   put('node_modules/eslint','package.json','{"version":"8.57.1"}')
   put('node_modules/@typescript-eslint/parser','package.json','{"version":"8.72.0"}')
-  const check=()=>sut.app.command('lint.preflight',{projectId:sut.project.id,workspaceId:sut.workspace.id})
-  assert.equal((await check()).status,'no_verified_installation')
+  assert.deepEqual(await check(),{status:'no_verified_installation',reason:'unverified_packages'})
   put('node_modules/@typescript-eslint/parser','package.json','{"version":"7.18.0"}')
-  assert.equal((await check()).dependencyRoot,cwd)
+  assert.deepEqual(await check(),{status:'matched',eslintVersion:'8.57.1',
+    packages:{eslint:'8.57.1','@typescript-eslint/parser':'7.18.0'}})
+
+  for (const lockfile of ['npm-shrinkwrap.json','package-lock.json']) {
+    const paths = [cwd,sut.workspace.path].map(root=>join(root,lockfile))
+    for (const path of paths) writeFileSync(path,'fixture-private-lockfile-marker')
+    assert.deepEqual(await check(),{status:'no_verified_installation',reason:'invalid_dependency_inputs'},lockfile)
+    for (const path of paths) rmSync(path)
+  }
 })
 
 test('finding Q&A binds the frozen skill, comparison and question without changing the review verdict',async t=>{
@@ -1472,6 +2032,7 @@ test('an extra edit outside the continuation proposal prevents parent coverage r
   const {app,child,calls}=await makeContinuationSut(t,'equivalent')
   writeFileSync(join(child.cwd,'reviewed-1.txt'),'separate change')
   child.baseline=workspaceDigest(child.cwd)
+  app.store.put('tasks',child)
   await app.workflows.perform(child,new AbortController())
   const packet=JSON.parse(calls[0].prompt.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS')[0])
   assert.equal(packet.stage,'quality')
