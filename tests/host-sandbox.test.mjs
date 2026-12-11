@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { digest, git } from '../src/files.mjs'
 import {hookContext} from '../factory/hooks.mjs'
 import { makeFactorySut, makeSut, paused } from './parity-fixture.mjs'
+import { makeSut as makeContextSut } from './context-fixture.mjs'
 
 test('delivery uses principal hooks and Node packages with the activity index and cwd', async t=>{
   const sut=makeSut(t)
@@ -70,6 +71,20 @@ test('review records a declared frozen project verifier without loading later ed
   assert.equal(evidence.verifierDigest,digest(original))
   assert.equal(evidence.baseline,task.baseline)
 })
+
+{
+  const makeSut = makeContextSut
+test('context skill runs the selected revision in isolation and returns private artifacts',async t=>{
+  const {repo,write,app,builder}=makeSut(t);write('.env','private')
+  const route=await app.command('skill.resolve',{cwd:repo,skill:'repo-agent-context'})
+  assert.equal(route.command,'skill.context-build')
+  const result=await app.command(route.command,route.input)
+  assert.equal(readFileSync(join(result.directory,'context-pack.md'),'utf8'),'{}')
+  assert.equal(existsSync(join(repo,'changed.md')),false)
+  write(builder,'throw Error()')
+  await assert.rejects(app.command(route.command,route.input),/Confira novamente/)
+})
+}
 
 {
   const makeSut = makeFactorySut

@@ -1,45 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
-import { application } from '../src/application.mjs'
+import { makeSut } from './context-fixture.mjs'
 import { git } from '../src/files.mjs'
 import { stagePrompt } from '../src/model.mjs'
 import { projectReadiness } from '../src/project-readiness.mjs'
 import { snapshot } from '../src/projects.mjs'
 import { selectedPrTemplate } from '../src/pr-template.mjs'
 
-function makeSut(t) {
-  const root=mkdtempSync(join(tmpdir(),'factory-context-test-')),repo=join(root,'repo')
-  t.after(()=>rmSync(root,{recursive:true,force:true}))
-  mkdirSync(repo);git(repo,['init','-b','main'])
-  const write=(path,text)=>{mkdirSync(join(repo,path,'..'),{recursive:true});writeFileSync(join(repo,path),text)}
-  write('AGENTS.md','Fixture');write('package.json','{}')
-  write('.codex/skills/repo-pr-write/SKILL.md','Read `.github/pull_request_template.md`.')
-  write('.codex/skills/repo-agent-context/SKILL.md','Generate context')
-  const builder='.codex/skills/repo-agent-context/scripts/build-context.mjs'
-  write(builder,`import fs from 'node:fs';
-    const root=process.argv[2],out='/tmp/codex-agent-context-kit/'+process.argv[3]+'/output';
-    if(fs.existsSync(root+'/.env') || process.env.HOME)process.exit(2);
-    let writable=true;try{fs.writeFileSync(root+'/changed.md','x')}catch{writable=false}
-    if(writable)process.exit(3);
-    fs.mkdirSync(out,{recursive:true});fs.writeFileSync(out+'/context-pack.md',fs.readFileSync(root+'/package.json'))`)
-  git(repo,['add','.']);git(repo,['-c','user.name=Test','-c','user.email=t@example.invalid','commit','-m','fixture'])
-  const app=application({root:join(root,'data'),origin:'http://localhost'});t.after(()=>app.close())
-  const project=app.projects.save({repository:repo,instructionsRoot:repo})
-  return {repo,write,app,project,builder}
-}
-test('context skill runs the selected revision in isolation and returns private artifacts',async t=>{
-  const {repo,write,app,builder}=makeSut(t);write('.env','private')
-  const route=await app.command('skill.resolve',{cwd:repo,skill:'repo-agent-context'})
-  assert.equal(route.command,'skill.context-build')
-  const result=await app.command(route.command,route.input)
-  assert.equal(readFileSync(join(result.directory,'context-pack.md'),'utf8'),'{}')
-  assert.equal(existsSync(join(repo,'changed.md')),false)
-  write(builder,'throw Error()')
-  await assert.rejects(app.command(route.command,route.input),/Confira novamente/)
-})
 test('PR templates use the selected source revision and report missing declarations',t=>{
   const {write,project}=makeSut(t)
   const skill=f=>f.files.find(x=>x.path.endsWith('repo-pr-write/SKILL.md'))

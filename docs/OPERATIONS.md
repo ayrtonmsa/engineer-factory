@@ -101,7 +101,7 @@ Commit planning invokes `repo-commit` in the reviewed worktree. Commits/hooks, b
 
 ## CLI and development
 
-For the Factory's `isolated` recipe, use `project.test-recipes` to add `tests/host-sandbox.test.mjs` to the `pathPattern` exclusions while preserving existing exclusions. This file contains four tests that start Bubblewrap themselves and require a host that permits the needed namespaces. The full `npm test` suite includes the file, and `tests/parity.test.mjs` remains eligible for isolated runs.
+For the Factory's `isolated` recipe, use `project.test-recipes` to add `tests/host-sandbox.test.mjs` to the `pathPattern` exclusions while preserving existing exclusions. This file contains five tests that start Bubblewrap themselves and require a host that permits the needed namespaces. The full `npm test` suite includes the file, and `tests/parity.test.mjs` remains eligible for isolated runs.
 
 ```sh
 node src/cli.mjs --help
