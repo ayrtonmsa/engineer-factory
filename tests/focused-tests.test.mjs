@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { application } from '../src/application.mjs'
 import { Model } from '../src/model.mjs'
+import { activityModelSettings } from '../src/model-policy.mjs'
 import { previewFocusedTests, runFocusedTests } from '../src/focused-tests.mjs'
 
 async function makeSut(t, { ollamaHandler = null, modelStub = null } = {}) {
@@ -197,6 +198,37 @@ test('focused tests spend zero model calls on pass and enforce recipe validation
   assert.equal(modelCalls, 0)
 })
 
+test('a rejected focused-test triage retains valid Codex usage in its attempt report', async t => {
+  const usage = { input_tokens: 10, cached_input_tokens: 7, output_tokens: 3 }
+  const { app, project } = await makeSut(t, { modelStub: {
+    async run({ project: runtime, onEvent }) {
+      assert.equal(runtime.serviceTier, 'fast')
+      onEvent({ type: 'usage', usage })
+      onEvent({ type: 'usage', usage: { input_tokens: -1, output_tokens: 0 } })
+      throw new Error('Invalid triage response')
+    },
+  } })
+  await app.command('project.test-recipes', {
+    id: project.id, integration: { command: process.execPath, args: ['--test', '{paths}'] },
+  })
+  const task = await app.command('task.create', {
+    projectId: project.id, profile: 'question', goal: 'Explain the test failure', activityModel: { serviceTier: 'fast' },
+  })
+  app.workflows.focusedTestRunner = async () => ({
+    exitCode: 1, durationMs: 1, stdout: '', stderr: 'AssertionError: fixture failed',
+  })
+  const selection = { id: task.id, mode: 'integration' }
+  const { digest } = await app.command('task.tests.preview', selection)
+  const outcome = await app.command('task.tests.run', { ...selection, digest, confirmDependenciesReady: true })
+  const report = await app.command('task.test-report', { ...selection, attemptReportId: outcome.attemptReportId })
+  assert.equal(report.triage, null)
+  assert.equal(report.triageMeta.status, 'triage_failed')
+  assert.equal(report.triageMeta.reason, 'Invalid triage response')
+  assert.equal(report.triageMeta.requestedRuntime.serviceTier, 'fast')
+  assert.deepEqual(report.triageMeta.usage, usage)
+  assert.deepEqual(outcome.triageMeta, report.triageMeta)
+})
+
 test('failed focused tests redact secrets and run pluggable test-triage via saved Ollama endpoint', async t => {
   const leakedToken = 'sk-proj-secretshouldneverleak123456'
   let receivedPrompt = ''
@@ -252,7 +284,7 @@ test('failed focused tests redact secrets and run pluggable test-triage via save
     title: 'Run focused integration tests',
     goal: 'Check integration test with DB running',
   })
-  const withPlan = { ...task, project: configured, plan: { paths: ['tests/calc.test.mjs'] } }
+  const withPlan = { ...task, project: { ...configured, activityModel: activityModelSettings({serviceTier:'fast'}) }, plan: { paths: ['tests/calc.test.mjs'] } }
   const preview = previewFocusedTests(withPlan, 'integration')
   assert.equal(preview.requiresDependencyConfirmation, true)
   assert.match(preview.prerequisites, /Postgres/)
@@ -298,6 +330,9 @@ test('failed focused tests redact secrets and run pluggable test-triage via save
   assert.equal(outcome.triage.failures[0].file, 'tests/calc.test.mjs')
   assert.equal(outcome.triageMeta.provider, 'openai-compatible')
   assert.equal(outcome.triageMeta.model, 'qwen3:8b')
+  assert.equal(outcome.triageMeta.requestedRuntime.requestedServiceTier,'fast')
+  assert.equal(outcome.triageMeta.requestedRuntime.serviceTier,null)
+  assert.equal(outcome.triageMeta.requestedRuntime.serviceTierApplied,false)
   assert.equal(receivedPrompt.includes(leakedToken), false)
   assert.equal(outcome.excerpt.includes(leakedToken), false)
   assert.ok(receivedPrompt.includes('[redacted]'))

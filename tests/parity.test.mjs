@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { git, workspaceDigest, digest } from '../src/files.mjs'
 import { checkpointQuestions, identifyFindings } from '../src/checkpoints.mjs'
+import { Model } from '../src/model.mjs'
 import { prepareProposal } from '../src/proposals.mjs'
 import { attachImages, imagePaths } from '../src/inputs.mjs'
 
@@ -1869,10 +1870,166 @@ test('lint preflight checks the declared plugin before selecting an ESLint execu
   }
 })
 
-test('finding Q&A binds the frozen skill, comparison and question without changing the review verdict',async t=>{
-  const sut=makeSut(t,[result({})])
+test('project and activity commands validate their Codex speed selections and freeze stage settings', async t=>{
+  const {app,project}=makeSut(t)
+  const legacy={...project,stageModels:{answer:{reasoning:'low',serviceTier:'fast'}}}
+  app.store.put('projects',legacy)
+  const create={projectId:project.id,profile:'question',goal:'Explain the fixture',provider:'codex'}
+  const inspect=async id=>(await app.command('task.inspect',{id})).modelPreview.find(row=>row.stage==='answer')
+  const oldTask=await app.command('task.create',create)
+  assert.equal((await inspect(oldTask.id)).serviceTier,'default')
+  const {stageModels: _, ...projectSettings}=project
+  const saved=await app.command('project.save',{...projectSettings,autoConduct:true})
+  assert.equal(saved.stageModels.answer.reasoning,'low')
+  assert.equal(saved.stageModels.answer.serviceTier,undefined)
+  for(const serviceTier of ['priority','FAST','',null]) {
+    await assert.rejects(app.command('project.save',{...saved,stageModels:{answer:{serviceTier}}}),/Invalid service tier/)
+    await assert.rejects(app.command('task.create',{...create,activityModel:{serviceTier}}),/Invalid service tier/)
+  }
+  assert.deepEqual(app.store.get('projects',project.id),saved)
+  const routed = await app.command('project.save',{...saved,stageModels:{answer:{serviceTier:'fast'},review:{reasoning:'low'}}})
+  const activity=await app.command('task.create',{...create,activityModel:{serviceTier:'default'}})
+  assert.equal((await inspect(activity.id)).serviceTier,'default')
+  await assert.rejects(app.command('task.model',{id:activity.id,activityModel:{serviceTier:'FAST'}}),/Invalid service tier/)
+  assert.equal((await inspect(activity.id)).requestedServiceTier,'default')
+  await app.command('task.model',{id:activity.id,activityModel:{}})
+  assert.equal((await inspect(activity.id)).serviceTier,'fast')
+  assert.equal((await inspect(oldTask.id)).serviceTier,'default')
+  const inheritSetup = { id: project.id, instructionsRef: 'develop', stageModels: null }
+  const inheritedPreview = await app.command('project.setup-preview', inheritSetup)
+  assert.deepEqual(inheritedPreview.settings.stageModels, routed.stageModels)
+  const inheritedProject = await app.command('project.setup', { ...inheritSetup, digest: inheritedPreview.digest })
+  assert.deepEqual(inheritedProject.stageModels, routed.stageModels)
+
+  const setup={id:project.id,instructionsRef:'develop',stageModels:{answer:{serviceTier:'default'}}}
+  const preview=await app.command('project.setup-preview',setup)
+  assert.equal(preview.settings.stageModels.answer.serviceTier,'default')
+  const changed={...setup,stageModels:{answer:{serviceTier:'fast'}}}
+  await assert.rejects(app.command('project.setup-preview',{...setup,stageModels:{answer:{serviceTier:null}}}),/Invalid service tier/)
+  await assert.rejects(app.command('project.setup',{...changed,digest:preview.digest}),/configuração mudou/)
+  const configured=await app.command('project.setup',{...setup,digest:preview.digest})
+  assert.equal(configured.stageModels.answer.serviceTier,'default')
+  assert.equal((await inspect(activity.id)).serviceTier,'fast')
+
+  const { worktree, ...settings } = configured
+  assert.ok(worktree)
+  const updated = await app.command('project.save', { ...settings, autoConduct: false })
+  assert.equal(updated.autoConduct, false)
+  assert.deepEqual(updated.worktree, worktree)
+  assert.deepEqual(app.store.get('projects', project.id), updated)
+})
+
+test('scheduled model settings can be sent back to task.model', async t => {
+  const { app, task } = makeSut(t)
+  const { id } = task
+  task.status = 'queued'
+  app.store.put('tasks', task)
+
+  const inspect = async () => (await app.command('task.inspect', { id })).scheduledModel
+  assert.equal(await inspect(), undefined)
+  const settings = { model: 'fixture-model', reasoning: 'low', serviceTier: 'fast' }
+  await app.command('task.model', { id, activityModel: settings })
+  const scheduledModel = await inspect()
+  assert.deepEqual(scheduledModel, settings)
+  await app.command('task.model', { id, activityModel: scheduledModel })
+  assert.deepEqual(await inspect(), settings)
+
+  await app.command('task.model', { id, activityModel: {} })
+  assert.deepEqual(await inspect(), {})
+})
+
+test('custom skill previews use the provider of each frozen step', async t => {
+  const { app, project, repository } = makeSut(t)
+  const directory = join(repository, '.codex/skills/fixture')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'SKILL.md'), 'Read the fixture and report what it does.')
+  const stage = 'skill:fixture'
+  await app.command('project.save', {
+    ...project, instructionPaths: ['AGENTS.md', '.codex/skills'],
+    stageModels: { [stage]: { serviceTier: 'fast' } },
+  })
+  await app.command('project.custom-activities', {
+    id: project.id, action: 'upsert',
+    activity: { id: 'fixture-flow', label: 'Fixture flow', target: 'read', steps: [
+      { stage, provider: 'codex', label: 'Fixture Codex', model: 'gpt-6.2-astra', reasoning: 'high' },
+      { stage, provider: 'claude', label: 'Fixture Claude', model: 'sonnet', reasoning: 'low' },
+    ] },
+  })
+
+  const overview = await app.command('overview', { view: 'dashboard' })
+  const projectRows = overview.projects.find(item => item.id === project.id).modelPreviews.yellow
+  assert.equal(projectRows.find(row => row.stage === stage && !row.customActivityId).requestedServiceTier, 'fast')
+
+  const task = await app.command('task.create', { projectId: project.id, profile: 'custom:fixture-flow', goal: 'Explain the fixture' })
+  const { modelPreview } = await app.command('task.inspect', { id: task.id })
+  const rows = modelPreview.filter(row => row.stage === stage)
+  const runtime = ({ stageIndex, label, provider, model, reasoning, serviceTier }) =>
+    [stageIndex, label, provider, model, reasoning, serviceTier]
+  assert.deepEqual(rows.map(runtime), [
+    [0, 'Fixture Codex', 'codex', 'gpt-6.2-astra', 'high', 'fast'],
+    [1, 'Fixture Claude', 'claude', 'sonnet', 'low', null],
+  ])
+  assert.deepEqual(projectRows.filter(row => row.customActivityId === 'fixture-flow').map(runtime), rows.map(runtime))
+  assert.deepEqual(rows.map(({ stageIndex, provider, requestedServiceTier, serviceTier, serviceTierApplied }) =>
+    [stageIndex, provider, requestedServiceTier, serviceTier, serviceTierApplied]), [
+    [0, 'codex', 'fast', 'fast', true],
+    [1, 'claude', 'fast', null, false],
+  ])
+})
+
+test('continuations apply Codex speed according to the inherited or selected stage provider', async t => {
+  const { app, project } = makeSut(t)
+  const input = { projectId: project.id, profile: 'question', goal: 'Explain the fixture' }
+  const route = reasoning => app.command('factory.routing.apply', {
+    mode: 'manual', defaultProvider: 'codex',
+    stages: { answer: { provider: 'claude', model: 'sonnet', reasoning } },
+  })
+  await route('high')
+  const parent = await app.command('task.create', input)
+  await route('low')
+  await app.command('project.save', { ...project, stageModels: { answer: { serviceTier: 'fast' } } })
+
+  const previewInput = { id: parent.id, projectId: project.id }
+  await assert.rejects(app.command('task.continuation-model-previews', { ...previewInput, projectId: 'other' }), /another project/)
+  const taskCount = app.store.list('tasks').length
+  const previews = await app.command('task.continuation-model-previews', previewInput)
+  assert.equal(app.store.list('tasks').length, taskCount)
+  const { unrouted, ...inheritedRow } = previews.yellow.find(record => record.stage === 'answer')
+  assert.equal(inheritedRow.model, 'sonnet')
+  assert.equal(inheritedRow.reasoning, 'high')
+  assert.equal(inheritedRow.requestedServiceTier, 'fast')
+
+  const continuation = { ...input, parentTaskId: parent.id, activityModel: { serviceTier: 'fast' } }
+  const preview = async input => {
+    const { id } = await app.command('task.create', input)
+    const { modelPreview } = await app.command('task.inspect', { id })
+    return modelPreview.find(record => record.stage === 'answer')
+  }
+
+  const inherited = await preview(continuation)
+  assert.equal(inherited.provider, 'claude')
+  assert.equal(inherited.requestedServiceTier, 'fast')
+  assert.equal(inherited.serviceTier, null)
+  assert.equal(inherited.serviceTierApplied, false)
+  assert.deepEqual(inherited, inheritedRow)
+
+  const explicitClaude = await preview({ ...continuation, stageProviders: { answer: 'claude' } })
+  assert.equal(explicitClaude.model, unrouted.claude.model)
+  assert.equal(explicitClaude.reasoning, unrouted.claude.reasoning)
+  assert.equal(explicitClaude.model, null)
+  assert.equal(explicitClaude.reasoning, 'default')
+
+  const selected = await preview({ ...continuation, stageProviders: { answer: 'codex' } })
+  assert.equal(selected.provider, 'codex')
+  assert.equal(selected.serviceTier, 'fast')
+  assert.equal(selected.serviceTierApplied, true)
+})
+
+test('finding Q&A records rejected usage and binds accepted answers to the frozen review',async t=>{
+  const sut=makeSut(t,[result({answerDetails:null}),result({})])
   const task=paused(sut,'completed')
   Object.assign(task,{target:'read',profile:'code-review',stages:['quality','review'],stage:'done'})
+  task.project = { ...task.project, activityModel: { serviceTier: 'fast', serviceTierConfigured: true } }
   const f={rootCauseKey:'caller',title:'Caller changed',severity:'optional',recommendation:'Check callers',evidence:['file.txt']}
   task.results=task.stages.map(stage=>({stage,baseline:task.baseline,result:result({findings:[f]})}))
   sut.app.store.put('tasks',task)
@@ -1883,16 +2040,98 @@ test('finding Q&A binds the frozen skill, comparison and question without changi
   const frozen=sut.app.store.get('snapshots',task.snapshotId)
   frozen.files.push({path:'.codex/skills/repo-qna/SKILL.md',content:'Frozen fixture Q&A'})
   sut.app.store.put('snapshots',frozen)
+
+  const model = sut.app.workflows.model
+  const run = model.run
+  const usage = { input_tokens: 10, cached_input_tokens: 7, output_tokens: 3 }
+  let attempts = 0
+  model.run = async request => {
+    attempts++
+    if (attempts <= 2) request.onEvent({ type: 'usage', usage })
+    if (attempts === 1) throw new Error('Invalid provider response')
+    const outcome = await run(request)
+    return attempts === 2 ? { ...outcome, usage } : outcome
+  }
+  await assert.rejects(sut.app.command('review.ask-finding',input), /Invalid provider response/)
+  await assert.rejects(sut.app.command('review.ask-finding',input), /Answers require evidence/)
+  const rejected = await sut.app.command('task.inspect', { id: task.id })
+  assert.equal(rejected.task.findingAnswers?.length ?? 0, 0)
+  assert.equal(rejected.reviewReport.digest, report.digest)
+  assert.equal(rejected.task.findingQuestionFailures.length, 2)
+  const ids = rejected.task.findingQuestionFailures.map(record => record.attemptId)
+  assert.equal(new Set(ids).size, 2)
+  for (const attemptId of ids) {
+    const row = rejected.usage.stages.find(item => item.attemptId === attemptId)
+    assert.equal(row.provider, 'codex')
+    assert.equal(row.requestedServiceTier, 'fast')
+    assert.equal(row.serviceTier, 'fast')
+    assert.equal(row.serviceTierApplied, true)
+    assert.equal(row.reason, 'finding_question_rejected')
+    assert.equal(row.usage.total, 13)
+  }
+  assert.equal(rejected.usage.total, 26)
+  assert.equal(rejected.usage.cached, 14)
+  const overview = await sut.app.command('overview')
+  assert.deepEqual(overview.tasks.find(item => item.id === task.id).usage, rejected.usage)
+
   const answer=await sut.app.command('review.ask-finding',input)
   assert.equal(answer.answer.shortAnswer,'Fixture source answer')
-  assert.match(sut.calls[0].prompt,/Frozen fixture Q&A/)
-  assert.match(sut.calls[0].prompt,/Which caller changed/)
-  assert.match(sut.calls[0].prompt,/Caller changed/)
+  assert.match(sut.calls.at(-1).prompt,/Frozen fixture Q&A/)
+  assert.match(sut.calls.at(-1).prompt,/Which caller changed/)
+  assert.match(sut.calls.at(-1).prompt,/Caller changed/)
   const after=await sut.app.command('task.inspect',{id:task.id})
   assert.equal(after.reviewReport.digest,report.digest)
   assert.equal(after.task.status,'completed')
   assert.equal(after.task.findingAnswers.length,1)
-  assert.equal(after.usage.total,2)
+  assert.equal(after.task.findingAnswers[0].requestedRuntime.provider,'codex')
+  assert.equal(after.task.findingAnswers[0].requestedRuntime.serviceTier,'fast')
+  assert.equal(after.usage.stages.find(row => row.attemptId === answer.attemptId).usage.total, 2)
+  assert.equal(after.usage.stages.filter(row => row.stage === 'answer').length, 3)
+  assert.equal(after.usage.total, 28)
+  assert.equal(after.usage.cached, 14)
+
+  const endpoint = createServer((request, response) => {
+    response.setHeader('Content-Type', 'application/json')
+    if (request.method === 'GET' && request.url === '/v1/models') {
+      return response.end(JSON.stringify({ data: [{ id: 'fixture' }] }))
+    }
+    if (request.method === 'POST' && request.url === '/v1/chat/completions') {
+      request.resume()
+      return response.end(JSON.stringify({
+        model: 'fixture',
+        usage: { prompt_tokens: 10, prompt_tokens_details: { cached_tokens: 7 }, completion_tokens: 3 },
+        choices: [{ message: { content: 'Malformed JSON' } }],
+      }))
+    }
+    response.writeHead(404).end()
+  })
+  t.after(() => { endpoint.close(); endpoint.closeAllConnections() })
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve))
+  await sut.app.command('factory.openai-compatible', { baseUrl: 'http://127.0.0.1:' + endpoint.address().port + '/v1', model: 'fixture' })
+  const routed = sut.app.store.get('tasks', task.id)
+  routed.project.providerPolicy = { provider: 'codex', stages: { answer: 'openai-compatible' } }
+  sut.app.store.put('tasks', routed)
+  const adapter = new Model(sut.app.store.root)
+  const receipts = []
+  model.run = request => adapter.run({ ...request, onEvent(event) {
+    if (event.type === 'usage') receipts.push(event.usage)
+    request.onEvent(event)
+  } })
+  await assert.rejects(sut.app.command('review.ask-finding', input), /one valid JSON value/)
+  const rejectedByAdapter = await sut.app.command('task.inspect', { id: task.id })
+  const rejection = rejectedByAdapter.task.findingQuestionFailures.at(-1)
+  assert.equal(receipts.length, 1)
+  assert.deepEqual(rejection.usage, receipts[0])
+  assert.equal(rejection.requestedRuntime.provider, 'openai-compatible')
+  assert.equal(rejection.requestedRuntime.requestedServiceTier, 'fast')
+  assert.equal(rejection.requestedRuntime.serviceTierApplied, false)
+  assert.equal(rejectedByAdapter.task.findingAnswers.length, 1)
+  const row = rejectedByAdapter.usage.stages.find(item => item.attemptId === rejection.attemptId)
+  assert.equal(row.reason, 'finding_question_rejected')
+  assert.equal(row.usage.total, 13)
+  assert.equal(row.usage.cached, 7)
+  assert.equal(rejectedByAdapter.usage.total, 41)
+
   writeFileSync(join(task.cwd,'file.txt'),'drift')
   await assert.rejects(sut.app.command('review.ask-finding',input),/checkout mudou/)
 })

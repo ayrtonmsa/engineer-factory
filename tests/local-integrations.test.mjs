@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { Store } from '../src/store.mjs'
 import { LocalIntegrations } from '../src/local-integrations.mjs'
 import { Model, workspaceProposalSchema } from '../src/model.mjs'
+import { activityModelSettings, stagePolicy } from '../src/model-policy.mjs'
 
 function makeSut(t) {
   const root=mkdtempSync(join(tmpdir(),'engineer-local-'));t.after(()=>rmSync(root,{recursive:true,force:true}))
@@ -94,10 +95,11 @@ test('Jira detection distinguishes OAuth from reusable environment references an
 test('local Codex execution retains read-only controls and removes its temporary auth session on success or failure',async t=>{
   const sut=makeSut(t),preview=await sut.local.inspect();await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
   let failure=false
+  const tiers=[]
   const model=new Model(sut.store.root,sut.local,options=>{
     assert.equal(options.config.cli_auth_credentials_store,'file');assert.equal(options.config.project_doc_max_bytes,0)
     assert.equal(options.config.features.memories,false)
-    assert.equal(options.config.service_tier, 'default')
+    tiers.push(options.config.service_tier)
     assert.deepEqual(readdirSync(options.env.CODEX_HOME),['auth.json'])
     return {startThread(settings){
       assert.equal(settings.sandboxMode,'read-only');assert.equal(settings.approvalPolicy,'never');assert.equal(settings.networkAccessEnabled,false)
@@ -105,9 +107,16 @@ test('local Codex execution retains read-only controls and removes its temporary
       return {id:'fixture',async runStreamed(){return {events:(async function*(){if(failure)throw new Error('fixture execution failure');yield {type:'item.completed',item:{type:'agent_message',text:'{"summary":"Done"}'}}})()}}}
     }}
   })
-  await model.run({project:{},cwd:'/fixture',prompt:'Read only'})
+  const run=project=>model.run({project,cwd:'/fixture',prompt:'Read only'})
+  await run({})
+  await run({serviceTier:'default'})
+  const activityModel=activityModelSettings({serviceTier:'fast'})
+  await run(stagePolicy({activityModel},'backlog-triage').project)
   assert.deepEqual(readdirSync(sut.local.directory),[])
-  failure=true;await assert.rejects(()=>model.run({project:{serviceTier:'fast'},cwd:'/fixture',prompt:'Read only'}),/execution failure/)
+  failure=true
+  await assert.rejects(()=>run(stagePolicy({activityModel},'review','red').project),/execution failure/)
+  await assert.rejects(()=>run({serviceTier:'priority'}),/Invalid service tier/)
+  assert.deepEqual(tiers,['default','default','fast','fast'])
   assert.deepEqual(readdirSync(sut.local.directory),[])
   assert.match(readFileSync(sut.auth,'utf8'),/fixture-secret/)
 })

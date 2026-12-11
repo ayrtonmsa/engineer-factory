@@ -3,7 +3,7 @@ import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname, posix } from 'node:path'
 import { assert, digest, git, gitRoot, safePath } from './files.mjs'
-import { defaultStageSkills, instructionPathKey, projectBaseBranches, projectInstructionSelection, snapshot } from './projects.mjs'
+import { defaultStageSkills, instructionPathKey, projectBaseBranches, projectInstructionSelection, snapshot, stageModelSettings } from './projects.mjs'
 import { configureWorktrees } from './project-worktrees.mjs'
 import { skillCatalog } from './inputs.mjs'
 
@@ -67,7 +67,7 @@ export class ProjectSetup {
       try{if(digest(readFileSync(safePath(repository,item.path)))!==item.digest)localMismatch.push(item.path)}catch{localMismatch.push(item.path)}
     }
     const branches = projectBaseBranches(input, previous)
-    const packet={id:input.id||null,name:input.name?.trim()||previous?.name||repository.split('/').at(-1),repository,instructionsRef,revision,...branches,effectiveHotfixBaseBranch:branches.hotfixBaseBranch??branches.baseBranch,settings:{autoConduct:input.autoConduct??previous?.autoConduct??false,automaticRouting:input.automaticRouting??(previous ? previous.automaticRouting??false : !input.model),model:input.model??previous?.model??'',stageModels:input.stageModels??previous?.stageModels??{},riskModel:input.riskModel??previous?.riskModel??'',reasoning:input.reasoning??previous?.reasoning??(previous?'medium':'auto')},instructionDigest:frozen.digest,...selection,skills:names,unavailableSkills,missing,worktree,localMismatch,previousDigest:previous?digest(previous):null,freshness:'local_ref_not_remotely_refreshed'}
+    const packet={id:input.id||null,name:input.name?.trim()||previous?.name||repository.split('/').at(-1),repository,instructionsRef,revision,...branches,effectiveHotfixBaseBranch:branches.hotfixBaseBranch??branches.baseBranch,settings:{autoConduct:input.autoConduct??previous?.autoConduct??false,automaticRouting:input.automaticRouting??(previous ? previous.automaticRouting??false : !input.model),model:input.model??previous?.model??'',stageModels:stageModelSettings(input.stageModels ?? undefined,previous),riskModel:input.riskModel??previous?.riskModel??'',reasoning:input.reasoning??previous?.reasoning??(previous?'medium':'auto')},instructionDigest:frozen.digest,...selection,skills:names,unavailableSkills,missing,worktree,localMismatch,previousDigest:previous?digest(previous):null,freshness:'local_ref_not_remotely_refreshed'}
     assert(git(repository,['rev-parse','--verify',instructionsRef+'^{commit}'])===revision,'A branch mudou durante a conferência. Tente novamente.');packet.digest=digest(packet);return packet
   }
   save(input){

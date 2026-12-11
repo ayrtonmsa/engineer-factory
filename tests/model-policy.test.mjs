@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { stagePolicy, modelPreview } from '../src/model-policy.mjs'
+import { activityModelSettings, stagePolicy, modelPreview } from '../src/model-policy.mjs'
 function makeSut(){return {project:{model:'default-model',reasoning:'medium',stageModels:{review:{model:'review-model',reasoning:'xhigh'}},riskModel:'risk-model'},decisions:{enabled:true,mode:'active',operations:['model_routing'],escalatedModel:'escalation-model'}}}
 test('model preview uses the execution policy for stage, project and risk precedence',()=>{
   const {project,decisions}=makeSut()
@@ -11,6 +11,29 @@ test('model preview uses the execution policy for stage, project and risk preced
   for(const record of modelPreview(project,'yellow',decisions))assert.equal(record.model,stagePolicy(project,record.stage,'yellow').project.model)
   assert.equal(modelPreview(project,'yellow',decisions).every(row=>!row.escalation),true)
 })
+test('standard stage preview variants resolve compatible models and effort after rerouting', () => {
+  const { project } = makeSut()
+  project.stageModels = {
+    execute: { model: 'fixture-model', reasoning: 'low' },
+    review: { model: 'gpt-6.2-sol', reasoning: 'xhigh' },
+  }
+  project.providerPolicy = {
+    provider: 'codex',
+    stageDefaults: { plan: { provider: 'codex', model: 'gpt-6.2-astra', reasoning: 'high' } },
+  }
+  const rows = modelPreview(project, 'green')
+  const stage = name => rows.find(row => row.stage === name)
+  assert.deepEqual(stage('execute').unrouted.claude, {
+    model: 'fixture-model', reasoning: 'low', source: 'stage', reason: null, escalation: null,
+  })
+  assert.deepEqual(stage('review').unrouted.claude, {
+    model: 'default-model', reasoning: 'default', source: 'project', reason: null, escalation: null,
+  })
+  assert.equal(stage('plan').model, 'gpt-6.2-astra')
+  assert.equal(stage('plan').unrouted.codex.model, 'default-model')
+  assert.equal(stage('plan').unrouted.codex.reasoning, 'medium')
+})
+
 test('unresolved executor defaults and conditional escalation are never represented as known models',()=>{
   const {decisions}=makeSut()
   const row=stagePolicy({},'execute','yellow',decisions)
@@ -50,6 +73,31 @@ test('legacy fast settings resolve to the standard tier and preserve explicit mo
   project.activityModel = { model:'another-model',reasoning:'xhigh',serviceTier:'fast' }
   assert.equal(stagePolicy(project,'execute').reasoning,'xhigh')
   assert.equal(stagePolicy(project,'execute').model,'another-model')
+})
+
+test('validated tiers follow activity and stage precedence independently of the model and provider', () => {
+  const {project} = makeSut()
+  project.stageModels.review.serviceTier = 'fast'
+  assert.equal(stagePolicy(project,'review','red').serviceTier,'default')
+  project.stageServiceTierConfigured = true
+  const protectedReview = stagePolicy(project,'review','red')
+  assert.equal(protectedReview.model,'risk-model')
+  assert.equal(protectedReview.serviceTier,'fast')
+  project.activityModel = activityModelSettings({serviceTier:'default'})
+  assert.equal(stagePolicy(project,'review','red').project.serviceTier,'default')
+  project.activityModel = activityModelSettings({serviceTier:'fast'})
+  assert.equal(stagePolicy(project,'backlog-triage').project.serviceTier,'fast')
+  for (const provider of ['claude','gemini','openai-compatible']) {
+    project.providerPolicy = {provider:'codex',stages:{review:provider}}
+    const preview = modelPreview(project,'red').find(item=>item.stage==='review')
+    assert.equal(preview.provider,provider)
+    assert.equal(preview.requestedServiceTier,'fast')
+    assert.equal(preview.serviceTier,null)
+    assert.equal(preview.serviceTierApplied,false)
+    assert.equal(stagePolicy(project,'review','red').project.serviceTier,undefined)
+  }
+  for (const serviceTier of [null,'','FAST','priority',false])
+    assert.throws(()=>activityModelSettings({serviceTier}),/Invalid service tier/)
 })
 
 test('automatic routing uses planning, risk and completed remediation as stage evidence', () => {

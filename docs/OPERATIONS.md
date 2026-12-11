@@ -44,6 +44,12 @@ Dependency release requires fresh reviewed prerequisite content. Split coordinat
 
 Tokens produce warnings at configured accounting milestones; they do not block execution. Stage-count and per-stage time limits still apply. Adjust limits through the displayed activity action without resetting recorded usage.
 
+In the activity's usage table, check **Stage provider** and **Codex speed** for the attempt in question. With `task.inspect {id}`, find its row in `usage.stages` and match its `attemptId` to the `runtime_selected` event when available. For example, `{"provider":"codex","requestedServiceTier":"fast","serviceTier":"fast","serviceTierApplied":true}` records a request for Fast. If the provider was Claude with the same preference, the row has `requestedServiceTier: "fast"`, `serviceTier: null` and `serviceTierApplied: false`. Older records can lack tier evidence. The rows attribute token usage to the original request. Account availability, observed speed and billing must be confirmed with the provider.
+
+If `review.ask-finding` returns an error after invoking the provider, open `task.inspect {id}` and find the `finding_question_rejected` event in `events`. Match its `data.attemptId` to the receipt in `task.findingQuestionFailures` and the row in `usage.stages`. The receipt's `requestedRuntime` shows the provider and speed selected for that attempt. The matching usage row shows any recorded tokens.
+
+If a focused-test triage response is rejected, read its own report with `task.test-report {taskId, baseline, mode, attemptReportId}`. Use the `baseline`, `mode` and `attemptReportId` from `task.tests.run` or, for automatic triage, from `task.inspect.task.testEvidence`. Look for `triageMeta.status: "triage_failed"`. Check `triageMeta.requestedRuntime` for the selected provider and tier, and `triageMeta.usage` for any token counts received before the error.
+
 ### Retry merge validation after review
 
 Use the activity detail or `task.inspect {id}` to check the reviewed baseline, open merge checks and their sources. If a tool or sandbox prevented a check from starting, read the recorded reason and use [workspace readiness diagnostics](#diagnose-workspace-validation-and-recover-an-installation) to restore the prerequisite. Use the configured host setup for integration services and confirm they are available when approving an integration run. A readiness check can confirm the tool is available. The pass still requires a validation result.
@@ -104,6 +110,22 @@ If the selected instruction branch is missing required procedures, setup lists t
 New projects default to automatic reasoning effort. Every stage requests medium unless a yellow-risk review requests high, or a red-risk activity requests high for planning, feature decomposition, PR splitting, quality and remediation, and xhigh for code review. In project settings, model and effort can be overridden independently per stage. For an existing project, select **Automático por etapa e risco** to opt in. Set the project model to `gpt-6.2-astra` to request Astra explicitly.
 
 For other layouts, **Opções do projeto → Usar fonte de instruções manual** preserves explicit directory/path/model/skill configuration. Custom worktree recipes can use `project.worktree.configure` through the CLI. Configure only trusted repositories: approving a wrapper enables that project-owned Node script for future environment creation.
+
+### Codex speed settings
+
+In project settings, open **Modelos por etapa** and set **Velocidade do Codex** (**Codex speed** in English) for each stage that should request Fast. In guided setup, preview the updated settings before saving. New activities inherit those saved choices by stage. Existing activities use their frozen project settings.
+
+To set Fast for a custom skill stage, add an entry such as `"skill:fixture": {"serviceTier":"fast"}` to `stageModels` in the `project.save` command input. Include the other stage entries you want to keep because the map replaces the saved settings. In guided setup, pass the same map to `project.setup-preview` and `project.setup` with the new preview digest on confirmation. The dashboard project forms preserve saved custom stage entries when you edit other settings. In the activity creation preview, check the speed for each custom step by its label and provider, even when several steps use the same skill.
+
+When creating an activity or editing an unfinished one under **Modelo e velocidade desta atividade** (**Activity model and speed**), use the same speed selector.
+
+- **Herdar velocidade** (**Inherit speed**) uses the stage's project setting, with Codex default if the stage has no preference.
+- **Padrão do Codex** (**Codex default**) explicitly requests the default tier and overrides inherited Fast.
+- **Fast** requests the Codex Fast tier. Check the stage preview to see whether its provider applies the setting. For example, a continuation that inherits Claude shows Fast as **Não aplicado** (**Not applied**) for that stage.
+
+To turn Fast off for an existing activity, choose **Codex default**. Choose **Inherit speed** to restore the frozen project setting, which may still request Fast. A change saved while an activity is queued or running takes effect at the next stage start. If that stage runs automatic test triage, the Factory applies the pending activity setting before triage. A change made during triage waits for the following stage. In `task.inspect`, compare `modelPreview` for the current settings, `scheduledModel` for any pending change and the recorded runtime for earlier attempts.
+
+Static verification used the installed `@openai/codex-sdk` and `@openai/codex`, both version `0.173.0`. The SDK declares `CodexOptions.config` in `dist/index.d.ts` and serializes it through `serializeConfigOverrides` and `toTomlValue` in `dist/index.js`, passing `--config service_tier="default"` or `--config service_tier="fast"` to the CLI. In the installed Linux x64 CLI, `vendor/x86_64-unknown-linux-musl/bin/codex` (SHA-256 `fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63`), static inspection confirmed that the CLI recognizes `default` and `fast`. The embedded catalog lists `fast` under `additional_speed_tiers` and labels the tier with ID `priority` as Fast. The Factory accepts `default` and `fast` as command inputs.
 
 ## Workspaces, validation and delivery
 

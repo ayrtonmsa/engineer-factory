@@ -135,6 +135,18 @@ export class Workflows {
     assert(!packet.conflicts.length || note.length > 0 && note.length <= 4000, 'Explain the base exception for the displayed selection.')
     return { ...packet, actor: 'local_operator', at: now(), ...(packet.conflicts.length ? { note } : {}) }
   }
+  activityProviderPolicy(input, parent) {
+    const inherited = parent?.project.providerPolicy
+    const policy = providerPolicy(this.store, {
+      provider: input.provider ?? inherited?.provider ?? (parent ? 'codex' : undefined),
+      stageProviders: input.stageProviders ?? inherited?.stages,
+      ...(input.useFactoryRouting === true ? { useFactoryRouting: true } : {}),
+    })
+    if (!input.provider && !input.stageProviders && inherited?.stageDefaults && !policy.stageDefaults) {
+      policy.stageDefaults = inherited.stageDefaults
+    }
+    return policy
+  }
   create(input, taskId = id(), replay = null) {
     const project = replay?.original.project ?? this.store.get('projects', input.projectId)
     project.activityModel = input.activityModel === undefined ? {} : activityModelSettings(input.activityModel)
@@ -237,15 +249,7 @@ export class Workflows {
     for (const key of dependencies) assert(this.store.get('tasks', key).projectId === project.id, 'Dependencies must belong to the project.')
     const parent = input.parentTaskId ? this.store.get('tasks', input.parentTaskId) : null
     assert(!parent || parent.projectId === project.id, 'Continuation belongs to another project.')
-    const inherited = parent?.project.providerPolicy
-    project.providerPolicy = providerPolicy(this.store, {
-      provider: input.provider ?? inherited?.provider ?? (parent ? 'codex' : undefined),
-      stageProviders: input.stageProviders ?? inherited?.stages,
-      ...(input.useFactoryRouting === true ? { useFactoryRouting: true } : {}),
-    })
-    if (!input.provider && !input.stageProviders && inherited?.stageDefaults && !project.providerPolicy.stageDefaults) {
-      project.providerPolicy.stageDefaults = inherited.stageDefaults
-    }
+    project.providerPolicy = this.activityProviderPolicy(input, parent)
     const feedbackIds = input.feedbackIds?.length ? input.feedbackIds : input.profile === 'improvement' ? this.store.list('feedback').filter(value => value.projectId === project.id && (!input.since || value.at >= input.since) && (!input.until || value.at <= input.until)).map(value => value.id) : []
     for (const key of feedbackIds) assert(this.store.get('feedback', key).projectId === project.id, 'Feedback belongs to another project.')
     let createdWorkspace = null
@@ -554,6 +558,12 @@ export class Workflows {
         delete task.lintVerification
         this.save(task,'lint_assessed',{evidence})
       }
+      // Automatic test triage is the first model call of this stage.
+      const scheduled = this.scheduledModel(task.id)
+      if (scheduled) {
+        this.saveActivityModel(task, scheduled.settings)
+        this.store.put('scheduled-models', { ...scheduled, pending: false })
+      }
       if (task.testBeforeReview && task.project?.testRecipes?.isolated && isReviewStage && task.testEvidence?.baseline !== task.baseline) {
         const preview = previewFocusedTests(task,'isolated',prepared?.context)
         const readiness = prepared?.report.checks.isolated
@@ -602,12 +612,6 @@ export class Workflows {
           return
         }
       }
-      const scheduled = this.scheduledModel(task.id)
-      if (scheduled) {
-        task.project.activityModel = scheduled.settings
-        this.save(task, 'activity_model_changed', { settings: scheduled.settings })
-        this.store.put('scheduled-models', { ...scheduled, pending: false })
-      }
       task.status = 'running'; task.attempts++; this.save(task, 'stage_started', { stage: task.stage })
       if (['documentation-check','openapi','documentation','quality','review','understanding'].includes(task.stage) && task.target === 'workspace') this.assertArtifacts(task)
 
@@ -620,16 +624,14 @@ export class Workflows {
         }
       }
       const feedback = task.feedbackIds.map(key => this.store.get('feedback', key))
-      const policy = stagePolicy(task.project, task.stage, task.risk, undefined, task)
-      const effectiveProject = policy.project
+      const { project: effectiveProject, escalation: _, ...selectedRuntime } = stagePolicy(task.project, task.stage, task.risk, undefined, task)
       task.context = this.contextProvider ? this.contextProvider(task) : []
       const triage = task.stage === 'backlog-triage'
       const routing = this.decisions && !triage && (!effectiveProject.provider || effectiveProject.provider === 'codex') ? await this.decisions.route(task, controller.signal, effectiveProject) : { project: effectiveProject, assessment: null }
       task.decisionAssessments ||= []
       if (routing.assessment) { task.decisionAssessments.push(routing.assessment); this.save(task, 'decision_assessed', routing.assessment) }
       assert(!controller.signal.aborted, 'Stage interrupted.')
-      const requestedRuntime = { ...(effectiveProject.provider && {provider:effectiveProject.provider}), stage: task.stage, model: routing.project.model || null, reasoning: routing.project.reasoning || 'medium', ...(policy.serviceTier ? { serviceTier: policy.serviceTier } : {}), ...(policy.reason ? { reason: policy.reason } : {}), source: routing.assessment?.applied ? 'decisions' : policy.source }
-      this.store.event(task, 'runtime_selected', requestedRuntime)
+      const requestedRuntime = { ...selectedRuntime, model: routing.project.model || null, reasoning: routing.project.reasoning || 'medium', source: routing.assessment?.applied ? 'decisions' : selectedRuntime.source }
       let reviewScopeDigest
       let promptTask = task
       let schema = analysisSkills[task.stage] ? analysisResultSchema : undefined
@@ -706,7 +708,8 @@ export class Workflows {
       const activeLocale = task.locale || factoryLocale(this.store)
       promptTask = { ...promptTask, locale: activeLocale }
       const packedReview = task.repeatedReviewId && effectiveProject.provider==='gemini'
-      const prompt = packedReview ? replayPrompt(promptTask,frozen,promptTask.requiredReviewPaths) : triage ? triagePrompt(promptTask, frozen) : stagePrompt(promptTask, task.project, frozen, task.stage, diagnose({ ...task.project, repository: task.cwd }, frozen.files), feedback, effectiveProject.provider ? null : this.store.path('snapshots', frozen.id))
+      const snapshotPath = effectiveProject.provider === 'codex' ? this.store.path('snapshots', frozen.id) : null
+      const prompt = packedReview ? replayPrompt(promptTask,frozen,promptTask.requiredReviewPaths) : triage ? triagePrompt(promptTask, frozen) : stagePrompt(promptTask, task.project, frozen, task.stage, diagnose({ ...task.project, repository: task.cwd }, frozen.files), feedback, snapshotPath)
       let outcome
       let correction = ''
       const previousInvalid = task.invalidOutputs?.findLast(item => item.stage === task.stage &&
@@ -728,7 +731,10 @@ export class Workflows {
         const reviewPaths = promptTask.requiredReviewPaths || promptTask.writablePaths || task.plan?.paths || []
         const relatedTests = routing.project.provider && routing.project.provider !== 'codex' && ['quality','review'].includes(task.stage)
           ? [...new Set((promptTask.changeEvidence?.testCandidates || []).map(item => item.path))].filter(path => !reviewPaths.includes(path)).slice(0, 6) : []
-        outcome = (!repair && recovered) || await this.model.run({ project: routing.project, evidence:{packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
+        const reuse = !repair && recovered
+        const attemptId = reuse ? null : id()
+        if (attemptId) this.store.event(task, 'runtime_selected', { ...requestedRuntime, attemptId })
+        outcome = reuse || await this.model.run({ project: routing.project, evidence:{packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
           prompt: prompt + correction, onEvent: event => {
             this.store.event(task, 'model', event)
             if (event.type !== 'usage') return
@@ -739,6 +745,7 @@ export class Workflows {
             const persisted = this.store.get('tasks', task.id)
             this.store.put('tasks', { ...persisted, tokens: task.tokens })
           } })
+        if (attemptId) outcome = { ...outcome, attemptId, requestedRuntime }
         } catch (error) {
           if (!(error instanceof InvalidReviewJson) || !['quality','review'].includes(task.stage)) throw error
           assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Review baseline changed.')
@@ -871,7 +878,7 @@ export class Workflows {
       }
       identifyFindings(task, result)
       assert(typeof result.summary === 'string' && Array.isArray(result.paths) && Array.isArray(result.proposals) && Array.isArray(result.findings), 'Invalid stage output.')
-      task.results.push({ stage: task.stage, baseline: task.baseline, at: now(), ...outcome, requestedRuntime, ...(reviewScopeDigest && {reviewScopeDigest}) })
+      task.results.push({ stage: task.stage, baseline: task.baseline, at: now(), ...outcome, ...(reviewScopeDigest && {reviewScopeDigest}) })
       this.save(task, 'stage_output_recorded', { stage: task.stage })
       assert(!controller.signal.aborted, 'Operation interrupted.')
       if (analysisSkills[task.stage]) {
@@ -1204,6 +1211,10 @@ export class Workflows {
       return task
     }
     if (this.scheduledModel(key)) this.store.put('scheduled-models', { id: key, pending: false })
+    return this.saveActivityModel(task, settings)
+  }
+
+  saveActivityModel(task, settings) {
     if (Object.keys(settings).length) task.project.activityModel = settings
     else delete task.project.activityModel
     this.save(task, 'activity_model_changed', { settings })
@@ -1228,7 +1239,7 @@ export class Workflows {
       } catch { continue }
       const recoveredFrom = {taskId:source.id, at:item.at, threadId:item.threadId}
       this.store.event(task, 'execution_output_recovered', recoveredFrom)
-      return {result, originalResult:item.result, recoveredFrom}
+      return {result, originalResult:item.result, recoveredFrom, ...(item.requestedRuntime && {requestedRuntime:item.requestedRuntime})}
     }
     return null
   }

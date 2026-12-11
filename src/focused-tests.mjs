@@ -7,6 +7,7 @@ import { assert, digest, id, now } from './files.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 import { stagePolicy } from './model-policy.mjs'
 import { providerName } from './provider-policy.mjs'
+import { usageBreakdown } from './usage.mjs'
 import { resolveValidationExecutable, validationSandbox } from './lint-preflight.mjs'
 
 const exec = promisify(execFile)
@@ -294,6 +295,15 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
       : task.project
     const policy = stagePolicy(baseProject, 'test-triage', task.risk || 'green', {}, task)
     const projectForStage = overrideReasoning ? { ...policy.project, reasoning: overrideReasoning } : policy.project
+    const requestedRuntime = {
+      stage: policy.stage,
+      provider: policy.provider,
+      model: policy.model,
+      reasoning: projectForStage.reasoning,
+      serviceTier: policy.serviceTier,
+      requestedServiceTier: policy.requestedServiceTier,
+      serviceTierApplied: policy.serviceTierApplied,
+    }
     const prompt = [
       `You are a read-only test failure triage stage. Write the summary and failure causes in ${proseLanguage(input.locale || task.locale)}.`,
       'Extract only failing tests and concise actionable causes from the redacted deterministic test output below.',
@@ -310,6 +320,7 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
       'STDERR:',
       stderr || '(empty)',
     ].join('\n')
+    let usage = null
     try {
       const response = await model.run({
         project: projectForStage,
@@ -318,20 +329,26 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
         prompt,
         schema: testTriageSchema,
         signal,
+        onEvent: event => {
+          if (event.type === 'usage' && usageBreakdown(event.usage)) usage = event.usage
+        },
       })
       triage = response.result
       triageMeta = {
         provider: policy.provider || 'codex',
+        requestedRuntime,
         model: response.reportedModel || response.requestedModel || policy.model || 'default',
         reasoning: projectForStage.reasoning || policy.reasoning,
-        usage: response.usage || null,
+        usage: response.usage || usage,
       }
     } catch (error) {
       if (signal?.aborted) throw error
       triageMeta = {
         provider: policy.provider || 'codex',
+        requestedRuntime,
         status: 'triage_failed',
         reason: error.message,
+        usage,
       }
     }
   }

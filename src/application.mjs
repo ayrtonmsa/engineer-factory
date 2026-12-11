@@ -185,12 +185,14 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     return activityProgress(task, events || (task.status === 'running' ? store.events(task.id) : []), proposals)
   }
   const routingPreviews = new Map()
+  const modelPreviewsByRisk = (project, decisionStatus) => Object.fromEntries(['green','yellow','red'].map(risk =>
+    [risk, modelPreview(project, risk, decisionStatus)]))
   async function command(name, input = {}) {
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
     if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
     const isReadCommand = ['overview','task.inspect','task.progress','task.report','task.review-html',
-      'task.lint-report','task.test-report','task.tests.preview','auth.inspect'].includes(name)
+      'task.lint-report','task.test-report','task.tests.preview','task.continuation-model-previews','auth.inspect'].includes(name)
     if (!isReadCommand && name !== 'question.cancel') {
       assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
     }
@@ -259,8 +261,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const projectViews = store.list('projects').map(project => {
           const currentCheckout = checkout(project.repository)
           const readiness = compact ? dashboard.readiness(project,currentCheckout) : projectReadiness(project,false,currentCheckout)
-          return {...project,readiness,currentCheckout,modelPreviews:Object.fromEntries(['green','yellow','red'].map(risk =>
-            [risk,modelPreview({...project,providerPolicy:defaultPolicy},risk,decisionStatus)]))}
+          return {...project,readiness,currentCheckout,modelPreviews:modelPreviewsByRisk({...project,providerPolicy:defaultPolicy},decisionStatus)}
         })
         const tasks = store.list('tasks').map(task => {
           const usage = taskUsage(task,store.stageUsageEvents(task.id))
@@ -608,6 +609,13 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       }
       case 'task.repeat-review': return workflows.repeatReview(input)
       case 'task.base-preview': return workflows.implementationBase(activitySource(input))
+      case 'task.continuation-model-previews': {
+        const parent = store.get('tasks', input.id)
+        assert(parent.projectId === input.projectId, 'Continuation belongs to another project.')
+        const project = store.get('projects', parent.projectId)
+        const inheritedPolicy = workflows.activityProviderPolicy({}, parent)
+        return modelPreviewsByRisk({ ...project, providerPolicy: inheritedPolicy, activityModel: {} }, decisions.status())
+      }
       case 'task.create': {
         assert(!input.rejectedPlanDigest && !input.continuePlanDigest, 'Use the rejected execution continuation command.')
         input = activitySource(input)
@@ -641,7 +649,12 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const tasks = store.list('tasks')
         const delivery = deliveryOverview(task, tasks, proposals)
         const handoff = handoffFor(task)
-        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel:workflows.scheduledModel(task.id)?.settings, flowMetrics:flowMetrics(task,events,proposals), task: {...task, handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: gitDelivery.reviewPacket(task) }
+        const pendingModel = workflows.scheduledModel(task.id)?.settings
+        const { serviceTierConfigured, serviceTier, ...pendingSettings } = pendingModel ?? {}
+        const scheduledModel = pendingModel && {
+          ...pendingSettings, ...(serviceTierConfigured === true ? { serviceTier } : {}),
+        }
+        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)

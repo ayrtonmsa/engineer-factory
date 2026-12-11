@@ -20,6 +20,7 @@ import { prepareReadMcpSession } from './factory-read-mcp.mjs'
 import { workspaceContext } from './workspace-context.mjs'
 import { assert } from './files.mjs'
 import { documentationSkill } from './documentation.mjs'
+import { validateServiceTier } from './model-policy.mjs'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -151,10 +152,14 @@ export class Model {
         const boundary = snapshotStage && project.provider === 'gemini' ? prompt.indexOf(section) : -1
         const packet = boundary < 0 ? prompt + context + advisory :
           prompt.slice(0,boundary) + advisory + context + prompt.slice(boundary)
-        const result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,...(['claude','gemini'].includes(project.provider) && {model:project.model || undefined,reasoning:project.reasoning})})
-        session?.verify()
-        const usage = normalizeUsage(receipt.usage, project.provider)
-        if (usage) onEvent?.({ type: 'usage', usage: { ...usage } })
+        let result, usage
+        try {
+          result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,...(['claude','gemini'].includes(project.provider) && {model:project.model || undefined,reasoning:project.reasoning})})
+          session?.verify()
+        } finally {
+          usage = normalizeUsage(receipt.usage, project.provider)
+          if (usage) onEvent?.({ type: 'usage', usage: { ...usage } })
+        }
         normalizeChanges(result, schema)
         if (omittedImages) {
           const gap = 'Imagens anexadas não foram enviadas ao Gemini (agy), que aceita somente texto nesta integração; a conferência visual permanece pendente.'
@@ -169,6 +174,7 @@ export class Model {
         }
       }
     }
+    const serviceTier = validateServiceTier(project.serviceTier === undefined ? 'default' : project.serviceTier)
     const session = this.local.prepareCodex()
     let hooks
     try {
@@ -178,7 +184,7 @@ export class Model {
       const { Codex } = await import('@openai/codex-sdk')
       return new Codex(options)
     })
-    const codex = await create({ env, config: { service_tier: 'default', ...(this.local.settings().codex.mode==='local'?{cli_auth_credentials_store:'file'}:{}), features: { memories: false, shell_tool: schema !== intentSchema }, project_doc_max_bytes: 0 } })
+    const codex = await create({ env, config: { service_tier: serviceTier, ...(this.local.settings().codex.mode==='local'?{cli_auth_credentials_store:'file'}:{}), features: { memories: false, shell_tool: schema !== intentSchema }, project_doc_max_bytes: 0 } })
     // A neutral cwd prevents target-worktree skill/config discovery from replacing the frozen source.
     const thread = codex.startThread({ sandboxMode: 'read-only', approvalPolicy: 'never', workingDirectory: this.directory, skipGitRepoCheck: true,
       networkAccessEnabled: false, webSearchMode: 'disabled', modelReasoningEffort: project.reasoning || 'medium',

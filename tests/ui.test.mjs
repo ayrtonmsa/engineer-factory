@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 import { profiles } from '../src/profiles.mjs'
 import { defaultInstructionPaths } from '../src/projects.mjs'
+import { modelPreview } from '../src/model-policy.mjs'
 
 async function makeSut(t, overrides = {}) {
   const dom = new JSDOM(readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'), { url: overrides.url || 'http://127.0.0.1:4328/' })
@@ -25,6 +26,7 @@ async function makeSut(t, overrides = {}) {
       baseRef: input.baseBranch || input.revision, headRef: input.headBranch || input.revision,
       baseSha: 'a'.repeat(40), headSha: input.gitSnapshotId === 'git-snapshot' ? 'bbb' : 'b'.repeat(40), profile: input.profile,
       expectedBranch: input.baseBranch || input.revision, workspaceBranch: input.workspaceBranch, conflicts: [], digest: 'base-choice-digest' }),
+    'task.continuation-model-previews': () => ({}),
     'task.create': input => { Object.assign(task, input, { status: 'draft' }); state.tasks = [task]; return task },
     'task.inspect': () => ({ task, proposals: [proposal], events: [], instructions: { source: project.instructionsRoot, digest: 'frozen', changed: false } }),
     'proposal.decide': input => { proposal.status = input.decision === 'approve' ? 'applied' : 'rejected'; return proposal },
@@ -587,16 +589,41 @@ test('model preview changes with task risk and never invents an executor model',
 })
 
 test('guided model settings preserve per-stage values without requiring JSON',async t=>{
-  const sut=await makeSut(t,{commands:{'project.save':input=>input}})
-  sut.state.projects[0].stageModels={execute:{model:'execution-model',reasoning:'high'}}
+  const sut=await makeSut(t,{commands:{
+    'project.save':input=>input,
+    'project.setup-preview':input=>({revision:'fixture',instructionsRef:input.instructionsRef,skills:[],missing:[],localMismatch:[],worktree:{},digest:'fixture'}),
+    'project.setup':input=>input,
+  }})
+  sut.state.projects[0].stageModels={
+    execute:{model:'execution-model',reasoning:'high',serviceTier:'fast'},
+    review:{serviceTier:'default'},
+    answer:{serviceTier:'fast'},
+    'skill:fixture':{serviceTier:'fast'},
+  }
+  sut.state.projects[0].stageServiceTierConfigured=true
   await sut.navigate('projects');await sut.click('Configurar')
   assert.equal(sut.document.querySelector('[name=model-execute]').value,'execution-model')
+  assert.equal(sut.document.querySelector('[name=serviceTier-execute]').value,'fast')
+  assert.equal(sut.document.querySelector('[name=serviceTier-review]').value,'default')
   sut.document.querySelector('[name=model-review]').value='review-model'
   await sut.click('Salvar projeto')
   const saved=sut.calls.find(call=>call.command==='project.save').input
   assert.deepEqual(saved.instructionPaths, ['AGENTS.md', 'docs'])
-  assert.deepEqual(saved.stageModels.execute,{model:'execution-model',reasoning:'high'})
-  assert.equal(saved.stageModels.review.model,'review-model')
+  assert.deepEqual(saved.stageModels,{
+    execute:{model:'execution-model',reasoning:'high',serviceTier:'fast'},
+    review:{model:'review-model',serviceTier:'default'},
+    answer:{serviceTier:'fast'},
+    'skill:fixture':{serviceTier:'fast'},
+  })
+
+  await sut.click('Configurar')
+  await sut.click('Usar instruções de uma branch')
+  sut.document.querySelector('[name=name]').value='Renamed project'
+  await sut.click('Conferir branch')
+  await sut.click('Atualizar configuração')
+  const guided = sut.calls.find(call=>call.command==='project.setup').input
+  assert.equal(guided.name,'Renamed project')
+  assert.deepEqual(guided.stageModels['skill:fixture'],{serviceTier:'fast'})
 })
 
 test('guided Jira site selection and test link prefill a task without creating it',async t=>{
@@ -1552,8 +1579,17 @@ test('split parent keeps child navigation and next dependency action prominent',
 })
 
 test('new project setup reviews branch capabilities and binds saving to the displayed digest',async t=>{
-  const sut=await makeSut(t,{commands:{'project.setup-preview':input=>({revision:'pinned-develop',instructionsRef:input.instructionsRef,skills:['repo-plan'],missing:[],localMismatch:[],worktree:{createScript:'scripts/worktree.cjs'},digest:'setup-digest'}),'project.setup':input=>input}})
+  const sut=await makeSut(t,{
+    state:{defaultProvider:'codex',factoryRouting:{defaultProvider:'gemini',stages:{review:{provider:'claude'}}}},
+    commands:{'project.setup-preview':input=>({revision:'pinned-develop',instructionsRef:input.instructionsRef,skills:['repo-plan'],missing:[],localMismatch:[],worktree:{createScript:'scripts/worktree.cjs'},digest:'setup-digest'}),'project.setup':input=>input},
+  })
   await sut.navigate('projects');await sut.click('Adicionar projeto');sut.document.querySelector('[name=repository]').value='/fixture/new';assert.equal(sut.document.querySelector('[name=instructionsRef]').value,'develop')
+  for (const [stage,provider] of [['review','claude'],['execute','gemini']]) {
+    const tier = sut.document.querySelector('[name=serviceTier-'+stage+']')
+    assert.ok(tier.closest('.card').textContent.includes(provider+' · Não se aplica'))
+    tier.value='fast';tier.onchange()
+    assert.ok(tier.closest('.card').textContent.includes(provider+' · Não aplicado · Fast'))
+  }
   await sut.click('Conferir branch');assert.match(sut.document.querySelector('dialog').textContent,/pinned-develop/);assert.equal(sut.calls.some(c=>c.command==='project.setup'),false)
   await sut.click('Cadastrar projeto');const call=sut.calls.find(c=>c.command==='project.setup');assert.equal(call.input.digest,'setup-digest');assert.equal(call.input.instructionsRef,'develop')
 })
@@ -1868,10 +1904,163 @@ test('activity creation defaults to project routing at the standard tier', async
   const sut = await makeSut(t)
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
   sut.document.querySelector('[name=goal]').value = 'Bounded feature'
-  const fast = sut.document.querySelector('[name=activityFast]')
-  assert.equal(fast,null)
+  const tier = sut.document.querySelector('[name=activityServiceTier]')
+  assert.equal(tier.value,'')
+  assert.equal(tier.selectedOptions[0].textContent,'Herdar velocidade')
   await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
   assert.deepEqual(sut.calls.find(call=>call.command==='task.create').input.activityModel,{})
+})
+
+test('activity speed updates the English provider preview and round trips through the editor', async t=>{
+  const sut=await makeSut(t,{commands:{'task.model':({activityModel})=>{
+    sut.task.project={...sut.task.project,activityModel:{...activityModel,serviceTierConfigured:true}}
+    return sut.task
+  }}})
+  const project = sut.state.projects[0]
+  project.stageModels = { execute: { model: 'fixture-model', reasoning: 'low' } }
+  project.modelPreviews = { yellow: modelPreview(project, 'yellow') }
+  await sut.navigate('tasks');await sut.click('EN');await sut.click('New feature')
+  const tier=sut.document.querySelector('[name=activityServiceTier]')
+  assert.equal(tier.selectedOptions[0].textContent,'Inherit speed')
+  tier.value='fast';tier.onchange()
+  const preview=sut.document.querySelector('[data-model-preview]')
+  assert.match(preview.textContent,/Codex speed/)
+  assert.match(preview.textContent,/Fast/)
+  const provider=sut.document.querySelector('[name=provider-execute]')
+  const stageProviders=provider.closest('details')
+  const routingPanel=stageProviders.parentElement
+  routingPanel.open=true
+  stageProviders.open=true
+  provider.value='claude';provider.onchange()
+  assert.equal(routingPanel.open,true)
+  assert.equal(stageProviders.open,true)
+  assert.match(preview.textContent,/Not applied · Fast/)
+  const execute = [...preview.querySelectorAll('tr')].find(row => row.cells[0].textContent === 'Implementation')
+  assert.ok(execute)
+  assert.deepEqual([...execute.cells].slice(1, 4).map(cell => cell.textContent), ['fixture-model', 'low', 'Not applied · Fast'])
+  sut.document.querySelector('[name=goal]').value='Bounded feature'
+  await sut.click('Fetch base and review commits');await sut.click('Create activity')
+  assert.deepEqual(sut.calls.find(call=>call.command==='task.create').input.activityModel,{serviceTier:'fast'})
+  const editor=sut.document.querySelector('[name=activityServiceTier]')
+  editor.value='default';editor.onchange()
+  await sut.click('Save activity settings')
+  assert.deepEqual(sut.calls.find(call=>call.command==='task.model').input.activityModel,{serviceTier:'default'})
+  assert.equal(sut.document.querySelector('[name=activityServiceTier]').value,'default')
+})
+
+test('the activity editor reads and clears a pending speed selection', async t => {
+  let scheduledModel = { serviceTier: 'fast' }
+  const sut = await makeSut(t, { commands: {
+    'task.inspect': () => ({ task: sut.task, scheduledModel, proposals: [], events: [], instructions: { source: '/fixture' } }),
+    'task.model': ({ activityModel }) => { scheduledModel = activityModel; return sut.task },
+  } })
+  sut.task.status = 'queued'
+  sut.task.project = { ...sut.task.project, activityModel: { serviceTier: 'default', serviceTierConfigured: true } }
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Abrir atividade')
+  const tier = () => sut.document.querySelector('[name=activityServiceTier]')
+  assert.equal(tier().value, 'fast')
+  assert.match(sut.document.querySelector('dialog').textContent, /Velocidade agendada · Fast/)
+  tier().value = ''; tier().onchange()
+  await sut.click('Salvar configuração da atividade')
+  assert.deepEqual(sut.calls.find(call => call.command === 'task.model').input.activityModel, {})
+  assert.equal(tier().value, '')
+  assert.match(sut.document.querySelector('dialog').textContent, /Velocidade agendada · Herdar velocidade/)
+})
+
+test('custom activity creation previews the model, effort and speed of each selected step', async t => {
+  const sut = await makeSut(t)
+  const project = sut.state.projects[0]
+  const stage = 'skill:fixture'
+  project.customActivities = [{ id: 'fixture-flow', label: 'Fixture flow', target: 'read', steps: [
+    { stage, label: 'Fixture Codex', provider: 'codex', model: 'gpt-6.2-astra', reasoning: 'high' },
+    { stage, label: 'Fixture Claude', provider: 'claude', model: 'sonnet', reasoning: 'low' },
+    { stage: 'answer', label: 'Fixture answer', model: 'gemini-4-neon-medium', reasoning: 'high' },
+  ] }]
+  project.stageServiceTierConfigured = true
+  project.stageModels = {
+    [stage]: { model: 'gpt-6.2-sol', reasoning: 'medium', serviceTier: 'fast' },
+    answer: { model: 'gpt-6.2-sol', serviceTier: 'fast' },
+  }
+  project.modelPreviews = { yellow: modelPreview(project, 'yellow') }
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=taskIntent][value="custom:fixture-flow"]').click()
+  const rows = () => [...sut.document.querySelectorAll('[data-model-preview] tr')].slice(1)
+    .map(row => [...row.cells].slice(0, 4).map(cell => cell.textContent))
+  assert.deepEqual(rows(), [
+    ['Fixture Codex', 'gpt-6.2-astra', 'high', 'Fast'],
+    ['Fixture Claude', 'sonnet', 'low', 'Não aplicado · Fast'],
+    ['Fixture answer', 'gpt-6.2-sol', 'high', 'Fast'],
+  ])
+
+  const provider = sut.document.querySelector('[name=provider-answer]')
+  provider.value = 'gemini'; provider.onchange()
+  const tier = sut.document.querySelector('[name=activityServiceTier]')
+  tier.value = 'default'; tier.onchange()
+  const model = sut.document.querySelector('[name=activityModel]')
+  model.value = 'gpt-6.2-sol'; model.oninput()
+  const effort = [...model.parentElement.parentElement.querySelectorAll('select')]
+    .find(select => [...select.options].some(option => option.value === 'ultra'))
+  effort.value = 'medium'; effort.onchange()
+  assert.deepEqual(rows(), [
+    ['Fixture Codex', 'gpt-6.2-sol', 'medium', 'Padrão do Codex'],
+    ['Fixture Claude', 'sonnet', 'low', 'Não aplicado · Padrão do Codex'],
+    ['Fixture answer', 'gemini-4-neon-medium', 'high', 'Não aplicado · Padrão do Codex'],
+  ])
+})
+
+test('continuation speed preview and submission use the parent provider policy', async t => {
+  const frozenRoute = { provider: 'claude', model: 'sonnet', reasoning: 'high' }
+  const activeRoute = { ...frozenRoute, reasoning: 'low' }
+  const parentPolicy = {
+    provider: 'claude', stages: { execute: 'claude', review: 'codex' },
+    stageDefaults: { execute: frozenRoute },
+  }
+  const sut = await makeSut(t, { commands: {
+    'task.continuation-model-previews': () => ({
+      yellow: modelPreview({ ...sut.state.projects[0], providerPolicy: parentPolicy }, 'yellow'),
+    }),
+  } })
+  const project = sut.state.projects[0]
+  sut.state.factoryRouting = { defaultProvider: 'codex', stages: { execute: activeRoute } }
+  project.modelPreviews = { yellow: modelPreview({ ...project, providerPolicy: {
+    provider: 'codex', stages: { execute: 'claude' }, stageDefaults: { execute: activeRoute },
+  } }, 'yellow') }
+  sut.task.project = { ...project, providerPolicy: parentPolicy }
+  sut.task.workspaceId = 'workspace'
+  const { project: _, ...card } = sut.task
+  sut.state.tasks = [card]
+  sut.state.workspaces = [{ id: 'workspace', projectId: project.id, path: '/fixture/workspace' }]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  await sut.click('Criar continuação')
+
+  const tier = sut.document.querySelector('[name=activityServiceTier]')
+  tier.value = 'fast'; tier.onchange()
+  const runtime = label => {
+    const row = [...sut.document.querySelectorAll('[data-model-preview] tr')].find(row => row.cells[0].textContent === label)
+    return [...row.cells].slice(1, 4).map(cell => cell.textContent)
+  }
+  assert.deepEqual(sut.calls.filter(call => call.command === 'task.continuation-model-previews').map(call => call.input),
+    [{ id: card.id, projectId: project.id }])
+  assert.deepEqual(runtime('Implementação'), ['sonnet', 'high', 'Não aplicado · Fast'])
+  assert.equal(runtime('Code review')[2], 'Fast')
+
+  const provider = sut.document.querySelector('[name=provider-execute]')
+  provider.value = 'codex'; provider.onchange()
+  assert.equal(runtime('Implementação')[2], 'Fast')
+  provider.value = 'claude'; provider.onchange()
+  assert.deepEqual(runtime('Implementação'), ['claude', 'default', 'Não aplicado · Fast'])
+  provider.value = ''; provider.onchange()
+  assert.deepEqual(runtime('Implementação'), ['sonnet', 'high', 'Não aplicado · Fast'])
+  assert.equal(runtime('Code review')[2], 'Fast')
+
+  await sut.click('Criar atividade')
+  const { input } = sut.calls.find(call => call.command === 'task.create')
+  assert.equal(input.parentTaskId, card.id)
+  assert.equal(Object.hasOwn(input, 'provider'), false)
+  assert.equal(Object.hasOwn(input, 'stageProviders'), false)
+  assert.deepEqual(input.activityModel, { serviceTier: 'fast' })
 })
 
 test('a desktop notification opens the named activity in its project', async t=>{

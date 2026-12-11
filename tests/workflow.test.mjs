@@ -12,6 +12,7 @@ import { Store } from '../src/store.mjs'
 import { Projects } from '../src/projects.mjs'
 import { Workflows } from '../src/workflows.mjs'
 import { assessActivityLint } from '../src/activity-lint.mjs'
+import { taskUsage } from '../src/usage.mjs'
 import { validateTestRecipes } from '../src/focused-tests.mjs'
 import { ScopeDecisions } from '../src/scope-decisions.mjs'
 import { TaskRecovery } from '../src/task-recovery.mjs'
@@ -183,7 +184,9 @@ test('first plan approval binds the selected model to one task and checks both r
   assert.throws(() => approve('stale', runnerChange), /Plan is not pending/)
   approve(planned.plan.digest, runnerChange)
   const actual = await settled(sut, task.id, 'awaiting_changes_approval')
-  assert.deepEqual(actual.results.at(-1).requestedRuntime, { stage: 'execute', ...activityModel, serviceTier:'default', source: 'activity' })
+  assert.deepEqual(actual.results.at(-1).requestedRuntime, {
+    stage:'execute', provider:'codex', ...activityModel, requestedServiceTier:'fast', serviceTierApplied:true, source:'activity',
+  })
   assert.equal(sut.store.get('projects', task.projectId).activityModel, undefined)
   assert.deepEqual(actual.plan.approval.runnerChange, runnerChange)
 })
@@ -548,7 +551,7 @@ test('new stages select frozen project skills and never read changed live guidan
     writeFileSync(join(directory,'SKILL.md'),'Original frozen procedure: '+name)
   }
   writeFileSync(join(sut.workspace.path,'file.txt'),'pending simplification')
-  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Bounded feature'})
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Bounded feature',provider:'codex'})
   for(const name of ['repo-simplify','repo-delivery-understanding'])writeFileSync(join(sut.repository,'.codex/skills',name,'SKILL.md'),'STALE REPLACEMENT MUST NOT LOAD')
   sut.workflows.enqueue(task.id)
   const planned=await settled(sut,task.id,'awaiting_plan_approval')
@@ -558,6 +561,8 @@ test('new stages select frozen project skills and never read changed live guidan
     const prompt=sut.prompts.find(value=>value.includes('\nSTAGE INSTRUCTIONS\n$'+name+'\n'))
     assert.ok(prompt)
     assert.ok(prompt.includes('Original frozen procedure: '+name))
+    assert.ok(prompt.includes('immutable JSON snapshot '+JSON.stringify(sut.store.path('snapshots',task.snapshotId))))
+    assert.doesNotMatch(prompt,/Use verified HTTP contracts\./)
     assert.equal(prompt.includes('STALE REPLACEMENT MUST NOT LOAD'),false)
   }
 })
@@ -943,16 +948,79 @@ for (const scenario of ['only tests planned','mixed plan only tests changed','pr
   })
 }
 
-test('changing model while running affects only subsequent stages and keeps Fast disabled', async t => {
+test('automatic test triage uses the speed queued for Quality and defers changes during triage', async t => {
+  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [change('file.txt', 'after')] }), result(), result(), result()])
+  const { recipes, digest } = validateTestRecipes({ isolated: { command: 'node', args: ['{paths}'] } })
+  sut.store.put('projects', { ...sut.project, testRecipes: recipes, testRecipesDigest: digest })
+  sut.workflows.workspaceDependencies.focusedSandboxProbe = async () => true
+  sut.workflows.focusedTestRunner = async () => ({
+    exitCode: 1, durationMs: 1, stdout: '', stderr: 'AssertionError: fixture failed',
+  })
+  const task = sut.workflows.create({
+    projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Review a failed test',
+    lintBeforeReview: false, activityModel: { serviceTier: 'fast' },
+  })
+  assert.equal(task.testBeforeReview, true)
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  const triageTiers = []
+  sut.workflows.model.run = async input => {
+    if (input.evidence?.testTriage) {
+      triageTiers.push(input.project.serviceTier)
+      sut.workflows.configureActivityModel(task.id, { serviceTier: 'fast' })
+      return { result: { summary: 'Fixture test failed', failures: [] } }
+    }
+    const outcome = await run(input)
+    if (sut.store.get('tasks', task.id).stage === 'documentation-check') sut.workflows.concurrency = 0
+    return outcome
+  }
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut, task.id, 'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id, planned.plan.digest, 'Approve fixture scope')
+  await approveNext(sut, task.id)
+
+  const queued = await settled(sut, task.id, 'queued')
+  assert.equal(queued.stage, 'quality')
+  sut.workflows.configureActivityModel(task.id, { serviceTier: 'default' })
+  assert.equal(sut.workflows.scheduledModel(task.id).settings.serviceTier, 'default')
+  sut.workflows.concurrency = 1
+  sut.workflows.pump()
+
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.deepEqual(triageTiers, ['default'])
+  assert.equal(done.testEvidence.triageMeta.requestedRuntime.serviceTier, 'default')
+  assert.equal(done.results.find(row => row.stage === 'quality').requestedRuntime.serviceTier, 'default')
+  assert.equal(done.results.find(row => row.stage === 'review').requestedRuntime.serviceTier, 'fast')
+  assert.equal(sut.workflows.scheduledModel(task.id), null)
+})
+
+test('changing speed while running preserves the in-flight attempt and affects the next stage', async t => {
   const sut = makeSut(t,[result({paths:['file.txt']}),result({proposals:[change('file.txt','after')]})])
   const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'hotfix',goal:'Fixture',activityModel:{}})
+  const usage={input_tokens:10,cached_input_tokens:4,output_tokens:3}
+  const run=sut.workflows.model.run.bind(sut.workflows.model)
+  const executorTiers = []
+  sut.workflows.model.run=async input=>{
+    executorTiers.push(input.project.serviceTier)
+    input.onEvent({type:'usage',usage})
+    return {...await run(input),usage,threadId:null}
+  }
   sut.workflows.enqueue(task.id)
   sut.workflows.configureActivityModel(task.id,{ model:'another-model',reasoning:'high',serviceTier:'fast' })
+  assert.throws(()=>sut.workflows.configureActivityModel(task.id,{serviceTier:null}),/Invalid service tier/)
+  assert.equal(sut.workflows.scheduledModel(task.id).settings.serviceTier,'fast')
   const planned = await settled(sut,task.id,'awaiting_plan_approval')
   assert.equal(planned.results[0].requestedRuntime.serviceTier,'default')
   sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve')
   const done = await settled(sut,task.id,'awaiting_changes_approval')
-  assert.equal(done.results[1].requestedRuntime.serviceTier,'default')
+  assert.equal(done.results[1].requestedRuntime.serviceTier,'fast')
+  assert.deepEqual(executorTiers, ['default', 'fast'])
+  const recorded=taskUsage(done,sut.store.events(task.id))
+  assert.deepEqual(recorded,taskUsage(done,sut.store.stageUsageEvents(task.id)))
+  assert.equal(recorded.total,26)
+  assert.equal(recorded.cached,8)
+  assert.deepEqual(recorded.stages.map(row=>[row.stage,row.provider,row.serviceTier]),[
+    ['plan','codex','default'], ['execute','codex','fast'],
+  ])
   assert.equal(done.results[1].requestedRuntime.model,'another-model')
   assert.equal(done.results[1].requestedRuntime.reasoning,'high')
   assert.equal(sut.workflows.scheduledModel(task.id),null)
@@ -1351,7 +1419,9 @@ test('recovers a complete recorded execution with repeated identical removals th
     proposals:[{title:'Remove fixture',reason:'Obsolete',changes:[deletion,deletion]}]})
   // Simulate a previously recorded failure, after this exact plan's approval.
   const failed = {...waiting,status:'failed',stage:'execute',plan:{...waiting.plan,approval:{at:waiting.createdAt,digest:waiting.plan.digest}},
-    invalidOutputs:[{stage:'execute',baseline:waiting.baseline,at:waiting.updatedAt,result:valid}]}
+    invalidOutputs:[{stage:'execute',baseline:waiting.baseline,at:waiting.updatedAt,result:valid,
+      requestedRuntime:{stage:'execute',provider:'codex',serviceTier:'fast',requestedServiceTier:'fast',serviceTierApplied:true},
+      usage:{input_tokens:5,output_tokens:1}}]}
   sut.store.put('tasks',failed)
   const cont = sut.workflows.create({projectId:task.projectId,workspaceId:task.workspaceId,parentTaskId:task.id,
     profile:task.profile,goal:task.goal,continuePlanDigest:waiting.plan.digest})
@@ -1359,6 +1429,9 @@ test('recovers a complete recorded execution with repeated identical removals th
   const recovered = await settled(sut,cont.id,'awaiting_changes_approval')
   assert.equal(sut.prompts.length,1)
   assert.equal(recovered.results.at(-1).recoveredFrom.taskId,task.id)
+  assert.equal(recovered.results.at(-1).requestedRuntime.serviceTier,'fast')
+  assert.equal(taskUsage(recovered,sut.store.stageUsageEvents(cont.id)).total,0)
+  assert.equal(sut.store.events(cont.id).some(event=>event.type==='runtime_selected'),false)
   assert.equal(sut.store.get('proposals',recovered.proposalIds[0]).changes.length,1)
   assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
   assert.equal(sut.store.get('tasks',task.id).invalidOutputs[0].result.proposals[0].changes.length,2)

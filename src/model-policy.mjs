@@ -1,5 +1,10 @@
 import { assert } from './files.mjs'
-import { currentCustomStep } from './custom-activities.mjs'
+import { currentCustomStep, isSkillStage } from './custom-activities.mjs'
+
+export function validateServiceTier(value) {
+  assert(value === 'default' || value === 'fast', 'Invalid service tier. Use default or fast.')
+  return value
+}
 
 export function activityModelSettings(value) {
   assert(value && typeof value === 'object' && !Array.isArray(value) &&
@@ -7,9 +12,11 @@ export function activityModelSettings(value) {
   const { model, reasoning, serviceTier } = value
   assert(model === undefined || typeof model === 'string' && /^[a-zA-Z0-9._-]{1,100}$/.test(model), 'Invalid activity model.')
   assert(reasoning === undefined || ['minimal','low','medium','high','xhigh','max','ultra','persistent'].includes(reasoning), 'Invalid activity reasoning effort.')
-  assert(serviceTier === undefined || ['default','fast'].includes(serviceTier), 'Invalid activity service tier.')
-  // Old clients and saved continuations can still send the former Fast option.
-  return { ...(model ? {model} : {}), ...(reasoning ? {reasoning} : {}) }
+  return {
+    ...(model ? { model } : {}),
+    ...(reasoning ? { reasoning } : {}),
+    ...(Object.hasOwn(value, 'serviceTier') ? { serviceTier: validateServiceTier(serviceTier), serviceTierConfigured: true } : {}),
+  }
 }
 // One policy for execution and operator previews; provider defaults remain unknown.
 export const modelStages = ['backlog-triage','commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','simplify','documentation-check','openapi','documentation','quality','review','remediate','test-triage','understanding','answer','propose','draft-pr']
@@ -102,12 +109,23 @@ function automaticSelection(stage, risk, task) {
 export function stagePolicy(project, stage, risk = 'yellow', decisions = {}, task) {
   const customStep = currentCustomStep(task, stage)
   const stageDefault = project.providerPolicy?.stageDefaults?.[stage] || null
-  const provider = customStep?.provider ?? project.providerPolicy?.stages?.[stage] ?? stageDefault?.provider ?? project.providerPolicy?.provider
+  const provider = customStep?.provider ?? project.providerPolicy?.stages?.[stage] ?? stageDefault?.provider ?? project.providerPolicy?.provider ?? 'codex'
   // Routed model and effort belong to the routed provider; another selected provider must not inherit them.
-  const routedDefault = stageDefault && stageDefault.provider === (provider || 'codex') ? stageDefault : null
-  const settings = activityModelSettings(project.activityModel || {})
-  if (provider && provider !== 'codex') {
-    const stageOverride = project.stageModels?.[stage]
+  const routedDefault = stageDefault?.provider === provider ? stageDefault : null
+  const { serviceTier: activityTier, serviceTierConfigured, ...activitySettings } = project.activityModel || {}
+  const settings = activityModelSettings(activitySettings)
+  const stageOverride = project.stageModels?.[stage]
+  // Older snapshots could carry a tier that never took effect.
+  const requestedServiceTier = (serviceTierConfigured === true ? activityTier : undefined) ??
+    (project.stageServiceTierConfigured === true ? stageOverride?.serviceTier : undefined) ?? null
+  const isCodex = provider === 'codex'
+  const tier = {
+    requestedServiceTier,
+    serviceTier: isCodex ? requestedServiceTier ?? 'default' : null,
+    serviceTierApplied: isCodex,
+  }
+  if (!isCodex) {
+    const { serviceTier: _, ...providerProject } = project
     const activityModel = compatibleModel(provider, settings.model)
     const stepModel = compatibleModel(provider, customStep?.model)
     const stageModel = compatibleModel(provider, stageOverride?.model)
@@ -129,13 +147,13 @@ export function stagePolicy(project, stage, risk = 'yellow', decisions = {}, tas
       reasoning,
       source,
       ...(reason ? { reason } : {}),
-      project: { ...project, provider, model, reasoning },
+      ...tier,
+      project: { ...providerProject, provider, model, reasoning },
     }
   }
   const automatic = project.automaticRouting && automaticSelection(stage, risk, task)
-  const override = project.stageModels?.[stage]
-  const overrideModel = compatibleModel('codex', override?.model)
-  const overrideReasoning = !override?.model || overrideModel ? override?.reasoning : null
+  const overrideModel = compatibleModel('codex', stageOverride?.model)
+  const overrideReasoning = !stageOverride?.model || overrideModel ? stageOverride?.reasoning : null
   const protectedStage = risk !== 'green' && ['quality','review','remediate','simplify'].includes(stage)
   const riskModel = protectedStage && compatibleModel('codex', project.riskModel)
   const stepModel = compatibleModel('codex', customStep?.model)
@@ -144,7 +162,7 @@ export function stagePolicy(project, stage, risk = 'yellow', decisions = {}, tas
   const codexSettings = codexSettingsModel
     ? settings
     : !settings.model && settings.reasoning ? { reasoning: settings.reasoning } : {}
-  const routedCodex = !riskModel && !stepModel && !overrideModel && routedDefault?.provider === 'codex' ? routedDefault : null
+  const routedCodex = !riskModel && !stepModel && !overrideModel ? routedDefault : null
   const cheapCodexTriage = stage === 'test-triage' && !riskModel && !stepModel && !overrideModel && !routedCodex && !automatic && !projectModel
     ? cheapestModelForProvider('codex')
     : null
@@ -165,15 +183,57 @@ export function stagePolicy(project, stage, risk = 'yellow', decisions = {}, tas
     reasoning = customStep?.reasoning || 'high'
   }
   if (stage === 'backlog-triage') {
-    const effective = { ...project, model: routedCodex?.model || 'gpt-6.2-sol', reasoning: routedCodex?.reasoning || 'medium', ...(overrideModel ? { model: overrideModel } : {}), ...(overrideReasoning ? { reasoning: overrideReasoning } : {}), ...codexSettings, serviceTier:'default' }
-    return { stage, model:effective.model, reasoning:effective.reasoning, source:codexSettings.model ? 'activity' : overrideModel ? 'stage' : routedCodex ? 'factory_routing' : 'automatic',
-      serviceTier:effective.serviceTier, escalation:null, project:effective }
+    const effective = {
+      ...project,
+      provider,
+      model: overrideModel || routedCodex?.model || 'gpt-6.2-sol',
+      reasoning: overrideReasoning || routedCodex?.reasoning || 'medium',
+      ...codexSettings,
+      serviceTier: tier.serviceTier,
+    }
+    return { stage, provider, model:effective.model, reasoning:effective.reasoning, source:codexSettings.model ? 'activity' : overrideModel ? 'stage' : routedCodex ? 'factory_routing' : 'automatic',
+      ...tier, escalation:null, project:effective }
   }
-  const effective = { ...project, model, reasoning, ...codexSettings, serviceTier:'default' }
+  const effective = { ...project, provider, model, reasoning, ...codexSettings, serviceTier: tier.serviceTier }
   const escalation = !effective.model && stage !== 'plan' && decisions.enabled && decisions.mode === 'active' && decisions.operations?.includes('model_routing') ? decisions.escalatedModel || null : null
   const reason = automatic && !codexSettings.model && !routedCodex ? automatic.reason : cheapCodexTriage && !codexSettings.model ? 'test-triage' : routedCodex && !codexSettings.model ? 'factory-routing' : undefined
-  return { stage, model: effective.model || null, reasoning: effective.reasoning || 'medium', source: codexSettings.model ? 'activity' : source, ...(reason ? { reason } : {}), serviceTier:effective.serviceTier, escalation, project: effective }
+  return { stage, provider, model: effective.model || null, reasoning: effective.reasoning || 'medium', source: codexSettings.model ? 'activity' : source, ...(reason ? { reason } : {}), ...tier, escalation, project: effective }
 }
 export function modelPreview(project, risk, decisions, task) {
-  return modelStages.map(stage => { const { project: _, ...record } = stagePolicy(project, stage, risk, decisions, task); return record })
+  const preview = (stage, context = task, previewProject = project) => {
+    const { project: _, ...record } = stagePolicy(previewProject, stage, risk, decisions, context)
+    return record
+  }
+  if (task) {
+    if (!task.customSteps?.length) return modelStages.map(stage => preview(stage))
+    const custom = task.customSteps.map(({ stage, label }, stageIndex) => ({
+      ...preview(stage, { ...task, stageIndex }), stageIndex, label,
+    }))
+    const stages = new Set(custom.map(record => record.stage))
+    return [...custom, ...modelStages.filter(stage => !stages.has(stage)).map(stage => preview(stage))]
+  }
+  // Explicit routing can bypass factory defaults. Resolve these variants with the execution policy.
+  const unroutedModels = (record, context, providers = Object.keys(PROVIDER_TIERS)) => {
+    const { stage } = record
+    return Object.fromEntries(providers
+      .filter(provider => provider !== record.provider || project.providerPolicy?.stageDefaults?.[stage]?.provider === provider)
+      .map(provider => {
+        const { model, reasoning, source, reason = null, escalation = null } =
+          preview(stage, context, { ...project, providerPolicy: { provider } })
+        return [provider, { model, reasoning, source, reason, escalation }]
+      }))
+  }
+  const activities = project.customActivities || []
+  const custom = activities.flatMap(({ id, steps }) => steps.map(({ stage, label, provider: stepProvider }, stageIndex) => {
+    const context = { customSteps: steps, stageIndex }
+    const record = preview(stage, context)
+    const unrouted = unroutedModels(record, context, stepProvider ? [stepProvider] : undefined)
+    return { ...record, customActivityId: id, stageIndex, label, unrouted }
+  }))
+  const skillStages = new Set(custom.map(({ stage }) => stage).filter(isSkillStage))
+  const standard = modelStages.map(stage => {
+    const record = preview(stage)
+    return { ...record, unrouted: unroutedModels(record) }
+  })
+  return standard.concat([...skillStages].map(stage => preview(stage)), custom)
 }

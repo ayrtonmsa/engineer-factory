@@ -1,4 +1,5 @@
 import { isSkillStage, validateCustomActivities } from './custom-activities.mjs'
+import { modelStages, validateServiceTier } from './model-policy.mjs'
 import { skillPath as resolveSkillPath, skillRootPrefixes } from './skill-paths.mjs'
 import { prTemplatePaths } from './pr-template.mjs'
 import { hookPackage, hookPaths } from './agent-hooks.mjs'
@@ -188,6 +189,24 @@ export function projectInstructionSelection(input, previous, instructionsRoot) {
   return { instructionPaths, entryInstruction, requiredInstructionPaths }
 }
 
+export function stageModelSettings(input, previous) {
+  const inherited = input === undefined
+  const stages = (inherited ? previous?.stageModels : input) ?? {}
+  assert(stages && typeof stages === 'object' && !Array.isArray(stages), 'Invalid per-stage model configuration.')
+  return Object.fromEntries(Object.entries(stages).map(([stage, value]) => {
+    assert((modelStages.includes(stage) || isSkillStage(stage)) && value && typeof value === 'object' && !Array.isArray(value),
+      'Invalid per-stage model configuration.')
+    const { serviceTier, ...settings } = value
+    const hasTier = (!inherited || previous?.stageServiceTierConfigured === true) && Object.hasOwn(value, 'serviceTier')
+    if (hasTier) validateServiceTier(serviceTier)
+    assert((settings.model !== undefined || settings.reasoning !== undefined || hasTier) &&
+      (settings.model === undefined || typeof settings.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(settings.model)) &&
+      (settings.reasoning === undefined || ['low','medium','high','xhigh'].includes(settings.reasoning)),
+    'Invalid per-stage model configuration.')
+    return [stage, hasTier ? value : settings]
+  }))
+}
+
 export class Projects {
   constructor(store) { this.store = store; for (const workspace of store.list('workspaces')) if (workspace.kind === 'project-worktree' && workspace.readiness === 'preparing') store.put('workspaces', {...workspace, readiness:'needs_attention'}) }
   save(input) {
@@ -204,15 +223,14 @@ export class Projects {
       if (name.includes('/')) { safePath(instructionsRoot, name); assert(name.endsWith('/SKILL.md'), 'Select a SKILL.md file.') }
       else assert(/^[a-z][a-z0-9-]+$/.test(name), 'Invalid project skill name.')
     }
+    const stageModels = stageModelSettings(input.stageModels, previous)
     const project = { id: input.id || id(), name: String(input.name || repository.split('/').at(-1)).slice(0, 100), repository, instructionsRoot, instructionPaths, requiredInstructionPaths, entryInstruction,
-      skills, instructionsRef:input.instructionsRef||null, stageModels: input.stageModels || {}, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? previous.reasoning || 'medium' : 'auto'), createdAt: previous?.createdAt ?? now(), contractVersion: 1 }
+      skills, instructionsRef:input.instructionsRef||null, stageModels, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? previous.reasoning || 'medium' : 'auto'), createdAt: previous?.createdAt ?? now(), contractVersion: 1 }
+    if (Object.values(stageModels).some(value => Object.hasOwn(value, 'serviceTier'))) project.stageServiceTierConfigured = true
     project.autoConduct = input.autoConduct ?? (input.id ? previous.autoConduct ?? false : false)
     assert(typeof project.autoConduct === 'boolean', 'Invalid automatic activity setting.')
     project.automaticRouting = input.automaticRouting ?? (input.id ? previous.automaticRouting ?? false : !input.model)
     assert(typeof project.automaticRouting === 'boolean', 'Invalid automatic model routing.')
-    for (const [stage, value] of Object.entries(project.stageModels)) {
-      assert((['backlog-triage','commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','quality','review','remediate','test-triage','answer','propose','openapi','documentation','documentation-check','draft-pr','simplify','understanding'].includes(stage) || isSkillStage(stage)) && value && (value.model !== undefined || value.reasoning !== undefined) && (value.model === undefined || typeof value.model === 'string' && /^[a-zA-Z0-9._:/-]{1,100}$/.test(value.model)) && (value.reasoning === undefined || ['low','medium','high','xhigh'].includes(value.reasoning)), 'Invalid per-stage model configuration.')
-    }
     project.customActivities = input.customActivities !== undefined ? validateCustomActivities(input.customActivities) : (previous?.customActivities || [])
     if (previous?.testRecipes && input.testRecipes === undefined) {
       project.testRecipes = previous.testRecipes
@@ -223,7 +241,7 @@ export class Projects {
     assert(['auto', 'low', 'medium', 'high', 'xhigh'].includes(project.reasoning), 'Unknown reasoning effort.')
     if (previous) {
       if (previous.repository === repository && previous.instructionsRoot === instructionsRoot && previous.instructionsRef === project.instructionsRef && previous.agentHookDigest) project.agentHookDigest = previous.agentHookDigest
-      project.worktree = previous.worktree
+      if (Object.hasOwn(previous, 'worktree')) project.worktree = previous.worktree
     }
     return this.store.put('projects', project)
   }

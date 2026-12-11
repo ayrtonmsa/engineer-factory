@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { taskUsage, usageBreakdown } from '../src/usage.mjs'
+import { isStageUsageEvent, taskUsage, usageBreakdown } from '../src/usage.mjs'
 import { stagePrompt } from '../src/model.mjs'
 
 function makeSut(overrides={}) {
@@ -113,6 +113,70 @@ test('journal usage includes failed output and matches accepted and rejected res
   assert.equal(report.total,39)
   assert.equal(report.cached,21)
   assert.equal(report.output,9)
+})
+
+test('attempt IDs preserve tier attribution across failures, retries and results without thread IDs', () => {
+  const usage={input_tokens:10,cached_input_tokens:7,output_tokens:3}
+  const fast={stage:'execute',provider:'codex',serviceTier:'fast',requestedServiceTier:'fast',serviceTierApplied:true}
+  const ignored={...fast,provider:'claude',serviceTier:null,serviceTierApplied:false}
+  const at='2026-01-01T00:00:00Z'
+  const task=makeSut({tokens:39,limits:{tokenBasis:'uncached_output'},
+    results:[{stage:'execute',attemptId:'accepted',at,usage,requestedRuntime:ignored},
+      {stage:'execute',at,recoveredFrom:{taskId:'earlier'},requestedRuntime:fast}],
+    invalidOutputs:[{stage:'execute',attemptId:'invalid',at,usage,requestedRuntime:fast,validationError:'Missing path'}]})
+  const events=[]
+  for(const [attemptId,runtime,reason] of [
+    ['lost',fast,'Malformed output'], ['invalid',fast,'Missing path'], ['accepted',ignored,null],
+  ]) {
+    events.push({type:'runtime_selected',at,data:{...runtime,attemptId}}, {type:'model',at,data:{type:'usage',usage}})
+    if(reason)events.push({type:'invalid_execution_output',at,data:{reason}})
+  }
+  events.push({type:'stage_finished',at,data:{stage:'quality',status:'queued'}},
+    {type:'interrupted_on_restart',at})
+  const view=taskUsage(task,events)
+  assert.deepEqual(view,taskUsage(task,events.filter(isStageUsageEvent)))
+  assert.equal(view.stages.length,3)
+  const rows=Object.fromEntries(view.stages.map(row=>[row.attemptId,row]))
+  assert.equal(rows.lost.reason,'Malformed output')
+  assert.equal(rows.lost.serviceTier,'fast')
+  assert.equal(rows.invalid.reason,'Missing path')
+  assert.equal(rows.accepted.reason,undefined)
+  assert.equal(rows.accepted.provider,'claude')
+  assert.equal(rows.accepted.serviceTier,null)
+  assert.equal(rows.accepted.requestedServiceTier,'fast')
+  assert.equal(rows.accepted.serviceTierApplied,false)
+  assert.equal(view.total,39)
+  assert.equal(view.cached,21)
+  assert.equal(view.budgetTokens,18)
+})
+
+test('a restart before retransmission preserves usage for the partial output attempt', () => {
+  const at = '2026-01-01T00:00:00Z'
+  const stage = 'execute'
+  const attemptId = 'partial'
+  const usage = { input_tokens: 10, cached_input_tokens: 7, output_tokens: 3 }
+  const requestedRuntime = { stage, provider: 'codex', serviceTier: 'fast', requestedServiceTier: 'fast', serviceTierApplied: true }
+  const task = makeSut({ status: 'interrupted', tokens: 13, results: [{ stage, attemptId, at, usage, requestedRuntime }] })
+  const events = [
+    { type: 'stage_started', at, data: { stage } },
+    { type: 'runtime_selected', at, data: { ...requestedRuntime, attemptId } },
+    { type: 'model', at, data: { type: 'usage', usage } },
+    { type: 'stage_output_recorded', at, data: { stage } },
+    { type: 'output_incomplete', at, status: 'queued', data: { missing: ['next.txt'], retry: true } },
+    { type: 'interrupted_on_restart', at, status: 'interrupted' },
+  ]
+
+  const report = taskUsage(task, events)
+  assert.deepEqual(taskUsage(task, events.filter(isStageUsageEvent)), report)
+  assert.equal(report.stages.length, 1)
+  const [attempt] = report.stages
+  assert.equal(attempt.attemptId, attemptId)
+  assert.equal(attempt.reason, undefined)
+  assert.equal(attempt.provider, 'codex')
+  assert.equal(attempt.serviceTier, 'fast')
+  assert.deepEqual(attempt.usage, { input: 10, cached: 7, uncached: 3, output: 3, total: 13 })
+  assert.equal(report.total, 13)
+  assert.equal(report.unattributed, 0)
 })
 
 test('clarity and fixture checks reach simplify execution and independent design reviews', () => {

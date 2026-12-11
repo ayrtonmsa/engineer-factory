@@ -5,49 +5,76 @@ export function usageBreakdown(usage) {
   const cached=valid(usage.cached_input_tokens)&&usage.cached_input_tokens<=usage.input_tokens?usage.cached_input_tokens:null
   return {input:usage.input_tokens,cached,uncached:cached===null?null:usage.input_tokens-cached,output:usage.output_tokens,total:usage.input_tokens+usage.output_tokens}
 }
+const failedAttempts = ['failed','interrupted','interrupted_on_restart','invalid_execution_output','invalid_documentation_output','invalid_review_output','invalid_plan_output']
+const finishedAttempts = ['stage_finished', 'output_incomplete']
+
 // The event journal receives provider usage before parsing or contract validation.
 export function isStageUsageEvent(event) {
   if (event.type === 'model') return ['thread.started','usage'].includes(event.data?.type)
-  return ['stage_started','failed','interrupted','interrupted_on_restart','invalid_execution_output','invalid_documentation_output','invalid_review_output','invalid_plan_output'].includes(event.type)
+  if (event.type === 'runtime_selected') return Boolean(event.data?.attemptId)
+  return event.type === 'stage_started' || finishedAttempts.includes(event.type) || failedAttempts.includes(event.type)
 }
 export function taskUsage(task, events = []) {
   const outputs = [...(task.results || []), ...(task.invalidOutputs || []), ...(task.deliveryUsage || [])]
+    .filter(record => !record.recoveredFrom)
+  const attempts = new Map()
   const byThread = new Map()
   let stage, call
   for (const event of events) {
     if (event.type === 'stage_started') { stage = event.data.stage; call = null }
+    if (finishedAttempts.includes(event.type)) { stage = null; call = null }
+    if (event.type === 'runtime_selected' && event.data?.attemptId) {
+      const { attemptId, ...requestedRuntime } = event.data
+      call = { stage: requestedRuntime.stage, at: event.at, attemptId, requestedRuntime }
+      attempts.set(attemptId, call)
+    }
     if (event.type === 'model' && event.data.type === 'thread.started' && stage) {
-      call = { stage, at:event.at, threadId:event.data.threadId }
-      byThread.set(call.threadId, call)
+      if (call?.attemptId) {
+        call.threadId = event.data.threadId
+      } else {
+        call = { stage, at:event.at, threadId:event.data.threadId }
+        byThread.set(call.threadId, call)
+      }
     }
     if (call && event.type === 'model' && event.data.type === 'usage') {
       call.usage = event.data.usage
       call.seconds = Math.max(0, Math.round((Date.parse(event.at) - Date.parse(call.at)) / 1000))
     }
-    if (call && ['failed','interrupted','interrupted_on_restart','invalid_execution_output','invalid_documentation_output','invalid_review_output','invalid_plan_output'].includes(event.type))
+    if (call && failedAttempts.includes(event.type))
       call.reason = event.data?.error || event.data?.reason || event.type
   }
   const knownThreads = new Set(outputs.map(record => record.threadId).filter(Boolean))
   const calls = outputs.map(record => {
-    let emitted = byThread.get(record.threadId)
+    let emitted = record.attemptId ? attempts.get(record.attemptId) : byThread.get(record.threadId)
     // Some older accepted outputs omitted the thread ID. Match one usage
     // occurrence in the same stage, without consuming a known rejected call.
-    if (!record.threadId && record.usage && record.at && !task.deliveryUsage?.includes(record)) {
+    if (!record.attemptId && !record.threadId && record.usage && record.at && !task.deliveryUsage?.includes(record)) {
       emitted = [...byThread.values()].reverse().find(call => !knownThreads.has(call.threadId) &&
         call.stage === record.stage && call.at <= record.at && (!call.reason || record.validationError) &&
         call.usage?.input_tokens === record.usage.input_tokens && call.usage?.output_tokens === record.usage.output_tokens &&
         call.usage?.cached_input_tokens === record.usage.cached_input_tokens)
     }
-    if (emitted) byThread.delete(emitted.threadId)
+    if (record.attemptId) attempts.delete(record.attemptId)
+    else if (emitted) byThread.delete(emitted.threadId)
     return { ...emitted, ...record, usage: emitted?.usage || record.usage, reason:record.validationError || emitted?.reason }
   })
-  const stages = [...calls, ...byThread.values()].sort((a,b) => (a.at || '').localeCompare(b.at || '')).map(record => ({
-    stage:record.stage, at:record.at, promptCharacters:record.contextMetrics?.promptCharacters ?? null,
-    seconds:record.seconds, reason:record.reason, threadId:record.threadId, usage:usageBreakdown(record.usage),
-  }))
+  const findingCalls = [...(task.findingAnswers || []), ...(task.findingQuestionFailures || [])]
+    .map(record => ({ ...record, stage: 'answer' }))
+  const stages = [...calls, ...attempts.values(), ...byThread.values(), ...findingCalls].sort((a,b) => (a.at || '').localeCompare(b.at || '')).map(record => {
+    const { provider, serviceTier, requestedServiceTier, serviceTierApplied } = record.requestedRuntime || {}
+    return {
+      stage:record.stage, at:record.at, promptCharacters:record.contextMetrics?.promptCharacters ?? null,
+      seconds:record.seconds, reason:record.reason, threadId:record.threadId, usage:usageBreakdown(record.usage),
+      ...(record.attemptId && { attemptId: record.attemptId }),
+      ...(provider !== undefined && { provider }),
+      ...(serviceTier !== undefined && { serviceTier }),
+      ...(requestedServiceTier !== undefined && { requestedServiceTier }),
+      ...(serviceTierApplied !== undefined && { serviceTierApplied }),
+    }
+  })
   const research=(task.questionCheckpoints||[]).flatMap(question=>(question.research||[]).filter(record=>!record.reusedFrom).map(record=>usageBreakdown(record.usage)))
   const decisions=[...new Map((task.decisionAssessments||[]).filter(record=>record.providerRequests>0).map(record=>[record.id,record])).values()].map(record=>usageBreakdown(record.usage))
-  const records=[...stages.map(stage=>stage.usage),...research,...(task.findingAnswers||[]).map(item=>usageBreakdown(item.usage)),...decisions].filter(Boolean)
+  const records=[...stages.map(stage=>stage.usage),...research,...decisions].filter(Boolean)
   const sum=key=>records.reduce((total,record)=>total+(record[key]||0),0)
   const recorded=sum('total'),unattributed=Math.max(0,(task.tokens||0)-recorded)
   const cached=sum('cached'),unknownCacheInput=records.filter(record=>record.cached===null).reduce((total,record)=>total+record.input,0)

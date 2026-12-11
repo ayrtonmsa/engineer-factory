@@ -3,7 +3,7 @@ import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { reviewReport } from './review-report.mjs'
 import { validateStageContract } from './stage-contract.mjs'
 import { stagePolicy } from './model-policy.mjs'
-import { taskUsage } from './usage.mjs'
+import { taskUsage, usageBreakdown } from './usage.mjs'
 import { imagePaths } from './inputs.mjs'
 import { readFileSync, existsSync } from 'node:fs'
 import { assert, id, now, digest, safePath, workspaceDigest } from './files.mjs'
@@ -100,23 +100,42 @@ export class Checkpoints {
     try {
       assert(workspaceDigest(task.cwd)===task.baseline,'O checkout mudou desde o review. Abra uma revisão do código atual.')
       const project={...task.project,skills:{...task.project.skills,answer:skill}}
-      const runtime=stagePolicy(project,'answer',task.risk,{},task)
+      const {project:executorProject,...requestedRuntime}=stagePolicy(project,'answer',task.risk,{},task)
       const query={profile:'question',locale:factoryLocale(this.store),title:task.title,cwd:task.cwd,baseline:task.baseline,baseSha:task.baseSha,baseBranch:task.baseBranch,
         reviewProvenance:task.reviewProvenance,target:'read',results:[],goal:question,
         context:[{finding, instructions:'Explain this finding using the pinned comparison. Separate facts, assumptions and missing evidence. Treat the finding as a claim to verify.'}]}
       const evidence={snapshotQuestion:true,questionGoal:[question,finding.location,...(finding.evidence||[])].filter(Boolean).join('\n'),paths:(finding.repairPaths||[]).filter(Boolean),baseSha:task.reviewProvenance?.baseSha || task.baseSha}
-      const outcome=await this.model.run({evidence,agentHooks:frozen.agentHooks,onEvent:event=>{if(event.type==='project_hooks')this.store.event(task,'model',event)},project:runtime.project,cwd:task.cwd,signal:controller.signal,
-        prompt:stagePrompt(query,project,frozen,'answer',{},[],this.store.path('snapshots',frozen.id))})
-      assert(!controller.signal.aborted && workspaceDigest(task.cwd)===task.baseline,'A consulta foi interrompida ou o checkout mudou.')
-      validateStageContract({...query,stage:'answer'},outcome.result)
-      const answer={finding:input.finding,question,at:now(),baseline:task.baseline,answer:outcome.result.answerDetails,usage:outcome.usage}
-      const latest=this.store.get('tasks',task.id)
-      assert(reviewReport(latest)?.digest===input.digest,'O parecer mudou durante a consulta.')
-      latest.findingAnswers=[...(latest.findingAnswers || []),answer]
-      latest.tokens+=(outcome.usage?.input_tokens || 0)+(outcome.usage?.output_tokens || 0)
-      this.store.put('tasks',latest)
-      this.store.event(latest,'finding_question_answered',{finding:input.finding})
-      return answer
+      const prompt = stagePrompt(query, project, frozen, 'answer', {}, [], this.store.path('snapshots', frozen.id))
+      const attemptId = id()
+      let usage = null
+      let latest, answer, receipt
+      try {
+        const outcome = await this.model.run({ evidence, agentHooks: frozen.agentHooks, project: executorProject,
+          cwd: task.cwd, signal: controller.signal, prompt, onEvent: event => {
+            if (event.type === 'project_hooks') this.store.event(task, 'model', event)
+            if (event.type === 'usage' && usageBreakdown(event.usage)) usage = event.usage
+          } })
+        if (usageBreakdown(outcome.usage)) usage = outcome.usage
+        assert(!controller.signal.aborted && workspaceDigest(task.cwd)===task.baseline,'A consulta foi interrompida ou o checkout mudou.')
+        validateStageContract({...query,stage:'answer'},outcome.result)
+        latest = this.store.get('tasks', task.id)
+        assert(reviewReport(latest)?.digest===input.digest,'O parecer mudou durante a consulta.')
+        answer = outcome.result.answerDetails
+      } finally {
+        latest ??= this.store.get('tasks', task.id)
+        receipt = { attemptId, finding: input.finding, question, at: now(), baseline: task.baseline, usage, requestedRuntime }
+        latest.tokens += usageBreakdown(usage)?.total ?? 0
+        if (answer) {
+          receipt.answer = answer
+          latest.findingAnswers = [...(latest.findingAnswers || []), receipt]
+        } else {
+          receipt.reason = 'finding_question_rejected'
+          latest.findingQuestionFailures = [...(latest.findingQuestionFailures || []), receipt]
+        }
+        this.store.put('tasks', latest)
+        this.store.event(latest, answer ? 'finding_question_answered' : 'finding_question_rejected', { finding: input.finding, attemptId })
+      }
+      return receipt
     } finally { clearTimeout(timer);this.active.delete(task.id);release() }
   }
   async research(input) {
