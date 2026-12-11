@@ -1,4 +1,5 @@
 import { hookInspectionKey } from './commit-preparation.mjs'
+import { focusedTestPaths, focusedTestRecipeDigest } from './focused-tests.mjs'
 import { hookEvidence, hookGit } from './git-hooks.mjs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -150,10 +151,18 @@ export class GitDelivery {
     this.projects.assertWorkspace(task.projectId, task.workspaceId)
     const release = this.workflows.resourceLock(task.cwd)
     try {
-      assert(workspaceDigest(task.cwd) === (record.retryBaseline || record.baseline), 'Commit workspace changed; prepare a new plan.')
+      const baseline = workspaceDigest(task.cwd)
+      assert(baseline === (record.retryBaseline || record.baseline), 'Commit workspace changed; prepare a new plan.')
       if (record.hookInspectionKey) assert(hookInspectionKey(task,record.instructionDigest,Object.keys(record.expectedFiles).sort())===record.hookInspectionKey,'Commit hook inputs changed. Prepare a new plan.')
       assert(!record.hooks.missingSetup && digest(hookEvidence(task.project.repository)) === digest(record.hooks), 'Project hooks are unconfigured or changed. Prepare a new commit plan after hook setup.')
       assert(Object.entries(record.expectedFiles).every(([path, hash]) => digest(textFile(safePath(task.cwd,path))) === hash), 'A hook or operator changed planned content; create a continuation and re-review.')
+      const {testRecipes} = this.workflows.workspaceDependencies.withCurrentTestRecipes(task).project
+      const testRecipesAtDelivery = testRecipes && Object.fromEntries(['isolated','integration'].map(mode => {
+        const recipe = testRecipes[mode]
+        if (!recipe) return [mode, null]
+        const paths = baseline === record.baseline ? focusedTestPaths(task, recipe, {requireDiff:true}) : null
+        return [mode, {recipeDigest:focusedTestRecipeDigest(recipe), hasMatchingFiles:paths === null ? null : paths.length > 0}]
+      }))
       record.status = 'committing'; record.approval = { at: now(), note: input.note, digest: input.digest }; this.store.put('deliveries', record)
       const measure = (operation, args, groupIndex) => {
         const start = performance.now()
@@ -213,6 +222,7 @@ export class GitDelivery {
         assert(!git(task.cwd,['diff','--cached','--name-only']),'Hook left staged changes.')
       }
       assert(JSON.stringify(inventory())===JSON.stringify(excluded.map(item=>item.path).sort()),'Final inventory differs from approved exclusions.')
+      if (testRecipesAtDelivery) record.testRecipesAtDelivery = testRecipesAtDelivery
       record.status = 'completed'; task.baseline = workspaceDigest(task.cwd); task.finalDigest = task.baseline
       if (task.status === 'ready_for_manual_review' && record.completed.length) {
         task.organization = { ...task.organization, state:'closed', deliveryId:record.id, updatedAt:now(),

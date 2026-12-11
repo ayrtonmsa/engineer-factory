@@ -241,7 +241,9 @@ export class TaskRecovery {
     const runtimeChanged=task.runtime?.digest!==this.workflows.runtime.digest
     const packet={taskId:key,stage:task.stage,baseline:task.baseline,plan:task.plan,remainingWork:result.deliveryDetails.remainingWork,
       proposals:proposals.map(({id,createdAt,...proposal})=>proposal),budget:budgetView(task,this.store.stageUsageEvents(task.id)),runtimeChanged,previousRuntime:task.runtime,currentRuntime:this.workflows.runtime}
-    packet.digest=digest([task,frozen.digest,packet])
+    // Background readiness reports do not change the retained delivery.
+    const {workspaceValidation, ...retainedTask}=task
+    packet.digest=digest([retainedTask,frozen.digest,packet])
     return {task,proposals,packet}
   }
   preview(key, restoredFile) { return this.prepare(key, restoredFile).packet }

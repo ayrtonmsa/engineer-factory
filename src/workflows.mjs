@@ -11,7 +11,9 @@ import { collectRepositoryPrecedents } from './repository-precedents.mjs'
 import { changeEvidence, operationIndex, skillSourceIndex } from './change-evidence.mjs'
 import { captureContinuation, continuationReview } from './continuation-review.mjs'
 import { assessActivityLint } from './activity-lint.mjs'
-import { compactTestEvidence, previewFocusedTests, runFocusedTests } from './focused-tests.mjs'
+import { WorkspaceDependencies } from './workspace-dependencies.mjs'
+import { focusedTestPaths, previewFocusedTests, runFocusedTests, saveTestReport } from './focused-tests.mjs'
+import { saveLintReport, validationLink, validationReference, validationText } from './merge-validation.mjs'
 import { preparationGuides } from './preparation-guides.mjs'
 import { reviewEdits } from './proposal-hunks.mjs'
 import { stagePolicy, activityModelSettings } from './model-policy.mjs'
@@ -43,8 +45,9 @@ function assertWorkspaceBranch(input, profileId) {
 }
 
 export class Workflows {
-  constructor(store, projects, model, concurrency = 10, decisions = null, { focusedTestRunner = null } = {}) {
+  constructor(store, projects, model, concurrency = 10, decisions = null, { focusedTestRunner = null, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver } = {}) {
     this.store = store; this.projects = projects; this.model = model; this.concurrency = concurrency
+    this.workspaceDependencies = new WorkspaceDependencies(store,projects,{installRunner:workspaceInstallRunner,resolveManager:workspaceManagerResolver,focusedSandboxProbe})
     this.runtime = runtimeIdentity(); this.decisions = decisions; this.focusedTestRunner = focusedTestRunner
     this.active = new Map(); this.reserved = new Set()
     for (const task of store.list('tasks')) {
@@ -281,7 +284,7 @@ export class Workflows {
     }
     const hasIsolatedTests = Boolean(project.testRecipes?.isolated)
     const testBeforeReview = spec.target === 'workspace' && hasIsolatedTests && input.testBeforeReview !== false
-    const task = { ...(autoConduct && {autoConduct:true}), ...(input.lintBeforeReview !== false && spec.target === 'workspace' && {lintBeforeReview:true}), ...(testBeforeReview && {testBeforeReview:true}), ...(input.delegateLintFixes === true && spec.target === 'workspace' && {delegateLintFixes:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
+    const task = { ...(autoConduct && {autoConduct:true}), ...(spec.target === 'workspace' && {lintBeforeReview:input.lintBeforeReview !== false}), ...(testBeforeReview && {testBeforeReview:true}), ...(input.delegateLintFixes === true && spec.target === 'workspace' && {delegateLintFixes:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
       splitPolicy:input.splitPolicy!==false, splitParentId:input.splitParentId||null, baseBranch, profile: spec.id, target: spec.target, risk: input.risk || 'yellow', intakeMode: input.intakeMode || 'compact', title: String(input.title || (customActivity ? `${customActivity.label} · ${input.goal.slice(0, 50)}` : input.goal.slice(0, 80))), goal: input.goal,
       ...(customActivity ? { customActivity: { id: customActivity.id, label: customActivity.label, description: customActivity.description, target: customActivity.target }, customSteps: resolvedCustomSteps } : {}),
       stages: customActivity ? [...stages] : spec.id==='review-fix'?['review','plan','execute','simplify','documentation-check','quality','review','understanding']:spec.target === 'workspace' ? [...stages.slice(0, 2), 'simplify', 'documentation-check', ...stages.slice(2), 'understanding'] : [...stages], stage: stages[0], stageIndex: 0, status: 'draft', createdAt: now(), updatedAt: now(), snapshotId: frozen.id,
@@ -329,7 +332,18 @@ export class Workflows {
       task.objectiveId=replay.original.objectiveId || replay.original.id
       assert(task.baseline===replay.original.baseline && task.baseSha===replay.original.baseSha,'The reviewed checkout changed.')
     } else this.store.put('snapshots', frozen)
-    this.store.put('tasks', task); this.store.event(task, 'created', { instructionDigest: frozen.digest }); return task
+    if (workspace && spec.target === 'workspace' && task.stages.includes('execute')) {
+      this.projects.assertWorkspace(project.id,workspace.id)
+      task.workspaceValidation = {version:1,status:'pending'}
+    }
+    this.store.put('tasks', task)
+    this.store.event(task,'created',{instructionDigest:frozen.digest})
+    if (task.workspaceValidation) queueMicrotask(() => {
+      const current = this.store.get('tasks',task.id)
+      if (this.closing || this.workspaceDependencies.checks.has(task.id) || current.workspaceValidation.status !== 'pending') return
+      void this.workspaceDependencies.check(current).catch(()=>{})
+    })
+    return task
     } catch (error) {
       // Keep a persisted task's workspace even if its event append failed.
       if (!this.store.list('tasks').some(task => task.id === taskId)) for (const image of createdImages) unlinkSync(image.path)
@@ -486,16 +500,34 @@ export class Workflows {
       }
       const frozen = this.store.get('snapshots', task.snapshotId)
       const policyForReview = reviewPolicy(frozen.files)
-      if (task.lintBeforeReview && ['quality','review'].includes(task.stage) && task.lintEvidence?.baseline !== task.baseline) {
+      const reviewStages = ['quality','review']
+      const isReviewStage = reviewStages.includes(task.stage)
+      let prepared = null
+      if (task.workspaceValidation && (task.stage === 'execute' || isReviewStage)) {
+        prepared = await this.workspaceDependencies.check(task,{signal:controller.signal})
+        const {checks,identity} = prepared.report
+        if (task.stage === 'execute' && task.stages.slice(task.stageIndex + 1).some(stage=>reviewStages.includes(stage))) {
+          const recipe = task.project?.testRecipes?.isolated
+          const isolatedTestsApply = task.testBeforeReview && recipe && focusedTestPaths(task,recipe,{includePlanned:true}).length > 0
+          const blocksExecution = [task.lintBeforeReview && checks.eslint,isolatedTestsApply && checks.isolated]
+            .some(check=>check && !['ready','not_declared','inconclusive'].includes(check.status))
+          if (blocksExecution) {
+            task.status = 'blocked'
+            task.error = 'Workspace validation needs attention. Review the checks, correct the environment and start the approved stage again.'
+            this.save(task,'workspace_validation_blocked',{checks})
+            return
+          }
+        }
+        if (task.lintEvidence?.validationIdentity !== identity) delete task.lintEvidence
+        if (task.testEvidence?.validationIdentity !== identity) delete task.testEvidence
+      }
+      if (task.lintBeforeReview && isReviewStage && task.lintEvidence?.baseline !== task.baseline) {
         const lintStart = performance.now()
-        const {evidence,changes} = await assessActivityLint(task,controller.signal)
+        const {evidence:outcome,changes} = await assessActivityLint(task,controller.signal,undefined,prepared)
+        outcome.validationIdentity = prepared?.report.identity || digest([task.baseline, outcome.paths, outcome.installation])
         assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline,'Workspace changed during lint.')
-        this.store.event(task,'delivery_check_measured',{operation:'lint',durationMs:Math.round(performance.now()-lintStart),status:evidence.status})
-        const reportId = digest([task.id,task.baseline])
-        this.store.put('lint-reports',{id:reportId,taskId:task.id,...evidence})
-        evidence.reportId = reportId
-        evidence.diagnosticCount = evidence.diagnostics.length
-        evidence.diagnostics = evidence.diagnostics.filter((item,index)=>item.changed || index<50)
+        this.store.event(task,'delivery_check_measured',{operation:'lint',durationMs:Math.round(performance.now()-lintStart),status:outcome.status})
+        const evidence = saveLintReport(this.store,task,outcome)
         task.lintEvidence = evidence
         if (changes.length && !task.lintVerification) {
           const proposal = prepareProposal(this.store,task,task.project,task.cwd,{
@@ -522,39 +554,40 @@ export class Workflows {
         delete task.lintVerification
         this.save(task,'lint_assessed',{evidence})
       }
-      if (task.testBeforeReview && task.project?.testRecipes?.isolated && ['quality','review'].includes(task.stage) && task.testEvidence?.baseline !== task.baseline) {
-        const preview = previewFocusedTests(task, 'isolated')
-        if (!preview.paths.length) {
-          const evidence = compactTestEvidence({
+      if (task.testBeforeReview && task.project?.testRecipes?.isolated && isReviewStage && task.testEvidence?.baseline !== task.baseline) {
+        const preview = previewFocusedTests(task,'isolated',prepared?.context)
+        const readiness = prepared?.report.checks.isolated
+        const hasTestPaths = preview.paths.length > 0
+        let outcome
+        if (!hasTestPaths || (readiness && readiness.status !== 'ready')) {
+          outcome = {
             mode: 'isolated',
             scope: preview.scope,
-            status: 'skipped_no_paths',
-            exitCode: 0,
+            ...(hasTestPaths ? {failureKind:'not_started',reason:readiness.reason} : {}),
+            command: preview.command,
+            args: preview.args,
+            status: hasTestPaths ? 'failed' : 'skipped_no_paths',
+            exitCode: hasTestPaths ? null : 0,
             durationMs: 0,
-            paths: [],
+            paths: preview.paths,
             ranAt: now(),
             triage: null,
-            triageMeta: null,
-          }, task.baseline)
-          task.testEvidence = evidence
-          this.save(task, 'focused_tests_assessed', { evidence })
+            triageMeta: hasTestPaths ? {status:'validation_unavailable',reason:readiness.reason} : null,
+          }
         } else {
           const testStart = performance.now()
           const testLocale = task.locale || factoryLocale(this.store)
-          const outcome = await runFocusedTests(
+          outcome = await runFocusedTests(
             task,
             { mode: 'isolated', digest: preview.digest, runTriage: true, locale: testLocale },
-            { model: this.model, signal: controller.signal, runner: this.focusedTestRunner, includeFullReport: true }
+            { model: this.model, signal: controller.signal, runner: this.focusedTestRunner, includeFullReport: true, prepared:prepared?.context }
           )
           assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during isolated tests.')
           this.store.event(task, 'delivery_check_measured', { operation: 'tests', durationMs: Math.round(performance.now() - testStart), status: outcome.status })
-          const reportId = digest([task.id, task.baseline, 'isolated'])
-          const { fullReport, ...storedOutcome } = outcome
-          this.store.put('test-reports', { id: reportId, taskId: task.id, baseline: task.baseline, ...storedOutcome, stdout: fullReport?.stdout || '', stderr: fullReport?.stderr || '' })
-          const evidence = compactTestEvidence(storedOutcome, task.baseline, reportId)
-          task.testEvidence = evidence
-          this.save(task, 'focused_tests_assessed', { evidence })
         }
+        const evidence = saveTestReport(this.store,task,outcome,prepared?.report.identity || preview.digest)
+        task.testEvidence = evidence
+        this.save(task, 'focused_tests_assessed', { evidence })
       }
       if (task.stage === 'quality' && task.stages[task.stageIndex + 1] === 'review' && !task.fullReviewReason) {
         const focus = documentationFocus || continuationReview(this.store, task)
@@ -1418,9 +1451,16 @@ export class Workflows {
     this.save(task, 'findings_decided', { decision, note }); this.pump(); return task
   }
   stop(key) {
+    const cancelledInstall = this.workspaceDependencies.cancel(key)
     const task = this.store.get('tasks', key)
-    if (this.active.has(key)) this.active.get(key).abort()
-    else { assert(task.status === 'queued', 'Task is not active.'); task.status = 'interrupted'; this.save(task, 'interrupted') }
+    const controller = this.active.get(key)
+    if (controller) controller.abort()
+    else if (task.status === 'queued') {
+      task.status = 'interrupted'
+      this.save(task,'interrupted')
+    } else {
+      assert(cancelledInstall, 'Task is not active.')
+    }
     return task
   }
   reviseProposal(key, changes, note, expectedDigest, outsideScope = false) {
@@ -1446,17 +1486,24 @@ export class Workflows {
     assert(['unit', 'integration', 'typecheck', 'lint', 'migration', 'provider', 'manual'].includes(input.category), 'Unknown evidence category.')
     assert(['passed', 'failed', 'pending'].includes(input.status), 'Unknown evidence status.')
     assert(input.digest === task.baseline && workspaceDigest(task.cwd) === task.baseline, 'Evidence must reference the current task diff.')
-    assert(typeof input.reference === 'string' && input.reference.trim(), 'Provide a CI/operator evidence reference.')
+    const reference = validationReference(input.reference)
+    const note = validationText(input.note ?? '')
+    const link = validationLink(this.workspaceDependencies.withCurrentTestRecipes(task),input)
     const provenance = {}
     for (const key of ['suite','environment','revision']) {
       if (!input[key]) continue
       assert(typeof input[key] === 'string' && input[key].trim() && input[key].length <= 200,'Invalid validation provenance.')
-      provenance[key] = input[key].trim()
+      provenance[key] = validationText(input[key],200)
     }
     if (provenance.revision) assert(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(provenance.revision),'Provide the full tested commit SHA.')
     task.validationEvidence ||= []
-    task.validationEvidence.push({ ...provenance, category: input.category, status: input.status, reference: input.reference, note: String(input.note || ''), digest: input.digest, at: now(), actor: 'local_operator' })
-    this.save(task, 'validation_evidence_recorded', task.validationEvidence.at(-1)); return task
+    const evidence = {id:id(), ...provenance, ...link, category:input.category, status:input.status, reference, note,
+      digest:input.digest, at:now(), actor:'local_operator'}
+    task.validationEvidence.push(evidence)
+    task.updatedAt = evidence.at
+    this.store.put('tasks',task)
+    this.store.event(task,'validation_evidence_recorded',evidence)
+    return task
   }
   proposeRevert(key) {
     const previous = this.store.get('proposals', key)
@@ -1468,9 +1515,12 @@ export class Workflows {
     task.proposalIds = [proposal.id]; task.status = 'awaiting_changes_approval'; this.save(task, 'reversal_proposed', { previousId: key }); return task
   }
   save(task, event, data = {}) {
-    if (this.active.has(task.id) && event !== 'validation_evidence_recorded') {
+    if (this.active.has(task.id)) {
       // The operator can append evidence while a stage awaits the provider.
-      task.validationEvidence = this.store.get('tasks', task.id).validationEvidence
+      const current = this.store.get('tasks',task.id)
+      task.validationEvidence = current.validationEvidence
+      if (current.workspaceValidation) task.workspaceValidation = current.workspaceValidation
+      if (current.workspaceInstall) task.workspaceInstall = current.workspaceInstall
     }
     task.updatedAt = now()
     this.store.put('tasks', task)
@@ -1482,5 +1532,9 @@ export class Workflows {
     }
   }
   assertRuntime(task) { if (task.workspaceId && this.store.get('workspaces',task.workspaceId).kind === 'project-worktree') this.projects.assertWorkspace(task.projectId,task.workspaceId); assert(task.runtime?.digest === this.runtime.digest, 'Runner version changed. Create a continuation instead of reusing old approvals.') }
-  close() { this.closing = true; for (const controller of this.active.values()) controller.abort() }
+  close() {
+    this.closing = true
+    this.workspaceDependencies.close()
+    for (const controller of this.active.values()) controller.abort()
+  }
 }

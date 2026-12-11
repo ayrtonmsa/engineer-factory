@@ -4,7 +4,8 @@ import { builtInCustomStages, customActivityFromSkill, validateCustomActivities,
 import { factoryProvider, factoryRouting, providerName, providerPolicy } from './provider-policy.mjs'
 import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting } from './provider-routing.mjs'
 import { readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
-import { compactTestEvidence, previewFocusedTests, runFocusedTests, validateTestRecipes } from './focused-tests.mjs'
+import { previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
+import { MergeValidation, recordedReviewBaseline } from './merge-validation.mjs'
 import { buildAgentContext } from './agent-context.mjs'
 import { DashboardCache, dashboardTask } from './dashboard-cache.mjs'
 import { ScopeDecisions } from './scope-decisions.mjs'
@@ -48,13 +49,27 @@ import { Connectors } from './connectors.mjs'
 import { profiles } from './profiles.mjs'
 import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
-import { assert, id, now, digest } from './files.mjs'
+import { assert, id, now, digest, workspaceDigest } from './files.mjs'
 
-export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, providerReadiness = null }) {
+export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, workspaceInstallRunner, workspaceManagerResolver }) {
   const store = new Store(root)
   const dashboard = new DashboardCache()
+  const dashboardBaselines = new Map()
+  const clearDashboard = () => {
+    dashboard.clear()
+    dashboardBaselines.clear()
+  }
+  function dashboardWorkspaceDigest(cwd) {
+    const cached = dashboardBaselines.get(cwd)
+    if (cached && Date.now() < cached.expires) return cached.value
+    let value
+    try { value = workspaceDigest(cwd) }
+    catch { value = null }
+    dashboardBaselines.set(cwd,{value,expires:Date.now()+15000})
+    return value
+  }
   store.onRecordSaved = collection => {
-    if (['projects','workspaces','proposals','deliveries','artifacts'].includes(collection)) dashboard.clear()
+    if (['projects','workspaces','proposals','deliveries','artifacts'].includes(collection)) clearDashboard()
   }
   store.origin=origin
   const projects = new Projects(store)
@@ -74,7 +89,28 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   configureNotifications()
   const decisions = new Decisions(store)
-  const workflows = new Workflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner })
+  const workflows = new Workflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
+  const workspaceDependencies = workflows.workspaceDependencies
+  const mergeValidation = new MergeValidation(store,workflows)
+  function handoffFor(task, observeWorkspace) {
+    let receipt
+    let deliveryId = task.organization?.deliveryId
+    if (!deliveryId && task.target === 'workspace' && task.finalDigest &&
+        recordedReviewBaseline(task) !== task.finalDigest &&
+        store.timingEvents(task.id).some(event => event.type === 'commits_created')) {
+      deliveryId = store.events(task.id).findLast(event => event.type === 'commits_created')?.data?.deliveryId
+    }
+    if (deliveryId) {
+      try { receipt = store.get('deliveries',deliveryId) }
+      catch (error) { if (error.code !== 'ENOENT') throw error }
+    }
+    if (receipt?.taskId === task.id && receipt.status === 'completed' && receipt.baseline) {
+      return handoffSummary(task, {reviewedBaseline:receipt.baseline, testRecipesAtDelivery:receipt.testRecipesAtDelivery, observeWorkspace})
+    }
+    return handoffSummary(workspaceDependencies.withCurrentTestRecipes(task), {observeWorkspace})
+  }
+  const validationViews = handoff => ({reviewStatus:handoff?.reviewStatus || null, mergeValidation:handoff?.mergeValidation || null})
+  const reviewReportFor = (task, handoff) => reviewReport({...task, baseline:handoff?.baseline || task.baseline})
   const splits = new SplitWorkflows(store, workflows, projects)
   const projectSetup = new ProjectSetup(store, projects, workflows)
   const recovery = new TaskRecovery(store, workflows)
@@ -153,8 +189,16 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
     if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
-    if (!['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.test-report','task.tests.preview','auth.inspect','question.cancel'].includes(name)) assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
-    if (affectedTask && !['overview','task.inspect','task.progress','task.report','task.review-html','task.lint-report','task.test-report','task.tests.preview','task.organize','auth.inspect','question.cancel'].includes(name)) {
+    const isReadCommand = ['overview','task.inspect','task.progress','task.report','task.review-html',
+      'task.lint-report','task.test-report','task.tests.preview','auth.inspect'].includes(name)
+    if (!isReadCommand && name !== 'question.cancel') {
+      assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
+    }
+    if (mergeValidation.active.size && affectedTask && !isReadCommand && name !== 'task.stop') {
+      const target = store.list('tasks').find(task => task.id === affectedTask)
+      assert(![...mergeValidation.active.values()].some(run => run.cwd === target?.cwd), 'Merge validation is active for this workspace.')
+    }
+    if (affectedTask && !isReadCommand && name !== 'task.organize' && name !== 'question.cancel') {
       const task = store.list('tasks').find(item => item.id === affectedTask)
       const afterCommit = task?.organization?.state === 'closed' && task.organization.deliveryId &&
         (name === 'git.commit' && input.id === task.organization.deliveryId ||
@@ -177,13 +221,18 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.lint-report': {
         const task=store.get('tasks',input.taskId)
         const baseline=input.baseline || task.baseline
-        return store.get('lint-reports',digest([task.id,baseline]))
+        const report = store.get('lint-reports',input.attemptReportId || digest([task.id,baseline]))
+        assert(report.taskId === task.id && report.baseline === baseline,'Lint report does not belong to this activity and baseline.')
+        return report
       }
       case 'task.test-report': {
         const task = store.get('tasks', input.taskId || input.id)
         const baseline = input.baseline || task.baseline
         const mode = input.mode || 'isolated'
-        return store.get('test-reports', digest([task.id, baseline, mode]))
+        const report = store.get('test-reports', input.attemptReportId || digest([task.id, baseline, mode]))
+        assert(report.taskId === task.id && report.baseline === baseline && report.mode === mode,
+          'Test report does not belong to this activity, baseline and mode.')
+        return report
       }
       case 'task.triage-effort': return updateTriageEffort(store,input)
       case 'task.triage-promote-preview':
@@ -201,7 +250,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.organize': return organizeTask(store, workflows, input)
       case 'overview': {
         const compact = input.view === 'dashboard'
-        if (compact && input.fresh === true) dashboard.clear()
+        if (compact && input.fresh === true) clearDashboard()
         const checkout = path => compact ? dashboard.checkout(path) : checkoutReference(path)
         const decisionStatus = decisions.status()
         const defaultProvider = factoryProvider(store)
@@ -215,7 +264,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         })
         const tasks = store.list('tasks').map(task => {
           const usage = taskUsage(task,store.stageUsageEvents(task.id))
-          return {...(compact ? dashboardTask(task) : task),handoff:handoffSummary(task),progress:progressFor(task),
+          return {...(compact ? dashboardTask(task) : task),handoff:handoffFor(task,compact ? dashboardWorkspaceDigest : undefined),progress:progressFor(task),
             timing:activityTiming(task,store.timingEvents(task.id)),usage:compact ? {warningMilestone:usage.warningMilestone} : usage}
         })
         return {projects:projectViews,workspaces:store.list('workspaces').map(workspace=>({...workspace,currentCheckout:checkout(workspace.path)})),tasks,profiles,settings,defaultProvider,
@@ -266,23 +315,73 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const { recipes, digest: recipeDigest } = validateTestRecipes(input.recipes ?? input)
         return store.put('projects', { ...project, testRecipes: recipes, testRecipesDigest: recipeDigest })
       }
+      case 'task.validation-check': {
+        const task = store.get('tasks',input.id)
+        workflows.assertRuntime(task)
+        assert(!workflows.active.has(task.id) && !workspaceDependencies.approvals.has(task.id),'Wait until the activity or installation stops.')
+        return (await workspaceDependencies.check(task,{useCurrentRecipes:true})).report
+      }
+      case 'task.install-preview': {
+        const task = store.get('tasks',input.id)
+        workflows.assertRuntime(task)
+        return workspaceDependencies.preview(task)
+      }
+      case 'task.install-approve': {
+        const task = store.get('tasks',input.id)
+        workflows.assertRuntime(task)
+        const busy = () => workflows.reserved.has(task.cwd) || store.list('tasks').some(item=>item.cwd === task.cwd && item.status === 'queued')
+        assert(!busy(),'Wait until the activity stops.')
+        return workspaceDependencies.approve(task,input,busy)
+      }
+      case 'task.merge-validation-preview': return mergeValidation.preview(input.id)
+      case 'task.merge-validation-run': return mergeValidation.run(input)
       case 'task.tests.preview': {
-        const task = store.get('tasks', input.id)
-        return previewFocusedTests(task, input.mode || 'isolated')
+        const task = workspaceDependencies.withCurrentTestRecipes(store.get('tasks', input.id))
+        const baseline = workspaceDigest(task.cwd || task.project.repository)
+        const prepared = task.workspaceValidation ? workspaceDependencies.context(task) : null
+        return previewFocusedTests({...task,baseline},input.mode || 'isolated',prepared)
       }
       case 'task.tests.run': {
-        const task = store.get('tasks', input.id)
-        const outcome = await runFocusedTests(task, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model, runner: focusedTestRunner, includeFullReport: true })
-        const { fullReport, ...result } = outcome
-        const baseline = task.baseline || task.baseSha || ''
-        const reportId = digest([task.id, baseline, result.mode])
-        store.put('test-reports', { id: reportId, taskId: task.id, baseline, ...result, stdout: fullReport?.stdout || '', stderr: fullReport?.stderr || '' })
-        const compact = compactTestEvidence(result, baseline, reportId)
-        const history = [...(task.focusedTests || []).slice(-19), compact]
-        const nextTask = { ...task, focusedTests: history, ...(result.mode === 'isolated' && baseline ? { testEvidence: compact } : {}), updatedAt: now() }
-        store.put('tasks', nextTask)
-        store.event(task, 'focused_tests', { mode: result.mode, status: result.status, exitCode: result.exitCode, durationMs: result.durationMs, paths: result.paths, reportId, triage: result.triage, triageMeta: result.triageMeta })
-        return { ...compact, confirmedDependencies: result.confirmedDependencies, digest: result.digest }
+        const task = workspaceDependencies.withCurrentTestRecipes(store.get('tasks', input.id))
+        const mode = input.mode || 'isolated'
+        const activityBaseline = task.baseline || task.baseSha || ''
+        const cwd = task.cwd || task.project.repository
+        assert(!workflows.reserved.has(cwd) && !workspaceDependencies.approvals.has(task.id),'Wait until the activity or installation stops.')
+        const release = workflows.resourceLock(cwd)
+        workflows.reserved.add(cwd)
+        try {
+          const observedBaseline = workspaceDigest(cwd)
+          const observedTask = {...task, baseline:observedBaseline}
+          let prepared = task.workspaceValidation ? workspaceDependencies.context(task) : null
+          assert(input.digest === previewFocusedTests(observedTask,mode,prepared).digest,
+            'Focused test preview expired. Generate a new preview before running tests.')
+          let readinessIdentity
+          if (task.workspaceValidation && mode === 'isolated') {
+            const {report, context} = await workspaceDependencies.check(task,{useCurrentRecipes:true})
+            assert(report.baseline === observedBaseline && context.identity === prepared.identity,
+              'Workspace validation inputs changed. Generate a new preview.')
+            assert(report.checks.isolated.status === 'ready','Isolated tests are unavailable. Inspect workspace validation for details.')
+            prepared = context
+            readinessIdentity = report.identity
+          }
+          const outcome = await runFocusedTests(observedTask, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model, runner: workflows.focusedTestRunner, includeFullReport: true, prepared })
+          const latest = store.get('tasks',task.id)
+          assert(latest.cwd === task.cwd && latest.baseline === task.baseline && workspaceDigest(cwd) === observedBaseline &&
+            (!prepared || workspaceDependencies.context(workspaceDependencies.withCurrentTestRecipes(latest)).identity === prepared.identity),
+          'Workspace validation inputs changed during focused tests. Generate a new preview.')
+          const canReuseForReview = mode === 'isolated' && observedBaseline === activityBaseline
+          const compact = saveTestReport(store,observedTask,outcome,(canReuseForReview && readinessIdentity) || outcome.digest)
+          const history = [...(latest.focusedTests || []).slice(-19), compact]
+          store.put('tasks', { ...latest, focusedTests: history, ...(canReuseForReview ? { testEvidence: compact } : {}), updatedAt: now() })
+          const {scope, status, exitCode, durationMs, paths, reportId, attemptReportId, validationIdentity, failureKind, reason} = compact
+          store.event(latest, 'focused_tests', {mode, scope, status, exitCode, durationMs, paths, reportId,
+            attemptReportId, baseline:observedBaseline, validationIdentity, failureKind, reason})
+          return { ...compact, confirmedDependencies:outcome.confirmedDependencies, digest:outcome.digest }
+        } finally {
+          workflows.reserved.delete(cwd)
+          release()
+          workflows.pump()
+        }
       }
       case 'pr.plan': return pullRequests.plan(input)
       case 'pr.publish': return pullRequests.publish(input)
@@ -326,7 +425,13 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'lint.preflight': {
         const project = store.get('projects',input.projectId)
         const cwd = input.workspaceId ? projects.assertWorkspace(project.id,input.workspaceId).path : project.repository
-        return lintPreflight(cwd,project.repository)
+        try {
+          const {status,reason,eslintVersion,packages} = lintPreflight(cwd,project.repository)
+          return {status,...(reason !== undefined && {reason}),...(eslintVersion !== undefined && {eslintVersion}),
+            ...(packages !== undefined && {packages})}
+        } catch {
+          return {status:'no_verified_installation',reason:'invalid_dependency_inputs'}
+        }
       }
       case 'skill.resolve': return resolveSkill(store, projects, input)
       case 'skill.context-build': return buildAgentContext(store,projects,input)
@@ -421,7 +526,12 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'findings.select': return checkpoints.findings(input)
       case 'context.promote': return checkpoints.promote(input)
       case 'task.review-html': return exportReviewHtml(store,store.get('tasks',input.id),input.includeHtml === true,input.locale ? validateLocale(input.locale) : factoryLocale(store))
-      case 'task.report': { const task=store.get('tasks', input.id); return { ...checkpoints.report(task), objectiveMetrics:cycleMetrics(task), flowMetrics:flowMetrics(task,store.events(task.id),store.list('proposals')), reviewReport: reviewReport(task) } }
+      case 'task.report': {
+        const task = store.get('tasks',input.id)
+        const handoff = handoffFor(task)
+        return {...checkpoints.report(task), ...validationViews(handoff), objectiveMetrics:cycleMetrics(task),
+          flowMetrics:flowMetrics(task,store.events(task.id),store.list('proposals')), reviewReport:reviewReportFor(task,handoff)}
+      }
       case 'dependencies.prepare': return artifacts.integrate(input)
       case 'dependencies.approve': return artifacts.approveIntegration(input)
       case 'artifact.import': return artifacts.import(input)
@@ -523,14 +633,15 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.model': return workflows.configureActivityModel(input.id, input.activityModel)
       case 'task.resume-output': return workflows.resumeOutput(input.id, input.digest)
       case 'task.start': return workflows.enqueue(input.id)
-      case 'task.stop': return workflows.stop(input.id)
+      case 'task.stop': return mergeValidation.active.has(input.id) ? mergeValidation.stop(input.id) : workflows.stop(input.id)
       case 'task.inspect': {
         const task = store.get('tasks', input.id)
         const events = store.events(task.id)
         const proposals = store.list('proposals')
         const tasks = store.list('tasks')
         const delivery = deliveryOverview(task, tasks, proposals)
-        return { delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel:workflows.scheduledModel(task.id)?.settings, flowMetrics:flowMetrics(task,events,proposals), task: {...task, handoff:handoffSummary(task), progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: checkoutReference(task.cwd), reviewReport: reviewReport(task), analysisFreshness: workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: gitDelivery.reviewPacket(task) }
+        const handoff = handoffFor(task)
+        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel:workflows.scheduledModel(task.id)?.settings, flowMetrics:flowMetrics(task,events,proposals), task: {...task, handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)
@@ -545,7 +656,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           progress = progressFor(task,events)
           if (task.status === 'awaiting_findings_decision') checkpoint = {findings:task.results.at(-1).result.findings.map(({id,title,severity,rootCauseKey}) => ({id,title,severity,rootCauseKey}))}
         }
-        return { status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent:events.at(-1) || null }
+        return { status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent:events.at(-1) || null,
+          ...(task.workspaceValidation ? {workspaceValidation:task.workspaceValidation,workspaceInstall:task.workspaceInstall ?? null} : {}) }
       }
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
         (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
@@ -656,6 +768,6 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
   return { store, projects, workflows, connectors, command,
-    isIdle: () => checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
-    close: () => { for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+    isIdle: () => mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
+    close: () => { for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
 }

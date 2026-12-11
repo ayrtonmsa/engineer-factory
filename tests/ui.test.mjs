@@ -2019,6 +2019,243 @@ test('room motion defaults on for active work and preserves an explicit Cards ch
   assert.equal(sceneIsActive(), false)
 })
 
+test('merge validation localizes independent states and approves the digest displayed before a language change',async t=>{
+  const digest = 'displayed-merge-digest'
+  const recipeDigest = 'displayed-integration-recipe'
+  const sut = await makeSut(t,{commands:{
+    'task.merge-validation-preview':()=>({digest,checks:[{id:'integration',command:'node',args:['tests/integration.mjs'],paths:[],requiresDependencyConfirmation:true}],excluded:[]}),
+    'task.merge-validation-run':input=>{
+      assert.deepEqual(input,{id:'task',digest,note:'Review approved',confirmDependenciesReady:true})
+      sut.task.handoff.mergeValidation.checks.find(item=>item.id==='integration').status='passed'
+      return {status:'completed'}
+    },
+    'task.evidence':input=>{
+      assert.equal(input.coversItem,true)
+      assert.equal(input.digest,'baseline')
+      if (input.validationItemId === 'integration') {
+        assert.equal(input.category,'integration')
+        assert.equal(input.recipeDigest,recipeDigest)
+      } else {
+        assert.equal(input.validationItemId,'full-suite')
+        assert.equal(input.recipeDigest,undefined)
+        const check = sut.task.handoff.mergeValidation.checks.find(item=>item.id==='full-suite')
+        if (input.status === 'failed') {
+          assert.equal(input.failureKind,'not_started')
+          Object.assign(check,{status:'did_not_start',reason:input.note || 'external_start_reason_not_recorded'})
+        } else {
+          assert.equal(input.status,'passed')
+          Object.assign(check,{status:'passed',reason:null})
+        }
+        Object.assign(check,{source:'operator',evidence:{reference:input.reference}})
+      }
+      return sut.task
+    },
+  }})
+  sut.task.handoff = {reviewStatus:{verdict:'approved_with_conditions'},mergeValidation:{baseline:'baseline',pendingCount:2,checks:[
+    {id:'isolated',kind:'local',status:'passed',source:'factory'},
+    {id:'integration',kind:'local',status:'did_not_start',source:'readiness',reason:'sandbox_unavailable',recipeDigest},
+    {id:'full-suite',kind:'condition',text:'Full suite pending',status:'pending',source:'review'},
+  ]}}
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  const panel = sut.document.querySelector('[data-merge-validation]')
+  assert.match(panel.textContent,/Aprovado com condições/)
+  assert.match(panel.querySelector('[data-validation-item=integration]').textContent,/Não iniciou.*Bubblewrap/)
+  await sut.click('Prévia das verificações pendentes')
+  assert.match(panel.textContent,new RegExp(digest))
+  await sut.click('EN')
+  assert.equal(panel.isConnected,true)
+  assert.match(panel.textContent,/Approved with conditions/)
+  assert.match(panel.querySelector('[data-validation-item=integration]').textContent,/Did not start/)
+  const confirmation = panel.querySelector('[name=confirmMergeDependencies]')
+  confirmation.checked = true; confirmation.onchange()
+  panel.querySelector('[name=mergeValidationNote]').value = 'Review approved'
+  await sut.click('Run approved checks')
+  const record = async (id,reference,status='passed',note='') => {
+    await sut.click('Record external evidence')
+    sut.document.querySelector('select:has(option[value=not_started])').value = status
+    sut.document.querySelector('[name=note]').value = note
+    const target = sut.document.querySelector('select:has(option[value=full-suite])')
+    target.value = id; target.onchange()
+    if (id === 'integration') assert.match(sut.document.querySelector('dialog').textContent,new RegExp(recipeDigest))
+    sut.document.querySelector('[name=coversItem]').checked = true
+    sut.document.querySelector('[name=reference]').value = reference
+    await sut.click('Record for this baseline')
+  }
+  await record('integration','ci/integration-42')
+  const fullSuite = () => sut.document.querySelector('[data-validation-item=full-suite]')
+  await record('full-suite','ci/run-41','not_started')
+  assert.match(fullSuite().textContent,/Did not start.*Start failure reason not recorded/)
+  await record('full-suite','ci/run-42','not_started','CI runner image <unavailable>')
+  assert.match(fullSuite().textContent,/Did not start.*CI runner image <unavailable>/)
+  assert.equal(fullSuite().querySelector('unavailable'),null)
+  await sut.click('PT-BR')
+  assert.match(fullSuite().textContent,/Não iniciou.*CI runner image <unavailable>/)
+  await sut.click('EN')
+  await record('full-suite','ci/run-43')
+  assert.deepEqual(sut.calls.filter(call=>call.command==='task.evidence').map(call=>call.input.validationItemId),
+    ['integration','full-suite','full-suite','full-suite'])
+  assert.equal(sut.calls.filter(call=>call.command==='task.merge-validation-run').length,1)
+  assert.match(sut.document.querySelector('[data-validation-item=full-suite]').textContent,/Full suite pending.*Passed/)
+})
+
+test('the review detail offers HTML only for the current baseline and explains historical availability',async t=>{
+  const report = {baseline:'reviewed',complete:true,stages:[{stage:'review',result:{}}],questions:[],findings:[],markdown:'Recorded review'}
+  const sut = await makeSut(t,{commands:{
+    'task.inspect':()=>({task:sut.task,reviewReport:report,events:[],proposals:[],instructions:{source:'fixture',digest:'frozen'}}),
+  }})
+  Object.assign(sut.task,{baseline:report.baseline,status:'ready_for_manual_review',stage:'done',
+    handoff:{reviewStatus:{verdict:'approved'},mergeValidation:{baseline:report.baseline,pendingCount:0,checks:[]}}})
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Abrir atividade')
+  const review = () => sut.document.querySelector('[data-review-report]')
+  const exportButton = () => [...review().querySelectorAll('button')].find(node=>node.textContent==='Relatório em HTML')
+  assert.ok(exportButton())
+  assert.equal(review().querySelector('[data-historical-review-html]'),null)
+
+  sut.document.querySelector('dialog').close()
+  sut.task.baseline = 'after-commit'
+  sut.task.organization = {state:'closed',deliveryId:'delivery'}
+  await sut.navigate('tasks')
+  await sut.click('Abrir atividade')
+  assert.equal(exportButton(),undefined)
+  const message = review().querySelector('[data-historical-review-html]')
+  assert.match(message.textContent,/Exportação em HTML indisponível para este parecer histórico/)
+  await sut.click('EN')
+  assert.equal(message.isConnected,true)
+  assert.match(message.textContent,/HTML export is unavailable for this historical review/)
+  assert.equal(sut.calls.some(call=>call.command==='task.review-html'),false)
+
+  sut.document.querySelector('dialog').close()
+  sut.task.organization = {state:'active'}
+  await sut.click('PT-BR')
+  await sut.navigate('tasks')
+  await sut.click('Abrir atividade')
+  const validation = sut.document.querySelector('[data-merge-validation]')
+  assert.match(validation.textContent,/Aprovado.*Crie uma continuação/)
+  assert.equal(validation.querySelector('button'),null)
+  await sut.click('EN')
+  assert.match(validation.textContent,/Approved.*Create a continuation/)
+})
+
+test('workspace validation retains the displayed install digest across both languages',async t=>{
+  const digest = 'x'.repeat(64)
+  const sut = await makeSut(t,{commands:{
+    'task.install-preview':()=>({manager:'npm',version:'10.0.0',command:'npm',args:['ci','--ignore-scripts'],
+      lockfile:'package-lock.json',lockfileDigest:'lock-digest',destination:'factory-private:/validation-dependencies/lock/variant',digest}),
+    'task.install-approve':input=>{
+      assert.equal(input.digest,digest)
+      return {status:'completed',validation:{status:'checked',canInstall:false,dependencyOrigin:'private_cache',checks:{eslint:{status:'ready',reason:'eslint_config_resolved'}}}}
+    },
+  }})
+  sut.task.workspaceValidation = {status:'checked',canInstall:true,dependencyOrigin:'none',checks:{eslint:{status:'missing_binary',reason:'permission_denied'}},differences:[{path:'package-lock.json',change:'changed'}]}
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  const panel = sut.document.querySelector('[data-workspace-validation]')
+  assert.match(panel.textContent,/Binário indisponível/)
+  await sut.click('Prévia da instalação')
+  assert.match(panel.textContent,new RegExp(digest))
+  await sut.click('EN')
+  assert.equal(sut.document.querySelector('dialog').open,true)
+  assert.equal(panel.isConnected,true)
+  assert.match(panel.textContent,/Executable unavailable/)
+  assert.match(panel.textContent,/Changed · package-lock.json/)
+  assert.match(panel.textContent,new RegExp(digest))
+  await sut.click('PT-BR')
+  assert.match(panel.textContent,/Confira a permissão de execução/)
+  assert.equal(sut.calls.filter(call=>call.command==='task.install-approve').length,0)
+  await sut.click('Aprovar instalação')
+  assert.match(panel.textContent,/Cache privado da Factory/)
+  assert.equal(sut.calls.filter(call=>call.command==='task.install-approve').length,1)
+})
+
+test('the workspace panel localizes inconclusive ESLint and shows guidance for each check',async t=>{
+  const englishGuidance = 'The ESLint probe reached its file limit. Review ignore rules and recheck, or let review lint the actual changed files.'
+  let validation = {status:'checked',identity:'same-checks',checks:{
+    eslint:{status:'inconclusive',reason:'probe_limit_reached'},
+    isolated:{status:'missing_binary',reason:'permission_denied'},
+    integration:{status:'not_declared',reason:'recipe_not_declared'},
+  }}
+  const sut = await makeSut(t,{commands:{
+    'task.progress':()=>({status:sut.task.status,stage:sut.task.stage,workspaceValidation:validation}),
+  }})
+  sut.task.workspaceValidation = validation
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  const panel = sut.document.querySelector('[data-workspace-validation]')
+  const row = name => [...panel.querySelectorAll('li')].find(item=>item.textContent.startsWith(name + ' · ')).textContent
+  assert.equal(row('ESLint'),'ESLint · Inconclusivo · Limite de arquivos da sondagem atingido.')
+
+  validation = {...validation,actions:{
+    eslint:englishGuidance,
+    isolated:'Try the fallback mode.',
+    integration:'Configure a project recipe if you need this mode.',
+  }}
+  await sut.timers[0]()
+  assert.match(row('ESLint'),/Revise as regras de exclusão.*lint nos arquivos alterados/)
+  assert.match(row('Testes isolados'),/Try the fallback mode\./)
+  assert.doesNotMatch(row('ESLint'),/Try the fallback mode/)
+  assert.equal(row('Testes de integração'),'Testes de integração · Não declarado · Configure uma receita no projeto se precisar deste modo.')
+
+  await sut.click('EN')
+  assert.equal(row('ESLint'),'ESLint · Inconclusive · Probe file limit reached. · ' + englishGuidance)
+  assert.match(row('Isolated tests'),/Try the fallback mode\./)
+  assert.equal(row('Integration tests'),'Integration tests · Not declared · Configure a project recipe if you need this mode.')
+  await sut.click('PT-BR')
+  assert.match(row('ESLint'),/^ESLint · Inconclusivo.*Revise as regras de exclusão.*lint nos arquivos alterados/)
+  assert.doesNotMatch(panel.textContent,/\binconclusive\b|probe_limit_reached/)
+})
+
+test('the workspace panel observes readiness and can cancel its pending installation',async t=>{
+  let finishInstall
+  const finished = new Promise((_,reject)=>{finishInstall=()=>reject(new Error('Workspace dependency installation was cancelled.'))})
+  let validation = {status:'pending'}
+  let installation = null
+  const digest = 'approved-install-digest'
+  const sut = await makeSut(t,{commands:{
+    'task.progress':()=>({status:sut.task.status,stage:sut.task.stage,workspaceValidation:validation,workspaceInstall:installation}),
+    'task.install-preview':()=>({manager:'npm',version:'10.0.0',command:'npm',args:['ci','--ignore-scripts'],
+      lockfile:'package-lock.json',lockfileDigest:'lock-digest',destination:'factory-private:/validation-dependencies/lock/variant',digest}),
+    'task.install-approve':input=>{
+      assert.equal(input.digest,digest)
+      installation = {status:'running',digest}
+      return finished
+    },
+    'task.stop':input=>{
+      assert.equal(input.id,sut.task.id)
+      installation = {status:'interrupted',digest}
+      return {workspaceInstall:installation}
+    },
+  }})
+  sut.task.workspaceValidation = validation
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  const panel = sut.document.querySelector('[data-workspace-validation]')
+  assert.match(panel.textContent,/Verificação pendente/)
+  validation = {status:'checked',identity:'checked',canInstall:true,checks:{eslint:{status:'missing_binary',reason:'binary_not_found'}}}
+  await sut.timers[0]()
+  assert.match(panel.textContent,/Binário indisponível/)
+  await sut.click('Prévia da instalação')
+  const pending = sut.click('Aprovar instalação')
+  await sut.timers[0]()
+  assert.match(panel.textContent,/Instalando/)
+  await sut.click('EN')
+  assert.match(panel.textContent,/Installing/)
+  assert.match(panel.textContent,new RegExp(digest))
+  await sut.click('Cancel installation')
+  assert.match(panel.textContent,/Installation interrupted/)
+  finishInstall()
+  await pending
+  assert.doesNotMatch(panel.textContent,/Check the installation and generate a new preview/)
+  assert.equal(sut.calls.filter(call=>call.command==='task.install-approve').length,1)
+  assert.equal(sut.calls.filter(call=>call.command==='task.stop').length,1)
+})
+
 test('language switcher toggles dashboard chrome and activity labels between PT-BR and EN', async t => {
   const sut = await makeSut(t)
   sut.state.tasks = [sut.task]

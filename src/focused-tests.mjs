@@ -3,10 +3,11 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { assert, digest, now } from './files.mjs'
+import { assert, digest, id, now } from './files.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 import { stagePolicy } from './model-policy.mjs'
 import { providerName } from './provider-policy.mjs'
+import { resolveValidationExecutable, validationSandbox } from './lint-preflight.mjs'
 
 const exec = promisify(execFile)
 
@@ -92,16 +93,40 @@ function expandArgs(args, paths) {
   return expanded
 }
 
-export function previewFocusedTests(task, mode = 'isolated') {
+export function focusedTestTool(task, mode, modules) {
+  const recipe = task.project?.testRecipes?.[mode]
+  if (!recipe) return {status:'not_declared',reason:'recipe_not_declared'}
+  const tool = resolveValidationExecutable(task.cwd,recipe.command,{modules:mode === 'isolated' ? modules : [],integration:mode === 'integration'})
+  return tool.command ? {status:'ready',reason:'binary_resolved',...tool} : {status:'missing_binary',reason:tool.reason}
+}
+
+export async function probeFocusedSandbox(task, modules, signal) {
+  try {
+    await exec('bwrap',[...validationSandbox(task.cwd,modules),'/bin/true'],{signal,timeout:10_000,maxBuffer:4096})
+    return true
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return false
+  }
+}
+
+export const focusedTestRecipeDigest = recipe => digest(recipe ?? null)
+
+export function focusedTestPaths(task, recipe, {includePlanned = false, requireDiff = false} = {}) {
+  let changed = []
+  try { changed = changedReviewPaths(task) }
+  catch { if (requireDiff) return null }
+  const planned = task.plan?.paths || []
+  const candidates = includePlanned ? [...new Set([...changed,...planned])] : changed.length ? changed : planned
+  const matcher = recipe.pathPattern ? new RegExp(recipe.pathPattern) : null
+  return matcher ? candidates.filter(path=>matcher.test(path)) : [...candidates]
+}
+
+export function previewFocusedTests(task, mode = 'isolated', prepared = null) {
   assert(MODES.includes(mode), 'Selecione o modo isolated ou integration.')
   const recipe = task?.project?.testRecipes?.[mode]
   assert(recipe, `Nenhuma receita de testes focados (${mode}) configurada para este projeto.`)
-  const rawPaths = (() => {
-    try { return changedReviewPaths(task) } catch { return [] }
-  })()
-  const fallbackPaths = rawPaths.length ? rawPaths : (task.plan?.paths || [])
-  const matcher = recipe.pathPattern ? new RegExp(recipe.pathPattern) : null
-  const paths = matcher ? fallbackPaths.filter(item => matcher.test(item)) : [...fallbackPaths]
+  const paths = focusedTestPaths(task,recipe)
   const resolvedArgs = expandArgs(recipe.args, paths)
   const recipeDigest = task.project.testRecipesDigest || digest(task.project.testRecipes)
   const preview = {
@@ -116,6 +141,7 @@ export function previewFocusedTests(task, mode = 'isolated') {
     timeoutMs: recipe.timeoutMs || 120_000,
     requiresDependencyConfirmation: mode === 'integration',
     recipeDigest,
+    ...(prepared ? { validationIdentity:prepared.identity } : {}),
   }
   return { ...preview, digest: digest(preview) }
 }
@@ -129,11 +155,34 @@ function sanitizedHostEnv() {
   return env
 }
 
-async function executeIsolated(cwd, command, args, timeoutMs, signal, projectRepo = null) {
+function processFailure(error, start, isolated = false) {
+  const stderr = error.stderr || ''
+  const sandbox = isolated && (error.code === 'ENOENT' || /^bwrap:/m.test(stderr))
+  const unavailable = sandbox || ['ENOENT','EACCES','EPERM','ENOEXEC'].includes(error.code)
+  const interrupted = error.killed || error.signal || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+  return {exitCode:Number.isInteger(error.code) ? error.code : null, durationMs:Date.now() - start,
+    stdout:error.stdout || '', stderr,
+    ...(unavailable ? {failureKind:'not_started', reason:sandbox ? 'sandbox_unavailable' : 'test_executable_unavailable'} :
+      interrupted ? {failureKind:'environment', reason:'process_interrupted'} : {})}
+}
+
+function testFailure(raw, stdout, stderr) {
+  if (raw.failureKind) return {failureKind:raw.failureKind, reason:raw.reason}
+  const output = stderr + '\n' + stdout
+  if (/\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError)\b|^\s*Expected(?: value)?:.*\n\s*Received:/mi.test(output)) {
+    return {failureKind:'code', reason:'test_assertion_failed'}
+  }
+  if (/^(?:(?:Error: )?(?:connect|read|getaddrinfo|request) )?(?:ECONNREFUSED|ENETUNREACH|ETIMEDOUT|EAI_AGAIN)(?:[ \t]+[^\r\n]*)?$/i.test(output.trim())) {
+    return {failureKind:'environment', reason:'test_environment_unavailable'}
+  }
+  return {failureKind:'unknown', reason:'cause_not_recorded'}
+}
+
+async function executeIsolated(cwd, command, args, timeoutMs, signal, projectRepo = null, prepared = null) {
   const nodeDir = dirname(realpathSync(process.execPath))
   const extraDeps = projectRepo && projectRepo !== cwd ? [join(projectRepo, 'node_modules')] : []
   const mounts = [...new Set(['/usr', '/bin', '/lib', '/lib64', nodeDir, cwd, ...extraDeps].filter(existsSync))]
-  const bwrapArgs = [
+  const bwrapArgs = prepared ? [...validationSandbox(cwd,prepared.modules),command,...args] : [
     '--die-with-parent', '--unshare-all', '--new-session', '--clearenv',
     '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
     ...mounts.flatMap(dir => ['--ro-bind', dir, dir]),
@@ -148,13 +197,7 @@ async function executeIsolated(cwd, command, args, timeoutMs, signal, projectRep
     return { exitCode: 0, durationMs: Date.now() - start, stdout: out.stdout, stderr: out.stderr }
   } catch (error) {
     if (signal?.aborted) throw error
-    const exitCode = Number.isInteger(error.code) ? error.code : 1
-    return {
-      exitCode,
-      durationMs: Date.now() - start,
-      stdout: error.stdout || '',
-      stderr: error.stderr || error.message || '',
-    }
+    return processFailure(error, start, true)
   }
 }
 
@@ -171,21 +214,19 @@ async function executeIntegration(cwd, command, args, timeoutMs, signal) {
     return { exitCode: 0, durationMs: Date.now() - start, stdout: out.stdout, stderr: out.stderr }
   } catch (error) {
     if (signal?.aborted) throw error
-    const exitCode = Number.isInteger(error.code) ? error.code : 1
-    return {
-      exitCode,
-      durationMs: Date.now() - start,
-      stdout: error.stdout || '',
-      stderr: error.stderr || error.message || '',
-    }
+    return processFailure(error, start)
   }
 }
 
-export function compactTestEvidence(result, baseline, reportId = null) {
+export function compactTestEvidence(result, baseline, reportId = null, {includeExcerpt = true} = {}) {
   const hasTriage = Boolean(result.triage && (result.triage.summary || result.triage.failures?.length))
   return {
     baseline,
     ...(reportId ? { reportId } : {}),
+    ...(result.attemptReportId ? {attemptReportId:result.attemptReportId} : {}),
+    ...(result.validationIdentity ? {validationIdentity:result.validationIdentity} : {}),
+    ...(result.recipeDigest ? {recipeDigest:result.recipeDigest} : {}),
+    ...(result.failureKind ? {failureKind:result.failureKind, reason:result.reason} : {}),
     mode: result.mode,
     scope: result.scope,
     status: result.status,
@@ -195,29 +236,45 @@ export function compactTestEvidence(result, baseline, reportId = null) {
     ranAt: result.ranAt,
     triage: result.triage || null,
     triageMeta: result.triageMeta || null,
-    ...(result.status === 'failed' && !hasTriage && result.excerpt ? { excerpt: result.excerpt.slice(0, 2000) } : {}),
+    ...(includeExcerpt && result.status === 'failed' && !hasTriage && result.excerpt ? { excerpt: result.excerpt.slice(0, 2000) } : {}),
   }
 }
 
-export async function runFocusedTests(task, input = {}, { model = null, signal = undefined, runner = null, includeFullReport = false } = {}) {
+export function saveTestReport(store, task, outcome, validationIdentity = outcome.digest, compactOptions) {
+  const baseline = task.baseline || task.baseSha || ''
+  const reportId = digest([task.id, baseline, outcome.mode])
+  const attemptReportId = id()
+  const {fullReport, ...result} = outcome
+  const recipeDigest = focusedTestRecipeDigest(task.project?.testRecipes?.[outcome.mode])
+  const report = {taskId:task.id, baseline, ...result, reportId, attemptReportId, validationIdentity, recipeDigest,
+    stdout:fullReport?.stdout || '', stderr:fullReport?.stderr || ''}
+  store.put('test-reports', {...report, id:attemptReportId})
+  store.put('test-reports', {...report, id:reportId})
+  return compactTestEvidence(report, baseline, reportId, compactOptions)
+}
+
+export async function runFocusedTests(task, input = {}, { model = null, signal = undefined, runner = null, includeFullReport = false, prepared = null } = {}) {
   const mode = input.mode || 'isolated'
-  const preview = previewFocusedTests(task, mode)
+  const preview = previewFocusedTests(task, mode, prepared)
   assert(input.digest === preview.digest, 'O preview de testes focados expirou. Gere um novo preview antes de executar.')
   if (mode === 'integration') {
     assert(input.confirmDependenciesReady === true, 'Confirme explicitamente que Docker, banco e serviços locais necessários estão rodando antes de executar testes de integração.')
   }
 
+  const tool = prepared?.tools[mode]
+  assert(!tool || tool.status === 'ready', 'Focused test executable is unavailable. Refresh workspace validation for details.')
   const execFn = runner || (mode === 'isolated'
-    ? (cwd, cmd, args, timeout, sig) => executeIsolated(cwd, cmd, args, timeout, sig, task.project?.repository)
+    ? (cwd, cmd, args, timeout, sig) => executeIsolated(cwd, cmd, args, timeout, sig, task.project?.repository, prepared)
     : executeIntegration)
-  const raw = await execFn(task.cwd || task.project.repository, preview.command, preview.args, preview.timeoutMs, signal)
+  const raw = await execFn(task.cwd || task.project.repository, runner ? preview.command : tool?.command || preview.command, preview.args, preview.timeoutMs, signal)
   const stdout = redactTestOutput(raw.stdout)
   const stderr = redactTestOutput(raw.stderr)
-  const passed = raw.exitCode === 0
+  const passed = raw.exitCode === 0 && !raw.failureKind
+  const failure = passed ? {} : testFailure(raw, stdout, stderr)
 
   let triage = null
   let triageMeta = null
-  if (!passed && input.runTriage !== false && model) {
+  if (!passed && !['not_started','environment'].includes(failure.failureKind) && input.runTriage !== false && model) {
     const overrideProvider = input.triageProvider ? providerName(input.triageProvider) : null
     const overrideReasoning = input.triageReasoning || null
     const currentPolicy = task.project.providerPolicy || { provider: 'codex', stages: {} }
@@ -281,6 +338,7 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
 
   const outcome = {
     status: passed ? 'passed' : 'failed',
+    ...failure,
     mode: preview.mode,
     scope: preview.scope,
     command: preview.command,

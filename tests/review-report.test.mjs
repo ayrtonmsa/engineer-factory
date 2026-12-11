@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { findingDetails, reviewReport } from '../src/review-report.mjs'
+import { findingDetails, handoffSummary, reviewReport } from '../src/review-report.mjs'
 import { resultSchema, reviewResultSchema } from '../src/model.mjs'
 
 function makeSut(finding) {
   const task={target:'read',profile:'code-review',title:'Fixture review',status:'completed',baseline:'same',baseSha:'head',results:[{stage:'quality',baseline:'same',result:{summary:'Quality result',findings:[finding]}},{stage:'review',baseline:'same',result:{summary:'Review result',findings:[]}}]}
-  return {report:()=>reviewReport(task)}
+  return {task, report:()=>reviewReport(task)}
 }
 test('review handoff preserves structured author guidance and unexecuted reproduction',()=>{
   const finding={title:'Contract mismatch',severity:'required',location:'api/route.ts:12',reason:'Consumers receive a different code',reproduction:'Not executed: send an expired credential and compare the documented response.',recommendation:'Align the documented response.',prComment:'Could we align this response with the actual error code?',evidence:['api/route.ts:12']}
@@ -18,6 +18,75 @@ test('review handoff preserves structured author guidance and unexecuted reprodu
   assert.deepEqual(schema.properties.reviewAssessment.properties.reviewedBaseline.enum,['same'])
   assert.equal(schema.properties.proposals.maxItems,0)
 })
+test('review conditions remain attributable and independent of mutable merge results',()=>{
+  const {task,report} = makeSut({title:'External compatibility run',severity:'validation_gap',disposition:'external_evidence'})
+  Object.assign(task,{target:'workspace',status:'ready_for_manual_review',finalDigest:'same',
+    project:{testRecipes:{isolated:{}}},testEvidence:{baseline:'same',mode:'isolated',status:'passed',ranAt:'2026-01-01'},
+    workspaceValidation:{baseline:'same',checks:{eslint:{status:'ready'}}},lintBeforeReview:true})
+  task.results[1].result.validationGaps = ['  Full suite pending  ']
+  task.results[1].result.reviewAssessment = {reviewedBaseline:'same',verdict:'approved_with_conditions',objectiveGate:'partial',
+    remainingChecks:['Read remaining consumers'],gates:[{name:'tests',status:'pending',reason:'Full suite pending',evidence:[]}],coverage:[],priorFindings:[]}
+  const before = handoffSummary(task)
+  const originalDigest = report().digest
+  assert.equal(before.reviewStatus.verdict,'approved_with_conditions')
+  assert.deepEqual(before.reviewStatus.remainingChecks,['Read remaining consumers'])
+  const condition = before.mergeValidation.checks.find(item=>item.text==='Full suite pending')
+  assert.equal(condition.status,'pending')
+  assert.deepEqual(before.reviewStatus.conditions.find(item=>item.id===condition.id).sources,[
+    {stage:'review',kind:'validation_gap'},
+    {stage:'review',kind:'tests_gate'},
+  ])
+  assert.equal(before.mergeValidation.checks.find(item=>item.id==='eslint').status,'pending')
+  const isolated = before.mergeValidation.checks.find(item=>item.id==='isolated')
+  assert.equal(isolated.status,'passed')
+  assert.equal(before.mergeValidation.checks.find(item=>item.id==='integration').status,'not_applicable')
+  const delivered = handoffSummary(task,{reviewedBaseline:'same',testRecipesAtDelivery:{
+    isolated:{recipeDigest:isolated.recipeDigest,hasMatchingFiles:true},
+  }})
+  assert.equal(delivered.mergeValidation.checks.find(item=>item.id==='isolated').status,'pending')
+  task.validationEvidence = [{digest:'old',validationItemId:condition.id,coversItem:true,status:'passed'},
+    {digest:'same',validationItemId:condition.id,status:'passed'}]
+  assert.equal(handoffSummary(task).mergeValidation.checks.find(item=>item.id===condition.id).status,'pending')
+  task.validationEvidence.push(
+    {id:'earlier-run',digest:'same',validationItemId:condition.id,coversItem:true,status:'pending'},
+    {id:'run',digest:'same',validationItemId:condition.id,coversItem:true,status:'passed'},
+    {id:'partial-run',digest:'same',validationItemId:condition.id,coversItem:false,status:'pending'},
+  )
+  const after = handoffSummary(task)
+  assert.equal(after.mergeValidation.checks.find(item=>item.id===condition.id).status,'passed')
+  assert.equal(after.mergeValidation.checks.find(item=>item.text==='External compatibility run').status,'pending')
+  assert.deepEqual(after.reviewStatus,before.reviewStatus)
+  assert.equal(report().digest,originalDigest)
+  task.results[1].result.reviewAssessment.verdict = 'blocked'
+  assert.equal(handoffSummary(task).reviewStatus.verdict,'blocked')
+  delete task.results[1].result.reviewAssessment
+  delete task.project
+  assert.equal(handoffSummary(task).reviewStatus.verdict,'unknown')
+  assert.equal(handoffSummary(task).mergeValidation.checks.find(item=>item.id==='integration').status,'unknown')
+})
+
+test('pending non-test gates expose external conditions after static inspection completes',()=>{
+  const {task} = makeSut({title:'Informational finding',severity:'optional'})
+  Object.assign(task,{target:'workspace',status:'ready_for_manual_review',finalDigest:'same'})
+  const assessment = {reviewedBaseline:'same',verdict:'approved_with_conditions',objectiveGate:'pass',
+    remainingChecks:[],gates:[
+      {name:'contracts',status:'pending',reason:'Verify the published contract in CI',evidence:[]},
+    ]}
+  task.results[1].result.reviewAssessment = assessment
+  const before = handoffSummary(task)
+  const [condition] = before.reviewStatus.conditions
+  assert.equal(condition.text,'Verify the published contract in CI')
+  assert.deepEqual(condition.sources,[{stage:'review',kind:'review_gate',gate:'contracts'}])
+  assert.equal(before.mergeValidation.checks.find(item=>item.id===condition.id).status,'pending')
+  assert.equal(handoffSummary(task).reviewStatus.conditions[0].id,condition.id)
+
+  Object.assign(assessment,{verdict:'blocked',objectiveGate:'partial',remainingChecks:[condition.text]})
+  const incomplete = handoffSummary(task)
+  assert.deepEqual(incomplete.reviewStatus.remainingChecks,[condition.text])
+  assert.deepEqual(incomplete.reviewStatus.conditions,[])
+  assert.ok(!incomplete.mergeValidation.checks.some(item=>item.id===condition.id))
+})
+
 test('historical findings never acquire fabricated reproduction or location',()=>{
   const finding={title:'Old finding',recommendation:'Check the contract',severity:'required',evidence:['Existing evidence']}
   const details=findingDetails(finding)
