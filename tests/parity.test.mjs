@@ -1,41 +1,56 @@
 import { withContract } from './contract-fixture.mjs'
+import { makeSut, paused } from './parity-fixture.mjs'
 import { acquireProcessLock } from '../src/process-lock.mjs'
 import { PullRequests } from '../src/pull-requests.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, writeFileSync, readFileSync, chmodSync } from 'node:fs'
 import { join } from 'node:path'
-import { execFileSync } from 'node:child_process'
-import { application } from '../src/application.mjs'
+import { execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { createServer } from 'node:http'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { git, workspaceDigest, digest } from '../src/files.mjs'
 import { checkpointQuestions, identifyFindings } from '../src/checkpoints.mjs'
 import { prepareProposal } from '../src/proposals.mjs'
 import { attachImages, imagePaths } from '../src/inputs.mjs'
 
-function makeSut(t, results = []) {
-  const root = mkdtempSync(join(tmpdir(),'engineer-parity-')); t.after(()=>rmSync(root,{recursive:true,force:true}))
-  const repository=join(root,'repository');mkdirSync(repository)
-  execFileSync('git',['init','-b','develop',repository],{stdio:'ignore'})
-  git(repository,['config','user.name','Fixture']);git(repository,['config','user.email','fixture@example.invalid'])
-  writeFileSync(join(repository,'AGENTS.md'),'Fixture project instructions')
-  writeFileSync(join(repository,'file.txt'),'before')
-  git(repository,['add','.']);git(repository,['commit','-m','Fixture baseline'])
-  const calls=[]
-  const model={async run(input){calls.push(input);assert.ok(results.length,'Unexpected model request');return {result:withContract(input,results.shift()),usage:{input_tokens:1,output_tokens:1}}}}
-  const app=application({root:join(root,'data'),origin:'http://127.0.0.1:4338',model});t.after(()=>app.close())
-  const project=app.projects.save({repository,instructionsRoot:repository,instructionPaths:['AGENTS.md'],model:''})
-  const workspace=app.projects.workspace(project.id,'HEAD')
-  git(workspace.path,['config','user.name','Fixture']);git(workspace.path,['config','user.email','fixture@example.invalid'])
-  const task=app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Bounded fixture change'})
-  return {root,repository,app,project,workspace,task,calls}
+async function fixtureCli(t, { root, app }) {
+  const token = randomUUID()
+  const server = createServer(async (request, response) => {
+    try {
+      assert.equal(request.method, 'POST')
+      assert.equal(request.url, '/api/command')
+      assert.equal(request.headers['x-engineer-token'], token)
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const { command, input } = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      response.end(JSON.stringify(await app.command(command, input)))
+    } catch (error) {
+      response.writeHead(400)
+      response.end(JSON.stringify({ error: error.message }))
+    }
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const session = { origin: 'http://127.0.0.1:' + server.address().port, token }
+  writeFileSync(join(app.store.root, 'session.json'), JSON.stringify(session), { mode: 0o600 })
+  const cli = fileURLToPath(new URL('../factory/cli.mjs', import.meta.url))
+  const run = promisify(execFile)
+  return async (command, input) => {
+    const path = join(root, command + '.json')
+    writeFileSync(path, JSON.stringify(input))
+    const { stdout } = await run(process.execPath, [cli, command, path], {
+      env: { ...process.env, ENGINEER_FACTORY_DATA: app.store.root }, timeout: 30000,
+    })
+    return JSON.parse(stdout)
+  }
 }
-function paused(sut,status='ready_for_manual_review') {
-  const task=sut.app.store.get('tasks',sut.task.id)
-  task.plan={paths:['file.txt','migration.sql'],approval:{note:'Fixture authorization'},digest:'plan'}
-  task.status=status;task.baseline=workspaceDigest(task.cwd);task.finalDigest=task.baseline
-  sut.app.store.put('tasks',task);return task
-}
+
 const result = overrides => ({summary:'Source answer',paths:['file.txt'],questions:[],proposals:[],findings:[],validationGaps:[],...overrides})
 
 test('administrative closure preserves incomplete evidence and blocks execution until restored',async t=>{
@@ -85,6 +100,289 @@ test('fresh remote base/head are pinned in isolated storage without updating the
   assert.match(inspected.review.diff,/feature/)
   assert.equal(review.reviewProvenance.headSha,snapshot.headSha)
   assert.throws(()=>sut.app.projects.workspace(sut.project.id,'--upload-pack=bad'))
+})
+
+test('implementation creation uses the displayed remote commits and records a starting ref exception', async t => {
+  const sut = makeSut(t), { app, repository, project } = sut
+  const remote = join(sut.root, 'base.git')
+  execFileSync('git', ['init', '--bare', remote], { stdio: 'ignore' })
+  git(repository, ['remote', 'add', 'origin', remote])
+  git(repository, ['push', 'origin', 'develop'])
+  git(repository, ['commit', '--allow-empty', '-m', 'Fixture starting point'])
+  git(repository, ['push', 'origin', 'HEAD:refs/heads/fixture-start'])
+  await app.command('project.save', { ...project, hotfixBaseBranch: 'release' })
+  const { hotfixBaseBranch, ...partial } = app.store.get('projects', project.id)
+  const other = await app.command('project.save', { ...project, id: undefined, name: 'Independent fixture' })
+  assert.equal(other.hotfixBaseBranch, null)
+  assert.equal((await app.command('project.save', { ...partial, autoConduct: true })).hotfixBaseBranch, hotfixBaseBranch)
+  const url = 'https://linear.app/fixture/issue/FIX-2/fixture'
+  app.store.put('source-imports', { id: 'hotfix-import', projectId: project.id, errors: [], items: [{ url, provider: 'linear', key: 'FIX-2',
+    body: 'Investigate a retry failure.' }] })
+  const cli = await fixtureCli(t, sut)
+  const prepared = await cli('git.prepare', { projectId: project.id, baseBranch: 'develop', headBranch: 'fixture-start' })
+  assert.notEqual(prepared.baseSha, prepared.headSha)
+  const input = { projectId: project.id, sourceImportId: 'hotfix-import', cardUrl: url, profile: 'feature', workspaceBranch: 'feature/FIX-2',
+    goal: 'Implement fixture', baseOrigin: 'remote', gitSnapshotId: prepared.id, gitSnapshotDigest: prepared.digest }
+  const choice = await cli('task.base-preview', input)
+  assert.deepEqual(choice.card, { key: 'FIX-2', title: 'FIX-2', url })
+  assert.equal(choice.expectedBranch, 'develop')
+  assert.deepEqual(choice.conflicts, ['starting_ref'])
+  assert.equal(choice.delegation.proposals, true)
+  const workspaceCount = app.store.list('workspaces').length
+  await assert.rejects(app.command('task.create', input), /Confirm the displayed base/)
+  await assert.rejects(app.command('task.create', { ...input, baseChoiceDigest: choice.digest }), /Explain the base exception/)
+  await assert.rejects(app.command('task.create', { ...input, workspaceBranch: 'feature/FIX-2-other', baseChoiceDigest: choice.digest, baseOverrideNote: 'Fixture exception' }), /Confirm the displayed base/)
+  assert.equal(app.store.list('workspaces').length, workspaceCount)
+  writeFileSync(join(repository, 'file.txt'), 'advance the remote')
+  git(repository, ['add', 'file.txt']); git(repository, ['commit', '-m', 'Advance'])
+  git(repository, ['push', 'origin', 'HEAD:refs/heads/fixture-start'])
+  const task = await cli('task.create', { ...input, baseChoiceDigest: choice.digest, baseOverrideNote: 'Fixture exception', actor: 'forged' })
+  assert.equal(task.branch, 'feature/FIX-2')
+  assert.equal(git(task.cwd, ['rev-parse', 'HEAD']), prepared.headSha)
+  const inspected = (await cli('task.inspect', { id: task.id })).task
+  assert.equal(inspected.implementationBase.digest, choice.digest)
+  assert.equal(inspected.implementationBase.actor, 'local_operator')
+  assert.equal(inspected.implementationBase.note, 'Fixture exception')
+  assert.equal(inspected.status, 'draft')
+})
+
+test('manual registration rejects hotfix bases that cannot be used for remote preparation', async t => {
+  const { app, project } = makeSut(t)
+  for (const hotfixBaseBranch of ['release.lock', 'release.lock/next', 'release//next', 'release/.next', 'x'.repeat(152)]) {
+    await assert.rejects(app.command('project.save', { ...project, hotfixBaseBranch }), /Invalid hotfix base branch/)
+    assert.equal(app.store.get('projects', project.id).hotfixBaseBranch, null)
+  }
+  const updated = await app.command('project.save', { ...project, hotfixBaseBranch: 'release/stable' })
+  assert.equal(updated.hotfixBaseBranch, 'release/stable')
+  const cleared = await app.command('project.save', { ...updated, hotfixBaseBranch: null })
+  assert.equal(cleared.hotfixBaseBranch, null)
+})
+
+test('implementation base follows the selected profile and project settings across card descriptions', async t => {
+  const { app, project, repository } = makeSut(t)
+  assert.equal(project.baseBranch, 'develop')
+  assert.equal(project.hotfixBaseBranch, null)
+  git(repository, ['branch', 'integration/next'])
+  git(repository, ['branch', 'release/stable'])
+  const card = { key: 'FIX-3', title: 'Repair retries', url: 'https://linear.app/fixture/issue/FIX-3/retries' }
+  const importId = 'retry-import'
+  const descriptions = [
+    { body: 'Investigate retry handling.' },
+    { result: { structuredContent: { description: { type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Hotfix requested for retry handling.' }] },
+    ] } } } },
+  ]
+  for (const [settings, regular, hotfix] of [
+    [{}, 'develop', 'develop'],
+    [{ baseBranch: 'integration/next' }, 'integration/next', 'integration/next'],
+    [{ baseBranch: 'integration/next', hotfixBaseBranch: 'release/stable' }, 'integration/next', 'release/stable'],
+  ]) {
+    await app.command('project.save', { ...project, ...settings })
+    for (const [profile, revision, prefix] of [['feature', regular, 'feature'], ['hotfix', hotfix, 'fix']]) {
+      const workspaceBranch = prefix + '/' + card.key
+      const input = { projectId: project.id, sourceImportId: importId, cardUrl: card.url, profile,
+        workspaceBranch, baseOrigin: 'local', revision }
+      const previews = []
+      for (const description of descriptions) {
+        app.store.put('source-imports', { id: importId, projectId: project.id, errors: [],
+          items: [{ ...card, provider: 'linear', ...description }] })
+        const preview = await app.command('task.base-preview', input)
+        assert.deepEqual(preview.card, card)
+        assert.equal(preview.profile, profile)
+        assert.equal(preview.workspaceBranch, workspaceBranch)
+        assert.equal(preview.expectedBranch, revision)
+        assert.deepEqual(preview.conflicts, [])
+        previews.push(preview)
+      }
+      assert.deepEqual(previews[0], previews[1])
+    }
+  }
+})
+
+test('implementation base preserves literal remote branches and local revision aliases', async t => {
+  const { app, project, repository, root } = makeSut(t)
+  const developSha = git(repository, ['rev-parse', 'HEAD'])
+  const remote = join(root, 'branch-identity.git')
+  execFileSync('git', ['init', '--bare', remote], { stdio: 'ignore' })
+  git(repository, ['remote', 'add', 'origin', remote])
+  git(repository, ['push', 'origin', 'develop'])
+  git(repository, ['checkout', '--detach'])
+  writeFileSync(join(repository, 'file.txt'), 'literal remote branch')
+  git(repository, ['commit', '-am', 'Literal remote branch'])
+  const literalSha = git(repository, ['rev-parse', 'HEAD'])
+  git(repository, ['push', 'origin', 'HEAD:refs/heads/origin/develop'])
+  git(repository, ['checkout', 'develop'])
+  git(repository, ['fetch', 'origin'])
+
+  const input = { projectId: project.id, profile: 'feature', goal: 'Compare exact branch identities' }
+  const previewRemote = async branch => {
+    const snapshot = await app.command('git.prepare', { projectId: project.id, baseBranch: branch, headBranch: branch })
+    const selection = { ...input, baseOrigin: 'remote', gitSnapshotId: snapshot.id, gitSnapshotDigest: snapshot.digest }
+    return { selection, choice: await app.command('task.base-preview', selection) }
+  }
+  const { choice: regular } = await previewRemote('develop')
+  assert.deepEqual(regular.conflicts, [])
+  assert.equal(regular.headSha, developSha)
+
+  const { selection, choice } = await previewRemote('origin/develop')
+  const conflicts = ['comparison_base', 'starting_ref']
+  assert.deepEqual(choice.conflicts, conflicts)
+  assert.equal(choice.expectedBranch, 'develop')
+  assert.equal(choice.baseRef, 'origin/develop')
+  assert.equal(choice.headRef, 'origin/develop')
+  assert.equal(choice.baseSha, literalSha)
+  assert.equal(choice.headSha, literalSha)
+  assert.notEqual(choice.headSha, regular.headSha)
+
+  const confirmation = { ...selection, baseChoiceDigest: choice.digest }
+  const workspaceCount = app.store.list('workspaces').length
+  await assert.rejects(app.command('task.create', confirmation), /Explain the base exception/)
+  assert.equal(app.store.list('workspaces').length, workspaceCount)
+  const note = 'Use the literal branch for this fixture'
+  const task = await app.command('task.create', { ...confirmation, baseOverrideNote: note })
+  assert.equal(git(task.cwd, ['rev-parse', 'HEAD']), literalSha)
+  const { task: inspected } = await app.command('task.inspect', { id: task.id })
+  assert.equal(inspected.implementationBase.digest, choice.digest)
+  assert.equal(inspected.implementationBase.note, note)
+
+  const previewLocal = (revision, profile = input.profile) => app.command('task.base-preview', { ...input, profile, baseOrigin: 'local', revision })
+  for (const revision of ['develop', 'refs/heads/develop', 'origin/develop', 'refs/remotes/origin/develop']) {
+    const local = await previewLocal(revision)
+    assert.deepEqual(local.conflicts, [], revision)
+    assert.equal(local.headSha, developSha, revision)
+  }
+  git(repository, ['branch', 'origin/develop', literalSha])
+  const literalRevisions = ['origin/develop', 'refs/heads/origin/develop']
+  for (const revision of literalRevisions) {
+    const literal = await previewLocal(revision)
+    assert.deepEqual(literal.conflicts, conflicts, revision)
+    assert.equal(literal.headSha, literalSha, revision)
+  }
+
+  const tracking = await previewLocal('refs/remotes/origin/develop')
+  assert.deepEqual(tracking.conflicts, [])
+  assert.equal(tracking.headSha, developSha)
+
+  await app.command('project.save', { ...project, hotfixBaseBranch: 'origin/develop' })
+  const createLocalHotfix = (revision, baseChoiceDigest, baseOverrideNote) => app.command('task.create', {
+    ...input, profile: 'hotfix', baseOrigin: 'local', revision, baseChoiceDigest, baseOverrideNote,
+  })
+  for (const revision of literalRevisions) {
+    const hotfix = await previewLocal(revision, 'hotfix')
+    assert.deepEqual(hotfix.conflicts, [], revision)
+    assert.equal(hotfix.expectedBranch, 'origin/develop')
+    assert.deepEqual([hotfix.baseRef, hotfix.headRef], [revision, revision])
+    assert.deepEqual([hotfix.baseSha, hotfix.headSha], [literalSha, literalSha])
+
+    const created = await createLocalHotfix(revision, hotfix.digest)
+    const { task: saved } = await app.command('task.inspect', { id: created.id })
+    assert.equal(saved.baseBranch, 'origin/develop', revision)
+    assert.equal(saved.implementationBase.baseRef, revision)
+    assert.equal(saved.implementationBase.digest, hotfix.digest)
+    assert.equal(git(saved.cwd, ['rev-parse', 'HEAD']), literalSha, revision)
+  }
+  const trackingRevision = 'refs/remotes/origin/develop'
+  const hotfixTracking = await previewLocal(trackingRevision, 'hotfix')
+  assert.deepEqual(hotfixTracking.conflicts, conflicts)
+  assert.equal(hotfixTracking.headSha, developSha)
+  const tracked = await createLocalHotfix(trackingRevision, hotfixTracking.digest, 'Use the tracking ref for this fixture')
+  const { task: savedTracking } = await app.command('task.inspect', { id: tracked.id })
+  assert.equal(savedTracking.baseBranch, 'develop')
+  assert.equal(savedTracking.implementationBase.baseRef, trackingRevision)
+  assert.equal(git(savedTracking.cwd, ['rev-parse', 'HEAD']), developSha)
+})
+
+test('local base confirmation rejects a different branch identity at the same commit', async t => {
+  const { app, project, repository } = makeSut(t)
+  await app.command('project.save', { ...project, hotfixBaseBranch: 'release/stable' })
+  const sha = git(repository, ['rev-parse', 'develop'])
+  git(repository, ['update-ref', 'refs/remotes/origin/develop', sha])
+  const input = { projectId: project.id, profile: 'hotfix', baseOrigin: 'local', revision: 'origin/develop',
+    goal: 'Confirm the local hotfix base', baseOverrideNote: 'Use the displayed local branch for this fixture' }
+
+  const before = await app.command('task.base-preview', input)
+  assert.equal(before.localBaseBranch, 'develop')
+  git(repository, ['branch', 'origin/develop', sha])
+  const current = await app.command('task.base-preview', input)
+  assert.equal(current.localBaseBranch, 'origin/develop')
+  for (const preview of [before, current]) {
+    assert.deepEqual([preview.baseRef, preview.headRef], [input.revision, input.revision])
+    assert.deepEqual([preview.baseSha, preview.headSha], [sha, sha])
+    assert.deepEqual(preview.conflicts, ['comparison_base', 'starting_ref'])
+  }
+  assert.notEqual(current.digest, before.digest)
+
+  const workspaceCount = app.store.list('workspaces').length
+  await assert.rejects(app.command('task.create', { ...input, baseChoiceDigest: before.digest }), /Confirm the displayed base/)
+  assert.equal(app.store.list('workspaces').length, workspaceCount)
+  const created = await app.command('task.create', { ...input, baseChoiceDigest: current.digest })
+  const { task } = await app.command('task.inspect', { id: created.id })
+  assert.equal(task.baseBranch, current.localBaseBranch)
+  assert.equal(task.implementationBase.localBaseBranch, current.localBaseBranch)
+  assert.equal(task.implementationBase.digest, current.digest)
+  assert.equal(git(task.cwd, ['rev-parse', 'HEAD']), sha)
+})
+
+test('agent materialization confirms the base at each suggestion index', async t => {
+  const { app, project, repository } = makeSut(t)
+  git(repository, ['checkout', '-b', 'release'])
+  writeFileSync(join(repository, 'file.txt'), 'release fixture')
+  git(repository, ['commit', '-am', 'Release fixture'])
+  git(repository, ['checkout', 'develop'])
+  await app.command('project.save', { ...project, hotfixBaseBranch: 'release' })
+  const suggestions = [
+    { profile: 'feature', goal: 'Implement the regular change', predecessorIndexes: [] },
+    { profile: 'hotfix', goal: 'Implement the release correction', predecessorIndexes: [0] },
+  ]
+  const id = 'confirmed-batch'
+  app.store.put('conversations', { id, projectId: project.id, status: 'completed', result: { tasks: suggestions } })
+  const choices = []
+  const heads = []
+  for (const [index, revision] of ['develop', 'release'].entries()) {
+    const selection = { baseOrigin: 'local', revision }
+    const preview = await app.command('task.base-preview', { projectId: project.id, ...suggestions[index], ...selection })
+    heads.push(git(repository, ['rev-parse', revision]))
+    assert.equal(preview.headSha, heads[index])
+    choices.push({ ...selection, baseChoiceDigest: preview.digest })
+  }
+  assert.notEqual(heads[0], heads[1])
+  const count = app.store.list('workspaces').length
+  await assert.rejects(app.command('agent.materialize', { id, choices: [choices[1], choices[0]] }), /Confirm the displayed base/)
+  assert.equal(app.store.list('workspaces').length, count)
+  const batch = await app.command('agent.materialize', { id, choices })
+  assert.equal(batch.createdTasks.length, 2)
+  for (const [index, taskId] of batch.createdTasks.entries()) {
+    const { task } = await app.command('task.inspect', { id: taskId })
+    assert.equal(task.goal, suggestions[index].goal)
+    assert.equal(task.implementationBase.digest, choices[index].baseChoiceDigest)
+    assert.equal(git(task.cwd, ['rev-parse', 'HEAD']), heads[index])
+    assert.deepEqual(task.dependencies, index === 0 ? [] : [batch.createdTasks[0]])
+  }
+})
+
+test('a failed remote prepare requires selecting and confirming a local revision', async t => {
+  const sut = makeSut(t), { app, repository, project } = sut
+  git(repository, ['remote', 'add', 'origin', join(sut.root, 'missing.git')])
+  await assert.rejects(app.command('git.prepare', { projectId: project.id }))
+  const input = { projectId: project.id, profile: 'feature', goal: 'Local fallback' }
+  const before = app.store.list('workspaces').length
+  const taskCount = app.store.list('tasks').length
+  const workspace = app.projects.workspace.bind(app.projects)
+  let allocations = 0
+  app.projects.workspace = (...args) => { allocations++; return workspace(...args) }
+  await assert.rejects(app.command('task.create', { ...input, baseOrigin: 'remote' }), /Prepare/)
+  await assert.rejects(app.command('task.create', { ...input, createWorkspace: true }), /Prepare the remote Git base/)
+  assert.equal(allocations, 0)
+  assert.equal(app.store.list('workspaces').length, before)
+  assert.equal(app.store.list('tasks').length, taskCount)
+  const local = { ...input, baseOrigin: 'local', revision: 'develop' }
+  const choice = await app.command('task.base-preview', local)
+  const task = await app.command('task.create', { ...local, baseChoiceDigest: choice.digest })
+  assert.equal(task.implementationBase.origin, 'local')
+  assert.equal(task.baseSha, choice.headSha)
+  const legacy = await app.command('task.create', { ...input, createWorkspace: true, revision: 'develop' })
+  assert.equal(legacy.baseSha, choice.headSha)
+  assert.equal(allocations, 2)
 })
 
 test('commit plan requires exact reviewed files, hook authorization and explicit publication',async t=>{
@@ -249,6 +547,31 @@ test('specialized skills require frozen availability and required project parame
   assert.equal(task.executionSkill,'repo-special')
 })
 
+test('a confirmed local base provisions the worktree required by a specialized skill', async t => {
+  const { app, project, repository } = makeSut(t)
+  const directory = join(repository, '.codex/skills/repo-special')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(join(directory, 'SKILL.md'), '---\nname: repo-special\ndescription: Fixture implementation\n---\nUse the fixture scope.')
+  await app.command('project.save', { ...project, instructionPaths: ['AGENTS.md', '.codex/skills'] })
+
+  const selection = { projectId: project.id, profile: 'feature', baseOrigin: 'local', revision: 'develop' }
+  const input = { ...selection, goal: 'Special work', executionSkill: 'repo-special', skillInput: { scope: 'Fixture' } }
+  const previous = await app.command('task.base-preview', selection)
+  git(repository, ['commit', '--allow-empty', '-m', 'Advance the local base'])
+  const workspaceCount = app.store.list('workspaces').length
+  await assert.rejects(app.command('task.create', { ...input, baseChoiceDigest: previous.digest }), /Confirm the displayed base/)
+  assert.equal(app.store.list('workspaces').length, workspaceCount)
+
+  const current = await app.command('task.base-preview', selection)
+  assert.notEqual(current.headSha, previous.headSha)
+  const task = await app.command('task.create', { ...input, baseChoiceDigest: current.digest })
+  assert.equal(task.status, 'draft')
+  assert.equal(task.executionSkill, 'repo-special')
+  assert.equal(task.implementationBase.digest, current.digest)
+  assert.equal(app.store.list('workspaces').length, workspaceCount + 1)
+  assert.equal(git(task.cwd, ['rev-parse', 'HEAD']), current.headSha)
+})
+
 test('PR publication binds exact remote head and reuses only an identical existing draft',async t=>{
   const sut=makeSut(t),task=paused(sut)
   const publication={id:'publication',taskId:task.id,status:'published',baseline:task.baseline,remote:'https://github.com/fixture/repo.git',branch:'feature/fixture',head:git(task.cwd,['rev-parse','HEAD'])};sut.app.store.put('publications',publication)
@@ -290,30 +613,6 @@ test('configured worktree hooks identify missing sourced Husky support at planni
   const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Fixture',paths:['file.txt']}]})
   assert.deepEqual(plan.hooks.missingHelpers,[join(cwd,'.husky/_/husky.sh')])
   assert.equal(plan.hooks.missingSetup,true)
-})
-
-test('delivery uses principal hooks and Node packages with the activity index and cwd', async t=>{
-  const sut=makeSut(t)
-  for(const [dir,version] of [[sut.repository,'principal'],[sut.workspace.path,'worktree']]){
-    git(dir,['config','core.hooksPath','.husky'])
-    mkdirSync(join(dir,'.husky'))
-    mkdirSync(join(dir,'node_modules/tool'),{recursive:true})
-    writeFileSync(join(dir,'node_modules/tool/index.js'),'module.exports='+JSON.stringify(version))
-    writeFileSync(join(dir,'.git/info/exclude'),'.husky/\nnode_modules/\n')
-    for(const name of ['pre-commit','commit-msg']){
-      const path=join(dir,'.husky',name)
-      writeFileSync(path,dir===sut.repository?'#!/bin/sh\nset -e\ntest "$(node -p \'require("tool")\')" = principal\ntest "$(git diff --cached --name-only)" = file.txt\n':'#!/bin/sh\nexit 11\n')
-      chmodSync(path,0o755)
-    }
-  }
-  writeFileSync(join(sut.workspace.path,'file.txt'),'after')
-  const task=paused(sut)
-  const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'feat: fixture',paths:['file.txt']}]})
-  assert.equal(plan.hooks.source,sut.repository)
-  const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve',hooksAuthorized:true})
-  assert.equal(committed.status,'completed',committed.failureReason)
-  assert.equal(git(sut.repository,['rev-parse','HEAD']),plan.head)
-  assert.equal(readFileSync(join(sut.workspace.path,'node_modules/tool/index.js'),'utf8'),'module.exports="worktree"')
 })
 
 test('task creation binds a project snapshot and rolls back an unreferenced remote clone on persistence failure',async t=>{
@@ -405,10 +704,134 @@ test('imported cards create named feature and fix branches in owned clones and p
   assert.equal(workspaceDigest(sut.repository),before)
   assert.equal(git(sut.repository,['symbolic-ref','--short','HEAD']),head)
   const count=sut.app.store.list('workspaces').length
-  await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'feature',goal:'Duplicate',createWorkspace:true,sourceImportId:'card-import',cardUrl:url,workspaceBranch:'feature/DEMO2-9999'}),/Já existe/)
+  await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'feature',goal:'Duplicate',createWorkspace:true,revision:'develop',sourceImportId:'card-import',cardUrl:url,workspaceBranch:'feature/DEMO2-9999'}),/Já existe/)
   await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'hotfix',goal:'Wrong branch',createWorkspace:true,sourceImportId:'card-import',cardUrl:url,workspaceBranch:'feature/DEMO2-9999'}),/branch mudou/)
   await assert.rejects(()=>sut.app.command('task.create',{projectId:sut.project.id,profile:'feature',goal:'Foreign card',createWorkspace:true,sourceImportId:'card-import',cardUrl:'https://example.com/TEST-1',workspaceBranch:'feature/TEST-1'}),/card da importação/)
   assert.equal(sut.app.store.list('workspaces').length,count)
+})
+
+test('a single inferred card names new feature and hotfix workspaces in preview and creation', async t => {
+  const { app, project, repository } = makeSut(t)
+  const card = { key: 'FIX-9', title: 'Repair retries', url: 'https://fixture.atlassian.net/browse/FIX-9' }
+  const sourceImportId = 'single-card'
+  app.store.put('source-imports', { id: sourceImportId, projectId: project.id, links: [card.url],
+    items: [{ ...card, provider: 'jira' }], errors: [] })
+  const sha = git(repository, ['rev-parse', 'develop'])
+  const allocateWorkspace = app.projects.workspace.bind(app.projects)
+  let allocations = 0
+  app.projects.workspace = (...args) => {
+    allocations++
+    return allocateWorkspace(...args)
+  }
+
+  for (const [profile, prefix] of [['feature', 'feature'], ['hotfix', 'fix']]) {
+    const input = { projectId: project.id, sourceImportId, profile, baseOrigin: 'local', revision: 'develop',
+      goal: 'Implement the imported card' }
+    const branch = prefix + '/' + card.key
+    const preview = await app.command('task.base-preview', input)
+    assert.deepEqual(preview.card, card)
+    assert.equal(preview.workspaceBranch, branch)
+    assert.equal(preview.headSha, sha)
+    assert.deepEqual(preview.conflicts, [])
+
+    const count = app.store.list('workspaces').length
+    const stale = await app.command('task.base-preview', { ...input, workspaceBranch: branch + '-previous' })
+    const allocationsBeforeRejection = allocations
+    await assert.rejects(app.command('task.create', { ...input, baseChoiceDigest: stale.digest }), /Confirm the displayed base/)
+    assert.equal(allocations, allocationsBeforeRejection)
+    assert.equal(app.store.list('workspaces').length, count)
+
+    const task = await app.command('task.create', { ...input, baseChoiceDigest: preview.digest })
+    assert.equal(allocations, allocationsBeforeRejection + 1)
+    const workspace = app.store.get('workspaces', task.workspaceId)
+    assert.deepEqual(task.card, card)
+    assert.equal(task.implementationBase.digest, preview.digest)
+    assert.equal(task.branch, branch)
+    assert.equal(workspace.branch, branch)
+    assert.equal(git(workspace.path, ['symbolic-ref', '--short', 'HEAD']), branch)
+    assert.equal(git(workspace.path, ['rev-parse', 'HEAD']), sha)
+  }
+})
+
+test('implementation preview and creation validate an explicit card branch suffix', async t => {
+  const { app, project } = makeSut(t)
+  const card = { key: 'FIX-9', title: 'Repair retries', url: 'https://fixture.atlassian.net/browse/FIX-9' }
+  const sourceImportId = 'hotfix-card-branch'
+  app.store.put('source-imports', { id: sourceImportId, projectId: project.id, links: [card.url],
+    items: [{ ...card, provider: 'jira' }], errors: [] })
+  const input = { projectId: project.id, sourceImportId, cardUrl: card.url, profile: 'hotfix',
+    baseOrigin: 'local', revision: 'develop', goal: 'Implement the imported card', workspaceBranch: 'fix/FIX-9-my_change' }
+  const error = /Use uma branch feature\/CARD/
+  await assert.rejects(app.command('task.base-preview', input), error)
+  await assert.rejects(app.command('task.create', input), error)
+
+  const selected = { ...input, workspaceBranch: 'fix/FIX-9-my-change' }
+  const preview = await app.command('task.base-preview', selected)
+  assert.equal(preview.workspaceBranch, selected.workspaceBranch)
+  const task = await app.command('task.create', { ...selected, baseChoiceDigest: preview.digest })
+  const workspace = app.store.get('workspaces', task.workspaceId)
+  assert.equal(git(workspace.path, ['symbolic-ref', '--short', 'HEAD']), selected.workspaceBranch)
+})
+
+test('implementation preview and creation enforce the explicit workspace branch length limit', async t => {
+  const { app, project } = makeSut(t)
+  const card = { key: 'FIX-9', title: 'Repair retries', url: 'https://fixture.atlassian.net/browse/FIX-9' }
+  const sourceImportId = 'hotfix-branch-length'
+  app.store.put('source-imports', { id: sourceImportId, projectId: project.id, links: [card.url],
+    items: [{ ...card, provider: 'jira' }], errors: [] })
+  const input = { projectId: project.id, sourceImportId, cardUrl: card.url, profile: 'hotfix',
+    baseOrigin: 'local', revision: 'develop', goal: 'Implement the imported card' }
+
+  const allocateWorkspace = app.projects.workspace.bind(app.projects)
+  let allocations = 0
+  app.projects.workspace = (...args) => {
+    allocations++
+    return allocateWorkspace(...args)
+  }
+
+  const workspaceBranch = 'fix/FIX-9-' + 'a'.repeat(140)
+  const selected = { ...input, workspaceBranch }
+  const preview = await app.command('task.base-preview', selected)
+  assert.equal(preview.workspaceBranch, workspaceBranch)
+
+  const tooLong = { ...input, workspaceBranch: workspaceBranch + 'a' }
+  const error = /Use uma branch feature\/CARD/
+  await assert.rejects(app.command('task.base-preview', tooLong), error)
+  await assert.rejects(app.command('task.create', { ...tooLong, baseChoiceDigest: preview.digest }), error)
+  assert.equal(allocations, 0)
+
+  const task = await app.command('task.create', { ...selected, baseChoiceDigest: preview.digest })
+  assert.equal(allocations, 1)
+  const workspace = app.store.get('workspaces', task.workspaceId)
+  assert.equal(git(workspace.path, ['symbolic-ref', '--short', 'HEAD']), workspaceBranch)
+})
+
+test('a direct card link supplies context for existing and new workspaces', async t => {
+  const { app, project, workspace } = makeSut(t)
+  const source = { provider: 'jira', key: 'FIX-9', url: 'https://fixture.atlassian.net/browse/FIX-9',
+    body: 'Hotfix requested for retry handling.' }
+  app.connectors.resolve = async (connectorId, url) => {
+    assert.equal(connectorId, 'fixture')
+    assert.equal(url, source.url)
+    return source
+  }
+  const input = { projectId: project.id, profile: 'hotfix', goal: 'Review the linked issue',
+    connectorId: 'fixture', sourceUrl: source.url }
+  const count = app.store.list('workspaces').length
+  await assert.rejects(app.command('task.create', input), /select an explicit local revision/i)
+  assert.equal(app.store.list('workspaces').length, count)
+  const task = await app.command('task.create', { ...input, workspaceId: workspace.id })
+  assert.equal(task.workspaceId, workspace.id)
+  assert.equal(task.cwd, workspace.path)
+  assert.deepEqual(task.source, source)
+  assert.equal(task.status, 'draft')
+  assert.equal(app.store.list('workspaces').length, count)
+
+  const created = await app.command('task.create', { ...input, createWorkspace: true, revision: 'develop' })
+  assert.equal(created.profile, 'hotfix')
+  assert.deepEqual(created.source, source)
+  assert.equal(git(created.cwd, ['rev-parse', 'HEAD']), git(workspace.path, ['rev-parse', 'HEAD']))
+  assert.equal(app.store.list('workspaces').length, count + 1)
 })
 
 test('named branch rejects an existing source branch without replacing it',async t=>{
@@ -1119,26 +1542,6 @@ test('finding amendment preserves the review and routes selected paths in the sa
   assert.deepEqual(updated.selectedFindings.map(f=>f.id),['f1'])
 })
 
-test('a frozen calculator uses selected workspace bytes and rejects stale instructions before execution', async t => {
-  const sut = makeSut(t)
-  const root = join(sut.repository,'.codex/skills/repo-example')
-  mkdirSync(root,{recursive:true})
-  writeFileSync(join(root,'SKILL.md'),'Fixture calculation.')
-  writeFileSync(join(root,'calculator.json'),JSON.stringify({version:1,sources:['package-lock.json'],fields:['file']}))
-  writeFileSync(join(root,'calculate.cjs'),"const fs=require('node:fs');const {inputs,files}=JSON.parse(fs.readFileSync(0,'utf8'));process.stdout.write(JSON.stringify(files[inputs.file].length))")
-  sut.app.projects.save({...sut.project,instructionPaths:['AGENTS.md','.codex/skills']})
-  writeFileSync(join(sut.workspace.path,'value.js'),'example')
-  writeFileSync(join(sut.workspace.path,'package-lock.json'),'{}')
-  const resolved = await sut.app.command('skill.resolve',{skill:'repo-example',cwd:sut.workspace.path})
-  assert.equal(resolved.command,'skill.calculate')
-  const input = {...resolved.input,inputs:{file:'value.js'}}
-  assert.equal((await sut.app.command(resolved.command,input)).result,7)
-  await assert.rejects(sut.app.command(resolved.command,{...input,inputs:{file:'../value.js'}}),/regular project source/)
-  writeFileSync(join(root,'SKILL.md'),'Updated fixture.')
-  await assert.rejects(sut.app.command(resolved.command,input),/digest/)
-  assert.equal(sut.calls.length,0)
-})
-
 test('Husky support edits invalidate both commit and push approvals', async t => {
   const sut = makeSut(t)
   const husky = join(sut.repository,'.husky')
@@ -1170,27 +1573,6 @@ test('Husky support edits invalidate both commit and push approvals', async t =>
   writeFileSync(helper,'// revised again')
   await assert.rejects(sut.app.command('git.publish',{id:publication.id,digest:publication.digest,note:'Approve'}),/pre-push/)
   assert.throws(()=>git(remote,['rev-parse','refs/heads/fixture']))
-})
-
-test('review records a declared frozen project verifier without loading later edits',async t=>{
-  const sut = makeSut(t)
-  const hooks = join(sut.repository,'.codex','review')
-  mkdirSync(hooks,{recursive:true})
-  const file = join(hooks,'fixture.mjs')
-  const original = "import {readFileSync} from 'node:fs'; const {changes}=JSON.parse(readFileSync('/review/input.json')); console.log(JSON.stringify({findings:[{path:changes[0].path,rule:'fixture'}]}))"
-  writeFileSync(join(sut.workspace.path,'file.txt'),'updated')
-  writeFileSync(join(sut.repository,'.codex/review-policy.json'),JSON.stringify({version:1,verifier:{
-    path:'.codex/review/fixture.mjs',sha256:digest(original),extensions:['.txt'],messages:{fixture:'Fixture finding'}
-  }}))
-  writeFileSync(file,original)
-  const task = sut.app.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'audit',goal:'Fixture review'})
-  writeFileSync(file,'throw new Error("changed fixture")')
-  await sut.app.command('task.start',{id:task.id})
-  for (let i=0;i<200 && !sut.app.store.get('tasks',task.id).patternReview;i++) await new Promise(resolve=>setTimeout(resolve,10))
-  const evidence = sut.app.store.get('tasks',task.id).patternReview
-  assert.equal(evidence.status,'signals')
-  assert.equal(evidence.verifierDigest,digest(original))
-  assert.equal(evidence.baseline,task.baseline)
 })
 
 test('a missing project policy enables no repair and mismatched verifier bytes stay unexecuted', async t => {

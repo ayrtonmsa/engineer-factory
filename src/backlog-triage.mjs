@@ -1,5 +1,10 @@
+import { mkdirSync, unlinkSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { acquireProcessLock } from './process-lock.mjs'
 import { proseLanguage } from './locale.mjs'
-import { assert, git, now } from './files.mjs'
+import { assert, digest, git, now } from './files.mjs'
+import { importedCard } from './imported-card.mjs'
+import { expectedImplementationBranch, revisionCommit } from './projects.mjs'
 
 const text = { type: 'string' }
 const object = properties => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false })
@@ -108,7 +113,32 @@ export function updateTriageEffort(store, input) {
   return changes.at(-1)
 }
 
-export async function promoteTriagedCards(store, workflows, input = {}) {
+function availableTriageSnapshot(store, provenance, repository) {
+  let snapshot
+  try {
+    snapshot = store.get('git-snapshots', provenance.id)
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+  assert(snapshot.digest === provenance.digest, 'The triage snapshot digest changed.')
+  if (snapshot.remote !== git(repository, ['remote', 'get-url', 'origin'])) return null
+  try {
+    for (const sha of new Set([snapshot.baseSha, snapshot.headSha])) {
+      if (revisionCommit(snapshot.directory, sha) !== sha) return null
+    }
+  } catch (error) {
+    if (error.status === 128) return null
+    throw error
+  }
+  return snapshot
+}
+
+export async function promoteTriagedCards(store, workflows, gitDelivery, input = {}, preview = false) {
+  const lockPath = store.path('locks', 'triage-promotion-' + input.taskId)
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 })
+  acquireProcessLock(lockPath, store.origin)
+  try {
   const task = store.get('tasks', input.taskId)
   assert(task.profile === 'backlog-triage' && task.status === 'completed', 'Conclua a triagem antes de colocar atividades na esteira.')
   const rows = task.results.at(-1)?.result?.cards || {}
@@ -132,52 +162,86 @@ export async function promoteTriagedCards(store, workflows, input = {}) {
   }
 
   const branch = triageBaseBranch(task)
+  const project = store.get('projects', task.projectId)
+  const sourceImportId = task.source.importId
+  const source = sourceImportId ? store.get('source-imports', sourceImportId) : null
+  assert(!source || source.projectId === task.projectId, 'The original import belongs to another project.')
+  const originalCards = (source?.items || []).map(importedCard).filter(Boolean)
   const promoted = { ...(task.promotedCards || {}) }
-  const created = []
-  const skipped = []
-
+  const existing = new Map(store.list('tasks').filter(child => child.parentTaskId === task.id).map(child => [child.id, child]))
+  const created = [], skipped = [], pending = [], resume = []
+  const prepared = new Map()
+  const startRequested = input.start === true
   for (const key of selectedKeys) {
-    if (promoted[key]) {
-      skipped.push({ key, taskId: promoted[key].taskId, reason: 'already_promoted' })
+    const childId = digest(['triage-promotion', task.id, key])
+    const recovered = existing.get(childId)
+    if (promoted[key] || recovered) {
+      const link = promoted[key] || { taskId: recovered.id, profile: recovered.profile, status: recovered.status,
+        startRequested: recovered.triageStartRequested ?? (recovered.implementationBase?.context?.start === true), at: recovered.createdAt }
+      promoted[key] = link
+      skipped.push({ key, taskId: link.taskId, reason: 'already_promoted' })
+      if (link.startRequested && startRequested) resume.push(link)
       continue
     }
-    const card = byKey.get(key)
+    const triaged = byKey.get(key)
     const row = rows[key]
-    const defaultProfile = row.readiness === 'needs_decision' || row.status === 'unclear' ? 'question' : 'feature'
-    const profile = input.profile && ['feature', 'hotfix', 'question'].includes(input.profile) ? input.profile : defaultProfile
-    const goal = [
-      row.remaining,
-      row.evidence ? 'Evidence: ' + row.evidence : '',
-      row.paths?.length ? 'Paths: ' + row.paths.join(', ') : '',
-      `Triage baseline: origin/${branch} · ${task.baseSha}`,
-    ].filter(Boolean).join('\n')
-
-    const activity = await workflows.create({
-      projectId: task.projectId,
-      profile,
-      title: `${card.key} · ${card.title}`,
-      goal,
-      baseBranch: branch,
-      parentTaskId: task.id,
-      card: { key: card.key, title: card.title, url: card.url, ...(card.provider ? { provider: card.provider } : {}) },
-      ...(profile !== 'question' ? {
-        createWorkspace: true,
-        revision: input.revision || branch,
-        ...(/^[A-Z][A-Z0-9]*-[0-9]+$/.test(card.key) ? { workspaceBranch: `${profile === 'hotfix' ? 'fix' : 'feature'}/${card.key}` } : {}),
-      } : {}),
-    })
-
-    if (input.start === true) {
-      await workflows.enqueue(activity.id)
+    const originals = originalCards.filter(card => card.url === triaged.url && card.key === key)
+    assert(!source || originals.length === 1, 'Select an identifiable card from the original triage import: ' + key)
+    const card = { ...(originals[0] || { key, title: triaged.title, url: triaged.url }), provider: triaged.provider }
+    const choice = input.choices?.[key] || {}
+    const defaultProfile = row.readiness === 'needs_decision' || row.status === 'unclear'
+      ? 'question' : 'feature'
+    const profile = choice.profile || input.profile || defaultProfile
+    assert(['feature', 'hotfix', 'question'].includes(profile), 'Select a valid promotion profile.')
+    const goal = [row.remaining, row.evidence ? 'Evidence: ' + row.evidence : '',
+      row.paths?.length ? 'Paths: ' + row.paths.join(', ') : '', `Triage baseline: origin/${branch} · ${task.baseSha}`].filter(Boolean).join('\n')
+    const activity = { projectId: task.projectId, profile, title: `${card.key} · ${card.title}`, goal, parentTaskId: task.id, card,
+      sourceImportId, source, baseContext: { triageId: task.id, triageSha: task.baseSha, key, start: startRequested } }
+    if (profile !== 'question') {
+      const baseOrigin = choice.baseOrigin ?? 'remote'
+      Object.assign(activity, { baseOrigin, revision: choice.revision, gitSnapshotId: choice.gitSnapshotId,
+        gitSnapshotDigest: choice.gitSnapshotDigest, baseBranch: choice.baseBranch, headBranch: choice.headBranch,
+        remoteName: choice.remoteName, baseChoiceDigest: choice.baseChoiceDigest, baseOverrideNote: choice.baseOverrideNote,
+        workspaceBranch: `${profile === 'hotfix' ? 'fix' : 'feature'}/${card.key}` })
+      if (preview && baseOrigin === 'remote' && activity.gitSnapshotId == null && activity.gitSnapshotDigest == null) {
+        const expected = expectedImplementationBranch(project, profile)
+        const baseBranch = choice.baseBranch || expected, headBranch = choice.headBranch || baseBranch
+        const remote = choice.remoteName || 'origin'
+        const triageSnapshot = task.reviewProvenance
+        const cacheKey = digest([remote, baseBranch, headBranch])
+        let snapshot = prepared.get(cacheKey)
+        if (!snapshot) {
+          if (remote === 'origin' && triageSnapshot?.baseBranch === baseBranch && triageSnapshot.headBranch === headBranch) {
+            snapshot = availableTriageSnapshot(store, triageSnapshot, project.repository)
+          }
+          if (!snapshot) snapshot = await gitDelivery.prepare({ projectId: task.projectId, remote, baseBranch, headBranch })
+          prepared.set(cacheKey, snapshot)
+        }
+        Object.assign(activity, { gitSnapshotId: snapshot.id, gitSnapshotDigest: snapshot.digest })
+      }
     }
-
-    promoted[key] = { taskId: activity.id, profile, status: input.start === true ? 'queued' : activity.status, at: now() }
-    created.push({ key, taskId: activity.id, title: activity.title, profile, status: promoted[key].status })
+    pending.push({ key, childId, activity })
   }
+  if (preview) return { taskId: task.id, skipped, cards: pending.map(({ key, activity }) => ({ key, profile: activity.profile, title: activity.title,
+    base: activity.profile === 'question' ? null : workflows.implementationBase(activity) })) }
 
-  if (created.length) {
+  // Confirm the whole selection before the first workspace is allocated.
+  for (const { activity } of pending) if (activity.profile !== 'question') workflows.confirmImplementationBase(activity)
+  for (const { key, childId, activity } of pending) {
+    const child = workflows.create(activity, childId)
+    const link = { taskId: child.id, profile: child.profile, status: child.status, startRequested, at: now() }
+    promoted[key] = link
     store.put('tasks', { ...task, promotedCards: promoted, updatedAt: now() })
-    store.event(task, 'triage_promoted', { created, skipped })
+    if (startRequested) resume.push(link)
+    created.push({ key, taskId: child.id, title: child.title, profile: child.profile, status: child.status })
   }
+  for (const link of resume) if (store.get('tasks', link.taskId).status === 'draft') {
+    link.status = workflows.enqueue(link.taskId).status
+    const item = created.find(child => child.taskId === link.taskId)
+    if (item) item.status = link.status
+  }
+  if (created.length || skipped.length) store.put('tasks', { ...task, promotedCards: promoted, updatedAt: now() })
+  if (created.length) store.event(task, 'triage_promoted', { created, skipped })
   return { taskId: task.id, created, skipped, promotedCards: promoted }
+  } finally { unlinkSync(lockPath) }
 }

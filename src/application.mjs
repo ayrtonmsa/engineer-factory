@@ -87,6 +87,34 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const artifacts = new Artifacts(store, workflows, projects)
   workflows.contextProvider = task => checkpoints.context(task)
   const connectors = new Connectors(store, origin, local)
+  function usesNewFeatureOrHotfixWorkspace({ profile, workspaceId }) {
+    return !workspaceId && ['feature', 'hotfix'].includes(profile)
+  }
+  function activitySource(input) {
+    const result = { ...input, source: null, card: null, baseContext: null }
+    assert(!result.cardUrl || result.sourceImportId, 'Importe o card antes de selecionar sua branch.')
+    if (!result.sourceImportId) return result
+    const source = store.get('source-imports', result.sourceImportId)
+    assert(source.projectId === result.projectId && source.items.length && !source.errors.length, 'Importe todos os links com sucesso antes de criar a atividade.')
+    result.source = source
+    if (!usesNewFeatureOrHotfixWorkspace(result)) {
+      assert(!result.cardUrl, 'Selecione nova funcionalidade ou correção em um novo ambiente para usar a branch do card.')
+      return result
+    }
+    const candidates = source.items.filter(item => result.cardUrl ? item.url === result.cardUrl : !source.links || source.links.includes(item.url))
+      .map(importedCard).filter(Boolean)
+    assert(!result.cardUrl || candidates.length === 1, 'Selecione um card da importação atual com identificação válida.')
+    assert(candidates.length <= 1, 'Select the primary card for this implementation.')
+    if (!candidates.length) return result
+    const [card] = candidates
+    const expected = (result.profile === 'hotfix' ? 'fix/' : 'feature/') + card.key
+    if (!result.cardUrl && !result.workspaceBranch) result.workspaceBranch = expected
+    assert(result.workspaceBranch === expected ||
+      result.workspaceBranch?.startsWith(expected + '-'), 'A branch mudou. Confira a sugestão do card antes de criar.')
+    result.card = card
+    if (result.cardUrl) result.title ||= card.title
+    return result
+  }
   const logins = new Map()
   const conversations = new Map()
   // Registration is a separate explicit command; starting the application never edits a project.
@@ -158,7 +186,9 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         return store.get('test-reports', digest([task.id, baseline, mode]))
       }
       case 'task.triage-effort': return updateTriageEffort(store,input)
-      case 'task.triage-promote': return promoteTriagedCards(store, workflows, input)
+      case 'task.triage-promote-preview':
+      case 'task.triage-promote':
+        return promoteTriagedCards(store, workflows, gitDelivery, input, name === 'task.triage-promote-preview')
       case 'task.delegation': return workflows.configureDelegation(input)
       case 'task.documentation-omit-preview': return recovery.omissionPreview(input.taskId)
       case 'task.omit-documentation': return recovery.omitDocumentation(input)
@@ -293,7 +323,6 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         }
         return view
       }
-      case 'project.enable-skill-catalog': {const project=store.get('projects',input.id);const path='.codex/engineer-loop/src/skill-catalog.mts';assert(existsSync(join(project.instructionsRoot,path)),'Selected source has no legacy skill catalog.');const candidate={...project,instructionPaths:[...new Set([...project.instructionPaths,path])],requiredInstructionPaths:[...new Set([...(project.requiredInstructionPaths||[]),path])]};skillCatalog(snapshot(candidate));return store.put('projects',candidate)}
       case 'lint.preflight': {
         const project = store.get('projects',input.projectId)
         const cwd = input.workspaceId ? projects.assertWorkspace(project.id,input.workspaceId).path : project.repository
@@ -468,26 +497,13 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
             intakeMode:parent.intakeMode, images:imagePaths(parent), card:parent.card, stages:parent.profile === 'workspace' ? parent.stages.filter(stage => ['plan','execute','quality','review'].includes(stage)) : undefined} : {rejectedPlanDigest:input.digest}) })
       }
       case 'task.repeat-review': return workflows.repeatReview(input)
+      case 'task.base-preview': return workflows.implementationBase(activitySource(input))
       case 'task.create': {
         assert(!input.rejectedPlanDigest && !input.continuePlanDigest, 'Use the rejected execution continuation command.')
-        assert(!input.cardUrl || input.sourceImportId, 'Importe o card antes de selecionar sua branch.')
+        input = activitySource(input)
         if (input.gitSnapshotId) {
           const snapshot = store.get('git-snapshots', input.gitSnapshotId)
           assert(!snapshot.sourceImportId || snapshot.sourceImportId === input.sourceImportId, 'O código preparado pertence a outra importação. Importe e prepare o PR novamente.')
-        }
-        if (input.sourceImportId) {
-          const source = store.get('source-imports', input.sourceImportId)
-          assert(source.projectId === input.projectId && source.items.length && !source.errors.length, 'Importe todos os links com sucesso antes de criar a atividade.')
-          input.source = source
-          if (input.cardUrl) {
-            assert(['feature','hotfix'].includes(input.profile) && !input.workspaceId, 'Selecione nova funcionalidade ou correção em um novo ambiente para usar a branch do card.')
-            const matches = source.items.filter(item => item.url === input.cardUrl).map(importedCard).filter(Boolean)
-            assert(matches.length === 1, 'Selecione um card da importação atual com identificação válida.')
-            const card = matches[0], expected = (input.profile === 'hotfix' ? 'fix/' : 'feature/') + card.key
-            assert(input.workspaceBranch === expected || input.workspaceBranch?.startsWith(expected + '-'), 'A branch mudou. Confira a sugestão do card antes de criar.')
-            input.title ||= card.title
-            input.card = card
-          }
         }
         if (input.profile === 'backlog-triage') {
           const project = store.get('projects', input.projectId)
@@ -614,10 +630,21 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
               assert(existing.projectId === record.projectId && existing.goal === suggestion.goal, 'Batch task identity conflict.')
               record.createdTasks.push(taskId); store.put('conversations', record); continue
             }
-            const source = suggestion.sourceUrl ? await connectors.resolve(input.connectorId, suggestion.sourceUrl) : null
             const spec = profiles.find(value => value.id === suggestion.profile)
             assert(spec, 'Invalid suggested profile.')
-            const task = workflows.create({ projectId: record.projectId, createWorkspace: spec.target === 'workspace', revision: input.revision, ...suggestion, source,
+            const choice = input.choices?.[index]
+            const implementation = spec.target === 'workspace'
+            assert(!implementation || choice?.baseChoiceDigest || !choice && input.revision, 'Confirm the displayed base for each implementation in the batch.')
+            const selected = activitySource({ ...choice, ...suggestion, projectId: record.projectId,
+              createWorkspace: implementation, revision: choice?.revision ?? input.revision })
+            if (choice && suggestion.sourceUrl) {
+              assert(selected.source?.items.some(item => item.url === suggestion.sourceUrl) &&
+                (!selected.card || selected.card.url === suggestion.sourceUrl), 'Import the suggested card before confirming its base.')
+            } else if (suggestion.sourceUrl) {
+              selected.source = await connectors.resolve(input.connectorId, suggestion.sourceUrl)
+              if (implementation) selected.card = importedCard(selected.source)
+            }
+            const task = workflows.create({ ...selected,
               dependencies: suggestion.predecessorIndexes.map(value => record.createdTasks[value]) }, taskId)
             record.createdTasks.push(task.id); store.put('conversations', record)
           }

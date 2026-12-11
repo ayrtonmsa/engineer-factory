@@ -725,6 +725,34 @@ test('instruction proposals receive frozen base hashes so tool-less workers can 
   assert.match(proposal.changes[0].after, /Run node --test/)
 })
 
+test('instruction proposals from a ref reject equivalent paths across groups', async t => {
+  const { createHash } = await import('node:crypto')
+  const before = 'Project instructions'
+  const baseSha256 = createHash('sha256').update(before).digest('hex')
+  const entryInstruction = './AGENTS.md'
+  const proposals = ['AGENTS.md', entryInstruction].map(path => ({
+    title: 'Clarify ' + path,
+    reason: 'Testing guidance',
+    changes: [{ path, baseSha256, edits: [{ search: before, replacement: 'Updated instructions', startLine: null }] }],
+  }))
+  const sut = makeSut(t, [result({ proposals })])
+  const project = new Projects(sut.store).save({
+    ...sut.project,
+    instructionsRef: 'HEAD',
+    instructionPaths: [entryInstruction, '.codex/skills'],
+    entryInstruction,
+    requiredInstructionPaths: [entryInstruction],
+  })
+  const task = sut.workflows.create({ projectId: project.id, profile: 'onboarding', goal: 'Prepare instructions' })
+  sut.workflows.enqueue(task.id)
+
+  const failed = await settled(sut, task.id, 'failed')
+  assert.match(failed.error, /Independent proposals overlap/)
+  assert.deepEqual(failed.proposalIds, [])
+  assert.deepEqual(sut.store.list('proposals'), [])
+  assert.equal(readFileSync(join(sut.repository, 'AGENTS.md'), 'utf8'), before)
+})
+
 test('complete preparation guidance permits zero proposals', async t => {
   const sut = makeSut(t, [result()])
   for (const name of ['ARCHITECTURE.md', 'test-authoring.md']) writeFileSync(join(sut.repository, '.codex/skills', name), 'Existing fixture guidance')

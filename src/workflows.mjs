@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { assert, id, now, digest, workspaceDigest, git, safePath, textFile } from './files.mjs'
 import { profile } from './profiles.mjs'
-import { snapshot, diagnose, checkoutReference, defaultStageSkills } from './projects.mjs'
+import { snapshot, diagnose, checkoutReference, defaultStageSkills, expectedImplementationBranch, instructionPathKey, maxWorkspaceBranchLength, projectBaseBranches, revisionCommit } from './projects.mjs'
 import { analysisSkills, validateFeatureAnalysis, splitCandidate } from './feature-analysis.mjs'
 import { triageSchema, triagePrompt, triageResult } from './backlog-triage.mjs'
 import { stagePrompt, analysisResultSchema, documentationCheckSchema, workspaceProposalSchema, reviewResultSchema } from './model.mjs'
@@ -33,6 +33,14 @@ import { runtimeIdentity } from './runtime.mjs'
 import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, separateQualityCorroboration } from './stage-contract.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { isReadOnlyReview, reviewReport } from './review-report.mjs'
+
+function assertWorkspaceBranch(input, profileId) {
+  const { workspaceBranch, workspaceId } = input
+  assert(!workspaceBranch || typeof workspaceBranch === 'string' && workspaceBranch.length <= maxWorkspaceBranchLength &&
+    ['feature','hotfix'].includes(profileId) && !workspaceId &&
+    new RegExp('^' + (profileId === 'hotfix' ? 'fix' : 'feature') + '/[A-Z][A-Z0-9]*-[0-9]+(?:-[A-Za-z0-9]+)*$').test(workspaceBranch),
+  'Use uma branch feature/CARD ou fix/CARD com descrição opcional em um novo ambiente compatível.')
+}
 
 export class Workflows {
   constructor(store, projects, model, concurrency = 10, decisions = null, { focusedTestRunner = null } = {}) {
@@ -69,6 +77,61 @@ export class Workflows {
       title:original.title+' · '+provider,risk:original.risk,source:original.source,images:imagePaths(original),provider},
       id(),{original,frozen})
   }
+  implementationBase(input, project = this.store.get('projects', input.projectId)) {
+    const customId = input.customActivityId || (input.profile?.startsWith('custom:') ? input.profile.slice(7) : null)
+    const target = customId ? project.customActivities?.find(item => item.id === customId)?.target : profile(input.profile).target
+    assert(target === 'workspace' && !input.workspaceId && !input.analysisWorktree, 'Select a new implementation workspace.')
+    assertWorkspaceBranch(input, customId ? 'custom' : input.profile)
+    const origin = input.baseOrigin ?? 'remote'
+    assert(['remote', 'local'].includes(origin), 'Select remote or explicit local origin.')
+    const branches = projectBaseBranches({}, project)
+    const expectedBranch = expectedImplementationBranch(branches, input.profile)
+    const autoConduct = input.autoConduct ?? project.autoConduct ?? false
+    assert(typeof autoConduct === 'boolean', 'Invalid automatic activity setting.')
+    let selected, comparisonBranch, startingBranch
+    if (origin === 'remote') {
+      assert(input.gitSnapshotId && input.gitSnapshotDigest, 'Prepare and display the remote Git snapshot first.')
+      const snapshot = this.store.get('git-snapshots', input.gitSnapshotId)
+      assert(snapshot.projectId === project.id && snapshot.digest === input.gitSnapshotDigest &&
+        (!snapshot.sourceImportId || snapshot.sourceImportId === input.sourceImportId), 'Select the displayed Git snapshot for this project and source.')
+      assert((!input.baseBranch || input.baseBranch === snapshot.baseBranch) && (!input.headBranch || input.headBranch === snapshot.headBranch), 'The displayed Git refs changed.')
+      const remoteName = input.remoteName || 'origin'
+      assert(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(remoteName) &&
+        git(project.repository, ['remote', 'get-url', remoteName]) === snapshot.remote, 'The configured Git remote changed.')
+      assert(revisionCommit(snapshot.directory, snapshot.headSha) === snapshot.headSha &&
+        revisionCommit(snapshot.directory, snapshot.baseSha) === snapshot.baseSha, 'Prepare the unavailable Git commits again.')
+      selected = { remoteName, snapshotId: snapshot.id, snapshotDigest: snapshot.digest, baseRef: snapshot.baseBranch,
+        headRef: snapshot.headBranch, baseSha: snapshot.baseSha, headSha: snapshot.headSha }
+      comparisonBranch = snapshot.baseBranch
+      startingBranch = snapshot.headBranch
+    } else {
+      assert(!input.gitSnapshotId && !input.gitSnapshotDigest, 'Clear the remote snapshot to select a local revision.')
+      const sha = revisionCommit(project.repository, input.revision)
+      // Use Git's first matching ref when a local branch and a tracking ref share the same shorthand.
+      const ref = input.revision === 'HEAD' ? '' : git(project.repository,
+        ['-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--symbolic-full-name', '--verify', input.revision])
+      const localBaseBranch = ref.match(/^refs\/(?:heads|remotes\/origin)\/(.+)$/)?.[1] ?? null
+      selected = { baseRef: input.revision, headRef: input.revision, baseSha: sha, headSha: sha, localBaseBranch }
+      comparisonBranch = localBaseBranch
+      startingBranch = localBaseBranch
+    }
+    const conflicts = []
+    if (comparisonBranch !== expectedBranch) conflicts.push('comparison_base')
+    if (startingBranch !== expectedBranch) conflicts.push('starting_ref')
+    const packet = { projectId: project.id, sourceImportId: input.sourceImportId || null, card: input.card || null,
+      profile: input.profile, customActivityId: customId, workspaceBranch: input.workspaceBranch || null, context: input.baseContext || null,
+      ...branches, expectedBranch, origin, ...selected, conflicts,
+      delegation: { autoConduct, proposals: autoConduct || input.delegateProposals === true,
+        lintFixes: input.lintBeforeReview !== false && input.delegateLintFixes === true } }
+    return { ...packet, digest: digest(packet) }
+  }
+  confirmImplementationBase(input, project) {
+    const packet = this.implementationBase(input, project)
+    assert(input.baseChoiceDigest === packet.digest, 'The base selection changed. Confirm the displayed base again.')
+    const note = typeof input.baseOverrideNote === 'string' ? input.baseOverrideNote.trim() : ''
+    assert(!packet.conflicts.length || note.length > 0 && note.length <= 4000, 'Explain the base exception for the displayed selection.')
+    return { ...packet, actor: 'local_operator', at: now(), ...(packet.conflicts.length ? { note } : {}) }
+  }
   create(input, taskId = id(), replay = null) {
     const project = replay?.original.project ?? this.store.get('projects', input.projectId)
     project.activityModel = input.activityModel === undefined ? {} : activityModelSettings(input.activityModel)
@@ -91,9 +154,8 @@ export class Workflows {
     const triageBranch = input.baseBranch || project.baseBranch || 'develop'
     if (triage) assert(input.source?.importId && input.source.items?.length && gitSnapshot?.baseBranch === triageBranch && gitSnapshot.headBranch === triageBranch && gitSnapshot.baseSha === gitSnapshot.headSha, `Triagem requer cards importados e a branch remota origin/${triageBranch} fixada.`)
     assert(!gitSnapshot || (gitSnapshot.projectId === project.id && gitSnapshot.digest === input.gitSnapshotDigest && spec.target !== 'instructions' && !input.workspaceId), 'Select the displayed Git snapshot for this project.')
-    assert(!input.workspaceBranch || ['feature','hotfix'].includes(spec.id) && !input.workspaceId && new RegExp('^' + (spec.id === 'hotfix' ? 'fix' : 'feature') + '/[A-Z][A-Z0-9]*-[0-9]+(?:-[A-Za-z0-9]+)*$').test(input.workspaceBranch), 'Use uma branch feature/CARD ou fix/CARD com descrição opcional em um novo ambiente compatível.')
+    assertWorkspaceBranch(input, spec.id)
     let workspace = input.workspaceId ? this.projects.assertWorkspace(project.id, input.workspaceId) : null
-    assert(workspace || gitSnapshot || input.createWorkspace === true || ['read', 'instructions'].includes(spec.target), 'Create an isolated workspace for implementation.')
     let analysisRoot = null
     if (input.analysisWorktree) {
       assert(analysisSkills[spec.id] && !workspace && !gitSnapshot && !input.createWorkspace, 'Select one read-only analysis worktree.')
@@ -102,13 +164,22 @@ export class Workflows {
       assert(common(analysisRoot) === common(project.repository), 'Analysis worktree must belong to the registered repository.')
       assert(realpathSync(git(analysisRoot, ['rev-parse', '--show-toplevel'])) === analysisRoot, 'Select the analysis worktree root.')
     }
-    if (project.worktree && gitSnapshot?.pullUrl && !input.workspaceBranch) input.workspaceBranch = 'review/PR-' + new URL(gitSnapshot.pullUrl).pathname.split('/').at(-1) + '-' + taskId.slice(0,8)
     if (input.profile === 'onboarding' && input.prepareAgentHooks === true) project.prepareAgentHooks = true
     if (input.prepareWorktreeWrapper === true) {
       assert(spec.id === 'onboarding', 'O wrapper só pode ser proposto durante a preparação do projeto.')
       project.prepareWorktreeWrapper = true
       project.instructionPaths = [...new Set([...project.instructionPaths, 'scripts/worktree.cjs'])]
     }
+    const requestsBaseConfirmation = input.baseOrigin !== undefined || input.baseChoiceDigest !== undefined
+    const legacyLocalWorkspace = spec.target === 'workspace' && input.createWorkspace === true &&
+      typeof input.revision === 'string' && Boolean(input.revision.trim())
+    assert(workspace || gitSnapshot || requestsBaseConfirmation || legacyLocalWorkspace || ['read', 'instructions'].includes(spec.target),
+      'Prepare the remote Git base, select an explicit local revision, or choose an existing isolated workspace.')
+    const newImplementation = spec.target === 'workspace' && !workspace
+    if (newImplementation && spec.id === 'hotfix' && gitSnapshot?.pullUrl) {
+      assert(requestsBaseConfirmation, 'Confirm the base selection for this hotfix.')
+    }
+    const implementationBase = requestsBaseConfirmation ? this.confirmImplementationBase(input, project) : null
     const frozen = replay?.frozen ?? snapshot(project, input.profile === 'onboarding')
     let resolvedCustomSteps = null
     if (customActivity) {
@@ -145,7 +216,8 @@ export class Workflows {
       const selected = skillCatalog(frozen).find(item => item.name === input.executionSkill && (item.executable||spec.id==='question'&&item.access==='read-only'))
       assert((spec.target === 'workspace'||spec.id==='question') && selected, 'Select an available implementation skill from the frozen project catalog.')
       validateSkillInput(selected,input.skillInput)
-      assert(selected.worktree!=='required'||workspace||input.createWorkspace||gitSnapshot,'Select a worktree for this skill.')
+      assert(selected.worktree !== 'required' || workspace || input.createWorkspace || gitSnapshot || implementationBase,
+        'Select a worktree for this skill.')
       if(selected.pipeline?.quality)assert(stages.includes('quality'),'This skill requires Quality review.')
       if(selected.pipeline?.codeReview)assert(stages.includes('review'),'This skill requires Code Review.')
     }
@@ -176,17 +248,28 @@ export class Workflows {
     let createdWorkspace = null
     let createdImages = []
     try {
-      if (!workspace && (gitSnapshot || spec.target === 'workspace' && input.createWorkspace === true)) {
-        workspace = this.projects.workspace(project.id, gitSnapshot?.headSha || input.revision || project.baseBranch || 'develop', gitSnapshot?.directory || null, input.workspaceBranch || null, triage)
+      if (!workspace && (gitSnapshot || implementationBase || legacyLocalWorkspace)) {
+        let workspaceBranch = input.workspaceBranch || null
+        if (!workspaceBranch && project.worktree && gitSnapshot?.pullUrl) {
+          const pullNumber = new URL(gitSnapshot.pullUrl).pathname.split('/').at(-1)
+          workspaceBranch = 'review/PR-' + pullNumber + '-' + taskId.slice(0,8)
+        }
+        workspace = this.projects.workspace(project.id, implementationBase?.headSha || gitSnapshot?.headSha || input.revision,
+          gitSnapshot?.directory || null, workspaceBranch, triage)
         createdWorkspace = workspace
         if (gitSnapshot) { workspace.provenance = gitSnapshot; this.store.put('workspaces', workspace) }
       }
-    const selectedRevision = workspace?.revision || input.revision
+    const workspaceParent = parent?.workspaceId && parent.workspaceId === workspace?.id ? parent : null
+    const selectedRevision = implementationBase?.baseRef || workspace?.revision || input.revision
     createdImages = attachImages(this.store, input.images || [])
     const autoConduct = spec.target === 'workspace' && (input.autoConduct ?? project.autoConduct ?? false)
     assert(typeof autoConduct === 'boolean', 'Invalid automatic activity setting.')
     const checkoutRoot = workspace?.path || analysisRoot || project.repository
-    const baseBranch = workspace?.provenance?.baseBranch || (triage && gitSnapshot?.baseBranch) || (selectedRevision && selectedRevision !== 'HEAD' && !/^[a-f0-9]{40}$/i.test(selectedRevision) ? selectedRevision.replace(/^origin\//, '') : project.baseBranch || 'develop')
+    const baseBranch = workspace?.provenance?.baseBranch || workspaceParent?.baseBranch ||
+      (triage && gitSnapshot?.baseBranch) || implementationBase?.localBaseBranch ||
+      (selectedRevision && selectedRevision !== 'HEAD' && !/^[a-f0-9]{40}$/i.test(selectedRevision)
+        ? selectedRevision.replace(/^origin\//, '')
+        : project.baseBranch || 'develop')
     let baseSha = git(checkoutRoot, ['rev-parse', 'HEAD'])
     if (spec.id === 'pr-draft' && !gitSnapshot) {
       for (const ref of [baseBranch, 'origin/' + baseBranch]) {
@@ -203,6 +286,9 @@ export class Workflows {
       ...(customActivity ? { customActivity: { id: customActivity.id, label: customActivity.label, description: customActivity.description, target: customActivity.target }, customSteps: resolvedCustomSteps } : {}),
       stages: customActivity ? [...stages] : spec.id==='review-fix'?['review','plan','execute','simplify','documentation-check','quality','review','understanding']:spec.target === 'workspace' ? [...stages.slice(0, 2), 'simplify', 'documentation-check', ...stages.slice(2), 'understanding'] : [...stages], stage: stages[0], stageIndex: 0, status: 'draft', createdAt: now(), updatedAt: now(), snapshotId: frozen.id,
       ...(frozen.preparation ? { preparation: { selection: frozen.preparation.selection, topics: frozen.preparation.selected, digest: frozen.preparation.digest } } : {}),
+      implementationBase: implementationBase || workspaceParent?.implementationBase || null,
+      ...(parent?.profile === 'backlog-triage' && input.baseContext?.triageId === parent.id
+        ? { triageStartRequested: input.baseContext.start === true } : {}),
       codeReference: checkoutReference(checkoutRoot), branch: workspace?.branch || null, card: input.card || null, executionSkill: input.executionSkill || null, skillInput: input.skillInput || {}, images: createdImages, reviewProvenance: workspace?.provenance || null, dependencies, integration: null, source: input.source || (!gitSnapshot ? parent?.source : null) || null, feedbackIds, results: [], plan: null,
       baseline: workspaceDigest(checkoutRoot), baseSha, answers: [], attempts: 0, remediationRounds: 0,
       limits, tokens: 0, proposalIds: [] }
@@ -856,11 +942,15 @@ export class Workflows {
         if (task.stage === 'simplify') assert(result.summary.trim(), 'Explain simplifications or the no-change decision.')
         if (task.target === 'instructions') assert(snapshot(task.project, task.profile === 'onboarding').digest === frozen.digest, 'Instruction source changed. Create a new analysis before proposing updates.')
         const root = task.target === 'instructions' ? task.project.instructionsRoot : task.cwd
-        const paths = new Set()
-        for (const proposal of suggestions) for (const change of proposal.changes) { assert(!paths.has(change.path), 'Independent proposals overlap. Return one proposal for each dependent file group.'); paths.add(change.path) }
+        const paths = new Map()
+        for (const proposal of suggestions) for (const change of proposal.changes) {
+          const key = task.target === 'instructions' ? instructionPathKey(task.project, change.path) : change.path
+          assert(!paths.has(key), 'Independent proposals overlap. Return one proposal for each dependent file group.')
+          paths.set(key, change.path)
+        }
         const proposals = suggestions.map(value => buildProposal(task, task.project, root, value, proposalPaths(task)))
         delete task.pendingOutput
-        if (task.stage === 'remediate') task.proposedRemediationPaths = [...paths]
+        if (task.stage === 'remediate') task.proposedRemediationPaths = [...paths.values()]
         task.proposalIds.push(...proposals.map(value => value.id))
         task.status = proposals.length ? 'awaiting_changes_approval' : task.target === 'instructions' ? 'completed' : 'queued'
         if (!proposals.length && task.target !== 'instructions') this.next(task)

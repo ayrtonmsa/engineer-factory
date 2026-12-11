@@ -46,6 +46,7 @@ const EN_MAP = {
   'Conferir hooks do agente':'Inspect agent hooks','Gerar contexto do repositório':'Generate repository context',
   'Conferir branch':'Check branch','Cadastrar projeto':'Register project','Atualizar configuração':'Update configuration',
   'Preparar este repositório para a Factory':'Prepare this repository for Factory','Salvar projeto':'Save project',
+  'Arquivos de instruções obrigatórios (um por linha)':'Required instruction files (one per line)',
   'Criar atividade':'Create activity','Iniciar atividade':'Start activity','Aprovar plano':'Approve plan',
   'Preparar commits':'Prepare commits','Preparar rascunho de PR':'Prepare PR draft','Aprovar commits e hooks':'Approve commits & hooks',
   'Enviar branch ao GitHub':'Push branch to GitHub','Pronta para iniciar':'Ready to start','A executar':'Upcoming',
@@ -99,6 +100,44 @@ const EN_MAP = {
   'Limpar roteamento por etapa':'Clear per-stage routing',
   'Roteamento por etapa removido.':'Per-stage routing removed.',
   'Refazer análise':'Re-run analysis',
+  'Branch base de hotfix (opcional)':'Hotfix base branch (optional)',
+  'Remoto':'Remote',
+  'Revisão local':'Local revision',
+  'Branch local resolvida':'Resolved local branch',
+  'Base de comparação':'Comparison base',
+  'Partida':'Starting ref',
+  'Perfil':'Profile',
+  'Branch de trabalho':'Working branch',
+  'Base esperada':'Expected base',
+  'Snapshot Git':'Git snapshot',
+  'Justifique a exceção de base':'Explain the base exception',
+  'Confira a base e justifique a exceção.':'Review the base and explain the exception.',
+  'A base diverge da convenção do projeto.':'The base differs from the project convention.',
+  'Busque e confira os SHAs da base antes de criar a atividade.':'Prepare and review the Git commits before creating the activity.',
+  'Aguarde a prévia da base remota e confira os SHAs antes de criar.':'Wait for the remote base preview and review the commits before creating the activity.',
+  'Confira o SHA da revisão local antes de criar.':'Review the local revision commit before creating the activity.',
+  'Buscar base e conferir SHAs':'Fetch base and review commits',
+  'Atualizar branches e SHAs':'Refresh branches and commits',
+  'Conferir SHA local':'Review local commit',
+  'Busque novamente após mudar a seleção.':'Prepare the base again after changing the selection.',
+  'Tente a busca novamente ou selecione uma revisão local.':'Retry the fetch or select a local revision.',
+  'Revisão local (sem atualizar remoto)':'Local revision (without fetching)',
+  'Buscar branches no origin e fixar SHAs':'Fetch branches from origin and pin commits',
+  'Origem da base':'Base origin',
+  'Branch ou commit local de partida (sem buscar atualizações)':'Local starting branch or commit (without fetching)',
+  'Branch base remota':'Remote comparison branch',
+  'Branch de partida / revisão':'Starting branch or revision',
+  'Conferir promoção':'Review promotion',
+  'Confirmar promoção':'Confirm promotion',
+  'Retomar início da atividade':'Resume starting the activity',
+  'Revisão local opcional':'Optional local revision',
+  'Decisão de base registrada':'Recorded base decision',
+  'O operador aprova o plano pelo digest exibido.':'The operator approves the plan using its displayed digest.',
+  'O agente pode aprovar propostas limitadas aos caminhos do plano aprovado.':'The agent can approve proposals limited to the approved plan paths.',
+  'O operador decide as propostas do plano.':'The operator decides on plan proposals.',
+  'Após aprovar o plano, a condução automática pode aplicar propostas verificadas e encaminhar correções obrigatórias dentro do escopo aprovado.':'After plan approval, automatic execution can apply verified proposals and route required fixes within the approved scope.',
+  'O ESLint pode aplicar correções determinísticas nas linhas alteradas dos caminhos aprovados.':'ESLint may apply deterministic fixes to changed lines in approved paths.',
+  'Cada decisão usa o digest aplicável. A execução para em ready_for_manual_review para revisão humana. A entrega requer autorização própria.':'Each decision uses the applicable digest. Execution stops at ready_for_manual_review for human review. Delivery requires separate authorization.',
 }
 function tr(value) {
   if (locale !== 'en' || typeof value !== 'string' || !value) return value
@@ -321,7 +360,8 @@ function branchProjectForm(item={}){
   append(body,el('p','Selecione o repositório local e a branch que contém as instruções. As skills e o procedimento de worktree serão reconhecidos sem copiar dados de outra instalação.'))
   const name=field(body,'Nome do projeto','name',item.name||''),repository=field(body,'Pasta do repositório','repository',item.repository||''),ref=field(body,'Branch das instruções','instructionsRef',item.instructionsRef||item.baseBranch||'develop')
   const extra=advanced(body,'Opções do projeto'),base=field(extra,'Branch base padrão das atividades','baseBranch',item.baseBranch||'develop')
-  body.append(button('Usar arquivos de uma pasta local',()=>manualProjectForm({...item,name:name.value,repository:repository.value,instructionsRoot:item.instructionsRoot||repository.value}),'quiet'))
+  const hotfixBase = field(extra,'Branch base de hotfix (opcional)','hotfixBaseBranch',item.hotfixBaseBranch||'')
+  body.append(button('Usar arquivos de uma pasta local',()=>manualProjectForm({...item,name:name.value,repository:repository.value,instructionsRoot:item.instructionsRoot||repository.value,baseBranch:base.value,hotfixBaseBranch:hotfixBase.value.trim()||null}),'quiet'))
   extra.append(el('p','A branch da atividade pode ser main ou outra referência. As instruções continuam vindo da branch selecionada acima.'))
   const routing=automaticRoutingField(extra,item),autoConduct=autoConductField(extra,item)
   const model=field(extra,'Modelo padrão com seleção automática desativada','model',item.model||''),riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||''),reasoning=select(extra,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto')),stageModels=modelFields(extra,item.stageModels||{})
@@ -330,9 +370,9 @@ function branchProjectForm(item={}){
   nativeWorktree.checked=true
   extra.append(append(el('label'),nativeWorktree,el('span','Usar git worktree add se o projeto não tiver wrapper. A preparação das dependências fica com o operador.')))
   const result=el('section');let generation=0
-  const payload=()=>({id:item.id,name:name.value,repository:repository.value,instructionsRef:ref.value,nativeWorktree:nativeWorktree.checked,baseBranch:base.value,autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,riskModel:riskModel.value,reasoning:reasoning.value,stageModels:stageModels()})
+  const payload=()=>({id:item.id,name:name.value,repository:repository.value,instructionsRef:ref.value,nativeWorktree:nativeWorktree.checked,baseBranch:base.value,hotfixBaseBranch:hotfixBase.value.trim()||null,autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,riskModel:riskModel.value,reasoning:reasoning.value,stageModels:stageModels()})
   for(const field of body.querySelectorAll('input,select,textarea'))field.addEventListener('input',()=>{generation++;result.replaceChildren()})
-  body.append(button('Conferir branch',async()=>{const current=++generation,input=payload(),packet=await api('project.setup-preview',input);if(current!==generation)return;result.replaceChildren();append(result,el('p','Instruções: '+packet.instructionsRef+' · '+packet.revision,'path'),el('p',packet.skills.length+' skills reconhecidas. Novos ambientes: worktrees no projeto.'),el('p','Referência local: atualize a branch pelo Git quando necessário. Esta conferência não faz pull.','muted'));if(packet.unavailableSkills?.length)code(result,'Skills opcionais ausentes por etapa',packet.unavailableSkills);if(packet.missing.length||packet.localMismatch.length){for(const value of packet.missing)result.append(el('p','Falta na branch: '+value,'callout'));for(const value of packet.localMismatch)result.append(el('p','Arquivo local diferente da branch: '+value,'callout'));return}code(result,'Skills reconhecidas',packet.skills);code(result,'Procedimento do projeto para criar worktrees',packet.worktree);append(result,el('p','Salvar habilita este procedimento para futuras criações de ambiente. Instalação de dependências, configuração de ambiente e validações seguem as regras do projeto.'),button(item.id?'Atualizar configuração':'Cadastrar projeto',async()=>{if(current!==generation)return;await api('project.setup',{...input,digest:packet.digest});dialog.close();await refresh()}))}))
+  body.append(button('Conferir branch',async()=>{const current=++generation,input=payload(),packet=await api('project.setup-preview',input);if(current!==generation)return;result.replaceChildren();append(result,el('p','Instruções: '+packet.instructionsRef+' · '+packet.revision,'path'),el('p',packet.skills.length+' skills reconhecidas. Novos ambientes: worktrees no projeto.'),el('p','Referência local: atualize a branch pelo Git quando necessário. Esta conferência não faz pull.','muted'));if(packet.unavailableSkills?.length)code(result,'Skills opcionais ausentes por etapa',packet.unavailableSkills);if(packet.missing.length||packet.localMismatch.length){for(const value of packet.missing)result.append(el('p','Falta na branch: '+value,'callout'));for(const value of packet.localMismatch)result.append(el('p','Arquivo local diferente da branch: '+value,'callout'));return}if(packet.effectiveHotfixBaseBranch)result.append(el('p',tr('Branch base de hotfix (opcional)')+' · '+packet.effectiveHotfixBaseBranch,'path'));code(result,'Skills reconhecidas',packet.skills);code(result,'Procedimento do projeto para criar worktrees',packet.worktree);append(result,el('p','Salvar habilita este procedimento para futuras criações de ambiente. Instalação de dependências, configuração de ambiente e validações seguem as regras do projeto.'),button(item.id?'Atualizar configuração':'Cadastrar projeto',async()=>{if(current!==generation)return;await api('project.setup',{...input,digest:packet.digest});dialog.close();await refresh()}))}))
   if (!item.id) {
     body.append(el('p','Primeiro uso? Cadastre a pasta local para preparar as instruções. A atividade abre para você conferir o objetivo antes de iniciar.'))
     const preparationRoot=field(body,'Pasta externa das instruções e skills (opcional)','preparationRoot','')
@@ -346,7 +386,12 @@ function branchProjectForm(item={}){
   }
   body.append(result)
 }
-function manualProjectForm(item={}){const body=modal(item.id?'Configurar projeto':'Adicionar projeto');body.append(el('p','Cada nova atividade lê os arquivos atuais desta pasta, inclusive alterações sem commit. Atividades já criadas conservam a versão de suas instruções.'),button('Usar instruções de uma branch',()=>branchProjectForm(item),'quiet'));const name=field(body,'Nome','name',item.name),repository=field(body,'Pasta do repositório','repository',item.repository),instructions=field(body,'Pasta das docs e skills atualizadas','instructions',item.instructionsRoot),entry=field(body,'Arquivo de entrada','entry',item.entryInstruction||'AGENTS.md');const extra=advanced(body);extra.append(entry.parentElement);const paths=field(extra,'Arquivos ou diretórios de instruções (um por linha)','paths',(item.instructionPaths||['AGENTS.md','RTK.md','.codex/skill-catalog.json','.codex/rules.md','.codex/COMMANDS.md','.codex/agents','.codex/policies','.codex/skills','.claude/skills','.agents/skills','.gemini/skills','skills','docs/RULES_SUMMARY.md','docs/ARCHITECTURE.md','docs/CONVENTIONS.md','docs/TESTING.md','docs/TOUR.md','docs/API_CONTRACT.md']).join('\n'),'textarea');const routing=automaticRoutingField(body,item),autoConduct=autoConductField(body,item);const model=field(body,'Modelo padrão com seleção automática desativada','model',item.model);const skills=field(extra,'Skills por etapa (JSON; opcional)','skills',item.skills?JSON.stringify(item.skills,null,2):'','textarea');const baseBranch=field(extra,'Branch base padrão','baseBranch',item.baseBranch||'develop');const stageModels=modelFields(body,item.stageModels||{});const riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||'');const reasoning=select(body,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto'));append(body,button('Salvar projeto',async()=>{await api('project.save',{id:item.id,name:name.value,repository:repository.value,instructionsRoot:instructions.value,entryInstruction:entry.value,instructionPaths:paths.value.split('\n').map(x=>x.trim()).filter(Boolean),autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,reasoning:reasoning.value,baseBranch:baseBranch.value,stageModels:stageModels(),riskModel:riskModel.value,...(skills.value.trim()?{skills:JSON.parse(skills.value)}:{})});dialog.close();await refresh()}))}
+function manualProjectForm(item={}){const body=modal(item.id?'Configurar projeto':'Adicionar projeto');body.append(el('p','Cada nova atividade lê os arquivos atuais desta pasta, inclusive alterações sem commit. Atividades já criadas conservam a versão de suas instruções.'),button('Usar instruções de uma branch',()=>branchProjectForm(item),'quiet'));const name=field(body,'Nome','name',item.name),repository=field(body,'Pasta do repositório','repository',item.repository),instructions=field(body,'Pasta das docs e skills atualizadas','instructions',item.instructionsRoot),entry=field(body,'Arquivo de entrada','entry',item.entryInstruction||'AGENTS.md');const extra=advanced(body);extra.append(entry.parentElement);const paths=field(extra,'Arquivos ou diretórios de instruções (um por linha)','paths',(item.instructionPaths||['AGENTS.md','CLAUDE.md','GEMINI.md','.github/copilot-instructions.md','CONTRIBUTING.md','.codex/skills','.claude/skills','.agents/skills','.gemini/skills','skills','docs/ARCHITECTURE.md','docs/CONVENTIONS.md','docs/TESTING.md','docs/API_CONTRACT.md']).join('\n'),'textarea');
+  const requiredPaths = field(extra,'Arquivos de instruções obrigatórios (um por linha)','requiredInstructionPaths',(item.requiredInstructionPaths || []).join('\n'),'textarea')
+  const pathList = node => node.value.split('\n').map(path => path.trim()).filter(Boolean)
+  const routing=automaticRoutingField(body,item),autoConduct=autoConductField(body,item);const model=field(body,'Modelo padrão com seleção automática desativada','model',item.model);const skills=field(extra,'Skills por etapa (JSON; opcional)','skills',item.skills?JSON.stringify(item.skills,null,2):'','textarea');const baseBranch=field(extra,'Branch base padrão','baseBranch',item.baseBranch||'develop');const hotfixBase=field(extra,'Branch base de hotfix (opcional)','hotfixBaseBranch',item.hotfixBaseBranch||'');const stageModels=modelFields(body,item.stageModels||{});const riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||'');const reasoning=select(body,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto'));append(body,button('Salvar projeto',async()=>{await api('project.save',{id:item.id,name:name.value,repository:repository.value,instructionsRoot:instructions.value,entryInstruction:entry.value,instructionPaths:pathList(paths),
+    requiredInstructionPaths: item.requiredInstructionPaths || requiredPaths.value.trim() ? pathList(requiredPaths) : undefined,
+    autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,reasoning:reasoning.value,baseBranch:baseBranch.value,hotfixBaseBranch:hotfixBase.value.trim()||null,stageModels:stageModels(),riskModel:riskModel.value,...(skills.value.trim()?{skills:JSON.parse(skills.value)}:{})});dialog.close();await refresh()}))}
 async function projectSkillsAndFlowsForm(item){
   const body=modal('Skills do projeto e atividades customizadas · '+item.name)
   body.append(el('p','Carregando skills e fluxos do projeto…','muted'))
@@ -841,6 +886,24 @@ function providerFields(parent,preset={}) {
   const stageExecutors=Object.keys(stageLabels).filter(stage=>stage!=='done').map(stage=>[stage,select(overrides,stageLabels[stage],providers,preset.stageProviders?.[stage])])
   return ()=>({provider:executor.value||undefined,stageProviders:Object.fromEntries(stageExecutors.filter(([,node])=>node.value).map(([stage,node])=>[stage,node.value]))})
 }
+function delegationSummary(parent, delegation) {
+  parent.replaceChildren(el('p','O operador aprova o plano pelo digest exibido.','muted'),
+    el('p',delegation.proposals?'O agente pode aprovar propostas limitadas aos caminhos do plano aprovado.':'O operador decide as propostas do plano.','muted'))
+  if(delegation.autoConduct)parent.append(el('p','Após aprovar o plano, a condução automática pode aplicar propostas verificadas e encaminhar correções obrigatórias dentro do escopo aprovado.','muted'))
+  if(delegation.lintFixes)parent.append(el('p','O ESLint pode aplicar correções determinísticas nas linhas alteradas dos caminhos aprovados.','muted'))
+  parent.append(el('p','Cada decisão usa o digest aplicável. A execução para em ready_for_manual_review para revisão humana. A entrega requer autorização própria.','muted'))
+}
+function showImplementationBase(parent, choice) {
+  const label=(key,value)=>el('p',tr(key)+' · '+value,'path')
+  append(parent,label(choice.origin==='remote'?'Remoto':'Revisão local',choice.remoteName||choice.headRef),
+    label('Base de comparação',choice.baseRef+' · '+choice.baseSha),label('Partida',choice.headRef+' · '+choice.headSha),
+    label('Perfil',choice.profile),label('Base esperada',choice.expectedBranch),label('Digest',choice.digest))
+  if(choice.snapshotId)parent.append(label('Snapshot Git',choice.snapshotId+' · '+choice.snapshotDigest))
+  if(choice.localBaseBranch)parent.append(label('Branch local resolvida',choice.localBaseBranch))
+  if(choice.workspaceBranch)parent.append(label('Branch de trabalho',choice.workspaceBranch))
+  if(choice.conflicts.length)parent.append(el('p','A base diverge da convenção do projeto.','callout'))
+  if(choice.note)parent.append(el('p',choice.note))
+}
 function taskForm(prefill={}){
   if(!prefill.sourceUrl&&prefill.goal&&prefill.goal.trim().split(/\s+/).every(value=>/^https:\/\//.test(value)))prefill={...prefill,sourceUrl:prefill.goal.trim(),goal:''}
   const p=project(),body=modal('Nova atividade · '+p.name)
@@ -859,8 +922,28 @@ function taskForm(prefill={}){
   const intent=el('fieldset',undefined,'task-intents');intent.append(el('legend','O que você precisa?'));goal.parentElement.before(intent)
   const presets=[['feature','Implementar','Adicionar ou melhorar algo'],['hotfix','Corrigir','Resolver um problema'],['code-review','Revisar','Analisar o código'],['question','Entender','Investigar e tirar dúvidas'],['backlog-triage','Triar backlog','Comparar cards Jira/Linear com a branch base']]
   const intentInputs=[]
-  for(const [id,label,description] of presets){if(!data.profiles.some(item=>item.id===id))continue;const radio=el('input');radio.type='radio';radio.name='taskIntent';radio.value=id;radio.disabled=p.readiness?.activities.find(item=>item.id===id)?.available===false;const text=append(el('span'),el('strong',label),el('small',description));const option=append(el('label'),radio,text);intent.append(option);intentInputs.push(radio);radio.onchange=()=>{profileSelect.value=id;explain()}}
-  for(const act of customActs){const value='custom:'+act.id;const radio=el('input');radio.type='radio';radio.name='taskIntent';radio.value=value;radio.disabled=p.readiness?.customActivities?.find(item=>item.id===act.id)?.available===false;const flow=act.steps.map(s=>s.label||stageLabel(s.stage)).join(' → ');const text=append(el('span'),el('strong',act.label),el('small',flow));const option=append(el('label'),radio,text);intent.append(option);intentInputs.push(radio);radio.onchange=()=>{profileSelect.value=value;explain()}}
+  function addIntent(value, label, description, disabled) {
+    const radio = el('input')
+    radio.type = 'radio'
+    radio.name = 'taskIntent'
+    radio.value = value
+    radio.disabled = disabled
+    radio.onchange = () => {
+      profileSelect.value = value
+      setProfileBase()
+    }
+    const text = append(el('span'), el('strong', label), el('small', description))
+    intent.append(append(el('label'), radio, text))
+    intentInputs.push(radio)
+  }
+  for (const [id, label, description] of presets) {
+    if (!data.profiles.some(item => item.id === id)) continue
+    addIntent(id, label, description, p.readiness?.activities.find(item => item.id === id)?.available === false)
+  }
+  for (const act of customActs) {
+    const flow = act.steps.map(step => step.label || stageLabel(step.stage)).join(' → ')
+    addIntent('custom:' + act.id, act.label, flow, p.readiness?.customActivities?.find(item => item.id === act.id)?.available === false)
+  }
   const workflow=advanced(body,'Outros tipos de atividade e etapas');workflow.append(profileSelect.parentElement)
   const readProviders=providerFields(workflow,prefill.factoryTemplate?.value)
   const detail=el('p',undefined,'muted');workflow.append(detail)
@@ -911,7 +994,7 @@ function taskForm(prefill={}){
   const connector=select(sourcePanel,'Conexão para ler o link',[{id:'',label:'Detectar automaticamente pelo link'},...data.connectors.map(item=>({id:item.id,label:item.name}))],prefill.connectorId||'');connector.name='connector'
   let sourceImport=null,sourceVersion=0
   const imported=el('div');imported.setAttribute('aria-live','polite')
-  const invalidateSources=()=>{if(importedPullBase){invalidateBase();importedPullBase=false}sourceImport=null;sourceVersion++;cardSelect.replaceChildren();syncCard();imported.replaceChildren(el('p','Links alterados. Importe novamente para atualizar o contexto.','muted'))}
+  const invalidateSources=()=>{invalidateBase();sourceImport=null;sourceVersion++;cardSelect.replaceChildren();syncCard();imported.replaceChildren(el('p','Links alterados. Importe novamente para atualizar o contexto.','muted'))}
   const commentExcerpts = el('div')
   sourcePanel.append(commentExcerpts)
   const updateCommentFields = () => {
@@ -930,11 +1013,11 @@ function taskForm(prefill={}){
     const excerpts = new Map([...commentExcerpts.querySelectorAll('textarea')].map(node => [node.dataset.url, node.value.trim()]))
     const links=sourceUrl.value.split(/\s+/).map(value=>value.trim()).filter(Boolean).map(url => excerpts.has(url) ? {url, excerpt: excerpts.get(url)} : url)
     if(!links.length)invalid('Informe ao menos um link para importar.',sourceUrl)
-    const version=sourceVersion
-    if(importedPullBase){invalidateBase();importedPullBase=false}
+    const version=++sourceVersion
+    invalidateBase()
     const result=await api('source.import',{projectId:p.id,links,connectorId:connector.value||null})
     if(version!==sourceVersion)return
-    sourceImport=result;imported.replaceChildren()
+    sourceImport=result;invalidateBase();imported.replaceChildren()
     const cards=result.items.filter(item=>item.card)
     cardSelect.replaceChildren(Object.assign(el('option','Selecione o card principal'),{value:''}),...cards.map(item=>Object.assign(el('option',item.card.key+' · '+item.card.title),{value:item.url})))
     cardSelect.value=cards.length===1?cards[0].url:'';syncCard();updateSummary()
@@ -947,7 +1030,7 @@ function taskForm(prefill={}){
       imported.prepend(el('p','Contexto importado. Confira o pedido e crie a atividade quando estiver pronto.','callout'))
       const pulls=result.items.filter(item=>item.provider==='github'&&item.kind==='pull')
       if(pulls.length){
-        workspace.value='';baseMode.value='remote';updateBase();importedPullBase=true;workspacePanel.open=true
+        workspace.value='';baseMode.value='remote';updateBase();workspacePanel.open=true
         if(pulls.length===1)await preparePull(pulls[0],result.id,version)
         else {
           imported.append(el('p','Escolha qual PR define o código desta revisão. Os demais links continuam como contexto.','callout'))
@@ -962,11 +1045,14 @@ function taskForm(prefill={}){
   const branchName=field(cardPanel,'Branch no novo ambiente','workspaceBranch');branchName.placeholder='feature/DEMO-123-add-content'
   cardPanel.append(el('p','Use feature/CARD ou fix/CARD, com descrição opcional após o número. Sem card importado, deixe em branco para gerar o nome.','muted'))
   let lastCardTitle='', branchContext=''
+  function selectedCard(){
+    return sourceImport?.items.find(item=>item.url===cardSelect.value)?.card
+  }
   function syncCard(){
     const supported=['feature','hotfix'].includes(profileSelect.value)&&!workspace.value
     cardPanel.hidden=!supported
     cardSelect.parentElement.hidden=!sourceImport?.items.some(item=>item.card)
-    const card=sourceImport?.items.find(item=>item.url===cardSelect.value)?.card
+    const card=selectedCard()
     const context=[p.id,profileSelect.value,card?.key||'',supported].join('/')
     if(context!==branchContext){
       branchName.value=supported&&card?(profileSelect.value==='hotfix'?'fix/':'feature/')+card.key:''
@@ -974,7 +1060,8 @@ function taskForm(prefill={}){
     }
     if(supported&&card){if(!title.value.trim()||title.value===lastCardTitle)title.value=card.title;lastCardTitle=card.title}
   }
-  cardSelect.onchange=()=>{syncCard();updateSummary()}
+  cardSelect.onchange=()=>{syncCard();invalidateChoice()}
+  branchName.oninput=()=>invalidateChoice()
   const feedbackPanel=el('div');feedbackPanel.dataset.profileFields='feedback';body.append(feedbackPanel)
   const since=field(feedbackPanel,'Feedback a partir de (opcional)','since','','date'),until=field(feedbackPanel,'Feedback até (opcional)','until','','date')
   const feedbackList=el('div');feedbackPanel.append(feedbackList);let selectedFeedback=()=>prefill.feedbackIds||[],feedbackReady=false,feedbackLoading=false
@@ -1006,20 +1093,43 @@ function taskForm(prefill={}){
         workspaces.push({...item,currentCheckout:{branch:candidate.branch,commit:candidate.head}})
         const option=el('option',item.path);option.value=item.id;workspace.append(option)
       }
-      workspace.value=item.id;quickEdited=false;quickBranch.value=candidate.branch;analysisWorktree.value='';preparedGit=null;importedPullBase=false;workspace.onchange();panel.remove()
+      workspace.value=item.id;quickEdited=false;quickBranch.value=candidate.branch;analysisWorktree.value='';workspace.onchange();panel.remove()
     }))
   },'quiet'))
   const analysisWorktree=field(workspacePanel,'Worktree existente para análise (opcional)','analysisWorktree',prefill.analysisWorktree||'')
   const baseMode=select(workspacePanel,'Origem da base',[{id:'local',label:'Revisão local (sem atualizar remoto)'},{id:'remote',label:'Buscar branches no origin e fixar SHAs'}]);baseMode.name='baseMode'
   const revision=field(workspacePanel,'Branch ou commit local de partida (sem buscar atualizações)','revision',p.baseBranch||'develop')
-  const remotePanel=el('section');workspacePanel.append(remotePanel);remotePanel.hidden=true
+  const remotePanel=el('section');branchPicker.append(remotePanel);remotePanel.hidden=true
   const remoteBase=field(remotePanel,'Branch base remota','remoteBase',p.baseBranch||'develop'),remoteHead=field(remotePanel,'Branch de partida / revisão','remoteHead',p.baseBranch||'develop')
   remotePanel.append(el('p','A branch de partida fornece o código da atividade. A branch base é a referência de comparação. Neste modo, a revisão local não é utilizada.','muted'))
-  const gitPreview=el('div');remotePanel.append(gitPreview);let preparedGit=null,baseRequest=0,importedPullBase=false
-  const invalidateBase=()=>{preparedGit=null;prepareBaseButton.textContent='Buscar base e conferir SHAs';baseRequest++;gitPreview.textContent='Busque novamente após mudar a seleção.';updateSummary()}
+  const gitPreview=el('div'), localPanel=el('section'), localPreview=el('div');remotePanel.append(gitPreview);branchPicker.append(localPanel);localPanel.append(localPreview)
+  const delegation=el('section');branchPicker.after(delegation)
+  let preparedGit=null,baseChoice=null,overrideNote=null,baseRequest=0,selectedPull=null
+  const pullNeedsConfirmation=()=>profileSelect.value==='hotfix'
+  const delegationInput=()=>({autoConduct:autoConduct.checked,delegateProposals:delegateProposals.checked,delegateLintFixes:delegateLintFixes.checked,lintBeforeReview:lintBeforeReview.checked})
+  const updateDelegation=()=>{
+    delegation.hidden=resolveSpec(profileSelect.value).target!=='workspace'
+    const settings=delegationInput()
+    delegationSummary(delegation,{autoConduct:settings.autoConduct,proposals:settings.autoConduct||settings.delegateProposals,lintFixes:settings.lintBeforeReview&&settings.delegateLintFixes})
+  }
+  const invalidateChoice=()=>{preparedGit=null;baseChoice=null;overrideNote=null;prepareBaseButton.textContent=tr('Buscar base e conferir SHAs');baseRequest++;gitPreview.textContent=tr('Busque novamente após mudar a seleção.');localPreview.replaceChildren();updateSummary();updateDelegation()}
+  const invalidateBase=()=>{selectedPull=null;invalidateChoice()}
+  const baseInputs=()=>{
+    const spec=resolveSpec(profileSelect.value)
+    return {projectId:p.id,profile:spec.id,customActivityId:spec.customActivityId,
+      sourceImportId:sourceImport?.id||null,cardUrl:!cardPanel.hidden&&cardSelect.value||null,workspaceBranch:!cardPanel.hidden&&branchName.value.trim()||null,...delegationInput()}
+  }
+  const acceptBase=(choice,parent)=>{
+    baseChoice=choice;parent.replaceChildren();showImplementationBase(parent,choice)
+    overrideNote=choice.conflicts.length?field(parent,'Justifique a exceção de base','baseOverrideNote','','textarea'):null
+  }
   remoteBase.oninput=invalidateBase;remoteHead.oninput=invalidateBase
   quickBranch.oninput=()=>{quickEdited=true;invalidateBase()}
-  const updateBase=()=>{invalidateBase();remotePanel.hidden=baseMode.value!=='remote'||Boolean(workspace.value);revision.parentElement.hidden=baseMode.value==='remote'||Boolean(workspace.value)||data.profiles.find(item=>item.id===profileSelect.value).target==='read';baseMode.parentElement.hidden=Boolean(workspace.value)}
+  const updateBase=({pull=null}={})=>{
+    const spec=resolveSpec(profileSelect.value), available=!workspace.value&&!['instructions'].includes(spec.target)&&spec.id!=='backlog-triage'
+    selectedPull=pull;invalidateChoice();remotePanel.hidden=!available||baseMode.value!=='remote';localPanel.hidden=!available||baseMode.value!=='local'||spec.target!=='workspace'
+    revision.parentElement.hidden=localPanel.hidden;baseMode.parentElement.hidden=Boolean(workspace.value)
+  }
   workspace.onchange=updateBase;baseMode.onchange=updateBase
   async function prepareWithProgress(command,input,request){
     const requestId='git-'+Date.now()+'-'+Math.random().toString(36).slice(2)
@@ -1042,24 +1152,57 @@ function taskForm(prefill={}){
     finally{finished=true;clearInterval(timer)}
   }
   const prepareBaseButton=button('Buscar base e conferir SHAs',async()=>{
+    if(selectedPull)return preparePull(selectedPull,sourceImport.id,sourceVersion)
     const request=++baseRequest;const base=remoteBase.value.trim(),head=remoteHead.value.trim()
-    preparedGit=null;updateSummary();gitPreview.textContent='Buscando branches no origin e conferindo os SHAs… A busca pode levar até 3 minutos.'
-    let record
-    try { record=await prepareWithProgress('git.prepare',{projectId:p.id,baseBranch:base,headBranch:head},request) }
-    catch(error){if(request!==baseRequest)return;gitPreview.replaceChildren(el('p',error.message,'callout'));throw error}
-    if(request!==baseRequest)return
-    preparedGit=record;prepareBaseButton.textContent='Atualizar branches e SHAs';updateSummary();gitPreview.replaceChildren(el('p','Base: '+record.baseBranch+' · '+record.baseSha,'path'),el('p','Partida: '+record.headBranch+' · '+record.headSha,'path'),el('p','A atividade usará estes SHAs. Nenhum ambiente foi criado ainda.','muted'))
-  },'quiet');remotePanel.append(prepareBaseButton)
-  async function preparePull(pull,sourceImportId,version){
-    quickEdited=false;quickBranch.value=pull.pull?.head?.ref||''
-    remoteBase.value=pull.pull?.base?.ref||'';remoteHead.value=pull.pull?.head?.ref||''
-    workspace.value='';baseMode.value='remote';updateBase();importedPullBase=true
-    const request=++baseRequest;gitPreview.textContent='Buscando o código do PR e conferindo os SHAs…'
+    const generation=modalGeneration, selection=baseInputs()
+    const current=()=>request===baseRequest&&generation===modalGeneration&&dialog.open
+    preparedGit=null;baseChoice=null;overrideNote=null;updateSummary()
     try {
-      const record=await prepareWithProgress('git.prepare-imported-pr',{projectId:p.id,sourceImportId,url:pull.url},request)
-      if(version!==sourceVersion||request!==baseRequest)return
-      preparedGit=record;prepareBaseButton.textContent='Atualizar branches e SHAs';updateSummary();gitPreview.replaceChildren(el('p','PR: '+pull.url),el('p','Base: '+record.baseBranch+' · '+record.baseSha,'path'),el('p','Revisão: '+record.headBranch+' · '+record.headSha,'path'),el('p','Código do PR preparado. A atividade será criada em um ambiente isolado ao confirmar.','muted'))
-    } catch(error){if(version!==sourceVersion||request!==baseRequest)return;gitPreview.replaceChildren(el('p',error.message,'callout'));throw error}
+      const record=await prepareWithProgress('git.prepare',{projectId:p.id,baseBranch:base,headBranch:head},request)
+      if(!current())return
+      const choice=resolveSpec(profileSelect.value).target==='workspace'?await api('task.base-preview',{...selection,baseOrigin:'remote',baseBranch:base,headBranch:head,gitSnapshotId:record.id,gitSnapshotDigest:record.digest}):null
+      if(!current())return
+      if(choice)acceptBase(choice,gitPreview)
+      else gitPreview.replaceChildren(el('p',tr('Base de comparação')+' · '+record.baseBranch+' · '+record.baseSha,'path'),el('p',tr('Partida')+' · '+record.headBranch+' · '+record.headSha,'path'))
+      preparedGit=record;prepareBaseButton.textContent=tr('Atualizar branches e SHAs');updateSummary()
+    } catch(error){
+      if(!current())return
+      gitPreview.replaceChildren(el('p','Tente a busca novamente ou selecione uma revisão local.','callout'),
+        button('Revisão local',()=>{baseMode.value='local';baseMode.onchange();workspacePanel.open=true;revision.focus()},'quiet'));throw error
+    }
+  },'quiet');remotePanel.append(prepareBaseButton)
+  const prepareLocalButton=button('Conferir SHA local',async()=>{
+    const request=++baseRequest,generation=modalGeneration
+    baseChoice=null;overrideNote=null;localPreview.replaceChildren()
+    const choice=await api('task.base-preview',{...baseInputs(),baseOrigin:'local',revision:revision.value.trim()})
+    if(request===baseRequest&&generation===modalGeneration&&dialog.open)acceptBase(choice,localPreview)
+  },'quiet');localPanel.append(prepareLocalButton)
+  for(const input of [autoConduct,delegateProposals,delegateLintFixes,lintBeforeReview])input.addEventListener('change',()=>{
+    if(selectedPull&&!pullNeedsConfirmation())updateDelegation();else invalidateChoice()
+  })
+  async function preparePull(pull,sourceImportId,version,snapshot=null){
+    if(!snapshot){
+      quickEdited=false;quickBranch.value=pull.pull?.head?.ref||''
+      remoteBase.value=pull.pull?.base?.ref||'';remoteHead.value=pull.pull?.head?.ref||''
+      workspace.value='';baseMode.value='remote'
+    }
+    updateBase({pull})
+    const request=baseRequest,generation=modalGeneration
+    const current=()=>version===sourceVersion&&request===baseRequest&&generation===modalGeneration&&dialog.open
+    try {
+      const record=snapshot||await prepareWithProgress('git.prepare-imported-pr',{projectId:p.id,sourceImportId,url:pull.url},request)
+      if(!current())return
+      preparedGit=record
+      if(pullNeedsConfirmation()){
+        const choice=await api('task.base-preview',{...baseInputs(),baseOrigin:'remote',baseBranch:record.baseBranch,headBranch:record.headBranch,gitSnapshotId:record.id,gitSnapshotDigest:record.digest})
+        if(!current())return
+        acceptBase(choice,gitPreview)
+        gitPreview.prepend(el('p','PR: '+pull.url))
+      }else{
+        gitPreview.replaceChildren(el('p','PR: '+pull.url),el('p','Base: '+record.baseBranch+' · '+record.baseSha,'path'),el('p','Revisão: '+record.headBranch+' · '+record.headSha,'path'),el('p','Código do PR preparado. A atividade será criada em um ambiente isolado ao confirmar.','muted'))
+      }
+      prepareBaseButton.textContent=tr('Atualizar branches e SHAs');updateSummary()
+    } catch(error){if(!current())return;gitPreview.replaceChildren(el('p',error.message,'callout'));throw error}
   }
   if(workspace.value)updateBase()
   const modelDetails=advanced(body,'Modelos que vão trabalhar nesta atividade');const modelsPanel=el('section');modelsPanel.dataset.modelPreview='';modelDetails.append(modelsPanel)
@@ -1093,7 +1236,7 @@ function taskForm(prefill={}){
   const tokenBasis=select(extra,'Contagem dos avisos de tokens',[{id:'total',label:'Total processado (inclui cache)'},{id:'uncached_output',label:'Entrada sem cache + saída'}],'total');tokenBasis.name='tokenBasis'
   const limits={};for(const [key,label,min,max] of [['maxAttempts','Máximo de etapas',1,50],['maxRemediationRounds','Rodadas de ajustes',0,5],['minutes','Tempo por etapa (minutos)',1,180]]){const node=field(extra,label+' (opcional)',key,'','number');node.min=min;node.max=max;node.step=1;limits[key]=node}
   function updateSummary(){const spec=resolveSpec(profileSelect.value);baseSummary.textContent=spec.id==='backlog-triage'?'Base da triagem: origin/'+(p.baseBranch||'develop')+' será buscada e fixada na criação.':spec.target==='instructions'?'Código consultado: '+checkoutLabel(p.currentCheckout)+'. Destino das propostas: instruções do projeto.':workspace.value?'Ambiente: '+(workspaces.find(item=>item.id===workspace.value)?.path||workspace.value)+' · '+checkoutLabel(workspaces.find(item=>item.id===workspace.value)?.currentCheckout):baseMode.value==='remote'?'Base remota: '+remoteHead.value+' → '+remoteBase.value+(preparedGit?' · SHAs conferidos.':' · confira os SHAs antes de criar.'):spec.target==='read'?analysisWorktree.value.trim()?'Worktree selecionado: '+analysisWorktree.value.trim()+' · branch e commit serão registrados na criação.':'Código local (somente de leitura): '+checkoutLabel(p.currentCheckout)+' · sem atualizar o remoto.':(p.worktree?'Worktree em '+p.repository+'/.worktrees/'+(branchName.value?branchName.value.replaceAll('/','-'):'activity-<id>')+' a partir de ':'Ambiente separado a partir de ')+revision.value+' local · sem atualizar o remoto.'}
-  revision.oninput=updateSummary;analysisWorktree.oninput=updateSummary
+  revision.oninput=invalidateBase;analysisWorktree.oninput=updateSummary
   const baseChanged=updateBase;workspace.onchange=()=>{baseChanged();syncCard();updateSummary()};baseMode.onchange=workspace.onchange
   const plannedFlow=el('section');workflow.after(plannedFlow)
   const explain=()=>{
@@ -1120,7 +1263,21 @@ function taskForm(prefill={}){
       workspacePanel.hidden=true;quickBranch.parentElement.hidden=true;chooseBranch.hidden=true;branchHelp.hidden=true
     }
     if(!feedbackPanel.hidden&&!feedbackReady&&!feedbackLoading){feedbackLoading=true;feedbackList.textContent='Carregando feedbacks…';const generation=modalGeneration;guard(async()=>{try{const values=await api('feedback.list',{projectId:p.id});if(generation!==modalGeneration)return;feedbackList.replaceChildren();selectedFeedback=choices(feedbackList,'Feedbacks para análise',values.map(value=>({id:value.id,label:value.text})),prefill.feedbackIds||[]);feedbackReady=true}finally{feedbackLoading=false}})}
-  };profileSelect.onchange=explain;quality.onchange=explain;review.onchange=explain;risk.onchange=explain;explain();if(prefill.chooseBranch){workspace.value='';baseMode.value='remote';updateBase();workspacePanel.open=true;quickBranch.focus()}
+  }
+  function setProfileBase(){
+    const spec=resolveSpec(profileSelect.value)
+    const branch=(spec.id==='hotfix'&&p.hotfixBaseBranch)||p.baseBranch||'develop'
+    revision.value=branch
+    if(selectedPull){
+      explain()
+      return guard(()=>preparePull(selectedPull,sourceImport.id,sourceVersion,preparedGit))
+    }
+    remoteBase.value=remoteHead.value=branch
+    baseMode.value=spec.target==='workspace'?'remote':'local'
+    if(spec.target==='workspace'&&!workspace.value){quickBranch.value=branch;quickEdited=false}
+    explain();updateBase()
+  }
+  profileSelect.onchange=setProfileBase;quality.onchange=explain;review.onchange=explain;risk.onchange=explain;setProfileBase();if(prefill.chooseBranch){workspace.value='';baseMode.value='remote';updateBase();workspacePanel.open=true;quickBranch.focus()}
   append(body,el('p','Ao criar, a atividade fica preparada. Na próxima tela você inicia a execução; planos e alterações continuam sujeitos às aprovações do fluxo.','muted'),button('Criar atividade',async()=>{
     clearNotice()
     if(skillPanel.querySelector('[name=contextBuilder]'))invalid('Use Gerar contexto no checkout selecionado.',skillPanel)
@@ -1140,16 +1297,25 @@ function taskForm(prefill={}){
     if(!cardPanel.hidden && cardSelect.value && !branchName.value.trim())invalid('Informe a branch para o card selecionado.',branchName)
     if(!triage&&spec.target!=='instructions'&&quickEdited)invalid('Clique em Usar esta branch para conferir a nova seleção.',quickBranch)
     const useRemote=!triage&&spec.target!=='instructions'&&!workspace.value&&baseMode.value==='remote'
-    if(useRemote&&!preparedGit)invalid('Busque e confira os SHAs da base antes de criar a atividade.',remoteBase)
-    if(spec.target==='workspace'&&!useRemote&&!workspace.value&&!/^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,150}$/.test(revision.value))invalid('Informe uma revisão local válida para criar o ambiente.',revision)
     const budget={tokenBasis:tokenBasis.value};for(const [key,node] of Object.entries(limits)){if(node.value!==''){const value=Number(node.value);if(!Number.isInteger(value)||value<Number(node.min)||value>Number(node.max))invalid('Informe um limite inteiro entre '+node.min+' e '+node.max+'.',node);budget[key]=value}}
     if(usesFeedback&&since.value&&until.value&&since.value>until.value)invalid('A data final deve ser igual ou posterior à inicial.',until)
     const generation=modalGeneration
+    const usePullSnapshot=useRemote&&selectedPull&&preparedGit
+    const confirmBase=spec.target==='workspace'&&!workspace.value&&(!usePullSnapshot||pullNeedsConfirmation())
+    if(useRemote&&!preparedGit)invalid('Busque e confira os SHAs da base antes de criar a atividade.',prepareBaseButton)
+    if(confirmBase&&!baseChoice){
+      if(useRemote)invalid('Aguarde a prévia da base remota e confira os SHAs antes de criar.',prepareBaseButton)
+      invalid('Confira o SHA da revisão local antes de criar.',prepareLocalButton)
+    }
+    if(confirmBase&&overrideNote&&!overrideNote.value.trim())invalid('Confira a base e justifique a exceção.',overrideNote)
+    const selectionRequest=baseRequest
+    const baseConfirmation=confirmBase?{baseOrigin:baseChoice.origin,baseChoiceDigest:baseChoice.digest,baseOverrideNote:overrideNote?.value.trim()}:{}
     const localImages=imageFiles.value.split('\n').map(x=>x.trim()).filter(Boolean)
     if(localImages.length+selectedImages.length>5)invalid('Anexe no máximo 5 imagens, incluindo caminhos locais.',picker)
     const uploadedImages=await Promise.all(selectedImages.map(readImage))
     const needsHooks=spec.id==='onboarding' && prepareHooks.checked && !(await api('project.hooks-preview',{id:p.id})).digest
-    const task=await api('task.create',{projectId:p.id,...readProviders(),...(prefill.factoryTemplate?{factoryTemplateId:prefill.factoryTemplate.id}:{}),...(spec.target==='workspace'?{autoConduct:autoConduct.checked,lintBeforeReview:lintBeforeReview.checked,...(p.testRecipes?.isolated?{testBeforeReview:testBeforeReview.checked}:{}),delegateProposals:delegateProposals.checked,delegateLintFixes:delegateLintFixes.checked}:{}),activityModel:readModel(),...(['feature-decompose','feature-split-prs'].includes(spec.id)&&analysisWorktree.value.trim()?{analysisWorktree:analysisWorktree.value.trim()}:{}),workspaceId:triage||spec.target==='instructions'?null:workspace.value||null,createWorkspace:spec.target==='workspace'&&!workspace.value&&!useRemote,revision:revision.value,...(useRemote?{gitSnapshotId:preparedGit.id,gitSnapshotDigest:preparedGit.digest}:{}),parentTaskId:prefill.parentTaskId||null,profile:spec.id,...(spec.customActivityId?{customActivityId:spec.customActivityId}:{}),...(spec.id==='onboarding'?{preparationMode:preparationMode.value,prepareAgentHooks:needsHooks,...(prepareWrapper.checked && {prepareWorktreeWrapper:true})}:{}),...(spec.id==='workspace'?{stages:['plan','execute',...(quality.checked?['quality']:[]),...(review.checked?['review']:[])]}:{}),title:title.value,goal:goal.value.trim(),dependencies:dependencies(),feedbackIds:usesFeedback?selectedFeedback():[],sourceImportId:sourceImport?.id||null,...(!cardPanel.hidden&&branchName.value?{...(cardSelect.value?{cardUrl:cardSelect.value}:{}),workspaceBranch:branchName.value.trim()}:{}),sourceUrl:sourceImport?'':sourceUrl.value.trim(),connectorId:connector.value,since:usesFeedback?since.value||null:null,until:usesFeedback&&until.value?until.value+'T23:59:59.999Z':null,limits:budget,risk:risk.value,intakeMode:intake.value,images:[...localImages,...uploadedImages],executionSkill:selectedSkill||null,skillInput:Object.fromEntries(Object.entries(skillInputs).map(([key,node])=>[key,node.dataset.skillType==='boolean'?(node.value===''?undefined:node.value==='true'):node.dataset.skillType==='number'?(node.value===''?undefined:Number(node.value)):node.dataset.skillType==='string-list'?node.value.split('\n').map(value=>value.trim()).filter(Boolean):node.value]))})
+    if(selectionRequest!==baseRequest||generation!==modalGeneration||!dialog.open)return
+    const task=await api('task.create',{projectId:p.id,...baseConfirmation,...readProviders(),...(prefill.factoryTemplate?{factoryTemplateId:prefill.factoryTemplate.id}:{}),...(spec.target==='workspace'?{...delegationInput(),...(p.testRecipes?.isolated?{testBeforeReview:testBeforeReview.checked}:{})}:{}),activityModel:readModel(),...(['feature-decompose','feature-split-prs'].includes(spec.id)&&analysisWorktree.value.trim()?{analysisWorktree:analysisWorktree.value.trim()}:{}),workspaceId:triage||spec.target==='instructions'?null:workspace.value||null,createWorkspace:spec.target==='workspace'&&!workspace.value&&!useRemote,revision:useRemote?undefined:revision.value.trim(),...(useRemote?{gitSnapshotId:preparedGit.id,gitSnapshotDigest:preparedGit.digest}:{}),parentTaskId:prefill.parentTaskId||null,profile:spec.id,...(spec.customActivityId?{customActivityId:spec.customActivityId}:{}),...(spec.id==='onboarding'?{preparationMode:preparationMode.value,prepareAgentHooks:needsHooks,...(prepareWrapper.checked && {prepareWorktreeWrapper:true})}:{}),...(spec.id==='workspace'?{stages:['plan','execute',...(quality.checked?['quality']:[]),...(review.checked?['review']:[])]}:{}),title:title.value,goal:goal.value.trim(),dependencies:dependencies(),feedbackIds:usesFeedback?selectedFeedback():[],sourceImportId:sourceImport?.id||null,...(!cardPanel.hidden&&branchName.value?{...(cardSelect.value?{cardUrl:cardSelect.value}:{}),workspaceBranch:branchName.value.trim()}:{}),sourceUrl:sourceImport?'':sourceUrl.value.trim(),connectorId:connector.value,since:usesFeedback?since.value||null:null,until:usesFeedback&&until.value?until.value+'T23:59:59.999Z':null,limits:budget,risk:risk.value,intakeMode:intake.value,images:[...localImages,...uploadedImages],executionSkill:selectedSkill||null,skillInput:Object.fromEntries(Object.entries(skillInputs).map(([key,node])=>[key,node.dataset.skillType==='boolean'?(node.value===''?undefined:node.value==='true'):node.dataset.skillType==='number'?(node.value===''?undefined:Number(node.value)):node.dataset.skillType==='string-list'?node.value.split('\n').map(value=>value.trim()).filter(Boolean):node.value]))})
     await refresh(false);if(generation===modalGeneration&&dialog.open)await inspect(task.id)
   }))
   if(prefill.factoryTemplate){profileSelect.disabled=true;intentInputs.forEach(n=>n.disabled=true);quality.checked=prefill.factoryTemplate.value.stages.includes('quality');review.checked=prefill.factoryTemplate.value.stages.includes('review');quality.disabled=review.disabled=true;explain()}
@@ -1525,6 +1691,13 @@ function renderCodeReference(body,task,currentCheckout){
   append(panel,el('h3','Código e branch da atividade'),el('p',taskCodeLabel(task),'path'),el('p','Ambiente: '+task.cwd,'path'))
   if(task.reviewProvenance)panel.append(el('p','Branch de origem: '+task.reviewProvenance.headBranch+' · base de comparação: '+task.reviewProvenance.baseBranch,'path'))
   else if(task.baseBranch)panel.append(el('p','Referência de comparação: '+task.baseBranch,'muted'))
+  if(task.implementationBase){
+    const details=advanced(panel,'Decisão de base registrada');showImplementationBase(details,task.implementationBase)
+    details.append(el('p',task.implementationBase.actor+' · '+task.implementationBase.at,'path'))
+  }
+  if(task.status==='draft'&&task.target==='workspace'){
+    const delegation=el('section');delegationSummary(delegation,{autoConduct:task.autoConduct,proposals:task.delegateProposals,lintFixes:task.lintBeforeReview&&task.delegateLintFixes});panel.append(delegation)
+  }
   if(currentCheckout)panel.append(el('p','Checkout atual do ambiente: '+checkoutLabel(currentCheckout),'path'))
   if(currentCheckout&&task.baseSha&&currentCheckout.commit!==task.baseSha)panel.append(el('p','O commit atual difere do registrado na criação. O histórico da atividade foi preservado.','callout'))
   if(data.profiles.find(item=>item.id===task.profile)?.target!=='instructions'){
@@ -1563,24 +1736,59 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
     const rows=task.results.at(-1).result.cards
     const promoted=task.promotedCards||{}
     const selectedChecks=[]
-    const readyCount=task.source.items.filter(card=>rows[card.key]?.readiness==='ready'&&rows[card.key]?.status!=='covered'&&!promoted[card.key]).length
+    const readyKeys = task.source.items
+      .filter(card => rows[card.key]?.readiness === 'ready' && rows[card.key]?.status !== 'covered' && !promoted[card.key])
+      .map(card => card.key)
     const batchBar=el('section',undefined,'card section')
     const startAuto=el('input');startAuto.type='checkbox';startAuto.name='startPromoted'
     const batchActions=el('div',undefined,'actions')
+    const promotion=el('section')
+    let manualPromotion=false
+    const selectPromotion=(keys,manual=false)=>{
+      if(!keys.length)invalid('Selecione ao menos um card para colocar na esteira.')
+      promotion.replaceChildren()
+      manualPromotion=manual
+      const request={taskId:task.id,keys,start:startAuto.checked}
+      const localRevisions=new Map(keys.map(key=>[key,field(promotion,tr('Revisão local opcional')+' · '+key,'promotionRevision','')]))
+      const result=el('div')
+      const view=modalGeneration
+      const active=()=>result.isConnected&&view===modalGeneration&&request.start===startAuto.checked
+      let generation=0
+      for(const input of localRevisions.values())input.oninput=()=>{generation++;result.replaceChildren()}
+      promotion.append(button('Conferir promoção',async()=>{
+        if(!active())return
+        const current=++generation
+        const choices=Object.fromEntries([...localRevisions].filter(([,input])=>input.value.trim()).map(([key,input])=>[key,{baseOrigin:'local',revision:input.value.trim()}]))
+        result.replaceChildren()
+        const packet=await api('task.triage-promote-preview',{...request,choices})
+        if(current!==generation||!active())return
+        const confirmations=new Map()
+        for(const row of packet.cards){
+          const panel=el('section',undefined,'card');panel.append(el('h3',row.title));result.append(panel)
+          if(!row.base){panel.append(el('p',tr('Perfil')+' · '+row.profile));continue}
+          const base=row.base;showImplementationBase(panel,base);delegationSummary(append(panel,el('div')).lastChild,base.delegation)
+          const note=base.conflicts.length?field(panel,'Justifique a exceção de base','promotionOverride','','textarea'):null
+          confirmations.set(row.key,{base,note})
+        }
+        result.append(button('Confirmar promoção',async()=>{
+          if(current!==generation||!active())return
+          for(const [key,{base,note}] of confirmations){
+            if(note&&!note.value.trim())invalid('Confira a base e justifique a exceção.',note)
+            choices[key]={...choices[key],baseOrigin:base.origin,profile:base.profile,gitSnapshotId:base.snapshotId,
+              gitSnapshotDigest:base.snapshotDigest,baseChoiceDigest:base.digest,baseOverrideNote:note?.value.trim()}
+          }
+          const res=await api('task.triage-promote',{...request,choices})
+          notice(res.created.length+' atividade(s) colocada(s) na esteira.');await refresh(false);if(view===modalGeneration)await inspect(task.id)
+        }))
+      }),result)
+    }
+    startAuto.onchange=()=>promotion.replaceChildren()
     batchActions.append(
-      button('Colocar selecionadas na esteira',async()=>{
-        const keys=selectedChecks.filter(c=>c.checked).map(c=>c.value)
-        if(!keys.length)invalid('Selecione ao menos um card para colocar na esteira.')
-        const res=await api('task.triage-promote',{taskId:task.id,keys,start:startAuto.checked})
-        notice(res.created.length+' atividade(s) colocada(s) na esteira.');await refresh(false);await inspect(task.id)
-      }),
-      button('Colocar prontas na esteira ('+readyCount+')',async()=>{
-        const res=await api('task.triage-promote',{taskId:task.id,readyOnly:true,start:startAuto.checked})
-        notice(res.created.length+' atividade(s) pronta(s) colocada(s) na esteira.');await refresh(false);await inspect(task.id)
-      },'quiet')
+      button('Colocar selecionadas na esteira',()=>selectPromotion(selectedChecks.filter(check=>check.checked).map(check=>check.value),true)),
+      button('Colocar prontas na esteira ('+readyKeys.length+')',()=>selectPromotion(readyKeys),'quiet')
     )
-    if(!readyCount)batchActions.lastChild.disabled=true
-    append(batchBar,el('strong','Colocar resultados da triagem na esteira'),append(el('label','Iniciar atividades automaticamente após criar'),startAuto),batchActions)
+    if(!readyKeys.length)batchActions.lastChild.disabled=true
+    append(batchBar,el('strong','Colocar resultados da triagem na esteira'),append(el('label','Iniciar atividades automaticamente após criar'),startAuto),batchActions,promotion)
     latest.append(batchBar)
     for(const status of Object.keys(statuses)){
       for(const card of task.source.items){
@@ -1592,13 +1800,23 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
         const already=promoted[card.key]
         if(status!=='covered'&&!already){
           const chk=el('input');chk.type='checkbox';chk.value=card.key;chk.checked=row.readiness==='ready'
+          chk.onchange=()=>{if(manualPromotion)promotion.replaceChildren()}
           selectedChecks.push(chk)
           section.append(append(el('label',card.key+' · '+card.title),chk))
         }else{
           section.append(el('h3',card.key+' · '+card.title))
         }
         append(section,el('strong',statuses[status]+' · '+efforts[effort]),...(already?[el('span','Já na esteira','badge good')]:[]),...(row.readiness ? [el('p',({ready:'Pode iniciar',partially_ready:'Pode iniciar parte',needs_decision:'Precisa de decisão',no_work:'Sem desenvolvimento pendente'})[row.readiness])] : []), ...(row.decision ? [el('p',row.decision)] : []),el('p',row.remaining),el('p',row.rationale),el('p',row.evidence),el('p',row.paths.join(', '),'path'))
-        if(already)section.append(button('Abrir atividade na esteira',()=>inspect(already.taskId),'quiet'))
+        if(already){
+          section.append(button('Abrir atividade na esteira',()=>inspect(already.taskId),'quiet'))
+          const childStatus=data.tasks.find(item=>item.id===already.taskId)?.status??already.status
+          if(already.startRequested===true&&childStatus==='draft')section.append(button('Retomar início da atividade',async()=>{
+            const view=modalGeneration
+            await api('task.triage-promote',{taskId:task.id,keys:[card.key],start:true})
+            await refresh(false)
+            if(view===modalGeneration)await inspect(task.id)
+          }))
+        }
         if(revisions.length)code(section,'Histórico da estimativa',revisions)
         if(status!=='covered')section.append(button('Reestimar esforço',()=>{
           const form=el('section')

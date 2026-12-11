@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 import { profiles } from '../src/profiles.mjs'
+import { defaultInstructionPaths } from '../src/projects.mjs'
 
 async function makeSut(t, overrides = {}) {
   const dom = new JSDOM(readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'), { url: overrides.url || 'http://127.0.0.1:4328/' })
@@ -18,6 +19,12 @@ async function makeSut(t, overrides = {}) {
   const commands = {
     overview: () => state,
     'workspace.create': () => ({ id: 'workspace' }),
+    'git.prepare': input => ({ id: 'fixture-snapshot', digest: 'snapshot-digest', baseBranch: input.baseBranch,
+      headBranch: input.headBranch, baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40) }),
+    'task.base-preview': input => ({ origin: input.baseOrigin, remoteName: input.baseOrigin === 'remote' ? 'origin' : undefined,
+      baseRef: input.baseBranch || input.revision, headRef: input.headBranch || input.revision,
+      baseSha: 'a'.repeat(40), headSha: input.gitSnapshotId === 'git-snapshot' ? 'bbb' : 'b'.repeat(40), profile: input.profile,
+      expectedBranch: input.baseBranch || input.revision, workspaceBranch: input.workspaceBranch, conflicts: [], digest: 'base-choice-digest' }),
     'task.create': input => { Object.assign(task, input, { status: 'draft' }); state.tasks = [task]; return task },
     'task.inspect': () => ({ task, proposals: [proposal], events: [], instructions: { source: project.instructionsRoot, digest: 'frozen', changed: false } }),
     'proposal.decide': input => { proposal.status = input.decision === 'approve' ? 'applied' : 'rejected'; return proposal },
@@ -45,6 +52,13 @@ async function makeSut(t, overrides = {}) {
   return { dom, document: dom.window.document, state, task, proposal, calls, click, navigate, timers }
 }
 
+function displayedBaseDigest(panel) {
+  const prefix = 'Digest · '
+  const lines = [...panel.querySelectorAll('p.path')].filter(node => node.textContent.startsWith(prefix))
+  assert.equal(lines.length, 1)
+  return lines[0].textContent.slice(prefix.length)
+}
+
 test('project screen displays the selected instruction source without running any task', async t => {
   const sut = await makeSut(t)
   assert.match(sut.document.querySelector('#view').textContent, /current-instructions/)
@@ -56,10 +70,224 @@ test('feature creation requests an owned workspace and leaves execution explicit
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
   sut.document.querySelector('[name=title]').value = 'New task'
   sut.document.querySelector('[name=goal]').value = 'Implement a bounded change'
+  assert.equal(sut.document.querySelector('[name=baseMode]').value, 'remote')
+  assert.match(sut.document.querySelector('dialog').textContent, /ready_for_manual_review/)
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  await sut.click('Buscar base e conferir SHAs')
+  assert.match(sut.document.querySelector('dialog').textContent, /b{40}/)
   await sut.click('Criar atividade')
   assert.equal(sut.calls.some(call => call.command === 'workspace.create'), false)
-  assert.equal(sut.calls.find(call => call.command === 'task.create').input.createWorkspace, true)
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(request.gitSnapshotDigest, 'snapshot-digest')
+  assert.equal(request.baseChoiceDigest, 'base-choice-digest')
   assert.equal(sut.calls.some(call => call.command === 'task.start'), false)
+})
+
+test('selecting the hotfix intent replaces the feature base and requires a fresh preview', async t => {
+  const sut = await makeSut(t, { commands: {
+    'task.base-preview': input => ({ origin: 'remote', remoteName: 'origin', profile: input.profile,
+      baseRef: input.baseBranch, headRef: input.headBranch, expectedBranch: input.baseBranch,
+      baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), conflicts: [], digest: input.profile + '-choice' }),
+  } })
+  Object.assign(sut.state.projects[0], { baseBranch: 'develop', hotfixBaseBranch: 'release' })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Fix the retry behavior'
+  await sut.click('Buscar base e conferir SHAs')
+  const previews = () => sut.calls.filter(call => call.command === 'task.base-preview').map(call => call.input)
+  assert.equal(previews()[0].profile, 'feature')
+  assert.equal(previews()[0].headBranch, 'develop')
+
+  sut.document.querySelector('[name=taskIntent][value=hotfix]').click()
+  assert.equal(sut.document.querySelector('[name=profile]').value, 'hotfix')
+  for (const name of ['quickBranch', 'remoteBase', 'remoteHead']) {
+    assert.equal(sut.document.querySelector(`[name=${name}]`).value, 'release')
+  }
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  await sut.click('Usar esta branch')
+  const hotfix = previews().at(-1)
+  assert.equal(hotfix.profile, 'hotfix')
+  assert.equal(hotfix.baseBranch, 'release')
+  assert.equal(hotfix.headBranch, 'release')
+  await sut.click('Criar atividade')
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(request.profile, 'hotfix')
+  assert.equal(request.baseOrigin, 'remote')
+  assert.equal(request.baseChoiceDigest, 'hotfix-choice')
+})
+
+test('after a failed fetch the operator can explicitly review a local commit', async t => {
+  const sut = await makeSut(t, { commands: { 'git.prepare': () => { throw new Error('Fixture fetch failed') } } })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=goal]').value = 'Use a confirmed local commit'
+  await sut.click('Buscar base e conferir SHAs')
+  assert.equal(sut.document.querySelector('[name=baseMode]').value, 'remote')
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  await sut.click('Revisão local')
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  await sut.click('Conferir SHA local')
+  const digest = displayedBaseDigest(sut.document.querySelector('dialog'))
+  assert.equal(digest, 'base-choice-digest')
+  await sut.click('Criar atividade')
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(request.baseOrigin, 'local')
+  assert.equal(request.baseChoiceDigest, digest)
+  assert.equal(request.gitSnapshotId, undefined)
+})
+
+test('promotion displays the digest for each card before submitting its choice', async t => {
+  const cards = ['TEST-1', 'TEST-2'].map(key => ({ key, title: 'Implement ' + key }))
+  const sut = await makeSut(t, { commands: {
+    'task.triage-promote-preview': ({ keys }) => ({ cards: keys.map(key => ({
+      key, title: key + ' · Implement ' + key, profile: 'feature',
+      base: { origin: 'remote', remoteName: 'origin', profile: 'feature', baseRef: 'develop', headRef: 'develop',
+        baseSha: 'a'.repeat(40), headSha: 'a'.repeat(40), expectedBranch: 'develop', conflicts: [],
+        delegation: {}, snapshotId: 'shared', snapshotDigest: 'shared-snapshot-digest', digest: 'choice-' + key },
+    })) }),
+    'task.triage-promote': () => ({ created: [] }),
+  } })
+  const row = { status: 'pending', readiness: 'ready', effort: 'easy', paths: [] }
+  Object.assign(sut.task, { profile: 'backlog-triage', status: 'completed', stage: 'done', source: { items: cards },
+    results: [{ stage: 'backlog-triage', result: { findings: [], cards: Object.fromEntries(cards.map(({ key }) => [key, row])) } }] })
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const dialog = sut.document.querySelector('dialog')
+  const first = dialog.querySelector('input[type=checkbox][value=TEST-1]')
+  const second = dialog.querySelector('input[type=checkbox][value=TEST-2]')
+  const readyKeys = cards.map(({ key }) => key)
+  assert.equal(second.checked, true)
+  second.click()
+  assert.equal(second.checked, false)
+
+  await sut.click('Colocar prontas na esteira (2)')
+  await sut.click('Conferir promoção')
+  const previews = sut.calls.filter(call => call.command === 'task.triage-promote-preview')
+  assert.deepEqual(previews.map(call => call.input.keys), [readyKeys])
+  const displayed = new Map()
+  for (const { key, title } of cards) {
+    const heading = [...sut.document.querySelectorAll('dialog h3')].find(node => node.textContent === key + ' · ' + title)
+    assert.ok(heading)
+    const digest = displayedBaseDigest(heading.parentElement)
+    assert.equal(digest, 'choice-' + key)
+    displayed.set(key, digest)
+  }
+  assert.equal(first.checked, true)
+  first.click()
+  assert.equal(first.checked, false)
+  assert.equal(sut.calls.some(call => call.command === 'task.triage-promote'), false)
+  await sut.click('Confirmar promoção')
+  const promotions = sut.calls.filter(call => call.command === 'task.triage-promote')
+  assert.equal(promotions.length, 1)
+  const { keys, choices } = promotions[0].input
+  assert.deepEqual(keys, readyKeys)
+  for (const [key, digest] of displayed) assert.equal(choices[key].baseChoiceDigest, digest)
+})
+
+test('changing the manual promotion selection invalidates displayed and pending previews', async t => {
+  const keys = ['TEST-1', 'TEST-2']
+  const pendingPreview = Promise.withResolvers()
+  let previewCount = 0
+  let deferPreview = false
+  const sut = await makeSut(t, { commands: {
+    'task.triage-promote-preview': async ({ keys }) => {
+      const preview = ++previewCount
+      if (deferPreview) await pendingPreview.promise
+      return { cards: keys.map(key => ({
+        key, title: 'Implement ' + key, profile: 'feature',
+        base: { origin: 'remote', remoteName: 'origin', profile: 'feature', baseRef: 'develop', headRef: 'develop',
+          baseSha: 'a'.repeat(40), headSha: 'a'.repeat(40), expectedBranch: 'develop', conflicts: [],
+          delegation: {}, snapshotId: 'shared', snapshotDigest: 'snapshot-digest', digest: 'choice-' + preview + '-' + key },
+      })) }
+    },
+    'task.triage-promote': () => ({ created: [] }),
+  } })
+  const row = { status: 'pending', readiness: 'ready', effort: 'easy', paths: [] }
+  Object.assign(sut.task, { profile: 'backlog-triage', status: 'completed', stage: 'done',
+    source: { items: keys.map(key => ({ key, title: 'Implement ' + key })) },
+    results: [{ stage: 'backlog-triage', result: { findings: [], cards: Object.fromEntries(keys.map(key => [key, row])) } }] })
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+
+  const dialog = sut.document.querySelector('dialog')
+  const findButton = text => [...dialog.querySelectorAll('button')].find(button => button.textContent === text)
+  const calls = command => sut.calls.filter(call => call.command === command).map(call => call.input)
+  const select = 'Colocar selecionadas na esteira'
+  const review = 'Conferir promoção'
+  const confirm = 'Confirmar promoção'
+  const second = dialog.querySelector('input[type=checkbox][value=TEST-2]')
+  assert.ok(second.checked)
+  dialog.querySelector('[name=startPromoted]').click()
+  await sut.click(select)
+  await sut.click(review)
+  assert.deepEqual(calls('task.triage-promote-preview').map(input => input.keys), [keys])
+  const oldPreview = findButton(review)
+  const oldConfirmation = findButton(confirm)
+  second.click()
+  assert.equal(second.checked, false)
+  assert.equal(findButton(confirm), undefined)
+  await oldConfirmation.onclick()
+  await oldPreview.onclick()
+  assert.equal(calls('task.triage-promote-preview').length, 1)
+  assert.deepEqual(calls('task.triage-promote'), [])
+
+  await sut.click(select)
+  deferPreview = true
+  const waiting = findButton(review).onclick()
+  deferPreview = false
+  assert.deepEqual(calls('task.triage-promote-preview').map(input => input.keys), [keys, ['TEST-1']])
+  second.click()
+  assert.ok(second.checked)
+  pendingPreview.resolve()
+  await waiting
+  assert.equal(findButton(review), undefined)
+  assert.equal(findButton(confirm), undefined)
+
+  second.click()
+  await sut.click(select)
+  await sut.click(review)
+  const headings = [...dialog.querySelectorAll('h3')].filter(heading => heading.textContent.startsWith('Implement TEST-'))
+  assert.deepEqual(headings.map(heading => heading.textContent), ['Implement TEST-1'])
+  const digest = displayedBaseDigest(headings[0].parentElement)
+  assert.equal(digest, 'choice-3-TEST-1')
+  await sut.click(confirm)
+  assert.deepEqual(calls('task.triage-promote'), [{
+    taskId: sut.task.id, keys: ['TEST-1'], start: true,
+    choices: { 'TEST-1': { baseOrigin: 'remote', profile: 'feature', gitSnapshotId: 'shared',
+      gitSnapshotDigest: 'snapshot-digest', baseChoiceDigest: digest } },
+  }])
+})
+
+test('triage resumes only a linked draft whose start was requested', async t => {
+  const sut = await makeSut(t, { commands: {
+    'task.triage-promote': () => {
+      sut.state.tasks.find(task => task.id === 'child-1').status = 'queued'
+      return { created: [], skipped: [{ key: 'TEST-1', taskId: 'child-1' }] }
+    },
+  } })
+  const cards = [1, 2, 3].map(index => ({ key: 'TEST-' + index, title: 'Card ' + index }))
+  const children = cards.map((card, index) => ({ ...sut.task, id: 'child-' + (index + 1),
+    title: card.title, status: index === 2 ? 'queued' : 'draft' }))
+  const row = { status: 'pending', readiness: 'ready', effort: 'easy', paths: [] }
+  Object.assign(sut.task, { profile: 'backlog-triage', status: 'completed', stage: 'done',
+    source: { items: cards }, promotedCards: Object.fromEntries(cards.map((card, index) => [card.key,
+      { taskId: children[index].id, status: 'draft', startRequested: index !== 1 }])),
+    results: [{ stage: 'backlog-triage', result: { findings: [], cards: Object.fromEntries(cards.map(card => [card.key, row])) } }] })
+  sut.state.tasks = [sut.task, ...children]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const buttons = label => [...sut.document.querySelectorAll('dialog button')].filter(button => button.textContent === label)
+  const resume = 'Retomar início da atividade'
+  assert.equal(buttons('Abrir atividade na esteira').length, 3)
+  assert.equal(buttons(resume).length, 1)
+  await sut.click(resume)
+  assert.deepEqual(sut.calls.filter(call => call.command === 'task.triage-promote').map(call => call.input),
+    [{ taskId: sut.task.id, keys: ['TEST-1'], start: true }])
+  assert.equal(buttons(resume).length, 0)
 })
 
 test('approval sends the displayed digest and explicit human note', async t => {
@@ -176,6 +404,7 @@ test('server errors stay inside their action dialog and double submission is blo
   const sut = await makeSut(t, { commands: { 'task.create': () => new Promise((resolve,reject) => { fail=reject }) } })
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
   sut.document.querySelector('[name=goal]').value = 'Bounded goal'
+  await sut.click('Buscar base e conferir SHAs')
   const first=sut.click('Criar atividade'); await sut.click('Criar atividade')
   assert.equal(sut.calls.filter(call=>call.command==='task.create').length, 1)
   fail(new Error('Provide a bounded task goal.')); await first
@@ -188,6 +417,7 @@ test('late action failure cannot leak into another view', async t => {
   const sut = await makeSut(t, { commands: { 'task.create': () => new Promise((resolve,reject) => { fail=reject }) } })
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
   sut.document.querySelector('[name=goal]').value = 'Bounded goal'
+  await sut.click('Buscar base e conferir SHAs')
   const pending=sut.click('Criar atividade'); await sut.navigate('projects')
   fail(new Error('Old failure')); await pending
   assert.equal(sut.document.querySelector('#notice').hidden,true)
@@ -303,7 +533,7 @@ test('custom preview reflects the stages sent for unchecked reviews', async t =>
   for(const check of checks){check.checked=false;check.onchange()}
   const preview=[...sut.document.querySelectorAll('#dialog-content p')].find(p=>p.textContent.includes('Etapas:')).textContent
   assert.doesNotMatch(preview,/Qualidade|Code review/);assert.match(preview,/Simplificação.*Impacto documental.*Entendimento/)
-  sut.document.querySelector('[name=goal]').value='Bounded fixture change';await sut.click('Criar atividade')
+  sut.document.querySelector('[name=goal]').value='Bounded fixture change';await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
   assert.deepEqual(sut.calls.find(c=>c.command==='task.create').input.stages,['plan','execute'])
 })
 
@@ -364,6 +594,7 @@ test('guided model settings preserve per-stage values without requiring JSON',as
   sut.document.querySelector('[name=model-review]').value='review-model'
   await sut.click('Salvar projeto')
   const saved=sut.calls.find(call=>call.command==='project.save').input
+  assert.deepEqual(saved.instructionPaths, ['AGENTS.md', 'docs'])
   assert.deepEqual(saved.stageModels.execute,{model:'execution-model',reasoning:'high'})
   assert.equal(saved.stageModels.review.model,'review-model')
 })
@@ -506,11 +737,12 @@ test('project shortcut binds the activity to the clicked project rather than the
   const buttons = [...sut.document.querySelectorAll('#view button')].filter(node => node.textContent === 'Iniciar atividade')
   await buttons[1].onclick()
   assert.match(sut.document.querySelector('#dialog-content h2').textContent, /Second project/)
-  assert.match(sut.document.querySelector('.task-context').textContent, /release local/)
+  assert.equal(sut.document.querySelector('[name=remoteBase]').value, 'release')
   sut.document.querySelector('[name=goal]').value = 'Implement this change'
-  await sut.click('Criar atividade')
+  await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
   const input = sut.calls.find(call => call.command === 'task.create').input
-  assert.equal(input.projectId, 'second'); assert.equal(input.revision, 'release')
+  assert.equal(input.projectId, 'second'); assert.equal(input.baseOrigin, 'remote')
+  assert.equal(sut.calls.find(call => call.command === 'git.prepare').input.baseBranch, 'release')
 })
 
 test('prepared planning task highlights the explicit next step without granting approval', async t => {
@@ -638,7 +870,7 @@ test('review response form submits a digest-bound annotation without approving o
 })
 
 test('multi-link import preserves the selected activity and prepares PR context without starting work', async t => {
-  const sut=await makeSut(t,{commands:{'git.prepare-imported-pr':()=>({id:'pr-snapshot',digest:'pr-digest',baseBranch:'develop',headBranch:'feature',baseSha:'base',headSha:'head'}),'source.import':input=>({id:'import',items:[{provider:'github',kind:'pull',url:input.links[0],title:'Review title',body:'PR requirements',pull:{base:{ref:'develop'},head:{ref:'feature'}}},{provider:'jira',title:'Issue title',body:'Acceptance criteria'}],errors:[]})}})
+  const sut=await makeSut(t,{commands:{'git.prepare-imported-pr':()=>({id:'pr-snapshot',digest:'pr-digest',baseBranch:'develop',headBranch:'feature',baseSha:'base',headSha:'head'}),'source.import':input=>({id:'import',items:[{provider:'github',kind:'pull',url:input.links[0],title:'Review title',body:'PR requirements',pull:{base:{ref:'develop'},head:{ref:'feature'}}},{provider:'jira',url:input.links[1],title:'Issue title',body:'Acceptance criteria for the hotfix',card:{key:'TEST-1',title:'Issue title',url:input.links[1]}}],errors:[]})}})
   await sut.navigate('tasks')
   assert.equal(sut.document.querySelector('#view button').textContent,'Nova atividade')
   await sut.click('Nova funcionalidade')
@@ -652,7 +884,159 @@ test('multi-link import preserves the selected activity and prepares PR context 
   assert.equal(sut.calls.find(call=>call.command==='task.create').input.sourceImportId,'import')
   assert.equal(sut.calls.find(call=>call.command==='task.create').input.gitSnapshotId,'pr-snapshot')
   assert.equal(sut.calls.find(call=>call.command==='task.create').input.gitSnapshotDigest,'pr-digest')
+  assert.equal(sut.calls.find(call=>call.command==='task.create').input.workspaceBranch,'feature/TEST-1')
+  assert.equal(sut.calls.some(call=>call.command==='task.base-preview'),false)
   assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('the hotfix profile confirms an imported pull without a card before creating the activity', async t => {
+  const url = 'https://github.com/org/repo/pull/8'
+  const pull = { provider: 'github', kind: 'pull', url, pull: { base: { ref: 'develop' }, head: { ref: 'fork-fix' } } }
+  const snapshot = { id: 'pull-8', digest: 'snapshot-8', baseBranch: 'develop', headBranch: 'fork-fix',
+    baseSha: 'a'.repeat(40), headSha: 'd'.repeat(40) }
+  const sut = await makeSut(t, { commands: {
+    'source.import': () => ({ id: 'import', items: [pull], errors: [] }),
+    'git.prepare-imported-pr': () => snapshot,
+    'task.base-preview': input => ({ origin: 'remote', remoteName: 'origin', profile: input.profile,
+      snapshotId: input.gitSnapshotId, snapshotDigest: input.gitSnapshotDigest, baseRef: input.baseBranch,
+      headRef: input.headBranch, baseSha: snapshot.baseSha, headSha: snapshot.headSha, expectedBranch: 'release',
+      conflicts: ['comparison_base', 'starting_ref'], digest: 'hotfix-choice' }),
+  } })
+  Object.assign(sut.state.projects[0], { baseBranch: 'develop', hotfixBaseBranch: 'release' })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  const dialog = sut.document.querySelector('dialog')
+  dialog.querySelector('[name=taskIntent][value=hotfix]').click()
+  dialog.querySelector('[name=url]').value = url
+  await sut.click('Importar informações dos links')
+  const preview = sut.calls.find(call => call.command === 'task.base-preview').input
+  assert.deepEqual([preview.profile, preview.gitSnapshotId, preview.gitSnapshotDigest], ['hotfix', snapshot.id, snapshot.digest])
+  assert.match(dialog.textContent, /Base esperada · release/)
+  assert.match(dialog.textContent, /Snapshot Git · pull-8 · snapshot-8/)
+  const digest = displayedBaseDigest(dialog)
+  assert.equal(digest, 'hotfix-choice')
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  dialog.querySelector('[name=baseOverrideNote]').value = 'Keep the imported pull head'
+  await sut.click('Criar atividade')
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.deepEqual([request.gitSnapshotId, request.gitSnapshotDigest, request.baseChoiceDigest],
+    [preview.gitSnapshotId, preview.gitSnapshotDigest, digest])
+  assert.equal(request.baseOverrideNote, 'Keep the imported pull head')
+})
+
+test('switching to hotfix after importing a pull and card preserves the pull and requires a new confirmation', async t => {
+  const card = { key: 'TEST-7', title: 'Repair retries', url: 'https://team.atlassian.net/browse/TEST-7' }
+  const pull = { provider: 'github', kind: 'pull', url: 'https://github.com/org/repo/pull/7',
+    pull: { base: { ref: 'integration' }, head: { ref: 'fork-fix' } } }
+  const firstPreview = Promise.withResolvers()
+  let attempt = 0
+  const sut = await makeSut(t, { commands: {
+    'source.import': () => ({ id: 'import', items: [pull, { provider: 'jira', url: card.url, card }], errors: [] }),
+    'git.prepare-imported-pr': () => ({ id: 'pull-' + ++attempt, digest: 'snapshot-' + attempt,
+      baseBranch: 'integration', headBranch: 'fork-fix', baseSha: 'a'.repeat(40), headSha: 'd'.repeat(40) }),
+    'task.base-preview': async input => {
+      if (input.gitSnapshotId === 'pull-1') await firstPreview.promise
+      return { origin: 'remote', remoteName: 'origin', card, profile: input.profile,
+        snapshotId: input.gitSnapshotId, snapshotDigest: input.gitSnapshotDigest, baseRef: input.baseBranch,
+        headRef: input.headBranch, baseSha: 'a'.repeat(40), headSha: 'd'.repeat(40),
+        expectedBranch: 'release', conflicts: ['comparison_base', 'starting_ref'], digest: 'choice-' + input.gitSnapshotId }
+    },
+  } })
+  Object.assign(sut.state.projects[0], { baseBranch: 'develop', hotfixBaseBranch: 'release' })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  const dialog = sut.document.querySelector('dialog')
+  dialog.querySelector('[name=url]').value = pull.url + '\n' + card.url
+  await sut.click('Importar informações dos links')
+  assert.equal(dialog.querySelector('[name=workspaceBranch]').value, 'feature/TEST-7')
+  assert.match(dialog.textContent, /fork-fix · d{40}/)
+
+  const profile = dialog.querySelector('[name=profile]')
+  profile.value = 'hotfix'
+  const pending = profile.onchange()
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  assert.match(dialog.querySelector('[role=alert]').textContent, /Aguarde a prévia da base remota/)
+  assert.equal(sut.document.activeElement.textContent, 'Buscar base e conferir SHAs')
+  profile.value = 'feature'
+  await profile.onchange()
+  firstPreview.resolve()
+  await pending
+  assert.doesNotMatch(dialog.textContent, /choice-pull-1/)
+
+  profile.value = 'hotfix'
+  await profile.onchange()
+  assert.equal(attempt, 1)
+  assert.equal(dialog.querySelector('[name=workspaceBranch]').value, 'fix/TEST-7')
+  assert.equal(dialog.querySelector('[name=remoteBase]').value, 'integration')
+  assert.equal(dialog.querySelector('[name=remoteHead]').value, 'fork-fix')
+  const first = sut.calls.find(call => call.command === 'task.base-preview').input
+  assert.deepEqual([first.profile, first.baseBranch, first.headBranch, first.gitSnapshotId, first.gitSnapshotDigest],
+    ['hotfix', 'integration', 'fork-fix', 'pull-1', 'snapshot-1'])
+  assert.match(dialog.textContent, /Base esperada · release/)
+  assert.match(dialog.textContent, /integration · a{40}/)
+  assert.match(dialog.textContent, /fork-fix · d{40}/)
+  assert.match(dialog.textContent, /Snapshot Git · pull-1 · snapshot-1/)
+  assert.equal(displayedBaseDigest(dialog), 'choice-pull-1')
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+
+  dialog.querySelector('[name=baseOverrideNote]').value = 'Previous decision'
+  dialog.querySelector('[name=delegateProposals]').click()
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  await sut.click('Buscar base e conferir SHAs')
+  assert.equal(sut.calls.some(call => call.command === 'git.prepare'), false)
+  const preparation = sut.calls.filter(call => call.command === 'git.prepare-imported-pr').at(-1).input
+  assert.deepEqual([preparation.sourceImportId, preparation.url], ['import', pull.url])
+  const preview = sut.calls.filter(call => call.command === 'task.base-preview').at(-1).input
+  assert.deepEqual([preview.profile, preview.gitSnapshotId, preview.gitSnapshotDigest, preview.sourceImportId, preview.cardUrl],
+    ['hotfix', 'pull-2', 'snapshot-2', 'import', card.url])
+  assert.deepEqual([preview.baseBranch, preview.headBranch], [first.baseBranch, first.headBranch])
+  assert.match(dialog.textContent, /fork-fix · d{40}/)
+  assert.equal(displayedBaseDigest(dialog), 'choice-pull-2')
+  const note = dialog.querySelector('[name=baseOverrideNote]')
+  assert.equal(note.value, '')
+  note.value = 'Use the reviewed fork commit for this repair'
+  await sut.click('Criar atividade')
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.deepEqual([request.gitSnapshotId, request.gitSnapshotDigest, request.sourceImportId, request.cardUrl],
+    [preview.gitSnapshotId, preview.gitSnapshotDigest, preview.sourceImportId, preview.cardUrl])
+  assert.equal(request.baseOrigin, 'remote')
+  assert.equal(request.baseChoiceDigest, 'choice-pull-2')
+  assert.equal(request.baseOverrideNote, 'Use the reviewed fork commit for this repair')
+})
+
+test('switching from a prepared pull request to a local revision requires the local choice digest', async t => {
+  const url = 'https://github.com/org/repo/pull/1'
+  const pull = { provider: 'github', kind: 'pull', url, title: 'Imported change',
+    pull: { base: { ref: 'develop' }, head: { ref: 'feature' } } }
+  const sut = await makeSut(t, { commands: {
+    'source.import': () => ({ id: 'import', items: [pull], errors: [] }),
+    'git.prepare-imported-pr': () => ({ id: 'pr-snapshot', digest: 'pr-digest', pullUrl: url,
+      baseBranch: 'develop', headBranch: 'feature', baseSha: 'c'.repeat(40), headSha: 'd'.repeat(40) }),
+  } })
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  sut.document.querySelector('[name=url]').value = url
+  await sut.click('Importar informações dos links')
+  assert.match(sut.document.querySelector('dialog').textContent, /d{40}/)
+
+  const mode = sut.document.querySelector('[name=baseMode]')
+  mode.value = 'local'; mode.onchange()
+  await sut.click('Criar atividade')
+  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  await sut.click('Conferir SHA local')
+  const preview = sut.calls.find(call => call.command === 'task.base-preview').input
+  assert.equal(preview.baseOrigin, 'local')
+  assert.equal(preview.sourceImportId, 'import')
+  assert.match(sut.document.querySelector('dialog').textContent, /b{40}/)
+  await sut.click('Criar atividade')
+  const request = sut.calls.find(call => call.command === 'task.create').input
+  assert.equal(request.sourceImportId, 'import')
+  assert.equal(request.revision, preview.revision)
+  assert.equal(request.baseOrigin, 'local')
+  assert.equal(request.baseChoiceDigest, 'base-choice-digest')
+  assert.equal(request.gitSnapshotId, undefined)
+  assert.equal(request.gitSnapshotDigest, undefined)
 })
 
 test('editing links while import is in flight cannot attach stale context', async t => {
@@ -760,7 +1144,7 @@ test('card import previews feature and fix branches and preserves an explicitly 
   assert.equal(sut.document.querySelector('[name=workspaceBranch]').value,'fix/TEST-999')
   sut.document.querySelector('[name=workspaceBranch]').value='fix/TEST-999-descriptive-name'
   assert.equal(sut.document.querySelector('[name=title]').value,'My chosen title')
-  await sut.click('Criar atividade')
+  await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
   const input=sut.calls.find(call=>call.command==='task.create').input
   assert.equal(input.workspaceBranch,'fix/TEST-999-descriptive-name');assert.equal(input.cardUrl,url);assert.equal(input.title,'My chosen title')
 })
@@ -843,7 +1227,7 @@ test('pasted images share picker limits and reject unsupported formats and overs
   const large=new sut.dom.window.File(['x'],'large.png',{type:'image/png'});Object.defineProperty(large,'size',{value:10*1024*1024+1})
   pasteImages(sut,goal,[large]);await Promise.resolve()
   assert.match(sut.document.body.textContent,/Use imagens PNG/)
-  goal.value='Investigate';await sut.click('Criar atividade')
+  goal.value='Investigate';await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
   assert.equal(sut.calls.find(call=>call.command==='task.create').input.images.length,1)
 })
 
@@ -1255,7 +1639,16 @@ test('review-fix import displays change requests and keeps the operator goal and
 
 test('Git progress shows transfer percentages and cannot replace a completed SHA confirmation',async t=>{
   let finish,finishProgress
-  const sut=await makeSut(t,{commands:{'git.prepare':()=>new Promise(resolve=>{finish=resolve}),'git.prepare-progress':()=>new Promise(resolve=>{finishProgress=resolve})}})
+  const prepared={id:'prepared',digest:'digest',baseBranch:'develop',headBranch:'develop',baseSha:'12'.repeat(20),headSha:'34'.repeat(20)}
+  const sut=await makeSut(t,{commands:{
+    'git.prepare':()=>new Promise(resolve=>{finish=resolve}),
+    'git.prepare-progress':()=>new Promise(resolve=>{finishProgress=resolve}),
+    'task.base-preview':input=>{
+      assert.equal(input.gitSnapshotId,prepared.id);assert.equal(input.gitSnapshotDigest,prepared.digest)
+      return {origin:'remote',remoteName:'origin',profile:input.profile,baseRef:prepared.baseBranch,headRef:prepared.headBranch,
+        baseSha:prepared.baseSha,headSha:prepared.headSha,expectedBranch:prepared.baseBranch,conflicts:[],digest:'base-choice-digest'}
+    },
+  }})
   await sut.navigate('tasks');await sut.click('Nova funcionalidade')
   const pending=sut.click('Usar esta branch')
   assert.match(sut.document.querySelector('dialog [role=status]').textContent,/Reaproveitando objetos/)
@@ -1263,10 +1656,10 @@ test('Git progress shows transfer percentages and cannot replace a completed SHA
   finishProgress({phase:'receiving',percent:42,elapsedSeconds:3});await poll
   assert.match(sut.document.querySelector('dialog [role=status]').textContent,/Recebendo objetos · 42% · 3 s/)
   const latePoll=sut.timers.at(-1)()
-  finish({id:'prepared',digest:'digest',baseBranch:'develop',headBranch:'develop',baseSha:'base-sha',headSha:'head-sha'})
+  finish(prepared)
   await pending
   finishProgress({phase:'receiving',percent:80,elapsedSeconds:4});await latePoll
-  assert.match(sut.document.querySelector('dialog [role=status]').textContent,/head-sha/)
+  assert.ok(sut.document.querySelector('dialog [role=status]').textContent.includes(prepared.headSha))
   assert.ok(!sut.document.querySelector('dialog [role=status]').textContent.includes('80%'))
   const count=sut.calls.length;await sut.timers.at(-1)();assert.equal(sut.calls.length,count)
 })
@@ -1392,6 +1785,27 @@ test('a continuation shows current validation separately from historical evidenc
   assert.doesNotMatch(action,/stale-run/)
 })
 
+test('editing a local project displays saved requirements and submits their replacements', async t => {
+  const sut = await makeSut(t, { commands: { 'project.save': input => input } })
+  Object.assign(sut.state.projects[0], {
+    instructionPaths: ['AGENTS.md', 'RTK.md'], requiredInstructionPaths: ['AGENTS.md', 'RTK.md'],
+  })
+  await sut.navigate('projects')
+  await sut.click('Configurar')
+  const dialog = sut.document.querySelector('dialog')
+  const required = dialog.querySelector('[name=requiredInstructionPaths]')
+  assert.equal(required.value, 'AGENTS.md\nRTK.md')
+  dialog.querySelector('[name=entry]').value = 'CLAUDE.md'
+  dialog.querySelector('[name=paths]').value = 'CLAUDE.md'
+  required.value = 'CLAUDE.md'
+  await sut.click('Salvar projeto')
+  const { input } = sut.calls.find(call => call.command === 'project.save')
+  assert.equal(input.id, sut.state.projects[0].id)
+  assert.equal(input.entryInstruction, 'CLAUDE.md')
+  assert.deepEqual(input.instructionPaths, ['CLAUDE.md'])
+  assert.deepEqual(input.requiredInstructionPaths, ['CLAUDE.md'])
+})
+
 test('local instruction source is directly selectable and saves the chosen folder', async t => {
   const sut = await makeSut(t, { commands: { 'project.save': input => input } })
   await sut.navigate('projects')
@@ -1407,6 +1821,7 @@ test('local instruction source is directly selectable and saves the chosen folde
   assert.equal(input.repository, '/fixture/repo')
   assert.equal(input.instructionsRoot, '/fixture/instructions')
   assert.equal(input.instructionsRef, undefined)
+  assert.deepEqual(input.instructionPaths, defaultInstructionPaths)
 })
 
 test('preparation topic selection reaches task creation only in the onboarding flow', async t => {
@@ -1446,7 +1861,7 @@ test('activity creation defaults to project routing at the standard tier', async
   sut.document.querySelector('[name=goal]').value = 'Bounded feature'
   const fast = sut.document.querySelector('[name=activityFast]')
   assert.equal(fast,null)
-  await sut.click('Criar atividade')
+  await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
   assert.deepEqual(sut.calls.find(call=>call.command==='task.create').input.activityModel,{})
 })
 

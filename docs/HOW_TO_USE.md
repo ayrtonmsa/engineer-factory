@@ -72,7 +72,7 @@ Choose the track that matches your repository today:
 2. Open **Projects → Add project**:
    - Enter the local repository checkout path.
    - Select the **Instruction branch** (`Branch das instruções`, e.g. `develop`).
-   - Select the default **Activity base branch** (`Branch base padrão`). The code base and instruction branch are independent (e.g. a hotfix can branch from `main` while reading instructions from `develop`).
+   - Select the **Activity base branch** (`Branch base padrão`). Features and hotfixes share this branch (`baseBranch`), which defaults to `develop`. If the project uses a separate hotfix base, explicitly set `hotfixBaseBranch` to its exact name. Select the instruction branch independently.
 3. Click **Check branch** (`Conferir branch`) to preview the exact commit SHA, recognized skills, missing optional skills, and worktree procedure (plain Git worktrees by default, or a verified project wrapper).
 4. Click **Register project** (`Cadastrar projeto`). Registration never starts model calls, bootstraps, or project commands.
 5. Open **Activities → Check project readiness** (`Ver o que falta configurar`) to verify which activity profiles are unlocked (zero model calls). If your repository provides project hooks (`.codex/hooks/`), click **Inspect agent hooks** (`Conferir hooks do agente`), review the executable files and digest, and authorize them explicitly.
@@ -91,8 +91,14 @@ Choose the track that matches your repository today:
 ## 4. Run your first Feature Delivery activity (`Implementar`)
 
 1. Select your project in the top bar and open **Activities → New activity**.
-2. Choose **New feature** / **Implementar** (or import a Jira/Linear link via your configured connector).
-3. Write a clear, bounded goal and acceptance criteria, select your base branch/worktree and optional per-stage worker routing, then create and start the activity.
+2. Choose **New feature** / **Implementar** or select the hotfix profile for a fix. You can import a Jira/Linear link via your configured connector for context. For an identified card, the hotfix working branch is `fix/<CARD>`.
+3. Write a bounded goal and acceptance criteria, then select a workspace and any per-stage worker routing. For a new implementation workspace, prepare the default remote base and check the remote name, comparison and starting refs, full SHAs and working branch. If the fetch fails, retry it or explicitly select a local revision and check its resolved SHA. You can also select an existing workspace.
+4. Check the comparison and starting refs against the expected branch for the selected profile. A new hotfix workspace created from an imported PR also requires base confirmation. If the preview reports a conflict, change the selection and preview again or enter a reason for the displayed exception. Create the draft and inspect its recorded base before starting.
+5. Review the delegation settings before starting. You still approve the displayed plan digest. `autoConduct` can apply verified proposals and route required in-scope fixes after plan approval. `delegateProposals` lets an authorized agent decide in-plan proposals. `delegateLintFixes` covers eligible ESLint fixes on changed lines in approved paths. Decisions use the applicable digests. The activity stops at `ready_for_manual_review`, and delivery requires separate authorization.
+
+From the CLI, pass a JSON file to each command, for example `node factory/cli.mjs git.prepare git.json`. For a remote selection, run `git.prepare`, then pass the returned ID and digest as `gitSnapshotId` and `gitSnapshotDigest` in the `task.base-preview` and `task.create` inputs. Set `baseOrigin` to `remote` and copy the preview's `digest` into `baseChoiceDigest` for creation. For the local path, use `baseOrigin: "local"` and `revision` in both inputs and leave out the snapshot fields. If the selection conflicts with the convention, pass the reason in `baseOverrideNote`. Use `task.inspect` and then `task.start` with the draft's `id`.
+
+To promote backlog cards, select the cards or use the ready selection, preview the base for each implementation, then confirm the batch. Question cards require no implementation base. In the CLI, use `task.triage-promote-preview` and `task.triage-promote` with the same selection and intended `start` flag. Supply the confirmed choices by card key as described in the [API contract](API_CONTRACT.md).
 4. Walk through the explicit human gates:
    - **Gate 1 — Approve Plan:** Review target files, scope, and documentation impact. Answer any blocking questions if the worker paused.
    - **Gate 2 — Approve Diff Digest:** Inspect the exact before/after diff and content digest. Approving binds strictly to that digest; Factory verifies file state before writing to the isolated worktree.
