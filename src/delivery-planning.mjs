@@ -1,4 +1,4 @@
-import { assert, digest, now, git, workspaceDigest } from './files.mjs'
+import { assert, digest, id, now, git, workspaceDigest } from './files.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { existsSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -7,6 +7,7 @@ import { changeEvidence } from './change-evidence.mjs'
 import { hookEvidence } from './git-hooks.mjs'
 import { stagePrompt } from './model.mjs'
 import { stagePolicy } from './model-policy.mjs'
+import { recordDeliveryUsage, usageBreakdown } from './usage.mjs'
 
 const text={type:'string'}, texts={type:'array',items:text}
 const object=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false})
@@ -110,6 +111,7 @@ export class DeliveryPlanning {
     if (early) this.planners.set(task.cwd,controller)
     else {this.workflows.active.set(task.id,controller);this.workflows.reserved.add(task.cwd)}
     const timer=setTimeout(()=>controller.abort(),task.limits.minutes*60000)
+    let receipt
     try{
       const stage=kind==='commits'?'commit-plan':'draft-pr'
       const project={...task.project,skills:{...task.project.skills,[stage]:name}}
@@ -148,7 +150,15 @@ export class DeliveryPlanning {
       if (!early) {task.deliveryPreparation={kind,status:'running',at:now(),requestedRuntime};this.workflows.save(task,'delivery_preparation_started',{kind,requestedRuntime})}
       else this.store.event(task,'early_commit_plan_started',{baseline,requestedRuntime})
       const evidence = { snapshotValidation: true, diffOnly: true, paths: changed, baseSha: kind === 'commits' ? head : task.baseSha }
-      const outcome=await this.model.run({evidence,agentHooks:frozen.agentHooks,onEvent:event=>{if(event.type==='project_hooks')this.store.event(task,'model',event)},project:executorProject,cwd:task.cwd,signal:controller.signal,prompt,...(kind==='commits'?{schema:commitPlanSchema}:{})})
+      receipt = { callId: id(), stage, requestedRuntime, usage: null, at: now() }
+      const outcome = await this.model.run({ evidence, agentHooks: frozen.agentHooks,
+        project: executorProject, cwd: task.cwd, signal: controller.signal, prompt,
+        ...(kind === 'commits' && { schema: commitPlanSchema }),
+        onEvent: event => {
+          if (event.type === 'project_hooks') this.store.event(task, 'model', event)
+          if (event.type === 'usage' && usageBreakdown(event.usage)) receipt.usage = event.usage
+        } })
+      if (usageBreakdown(outcome.usage)) receipt.usage = outcome.usage
       assert(!controller.signal.aborted && workspaceDigest(task.cwd)===baseline,'Delivery evidence changed or preparation interrupted.')
       if (hookKey) {
         assert(hookInspectionKey(task,frozen.digest)===hookKey,'Hook inputs changed during preparation.')
@@ -158,13 +168,15 @@ export class DeliveryPlanning {
       if (early) {
         const latest=this.store.get('tasks',task.id)
         assert(latest.baseline===baseline,'Delivery evidence changed or preparation interrupted.')
+        const deliveryKey = digest([task.id,baseline,hookKey,notes,outcome.result])
+        receipt.draftId = deliveryKey
+        recordDeliveryUsage(latest, receipt)
+        this.store.put('tasks', latest)
         this.store.put('commit-drafts',{id:task.id,status:'waiting',notes,hookKey,baseline,instructionDigest:frozen.digest,value:outcome.result,
-          deliveryKey:digest([task.id,baseline,hookKey,notes,outcome.result]),
-          usage:{stage,requestedRuntime,usage:outcome.usage||null,at:now()}})
+          deliveryKey,usage:receipt})
         this.finishDraft(latest)
         return {...latest,earlyCommitStatus:this.draft(task.id).status}
       }
-      task.deliveryUsage ||= [];task.deliveryUsage.push({stage,requestedRuntime,usage:outcome.usage||null,at:now()});task.tokens+=(outcome.usage?.input_tokens||0)+(outcome.usage?.output_tokens||0)
       const value=outcome.result
       if(kind==='commits'){
         task.commitPlanning=this.commitPlan(task,value,frozen.digest,hookKey,undefined,notes)
@@ -173,10 +185,18 @@ export class DeliveryPlanning {
         task.prDraft={...value.pullRequest,inputDigest:prInputs,baseline:task.finalDigest,head:git(task.cwd,['rev-parse','HEAD']),instructionDigest:frozen.digest,at:now()}
         task.prDraft.digest=digest(task.prDraft)
       }
+      recordDeliveryUsage(task, receipt)
       task.deliveryPreparation.status='completed';this.workflows.save(task,'delivery_prepared',{kind,runtime:this.workflows.runtime});return task
     } catch (error) {
-      if (early) this.store.event(task,'early_commit_plan_failed',{error:error.message})
-      else {
+      if (early) {
+        const latest = this.store.get('tasks', task.id)
+        if (receipt?.usage) {
+          recordDeliveryUsage(latest, receipt)
+          this.store.put('tasks', latest)
+        }
+        this.store.event(latest,'early_commit_plan_failed',{error:error.message})
+      } else {
+        if (receipt?.usage) recordDeliveryUsage(task, receipt)
         task.deliveryPreparation={...task.deliveryPreparation,kind,status:'failed',error:error.message,at:now()}
         this.workflows.save(task,'delivery_preparation_failed',{kind,error:error.message})
       }

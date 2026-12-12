@@ -610,6 +610,69 @@ test('question research uses frozen instructions and source resolution rejects e
   assert.equal(resolved.status,'draft');assert.equal(resolved.questionCheckpoints[0].status,'resolved')
 })
 
+test('rejected question research bills each call and leaves source resolution open', async t => {
+  const sut = makeSut(t)
+  const { app } = sut
+  const task = paused(sut, 'awaiting_answers')
+  task.questions = ['What does file.txt contain?']
+  checkpointQuestions(task, task.questions)
+  app.store.put('tasks', task)
+  const { id: questionId } = task.questionCheckpoints[0]
+  const input = { taskId: task.id, questionId }
+  const inspect = () => app.command('task.inspect', { id: task.id })
+  const usage = { input_tokens: 10, cached_input_tokens: 6, output_tokens: 3 }
+  const failures = []
+  for (const [mode, error] of [['executor', /Fixture research failed/], ['boundary', /Path escapes its owner/],
+    ['cancel', /research interrupted/], ['baseline', /evidence changed/]]) {
+    app.workflows.model.run = async ({ onEvent, signal }) => {
+      onEvent({ type: 'usage', usage: { input_tokens: 2, output_tokens: 1 } })
+      onEvent({ type: 'usage', usage })
+      if (mode === 'executor') throw new Error('Fixture research failed')
+      if (mode === 'cancel') await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+      if (mode === 'baseline') writeFileSync(join(task.cwd, 'file.txt'), 'changed during research')
+      return { result: result(mode === 'boundary' ? { paths: ['../outside.txt'] } : {}), usage: null }
+    }
+    const rejected = assert.rejects(app.command('question.research', input), error)
+    if (mode === 'cancel') assert.equal((await app.command('question.cancel', { taskId: task.id })).status, 'stopping')
+    await rejected
+    if (mode === 'baseline') writeFileSync(join(task.cwd, 'file.txt'), 'before')
+
+    const view = await inspect()
+    const [question] = view.checkpoints
+    assert.equal(question.status, 'open')
+    assert.deepEqual(question.research, [])
+    assert.equal(question.researchFailures.length, failures.length + 1)
+    const receipt = question.researchFailures.at(-1)
+    assert.deepEqual(receipt.usage, usage)
+    assert.equal(receipt.requestedRuntime.stage, 'answer')
+    assert.equal(receipt.baseline, task.baseline)
+    failures.push(receipt.id)
+    assert.equal(view.task.tokens, failures.length * 13)
+    assert.equal(view.task.currentResearch, null)
+    assert.equal(view.usage.cached, failures.length * 6)
+    assert.equal(view.usage.unattributed, 0)
+    const report = await app.command('task.report', { id: task.id })
+    assert.deepEqual(report.usage, view.usage)
+    assert.equal(report.tokens, view.task.tokens)
+  }
+  assert.equal(new Set(failures).size, failures.length)
+  await assert.rejects(app.command('question.resolve', { ...input, kind: 'source_fact', note: 'Verify the source' }), /Source evidence is missing/)
+  await assert.rejects(app.command('question.reuse', { ...input, sourceTaskId: task.id, sourceQuestionId: questionId }), /QnA reuse requires/)
+
+  app.workflows.model.run = async ({ onEvent }) => {
+    onEvent({ type: 'usage', usage })
+    return { result: result(), usage }
+  }
+  const accepted = await app.command('question.research', input)
+  assert.equal(accepted.research.length, 1)
+  assert.deepEqual(accepted.research[0].usage, usage)
+  assert.equal(accepted.researchFailures.length, failures.length)
+  const view = await inspect()
+  assert.equal(view.task.tokens, (failures.length + 1) * 13)
+  assert.equal(view.usage.total, view.task.tokens)
+  assert.equal(view.usage.cached, (failures.length + 1) * 6)
+})
+
 for (const effect of ['future_debt', 'before_merge']) {
   test('question resolves its selected review cause with effect ' + effect, async t => {
     const sut = makeSut(t)
@@ -2091,6 +2154,35 @@ test('project and activity commands validate their Codex speed selections and fr
   assert.deepEqual(app.store.get('projects', project.id), updated)
 })
 
+test('inspected activity model settings round-trip and only an explicit tier configures speed', async t => {
+  const { app, task: { id } } = makeSut(t)
+  const configure = activityModel => app.command('task.model', { id, activityModel })
+  const inspect = () => app.command('task.inspect', { id })
+  const settings = { model: 'fixture-model', reasoning: 'low', serviceTier: 'fast' }
+  await configure(settings)
+  const first = await inspect()
+  assert.deepEqual(first.task.project.activityModel, { ...settings, serviceTierConfigured: true })
+  await configure(first.task.project.activityModel)
+  const roundTrip = await inspect()
+  assert.deepEqual(roundTrip.task.project.activityModel, first.task.project.activityModel)
+  assert.deepEqual(roundTrip.modelPreview, first.modelPreview)
+  const answer = view => view.modelPreview.find(row => row.stage === 'answer')
+  assert.equal(answer(roundTrip).model, settings.model)
+  assert.equal(answer(roundTrip).reasoning, 'low')
+  assert.equal(answer(roundTrip).serviceTier, 'fast')
+
+  await configure({ serviceTierConfigured: true })
+  const unconfigured = await inspect()
+  assert.equal(unconfigured.task.project.activityModel, undefined)
+  assert.equal(answer(unconfigured).requestedServiceTier, null)
+
+  await configure({ ...settings, serviceTierConfigured: false })
+  assert.deepEqual((await inspect()).task.project.activityModel, first.task.project.activityModel)
+  await assert.rejects(configure({ serviceTier: 'invalid', serviceTierConfigured: false }), /Invalid service tier/)
+  await assert.rejects(configure({ ...settings, unexpected: true }), /Invalid activity model settings/)
+  assert.deepEqual((await inspect()).task.project.activityModel, first.task.project.activityModel)
+})
+
 test('scheduled model settings can be sent back to task.model', async t => {
   const { app, task } = makeSut(t)
   const { id } = task
@@ -2336,6 +2428,60 @@ const fixtureCommit = () => ({
   hookInspection:{reusable:true, summary:'No active fixture hook'},
 })
 
+for (const [command, stage, skill] of [['git.suggest', 'commit-plan', 'repo-commit'], ['pr.draft', 'draft-pr', 'repo-pr-write']]) {
+  test(`${command} retains usage on failure, counts retries, and reuses accepted output`, async t => {
+    const sut = makeSut(t)
+    const { app, workspace } = sut
+    deliverySkill(sut, skill)
+    writeFileSync(join(workspace.path, 'file.txt'), 'changed')
+    if (command === 'pr.draft') {
+      git(workspace.path, ['add', 'file.txt'])
+      git(workspace.path, ['commit', '-m', 'fix: fixture'])
+    }
+    const task = paused(sut)
+    const prepare = () => app.command(command, { taskId: task.id })
+    const inspect = () => app.command('task.inspect', { id: task.id })
+    const usage = { input_tokens: 7, cached_input_tokens: 4, output_tokens: 2 }
+    const value = command === 'git.suggest' ? fixtureCommit() : result({ pullRequest: { title: 'Fixture PR', body: 'Fixture description' } })
+    let calls = 0
+    app.workflows.model.run = async ({ onEvent }) => {
+      calls++
+      onEvent({ type: 'usage', usage: { input_tokens: 2, output_tokens: 1 } })
+      onEvent({ type: 'usage', usage })
+      onEvent({ type: 'usage', usage })
+      if (calls === 1) throw new Error('Fixture delivery failed')
+      if (calls === 2) return { result: command === 'git.suggest' ? { ...value, questions: null } : result(), usage }
+      return { result: value, usage }
+    }
+
+    for (const [attempt, error] of [[1, /Fixture delivery failed/], [2, /Invalid commit questions|Return a read-only PR draft/]]) {
+      await assert.rejects(prepare(), error)
+      const view = await inspect()
+      assert.equal(view.task.deliveryPreparation.status, 'failed')
+      assert.equal(view.task.deliveryUsage.length, attempt)
+      const receipt = view.task.deliveryUsage.at(-1)
+      assert.equal(receipt.stage, stage)
+      assert.equal(receipt.requestedRuntime.stage, stage)
+      assert.equal(receipt.requestedRuntime.provider, 'codex')
+      assert.deepEqual(receipt.usage, usage)
+      assert.equal(view.task.tokens, attempt * 9)
+      assert.equal(view.usage.total, attempt * 9)
+      assert.equal(view.usage.cached, attempt * 4)
+      assert.equal(view.deliveries.length, 0)
+      assert.equal(view.task.prDraft, undefined)
+    }
+
+    const accepted = await prepare()
+    assert.equal(accepted.deliveryUsage.length, 3)
+    assert.equal(new Set(accepted.deliveryUsage.map(row => row.callId)).size, 3)
+    assert.equal(accepted.tokens, 27)
+    const reused = await prepare()
+    assert.deepEqual(reused.deliveryUsage, accepted.deliveryUsage)
+    assert.equal(reused.tokens, 27)
+    assert.equal(calls, 3)
+  })
+}
+
 test('planning during review creates one pending approval only after the same workspace finishes review', async t => {
   const sut = makeSut(t, [fixtureCommit()])
   deliverySkill(sut, 'repo-commit')
@@ -2347,6 +2493,7 @@ test('planning during review creates one pending approval only after the same wo
   assert.equal(route.command, 'git.suggest')
   const early = await sut.app.command(route.command, route.input)
   assert.equal(early.earlyCommitStatus, 'waiting')
+  assert.equal(early.tokens, 2)
   assert.equal(sut.app.store.list('deliveries').length, 0)
   await sut.app.command(route.command, route.input)
   assert.equal(sut.calls.length, 1)
@@ -2362,16 +2509,20 @@ test('changed workspace invalidates an early plan and configuration changes inva
   const sut = makeSut(t,[fixtureCommit(), fixtureCommit(), fixtureCommit()])
   deliverySkill(sut, 'repo-commit')
   writeFileSync(join(sut.workspace.path, 'file.txt'), 'first')
-  const task = paused(sut, 'queued')
+  let task = paused(sut, 'queued')
   task.stage = 'quality'
   sut.app.store.put('tasks',task)
   await sut.app.command('git.suggest',{taskId:task.id})
+  task = sut.app.store.get('tasks',task.id)
   writeFileSync(join(task.cwd,'file.txt'),'changed after planning')
   task.status='ready_for_manual_review'
   task.baseline=task.finalDigest=workspaceDigest(task.cwd)
   sut.app.workflows.save(task,'stage_finished')
   assert.equal(sut.app.store.get('commit-drafts',task.id).status,'discarded')
   assert.equal(sut.app.store.list('deliveries').length,0)
+  const discarded = (await sut.app.command('task.inspect', { id: task.id })).task
+  assert.equal(discarded.tokens, 2)
+  assert.equal(discarded.deliveryUsage.length, 1)
   const prepared=await sut.app.command('git.suggest',{taskId:task.id})
   assert.match(sut.calls[1].prompt,/Verified hook inspection for these paths/)
   writeFileSync(join(sut.repository,'package.json'),'{"lint-staged":{}}')
@@ -2500,6 +2651,67 @@ test('review finishing during commit planning keeps its own state and creates on
   assert.equal(reused.commitPlanning.deliveryId,completed.commitPlanning.deliveryId)
   assert.equal(sut.app.store.list('deliveries').length,1)
 })
+
+for (const failurePoint of ['before review usage', 'after review usage', 'after review completion']) {
+  test(`early commit failure ${failurePoint} preserves both calls`, { timeout: 10000 }, async t => {
+    const sut = makeSut(t)
+    const { app } = sut
+    deliverySkill(sut, 'repo-commit')
+    writeFileSync(join(sut.workspace.path, 'file.txt'), 'changed')
+    const task = paused(sut, 'draft')
+    task.stages = ['review']
+    task.stage = 'review'
+    app.store.put('tasks', task)
+
+    const reviewStarted = Promise.withResolvers()
+    const finishReview = Promise.withResolvers()
+    const failPlanning = Promise.withResolvers()
+    t.after(() => { finishReview.resolve(); failPlanning.resolve() })
+    const planUsage = { input_tokens: 4, cached_input_tokens: 1, output_tokens: 2 }
+    const reviewUsage = { input_tokens: 8, cached_input_tokens: 3, output_tokens: 2 }
+    app.workflows.model.run = async input => {
+      if (input.schema?.properties?.groups) {
+        input.onEvent({ type: 'usage', usage: planUsage })
+        await failPlanning.promise
+        throw new Error('Fixture early planning failed')
+      }
+      reviewStarted.resolve(input)
+      await finishReview.promise
+      return { result: withContract(input, result()), usage: reviewUsage }
+    }
+    await app.command('task.start', { id: task.id })
+    const review = await reviewStarted.promise
+    const rejected = assert.rejects(app.command('git.suggest', { taskId: task.id }), /Fixture early planning failed/)
+    const rejectPlanningAt = async point => {
+      if (point !== failurePoint) return
+      failPlanning.resolve()
+      await rejected
+    }
+    await rejectPlanningAt('before review usage')
+    review.onEvent({ type: 'usage', usage: reviewUsage })
+    assert.equal(app.store.get('tasks', task.id).tokens, failurePoint === 'before review usage' ? 16 : 10)
+    await rejectPlanningAt('after review usage')
+    finishReview.resolve()
+    await idle(sut)
+    assert.equal(app.store.get('tasks', task.id).status, 'ready_for_manual_review')
+    await rejectPlanningAt('after review completion')
+
+    const view = await app.command('task.inspect', { id: task.id })
+    assert.equal(view.task.stage, 'done')
+    assert.equal(view.task.status, 'ready_for_manual_review')
+    assert.equal(view.task.results.length, 1)
+    assert.equal(view.task.results[0].stage, 'review')
+    assert.equal(view.task.tokens, 16)
+    assert.equal(view.task.deliveryUsage.length, 1)
+    assert.equal(view.task.deliveryUsage[0].stage, 'commit-plan')
+    assert.deepEqual(view.task.deliveryUsage[0].usage, planUsage)
+    assert.deepEqual(Object.fromEntries(view.usage.stages.map(row => [row.stage, row.usage.total])),
+      { 'commit-plan': 6, review: 10 })
+    assert.equal(view.usage.cached, 4)
+    assert.equal(view.usage.unattributed, 0)
+    assert.equal(view.deliveries.length, 0)
+  })
+}
 
 test('an extra edit outside the continuation proposal prevents parent coverage reuse', async t => {
   const {app,child,calls}=await makeContinuationSut(t,'equivalent')

@@ -8,7 +8,7 @@ import { Model, intentSchema } from '../src/model.mjs'
 import { providerPolicy } from '../src/provider-policy.mjs'
 import { stagePolicy } from '../src/model-policy.mjs'
 import { Store } from '../src/store.mjs'
-import { readiness } from '../factory/pilot.mjs'
+import { readiness, structuredReview } from '../factory/pilot.mjs'
 
 async function makeSut(t, handler) {
   const root = mkdtempSync(join(tmpdir(), 'factory-openai-compat-'))
@@ -99,4 +99,38 @@ test('openai-compatible dispatches read-only structured JSON without tools and n
   assert.deepEqual(output.usage, { input_tokens: 42, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 18, reasoning_output_tokens: 0 })
   assert.equal(JSON.stringify(output).includes(secret), false)
   assert.equal(requests.find(r => r.url === '/v1/chat/completions')?.auth, `Bearer ${secret}`)
+})
+
+test('openai-compatible retains reported usage when message content is missing', async t => {
+  const rawUsage = { prompt_tokens: 42, completion_tokens: 18, total_tokens: 60 }
+  let includeUsage = true
+  const { root, store, model, baseUrl } = await makeSut(t, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      ...(includeUsage && { usage: rawUsage }),
+      choices: [{ message: { content: null } }],
+    }))
+  })
+  process.env.ENGINEER_FACTORY_OPENAI_BASE_URL = baseUrl
+  process.env.ENGINEER_FACTORY_OPENAI_MODEL = 'qwen3-coder'
+  delete process.env.ENGINEER_FACTORY_OPENAI_API_KEY
+
+  const incomplete = /Incomplete OpenAI-compatible result/
+  const receipt = {}
+  await assert.rejects(structuredReview('openai-compatible', 'Inspect local intent', intentSchema, root, receipt, undefined, { root }), incomplete)
+  assert.deepEqual(receipt.usage, rawUsage)
+
+  const policy = providerPolicy(store, { provider: 'codex', stageProviders: { answer: 'openai-compatible' } })
+  const project = stagePolicy({ providerPolicy: policy }, 'answer').project
+  const measurements = []
+  const call = () => model.run({ project, prompt: 'Inspect local intent', schema: intentSchema,
+    onEvent: event => { if (event.type === 'usage') measurements.push(event.usage) } })
+  await assert.rejects(call(), incomplete)
+  assert.deepEqual(measurements, [{ input_tokens: 42, cached_input_tokens: 0, cache_write_input_tokens: 0,
+    output_tokens: 18, reasoning_output_tokens: 0 }])
+
+  includeUsage = false
+  measurements.length = 0
+  await assert.rejects(call(), incomplete)
+  assert.deepEqual(measurements, [])
 })

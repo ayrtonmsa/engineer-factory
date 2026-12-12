@@ -46,6 +46,16 @@ Tokens produce warnings at configured accounting milestones; they do not block e
 
 In the activity's usage table, check **Stage provider** and **Codex speed** for the attempt in question. With `task.inspect {id}`, find its row in `usage.stages` and match its `attemptId` to the `runtime_selected` event when available. For example, `{"provider":"codex","requestedServiceTier":"fast","serviceTier":"fast","serviceTierApplied":true}` records a request for Fast. If the provider was Claude with the same preference, the row has `requestedServiceTier: "fast"`, `serviceTier: null` and `serviceTierApplied: false`. Older records can lack tier evidence. The rows attribute token usage to the original request. Account availability, observed speed and billing must be confirmed with the provider.
 
+If `question.research` fails or is cancelled, open `task.inspect {id}` and find the question by its ID in `checkpoints`. Check `researchFailures` for the receipt's `requestedRuntime` and `usage`. The question remains open. Use `usage.total` and `usage.cached` in `task.inspect` or `task.report {id}` to check the activity totals, including the failed call.
+
+If `git.suggest` or `pr.draft` returns an error during preparation, open `task.inspect {id}` and look for `delivery_preparation_failed` in `events`. For an exception during commit preparation started in final review, look for `early_commit_plan_failed`.
+
+If early `git.suggest` returns `earlyCommitStatus: "waiting"`, check `earlyCommitStatus` in `task.inspect` after review. The command can also return `earlyCommitStatus: "discarded"` if finalization rejects the draft before the response. In either case, look for `early_commit_plan_discarded` in `events` to confirm a discard during finalization.
+
+When the provider reports valid usage, locate the receipt in `task.deliveryUsage` by stage (`commit-plan` or `draft-pr`) and timestamp. Check its `callId`, `requestedRuntime` and `usage`. The recorded usage stays in the activity totals after a preparation exception or a draft discard.
+
+If an activity restarts after a focused continuation review requests `full_review`, find `continuation_review_expanded` in `events` and use the preceding `runtime_selected` event's `data.attemptId` to locate the focused call in `usage.stages`. Its row retains the original runtime and any reported tokens. The later `interrupted_on_restart` event applies to the activity, with any active provider attempt tracked separately.
+
 If `review.ask-finding` returns an error after invoking the provider, open `task.inspect {id}` and find the `finding_question_rejected` event in `events`. Match its `data.attemptId` to the receipt in `task.findingQuestionFailures` and the row in `usage.stages`. The receipt's `requestedRuntime` shows the provider and speed selected for that attempt. The matching usage row shows any recorded tokens.
 
 If a focused-test triage response is rejected, read its own report with `task.test-report {taskId, baseline, mode, attemptReportId}`. Use the `baseline`, `mode` and `attemptReportId` from `task.tests.run` or, for automatic triage, from `task.inspect.task.testEvidence`. Look for `triageMeta.status: "triage_failed"`. Check `triageMeta.requestedRuntime` for the selected provider and tier, and `triageMeta.usage` for any token counts received before the error.

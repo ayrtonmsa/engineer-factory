@@ -5,8 +5,15 @@ export function usageBreakdown(usage) {
   const cached=valid(usage.cached_input_tokens)&&usage.cached_input_tokens<=usage.input_tokens?usage.cached_input_tokens:null
   return {input:usage.input_tokens,cached,uncached:cached===null?null:usage.input_tokens-cached,output:usage.output_tokens,total:usage.input_tokens+usage.output_tokens}
 }
+
+export function recordDeliveryUsage(task, receipt) {
+  if (!receipt.callId || task.deliveryUsage?.some(item => item.callId === receipt.callId)) return
+  task.deliveryUsage = [...(task.deliveryUsage || []), receipt]
+  task.tokens += usageBreakdown(receipt.usage)?.total ?? 0
+}
+
 const failedAttempts = ['failed','interrupted','interrupted_on_restart','invalid_execution_output','invalid_documentation_output','invalid_review_output','invalid_plan_output']
-const finishedAttempts = ['stage_finished', 'output_incomplete']
+const finishedAttempts = ['stage_finished', 'output_incomplete', 'continuation_review_expanded']
 
 // The event journal receives provider usage before parsing or contract validation.
 export function isStageUsageEvent(event) {
@@ -72,7 +79,9 @@ export function taskUsage(task, events = []) {
       ...(serviceTierApplied !== undefined && { serviceTierApplied }),
     }
   })
-  const research=(task.questionCheckpoints||[]).flatMap(question=>(question.research||[]).filter(record=>!record.reusedFrom).map(record=>usageBreakdown(record.usage)))
+  const research = (task.questionCheckpoints || []).flatMap(question =>
+    [...(question.research || []), ...(question.researchFailures || [])]
+      .filter(record => !record.reusedFrom).map(record => usageBreakdown(record.usage)))
   const decisions=[...new Map((task.decisionAssessments||[]).filter(record=>record.providerRequests>0).map(record=>[record.id,record])).values()].map(record=>usageBreakdown(record.usage))
   const records=[...stages.map(stage=>stage.usage),...research,...decisions].filter(Boolean)
   const sum=key=>records.reduce((total,record)=>total+(record[key]||0),0)
