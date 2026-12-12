@@ -159,9 +159,13 @@ function assertInstallInputs(cwd, target) {
       const pkg = parsePackageManifest(bytes,path)
       assert(!pkg.pnpm?.patchedDependencies && !pkg.pnpm?.configDependencies, 'Package manager extensions require external preparation.')
     }
+    // Exclude only the pnpm setting key and keep its value visible to both checks.
     const inspected = target.lock.manager === 'pnpm' && path === target.lock.path
-      ? pnpmInputsWithoutWorkspaceLinks(text,cwd,target.members) : text
-    assert(!/https?:\/\/[^/\s"']+@|[?&](?:token|password|secret|key|signature|auth)\s*=|(?:git\+|git:|github:|gitlab:|bitbucket:|file:|link:|portal:|patch:|exec:)/i.test(inspected), 'Dependency input requires external preparation. Check ' + path + '.')
+      ? pnpmInputsWithoutWorkspaceLinks(text,cwd,target.members).replace(/^[ \t]*excludeLinksFromLockfile:(?=[ \t]|$)/gm,'') : text
+    const credentials = /https?:\/\/[^/\s"']+@|[?&](?:token|password|secret|key|signature|auth)\s*=/i
+    // An escaped delimiter can end in a digit immediately before a protocol.
+    const externalSpec = /(?:git\+|git:|github:|gitlab:|bitbucket:|file:|link:|portal:|patch:|exec:)/i
+    assert(!credentials.test(inspected) && !externalSpec.test(inspected), 'Dependency input requires external preparation. Check ' + path + '.')
     if (target.lock.manager === 'pnpm' && path.endsWith('pnpm-workspace.yaml')) {
       const settings = pnpmWorkspaceRoot(bytes)
       const customSettings = ['configDependencies','patchedDependencies','pnpmfile','globalPnpmfile','registries',
