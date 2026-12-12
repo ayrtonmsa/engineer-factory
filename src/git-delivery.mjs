@@ -1,5 +1,5 @@
 import { hookInspectionKey } from './commit-preparation.mjs'
-import { focusedTestPaths, focusedTestRecipeDigest } from './focused-tests.mjs'
+import { focusedTestRecipeDigest, hasMatchingRecipeFiles, recipeModes, validationScope } from './focused-tests.mjs'
 import { hookEvidence, hookGit } from './git-hooks.mjs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -157,11 +157,12 @@ export class GitDelivery {
       assert(!record.hooks.missingSetup && digest(hookEvidence(task.project.repository)) === digest(record.hooks), 'Project hooks are unconfigured or changed. Prepare a new commit plan after hook setup.')
       assert(Object.entries(record.expectedFiles).every(([path, hash]) => digest(textFile(safePath(task.cwd,path))) === hash), 'A hook or operator changed planned content; create a continuation and re-review.')
       const {testRecipes} = this.workflows.workspaceDependencies.withCurrentTestRecipes(task).project
-      const testRecipesAtDelivery = testRecipes && Object.fromEntries(['isolated','integration'].map(mode => {
+      const testRecipesAtDelivery = testRecipes && Object.fromEntries(recipeModes.map(mode => {
         const recipe = testRecipes[mode]
         if (!recipe) return [mode, null]
-        const paths = baseline === record.baseline ? focusedTestPaths(task, recipe, {requireDiff:true}) : null
-        return [mode, {recipeDigest:focusedTestRecipeDigest(recipe), hasMatchingFiles:paths === null ? null : paths.length > 0}]
+        const scope = validationScope(mode, recipe)
+        const hasMatchingFiles = baseline === record.baseline ? hasMatchingRecipeFiles(task, recipe, scope) : null
+        return [mode, {recipeDigest:focusedTestRecipeDigest(recipe), scope, hasMatchingFiles}]
       }))
       record.status = 'committing'; record.approval = { at: now(), note: input.note, digest: input.digest }; this.store.put('deliveries', record)
       const measure = (operation, args, groupIndex) => {

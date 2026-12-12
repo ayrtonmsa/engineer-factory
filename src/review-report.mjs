@@ -1,6 +1,6 @@
 import { assert, digest, now, workspaceDigest } from './files.mjs'
 import { normalizeLocale } from './locale.mjs'
-import { focusedTestPaths, focusedTestRecipeDigest } from './focused-tests.mjs'
+import { focusedTestRecipeDigest, hasMatchingRecipeFiles, matchesAttemptTarget, matchesRecipeDigest, mergeOnlyRecipe, recipeModes, validationScope } from './focused-tests.mjs'
 
 export const isReadOnlyReview = task => task.target === 'read' && ['code-review', 'audit'].includes(task.profile)
 
@@ -195,23 +195,18 @@ function operatorResult(evidence) {
   }
   return {status, source:'operator', reason,
     evidence:{id:evidence.id, status:evidence.status, at:evidence.at, actor:evidence.actor,
+      category:evidence.category, baseline:evidence.digest, validationItemId:evidence.validationItemId,
       reference:evidence.id ? evidence.reference : undefined, suite:evidence.id ? evidence.suite : undefined,
       environment:evidence.id ? evidence.environment : undefined, revision:evidence.revision, failureKind:evidence.failureKind,
       ...(evidence.recipeDigest && {recipeDigest:evidence.recipeDigest})}}
 }
 
 function mergeChecks(task, baseline, conditions, lint, tests, {historical, testRecipesAtDelivery, observeWorkspace}) {
-  const matching = item => item?.baseline === baseline
+  const allowMissingDigest = !historical && !task.project?.testRecipesDigest
   const recipes = historical ? null : task.project?.testRecipes
-  const recipeDigests = new Map(['isolated','integration'].map(mode => [
+  const recipeDigests = new Map(recipeModes.map(mode => [
     mode, historical ? testRecipesAtDelivery?.[mode]?.recipeDigest : recipes?.[mode] && focusedTestRecipeDigest(recipes[mode]),
   ]))
-  const matchesLocalRecipe = (item, recipeDigest) => {
-    if (!recipeDigest) return false
-    return item.recipeDigest
-      ? item.recipeDigest === recipeDigest
-      : !historical && !task.project.testRecipesDigest
-  }
   const linkedEvidence = new Map()
   const unlinked = new Map()
   for (const item of task.validationEvidence || []) {
@@ -237,32 +232,39 @@ function mergeChecks(task, baseline, conditions, lint, tests, {historical, testR
     return verifiedWorkspace
   }
   const checks = []
-  for (const [name, evidence] of [['eslint', lint], ['isolated', tests], ['integration', null]]) {
+  for (const name of ['eslint', ...recipeModes]) {
+    const evidence = name === 'eslint' ? lint : name === 'isolated' ? tests : null
     const isLint = name === 'eslint'
     const recipe = isLint ? null : recipes?.[name]
     const recipeDigest = recipeDigests.get(name)
-    const manual = isLint ? null : (task.focusedTests || []).findLast(item =>
-      item.mode === name && matching(item) && matchesLocalRecipe(item, recipeDigest))
-    const recorded = evidence && (isLint || matchesLocalRecipe(evidence, recipeDigest)) ? evidence : null
-    const latest = manual && (!recorded || (manual.ranAt || '') >= (recorded.ranAt || '')) ? manual : recorded
+    // Optional project checks must not add pending work to legacy activities or receipts.
+    if (mergeOnlyRecipe(name) && !recipeDigest) continue
+    const attempt = isLint ? null : (task.focusedTests || []).findLast(item =>
+      matchesAttemptTarget(item, name, baseline) && matchesRecipeDigest(item, recipeDigest, allowMissingDigest))
+    const recorded = evidence && (isLint || matchesRecipeDigest(evidence, recipeDigest, allowMissingDigest)) ? evidence : null
+    const latest = attempt && (!recorded || (attempt.ranAt || '') >= (recorded.ranAt || '')) ? attempt : recorded
     const configured = isLint ? task.lintBeforeReview : Boolean(recipeDigest)
     const useReadiness = isLint || (!historical && !recipe) || (recipeDigest && readiness?.recipeDigests?.[name] === recipeDigest)
     const tool = useReadiness ? readiness?.checks?.[name] : null
     const explicitlyUnconfigured = isLint ? task.lintBeforeReview === false
       : historical ? testRecipesAtDelivery?.[name] === null : Boolean(recipes)
     const notApplicable = tool?.status === 'not_declared' || explicitlyUnconfigured
-    const scope = isLint ? 'changed-files' : 'touched-' + name
+    const scope = isLint ? 'changed-files' : historical
+      ? testRecipesAtDelivery?.[name]?.scope || 'touched-' + name
+      : validationScope(name, recipe)
     let row = {id:name, kind:'local', scope, baseline, source:'none',
       ...(recipeDigest && {recipeDigest}),
       status:configured ? 'pending' : notApplicable ? 'not_applicable' : 'unknown'}
     if (latest) {
       row = {...row, ...localResult(latest), source:'factory', paths:latest.paths,
         evidence:{status:latest.status, reportId:latest.reportId, attemptReportId:latest.attemptReportId,
+          baseline:latest.baseline, validationItemId:latest.validationItemId, approvalId:latest.approvalId,
+          executionDigest:latest.executionDigest, failureKind:latest.failureKind,
           validationIdentity:latest.validationIdentity, ...(latest.recipeDigest && {recipeDigest:latest.recipeDigest}),
           at:latest.ranAt, exitCode:latest.exitCode, warnings:latest.warnings}}
     } else if (configured) {
-      const paths = recipe && matchesReviewedContent() ? focusedTestPaths(task,recipe,{requireDiff:true}) : null
-      const hasMatchingFiles = historical ? testRecipesAtDelivery?.[name]?.hasMatchingFiles : paths && paths.length > 0
+      const hasMatchingFiles = historical ? testRecipesAtDelivery?.[name]?.hasMatchingFiles
+        : recipe && matchesReviewedContent() ? hasMatchingRecipeFiles(task, recipe, scope) : null
       if (!isLint && hasMatchingFiles == null) {
         row = {...row, status:'unknown'}
       } else if (hasMatchingFiles === false) {

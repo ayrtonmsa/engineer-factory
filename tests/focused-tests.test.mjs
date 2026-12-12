@@ -338,6 +338,193 @@ test('failed focused tests redact secrets and run pluggable test-triage via save
   assert.ok(receivedPrompt.includes('[redacted]'))
 })
 
+test('recipe credentials in URLs and quoted fields are rejected before any project data changes',async t=>{
+  const {app,project} = await makeSut(t)
+  const save = recipes => app.command('project.test-recipes',{id:project.id,recipes})
+  const integration = {command:'node',args:['verify.mjs','https://example.invalid/spec?format=json&version=1',
+    '--key','schema','--auth','disabled','https://example.invalid/spec?keyName=field&author=fixture',
+    JSON.stringify({tokenCount:3,accessTokenFormat:'opaque',clientSecretName:'fixture',author:'fixture'})]}
+  const configured = await save({integration,openapi:{command:'node',args:['contract.mjs']}})
+  const marker = 'fixture-sensitive-value'
+  const url = 'https://example.invalid/spec?token=' + marker
+  const serialized = JSON.stringify({options:{token:marker}})
+  for (const fields of [
+    {args:[url]},
+    {args:['contract.mjs',serialized]},
+    {args:['contract.mjs',encodeURIComponent(serialized)]},
+    {args:['contract.mjs',JSON.stringify({options:{accessToken:marker}})]},
+    {args:['contract.mjs',encodeURIComponent(JSON.stringify({refreshToken:marker}))]},
+    {args:['contract.mjs',encodeURIComponent(encodeURIComponent(JSON.stringify({clientSecret:marker})))]},
+    {args:['contract.mjs',JSON.stringify({credentials:{idToken:marker}})]},
+    {args:['contract.mjs','--accessToken',marker]},
+    {args:['https://example.invalid/spec?clientSecret=' + marker]},
+    {prerequisites:JSON.stringify({authToken:marker})},
+    {pathPattern:JSON.stringify({apiSecret:marker})},
+    {args:['contract.mjs',encodeURIComponent(encodeURIComponent(JSON.stringify({API_KEY:marker})))]},
+    {args:['contract.mjs',`{'password' : '${marker}'}`]},
+    {prerequisites:JSON.stringify({credential:marker})},
+    {pathPattern:JSON.stringify({signature:marker})},
+    {args:['https://example.invalid/spec?format=json&API_KEY=' + marker]},
+    {args:['https://example.invalid/spec?key=' + marker]},
+    {args:['https://example.invalid/spec?format=json&AUTH=' + marker]},
+    {args:['https://example.invalid/spec%3F%6Bey%3D' + marker]},
+    {args:[encodeURIComponent(encodeURIComponent('https://example.invalid/spec?auth=' + marker))]},
+    {prerequisites:'Read https://example.invalid/spec?format=json&key=' + marker},
+    {pathPattern:'spec%3Fauth%3D' + marker},
+    {args:['https://example.invalid/spec%3F%74oken%3D' + marker]},
+    {args:[encodeURIComponent(encodeURIComponent(url))]},
+    {args:['https://example.invalid/spec#signature=' + marker]},
+    {prerequisites:'Read https://example.invalid/spec?password=' + marker},
+    {pathPattern:'spec%3Fcredential%3D' + marker},
+    {command:'./verify%3Fsecret%3D' + marker},
+  ]) {
+    await assert.rejects(save({integration:{command:'node',args:['replacement.mjs']},
+      openapi:{command:'node',args:[],...fields}}),
+    {message:'Use credential-free recipe values without control characters.'})
+    assert.deepEqual(app.store.get('projects',project.id),configured)
+  }
+  await assert.rejects(save({integration:{command:'node',args:['verify.mjs',url]}}),/credential-free/)
+  const workspace = app.projects.workspace(project.id,'HEAD')
+  const task = app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Preview safe arguments'})
+  const preview = await app.command('task.tests.preview',{id:task.id,mode:'integration'})
+  assert.deepEqual(preview.args,integration.args)
+  const overview = await app.command('overview',{view:'dashboard',fresh:true})
+  for (const value of [app.store.get('projects',project.id),overview,preview]) {
+    assert.equal(JSON.stringify(value).includes(marker),false)
+  }
+  assert.equal(app.store.list('test-reports').length,0)
+})
+
+test('recipe registration rejects shell delegation and runtime evaluation but preserves script arguments',async t=>{
+  const {app,project} = await makeSut(t)
+  const save = recipes => app.command('project.test-recipes',{id:project.id,recipes})
+  const integration = {command:'node',args:['tools/verify.mjs','-p','fixture.json','--print','literal value']}
+  const initial = await save({integration})
+  const configured = await save({...initial.testRecipes,typecheck:{command:'npm',args:['run','check','--','-p','fixture.json']}})
+  assert.deepEqual(configured.testRecipes.integration,initial.testRecipes.integration)
+  for (const [command,args] of [
+    ['npm',['exec','--call=echo fixture']],
+    ['npm',['exec','--call','echo fixture']],
+    ['npm',['x','-c','echo fixture']],
+    ['npx',['-c','echo fixture']],
+    ['pnpm',['exec','--shell-mode','echo fixture']],
+    ['npm',['exec','--','sh','-c','echo fixture']],
+    ['npm',['exec','--','node','-e','fixture']],
+    ['npm',['exec','node','--','-p','fixture']],
+    ['npm',['x','--','node','--require','./fixture.cjs','--eval=fixture']],
+    ['npx',['--yes','node','-e','fixture']],
+    ['npx',['--package','fixture-tools','python3','-c','fixture']],
+    ['pnpm',['exec','node','--print','fixture']],
+    ['pnpm',['dlx','deno','eval','fixture']],
+    ['pnpx',['node','-p','fixture']],
+    ['npm',['exec','--','npx','bash','-c','fixture']],
+    ['npm',['exec','--','{paths}','-e','fixture']],
+    ['npm',['exec','--','{pathsJson}']],
+    ['npm',['exec','--']],
+    ['npx',['--unknown-option','node','-e','fixture']],
+    ['npx',['bash','-c','echo fixture']],
+    ['yarn',['exec','echo fixture']],
+    ['node',['-e','fixture']],
+    ['node',['-p','fixture']],
+    ['node',['--eval=fixture']],
+    ['node',['--require','./fixture.cjs','--print','fixture']],
+    ['node',['--import','./fixture.mjs','-e','fixture']],
+    ['node',['{paths}','-e','fixture']],
+    ['python3',['-c','fixture']],
+    ['python3',['-W','ignore','-Ic','fixture']],
+    ['python3',['-X','dev','-cfixture']],
+    ['ruby',['-r','json','-e','fixture']],
+    ['ruby',['-I','lib','-cefixture']],
+    ['perl',['-I','lib','-e','fixture']],
+    ['perl',['-cE','fixture']],
+    ['php',['-c','fixture.ini','-r','fixture']],
+    ['php',['-d','display_errors=1','-Rfixture']],
+    ['php',['-B','fixture']],
+    ['php',['--php-ini','fixture.ini','--process-end=fixture']],
+    ['npm',['exec','--','perl','-I','lib','-E','fixture']],
+    ['npx',['ruby','-r','json','-e','fixture']],
+    ['pnpm',['exec','php','-c','fixture.ini','-rfixture']],
+    ['deno',['eval','fixture']],
+  ]) {
+    await assert.rejects(save({isolated:{command:'node',args:['replacement.mjs']},integration:{command,args}}),/Inline code/)
+    assert.deepEqual(app.store.get('projects',project.id),configured)
+  }
+  for (const [command,args] of [
+    ['node',['--','tools/verify.mjs','-e','literal']],
+    ['node',['--require','./fixture.cjs','tools/verify.mjs','-p','fixture.json']],
+    ['python3',['verify.py','-c','fixture.json']],
+    ['python3',['-W','ignore','-X','dev','verify.py','-c','literal']],
+    ['perl',['-c','tools/verify.pl']],
+    ['perl',['-I','lib','-c','tools/verify.pl','-e','literal']],
+    ['ruby',['-r','json','-c','tools/verify.rb','-e','literal']],
+    ['ruby',['-rjson','tools/verify.rb','-e','literal']],
+    ['php',['-c','fixture.ini','-e','tools/verify.php','-r','literal']],
+    ['php',['-d','display_errors=1','tools/verify.php','-r','literal']],
+    ['npm',['exec','--','perl','-c','tools/verify.pl']],
+    ['npx',['ruby','-r','json','tools/verify.rb','-e','literal']],
+    ['pnpm',['exec','php','-c','fixture.ini','tools/verify.php','-r','literal']],
+    ['npm',['exec','--','fixture-validator','-p','fixture.json']],
+    ['npm',['exec','--','fixture-validator','--config','config/env']],
+    ['npm',['exec','--','node','tools/verify.mjs','-p','config/env','--print','literal']],
+    ['npx',['--yes','node','--require','./fixture.cjs','tools/verify.mjs','-e','literal']],
+    ['pnpm',['exec','python3','verify.py','-c','config/bash']],
+    ['npx',['fixture-validator','--config','config/env','--label','sh']],
+    ['node',['tools/verify.mjs',JSON.stringify({format:'json',label:'token'})]],
+    ['npm',['run','check','--','--call=literal']],
+    ['npx',['fixture-validator','-c','fixture.json']],
+  ]) {
+    const saved = await save({...configured.testRecipes,openapi:{command,args}})
+    assert.deepEqual(saved.testRecipes.openapi.args,args)
+    assert.deepEqual(saved.testRecipes.integration,initial.testRecipes.integration)
+  }
+  const workspace = app.projects.workspace(project.id,'HEAD')
+  const task = app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Preserve legacy arguments'})
+  const preview = await app.command('task.tests.preview',{id:task.id,mode:'integration'})
+  assert.deepEqual(preview.args,integration.args)
+  assert.equal(app.store.list('test-reports').length,0)
+})
+
+test('project validation recipes are explicit, atomic and unavailable through focused commands',async t=>{
+  const {app,project} = await makeSut(t)
+  const recipes = {
+    isolated:{command:'node',args:['--test','{paths}']},
+    integration:{command:process.execPath,args:['integration.mjs'],prerequisites:'Fixture services'},
+    typecheck:{command:'node',args:['check types.mjs','--strict'],timeoutMs:5000},
+    openapi:{command:'./verify',args:['contract file.json','{pathsJson}'],timeoutMs:600000},
+  }
+  const save = input => app.command('project.test-recipes',{id:project.id,...input})
+  const configured = await save({recipes,expectedDigest:null})
+  assert.deepEqual(configured.testRecipes.typecheck.args,['check types.mjs','--strict'])
+  assert.equal(configured.testRecipes.openapi.mode,'openapi')
+  assert.equal(configured.testRecipes.integration.command,process.execPath)
+  await assert.rejects(save({recipes:{},expectedDigest:null}),/changed/)
+  for (const invalid of [
+    {command:'node && other',args:[]}, {command:'sh',args:['-c','echo fixture']},
+    {command:'/bin/bash',args:['-c','echo fixture']}, {command:'env',args:['sh','-c','echo fixture']},
+    {command:'node',args:['-e','process.exit()']}, {command:'../other',args:[]},
+    {command:'node',args:'check.mjs'}, {command:'node',args:[123]},
+    {command:'node',args:['--token','fixture']}, {command:'node',args:['password%3Dfixture']},
+    {command:'node',args:[],prerequisites:'Bearer synthetic-example'},
+    {command:'node',args:[],timeoutMs:4999}, {command:'node',args:[],timeoutMs:600001},
+    {command:'node',args:[],pathPattern:'['}, {command:'node',args:[],shell:true},
+  ]) {
+    await assert.rejects(save({recipes:{...recipes,typecheck:invalid}}))
+    assert.deepEqual(app.store.get('projects',project.id).testRecipes,configured.testRecipes)
+  }
+  await assert.rejects(save({recipes:{arbitrary:{command:'node',args:[]}}}),/Unknown/)
+  const updated = await app.command('project.save',{...configured,name:'Updated fixture',testRecipes:{}})
+  assert.deepEqual(updated.testRecipes,configured.testRecipes)
+  assert.equal(updated.testRecipesDigest,configured.testRecipesDigest)
+  const workspace = app.projects.workspace(project.id,'HEAD')
+  const task = app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Inspect validation recipes'})
+  for (const mode of ['typecheck','openapi']) {
+    for (const command of ['task.tests.preview','task.tests.run']) {
+      await assert.rejects(app.command(command,{id:task.id,mode,digest:'unapproved'}),/isolated|integration/)
+    }
+  }
+  assert.equal(app.store.list('test-reports').length,0)
+})
+
 test('saving another project setting preserves the focused recipe and its digest',async t=>{
   const {app,project} = await makeSut(t)
   const config = await app.command('project.test-recipes',{id:project.id,isolated:{command:'node',args:['--test','{paths}']}})

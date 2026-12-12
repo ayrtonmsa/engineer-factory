@@ -463,6 +463,8 @@ test('commit receipts keep the recipes in effect at delivery and reopening requi
   const configure = attempt => app.command('project.test-recipes',{id:task.projectId,recipes:{
     isolated:{command:process.execPath,args:[attempt + '-isolated','{paths}']},
     integration:{command:process.execPath,args:[attempt + '-integration','{paths}']},
+    typecheck:{command:'node',args:[attempt + '-types.mjs']},
+    openapi:{command:'node',args:[attempt + '-contract.mjs']},
   }})
   const inspect = () => app.command('task.inspect',{id:task.id})
   const check = (view,mode) => view.mergeValidation.checks.find(item=>item.id===mode)
@@ -498,9 +500,10 @@ test('commit receipts keep the recipes in effect at delivery and reopening requi
 
   await configure('original')
   for (const view of [closed,await inspect(),await app.command('task.report',{id:task.id})]) {
-    for (const mode of ['isolated','integration']) {
+    for (const mode of ['isolated','integration','typecheck','openapi']) {
       assert.equal(check(view,mode).status,'pending')
       assert.equal(check(view,mode).recipeDigest,check(beforeClose,mode).recipeDigest)
+      assert.equal(check(view,mode).scope,check(beforeClose,mode).scope)
       assert.notEqual(check(view,mode).recipeDigest,check(original,mode).recipeDigest)
     }
   }
@@ -516,6 +519,8 @@ test('commit receipts keep the recipes in effect at delivery and reopening requi
   assert.deepEqual(legacy.reviewStatus,original.reviewStatus)
   assert.equal(check(legacy,'integration').status,'unknown')
   assert.equal(check(legacy,'isolated').status,'unknown')
+  assert.equal(check(legacy,'typecheck'),undefined)
+  assert.equal(check(legacy,'openapi'),undefined)
 
   app.store.put('deliveries',delivered)
   const reopened = await app.command('task.organize',{id:task.id,action:'reopen',note:'Inspect the committed workspace'})
@@ -617,6 +622,676 @@ test('artifact import preserves provenance and cannot write before exact approva
   const applied=await sut.app.command('artifact.approve',{id:pending.artifact.id,digest:pending.artifact.digest,proposalDigest:pending.proposal.digest,note:'Approve generated artifact'})
   assert.equal(readFileSync(join(task.cwd,'migration.sql'),'utf8'),'CREATE TABLE fixture (id INT);')
   assert.equal(applied.stage,'documentation-check');assert.equal(applied.externalArtifacts[0].sourceDigest,digest('CREATE TABLE fixture (id INT);'))
+})
+
+test('merge-only recipes neither block implementation nor run automatically before review',async t=>{
+  for (const missing of ['typecheck','openapi']) {
+    await t.test(missing + ' unavailable',async t=>{
+      const impact = {status:'not_applicable',reason:'Private fixture change',paths:[],targets:[],evidence:['file.txt']}
+      const documentation = {openApi:impact,other:impact}
+      const proposal = {title:'Update fixture',reason:'Exercise the approved change',changes:[{path:'file.txt',content:'after'}]}
+      const sut = makeSut(t,[result({documentation}),result({proposals:[proposal]}),
+        result({documentation}),result(),result()])
+      const {app,project,workspace} = sut
+      const available = missing === 'typecheck' ? 'openapi' : 'typecheck'
+      const recipes = {
+        isolated:{command:'node',args:['unit.mjs','{paths}']},
+        integration:{command:process.execPath,args:['integration.mjs']},
+        [available]:{command:'node',args:[available + '.mjs']},
+        [missing]:{command:'./missing-fixture-validator',args:[]},
+      }
+      await app.command('project.test-recipes',{id:project.id,recipes})
+      const runs = []
+      app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+      app.workflows.focusedTestRunner = async(cwd,command,args)=>{
+        runs.push({cwd,command,args})
+        return {exitCode:0,durationMs:1,stdout:'',stderr:''}
+      }
+      const task = await app.command('task.create',{projectId:project.id,workspaceId:workspace.id,
+        profile:'feature',goal:'Verify automatic validation boundaries'})
+      const id = task.id
+      assert.equal(task.testBeforeReview,true)
+      const readiness = await app.command('task.validation-check',{id})
+      assert.equal(readiness.checks[available].status,'ready')
+      assert.equal(readiness.checks[missing].status,'missing_binary')
+      assert.deepEqual(runs,[])
+      await app.command('task.start',{id})
+      await idle(sut)
+      const planned = app.store.get('tasks',id)
+      assert.equal(planned.status,'awaiting_plan_approval',planned.error)
+      await app.command('task.approve-plan',{id,digest:planned.plan.digest,note:'Approve fixture scope',
+        selectedStages:['documentation-check','quality','review']})
+      await idle(sut)
+      const pending = app.store.get('tasks',id)
+      assert.equal(pending.status,'awaiting_changes_approval',pending.error)
+      assert.equal(pending.workspaceValidation.checks[missing].status,'missing_binary')
+      assert.deepEqual(runs,[])
+      const change = app.store.get('proposals',pending.proposalIds[0])
+      await app.command('proposal.decide',{id:change.id,decision:'approve',digest:change.digest,note:'Approve fixture change'})
+      await idle(sut)
+      const done = app.store.get('tasks',id)
+      assert.equal(done.status,'ready_for_manual_review',done.error)
+      assert.deepEqual(done.results.map(item=>item.stage),['plan','execute','documentation-check','quality','review'])
+      assert.equal(done.workspaceValidation.checks[available].status,'ready')
+      assert.equal(done.workspaceValidation.checks[missing].status,'missing_binary')
+      assert.equal(done.testEvidence.mode,'isolated')
+      assert.equal(done.testEvidence.status,'passed')
+      assert.deepEqual(runs,[{cwd:workspace.path,command:'node',args:['unit.mjs','file.txt']}])
+      const reports = app.store.list('test-reports').filter(item=>item.taskId===id)
+      assert.ok(reports.length > 0)
+      assert.ok(reports.every(item=>item.mode==='isolated'))
+      assert.equal(app.store.events(id).some(item=>item.type==='workspace_validation_blocked' || item.type==='merge_validation_approved'),false)
+    })
+  }
+})
+
+test('explicit project checks share CLI authorization and keep local and external evidence independent',async t=>{
+  const sut = makeSut(t), {app} = sut
+  const task = paused(sut), id = task.id
+  const recipes = {
+    typecheck:{command:'node',args:['check types.mjs','literal value'],prerequisites:'Fixture inputs',timeoutMs:5000},
+    openapi:{command:'node',args:['verify.mjs']},
+  }
+  const sharedUrlLines = [
+    JSON.stringify({url:'https://example.invalid/spec?token="synthetic-first synthetic-last"&format=json',detail:'visible'}),
+    JSON.stringify({url:'https://example.invalid/spec#auth="synthetic-start \\"synthetic-inner\\" synthetic-end"&view=full',password:'synthetic-adjacent synthetic-tail',detail:'visible'}),
+    JSON.stringify({url:'https://example.invalid/spec?key="synthetic-cut synthetic-tail;synthetic-end#synthetic-fragment',detail:'visible'}),
+    'https://example.invalid/spec?token=\\"synthetic-truncated synthetic-remainder',
+    'url=https://example.invalid/spec?token=synthetic-url,password="synthetic-first synthetic-last",detail=visible',
+    "url=https://example.invalid/spec#auth=synthetic-head,synthetic-middle;synthetic-tail;clientSecret='synthetic-start, synthetic-end',detail=visible",
+    String.raw`url=https://example.invalid/spec?token=\"synthetic-first synthetic-last\",password="synthetic-next synthetic-tail",detail=visible`,
+    String.raw`url=https://example.invalid/spec#auth=\"synthetic-head synthetic-end\";clientSecret=\"synthetic-second synthetic-rest\",password="synthetic-third synthetic-tail";apiKey='synthetic-fourth synthetic-final',detail=visible`,
+    String.raw`url=https://example.invalid/spec?key=\"synthetic-prefix synthetic-end\",synthetic-suffix;synthetic-rest#synthetic-fragment&format=json`,
+    String.raw`url=https://example.invalid/spec?token=\"synthetic-cut synthetic-rest,password="synthetic-next synthetic-tail",synthetic-remainder`,
+  ]
+  const generatedStart = sharedUrlLines.length
+  const urlPrefix = 'url=https://x.test/?token='
+  const hiddenUrl = urlPrefix + '[redacted]'
+  const quotes = ["'",'"',"\\'",'\\"']
+  const urlCases = []
+  for (const separator of ['&','?', '#',',',';',':','=']) {
+    for (const assignment of [' = ', ' : ']) {
+      const field = separator + 'password' + assignment
+      const input = urlPrefix + 'synthetic-first' + field + '"synthetic-next synthetic-tail"'
+      const parameter = /[?&#]/.test(separator) && assignment === ' = '
+      const structured = /[,;]/.test(separator)
+      const expected = parameter ? field + '[redacted]' : structured ? field + '"[redacted]"' : ''
+      urlCases.push([input,hiddenUrl + expected])
+    }
+  }
+  urlCases.push(
+    [urlPrefix + 'synthetic-first&password\t=\t"synthetic-next synthetic-tail"&format=json',
+      hiddenUrl + '&password\t=\t[redacted]&format=json'],
+    [urlPrefix + 'synthetic-first#auth : "synthetic-next&format=json synthetic-tail"',hiddenUrl],
+    [urlPrefix + 'synthetic-first;password = synthetic-next synthetic-tail',hiddenUrl],
+    [urlPrefix + 'synthetic-first--password synthetic-next synthetic-tail',hiddenUrl],
+  )
+  for (const assignment of ['=\u00a0','\u00a0=','\u2003=\u2003','\t\u202f=\u3000\t']) {
+    const field = '&password' + assignment
+    urlCases.push([
+      urlPrefix + 'synthetic-first' + field + '"synthetic-next synthetic-tail"&format=json',
+      hiddenUrl + field + '[redacted]&format=json',
+    ])
+  }
+  urlCases.push(
+    [urlPrefix + '\u00a0synthetic-first&format=json',urlPrefix + '\u00a0[redacted]&format=json'],
+    [urlPrefix + "'synthetic-cut password:\u2003'synthetic-next&format=json synthetic-tail'",hiddenUrl],
+  )
+  for (const opening of quotes) {
+    const incompatible = opening.endsWith("'") ? '"' : "'"
+    for (const separator of [' password: ', ' password= ', ' password:', ' password=', ' --password ', ' --api-key\t']) {
+      const prefix = urlPrefix + opening + 'synthetic-cut' + separator + opening
+      urlCases.push(
+        [prefix + 'synthetic-next&format=json synthetic-tail' + opening,hiddenUrl],
+        [prefix + '&format=json synthetic-tail' + opening,hiddenUrl],
+      )
+    }
+    urlCases.push(
+      [urlPrefix + opening + 'synthetic-cut' + opening + 'synthetic-rest&format=json synthetic-tail',hiddenUrl],
+      [urlPrefix + opening + 'synthetic-cut' + opening + ',synthetic-rest synthetic-tail&format=json',hiddenUrl],
+      [urlPrefix + opening + 'synthetic-first' + opening + ',synthetic-rest;synthetic-end#synthetic-fragment&format=json',hiddenUrl + '&format=json'],
+    )
+    for (const adjacent of quotes) {
+      const password = `,password=${adjacent}synthetic-next synthetic-tail${adjacent}`
+      const suffix = password + ",apiKey='synthetic-final',detail=visible"
+      const redactedPassword = adjacent.length === 1 ? `${adjacent}[redacted]${adjacent}` : '[redacted]'
+      urlCases.push(
+        [urlPrefix + opening + 'synthetic-cut' + password + ',detail=visible',hiddenUrl],
+        [urlPrefix + opening + 'synthetic-cut' + incompatible + 'synthetic-rest' + suffix,hiddenUrl],
+        [urlPrefix + opening + 'synthetic-first synthetic-last' + opening + suffix,
+          hiddenUrl + `,password=${redactedPassword},apiKey='[redacted]',detail=visible`],
+      )
+    }
+    urlCases.push(
+      [urlPrefix + opening + 'synthetic-cut synthetic-tail',hiddenUrl],
+      [urlPrefix + 'synthetic-prefix' + opening + 'synthetic-rest synthetic-tail',hiddenUrl],
+      [urlPrefix + opening + 'synthetic-first' + opening + opening + 'synthetic-rest synthetic-tail',hiddenUrl],
+      [urlPrefix + opening + 'synthetic-first synthetic-last' + opening + '&format=json',hiddenUrl + '&format=json'],
+    )
+  }
+  for (const opening of ["'",'"']) {
+    const url = 'https://example.invalid/spec?token='
+    urlCases.push([
+      JSON.stringify({url:url + opening + 'synthetic-cut',password:'synthetic-next synthetic-tail',detail:'visible'}),
+      JSON.stringify({url:url + '[redacted]',password:'[redacted]',detail:'visible'}),
+    ])
+  }
+  for (const quote of ["'",'"']) {
+    for (const separator of [',',';']) {
+      const field = separator + 'password=' + quote
+      const next = separator + 'apiKey=' + quote
+      urlCases.push([
+        urlPrefix + 'synthetic-first' + field + 'synthetic-cut' + next + 'synthetic-next synthetic-tail' + quote + ',detail=visible',
+        hiddenUrl + field + '[redacted]' + quote,
+      ])
+    }
+  }
+  // The shared fixture joins rows with LF. A trailing CR produces CRLF.
+  for (const [ending,assignment,diagnostic] of [
+    ['', '&password =', 'public-diagnostic-lf'],
+    ['\r', '&password\t=\t', 'public-diagnostic-crlf'],
+    ['', '&password\u00a0=\u00a0', 'public-diagnostic-nbsp-lf'],
+    ['\r', '&password\u2003=\u00a0', 'public-diagnostic-unicode-crlf'],
+  ]) {
+    urlCases.push(
+      [urlPrefix + 'synthetic-first' + assignment + ending,hiddenUrl + assignment + '[redacted]' + ending],
+      [diagnostic,diagnostic],
+    )
+  }
+  for (const separator of [',',';']) {
+    for (const ending of ['','\r']) {
+      const diagnostic = '"public diagnostic"'
+      urlCases.push(
+        [urlPrefix + 'synthetic-first' + separator + 'password=' + ending,hiddenUrl + ending],
+        [diagnostic,diagnostic],
+      )
+    }
+  }
+  for (const ending of ['\r','\u2028','\u2029']) {
+    const diagnostic = ending + 'public diagnostic after empty parameter'
+    urlCases.push([urlPrefix + '\u00a0' + diagnostic,urlPrefix + '\u00a0[redacted]' + diagnostic])
+  }
+  urlCases.push(['public line after URL cases','public line after URL cases'])
+  sharedUrlLines.push(...urlCases.map(([input])=>input))
+  const multilineStart = sharedUrlLines.length
+  const jsonSeparators = ['\n','\r\n'].flatMap(ending=>[ending + ':', ':' + ending, ending + ':' + ending])
+  const multilineJson = jsonSeparators.map(separator=>
+    `{"url":"https://example.invalid/spec?token=synthetic-first","password"${separator}"synthetic-next synthetic-tail","detail":"visible"}`)
+  const escapedKeyCases = ['\n','\r\n'].map(ending=>
+    String.raw`{"url":"https://example.invalid/spec?token=synthetic-first","password":${ending}"synthetic-next:synthetic-tail","detail \"public\"":"visible"}`)
+  multilineJson.push(...escapedKeyCases)
+  sharedUrlLines.push(...('[' + multilineJson.join(',') + ']').split('\n'))
+  const serializedUrls = sharedUrlLines.join('\n') + '\n'
+  assert.ok(serializedUrls.length < 20000)
+  const configure = values => app.command('project.test-recipes',{id:task.projectId,recipes:values})
+  await configure(recipes)
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const execution = []
+  app.workflows.focusedTestRunner = async(cwd,command,args,timeout)=>{
+    execution.push({cwd,command,args,timeout})
+    return args[0] === 'verify.mjs' ? {exitCode:2,durationMs:2,
+      stdout:serializedUrls + JSON.stringify({password:'synthetic-first "synthetic-middle", synthetic-last',detail:'visible'}) +
+        "\nhttps://example.invalid/spec?token='synthetic-prefix',synthetic-suffix;synthetic-end#synthetic-fragment&format=json" +
+        '\n' + JSON.stringify({url:'https://example.invalid/spec?token=synthetic-url',password:'synthetic-adjacent synthetic-last',detail:'visible'}) +
+        '\n--token synthetic-plain --api-key "synthetic-one, synthetic-two" --format json' +
+        '\n--api-key=synthetic-left,synthetic-right --format text' +
+        '\nhttps://example.invalid/spec?token=synthetic-query,synthetic-comma;synthetic-semicolon#synthetic-fragment&format=json' +
+        '\nhttps://example.invalid/spec?format=text&key=synthetic-key,synthetic-key-tail;synthetic-key-end' +
+        '\nhttps://example.invalid/spec?token="synthetic-quoted \\"synthetic-escaped",synthetic-suffix&format=json' +
+        '\n' + JSON.stringify({url:'https://example.invalid/spec?token=',password:'synthetic-empty-adjacent',detail:'visible'}) +
+        '\nhttps://example.invalid/spec?token="synthetic-cut,synthetic-tail;synthetic-end#synthetic-fragment',
+      stderr:serializedUrls + "uncertain failure token=synthetic-value secret='synthetic-start, synthetic-end' detail=visible\n" +
+        "--password\t'synthetic-with spaces' --clientSecret synthetic-client detail=visible\n" +
+        '--password synthetic-first,synthetic-last --format json\n' +
+        'password=synthetic-field,detail=visible\n' +
+        "https://example.invalid/spec?view=full&key='synthetic-key',synthetic-rest;synthetic-final#synthetic-anchor&format=yaml\n" +
+        JSON.stringify({url:"https://example.invalid/spec#auth='synthetic-auth',synthetic-tail;synthetic-end#synthetic-fragment",password:'synthetic-next synthetic-final',detail:'visible'}) + '\n' +
+        'https://example.invalid/spec?view=full&access_token=synthetic-access;synthetic-part,synthetic-tail#synthetic-anchor&format=yaml\n' +
+        'https://example.invalid/spec#auth=synthetic-auth,synthetic-auth-tail;synthetic-auth-end detail=visible\n' +
+        'https://example.invalid/spec?view=full&key="synthetic-cut, synthetic-tail;synthetic-end#synthetic-fragment\n' +
+        'https://example.invalid/spec#auth="synthetic-start\\"synthetic-escaped synthetic-rest\n' +
+        'https://example.invalid/spec?token=\'synthetic-single, synthetic-single-tail\n' +
+        'credential="synthetic-cut, synthetic-tail'}
+      : {exitCode:0,durationMs:1,stdout:'private fixture output'}
+  }
+  const readiness = await app.command('task.validation-check',{id})
+  assert.equal(readiness.checks.typecheck.status,'ready')
+  assert.equal(readiness.checks.openapi.status,'ready')
+  assert.deepEqual(execution,[])
+  const preview = checkIds => app.command('task.merge-validation-preview',{id,checkIds})
+  const run = (view,extra={}) => app.command('task.merge-validation-run',{id,checkIds:view.checkIds,digest:view.digest,note:'Approve fixture checks',...extra})
+  await assert.rejects(preview(['typecheck']),/reviewed baseline/)
+  const review = reviewWithPendingSuite(task.baseline)
+  review.result.validationGaps = ['Typecheck and OpenAPI verification']
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,plan:{...task.plan,paths:[]},results:[review]})
+  assert.deepEqual((await preview(undefined)).checks,[])
+  for (const invalid of [[],null,'typecheck',['typecheck','typecheck'],['other'],['integration'],['typecheck','other']]) {
+    await assert.rejects(preview(invalid),/eligible/)
+  }
+  const cli = await fixtureCli(t,sut)
+  const checkIds = ['typecheck','openapi']
+  const view = await cli('task.merge-validation-preview',{id,checkIds})
+  assert.deepEqual(view.checks.map(item=>item.id),checkIds)
+  assert.deepEqual(view.checks[0].args,recipes.typecheck.args)
+  assert.equal(view.checks[0].cwd,'.')
+  assert.equal(view.checks[0].scope,'project')
+  assert.equal(view.checks[0].environment,'sandbox')
+  assert.equal(view.checks[0].timeoutMs,5000)
+  assert.equal(view.checks[0].prerequisites,'Fixture inputs')
+  assert.equal(view.checks[0].recipeDigest,readiness.recipeDigests.typecheck)
+  assert.equal(JSON.stringify(view).includes(task.cwd),false)
+  await assert.rejects(run(view,{note:' '}),/approval/)
+  await assert.rejects(run(view,{checkIds:['typecheck']}),/expired/)
+  await assert.rejects(run(view,{checkIds:undefined}),/expired/)
+  await assert.rejects(run(view,{checkIds:['openapi','typecheck']}),/expired/)
+  await configure({...recipes,openapi:{command:'node',args:['changed.mjs']}})
+  await assert.rejects(run(view),/expired/)
+  await configure(recipes)
+  const prior = await preview(checkIds)
+  await app.command('task.evidence',{id,digest:task.baseline,category:'manual',status:'passed',reference:'ci/independent'})
+  await assert.rejects(run(prior),/expired/)
+  assert.deepEqual(execution,[])
+  const approved = await preview(checkIds)
+  const outcome = await cli('task.merge-validation-run',{id,checkIds,digest:approved.digest,note:'Run both displayed checks'})
+  assert.deepEqual(execution.map(item=>item.args),[recipes.typecheck.args,recipes.openapi.args])
+  assert.equal(execution[0].cwd,task.cwd)
+  assert.equal(execution[0].timeout,5000)
+  assert.deepEqual(outcome.results.map(item=>item.evidence.status),['passed','failed'])
+  const [types,contract] = outcome.results.map(item=>item.evidence)
+  assert.equal(contract.failureKind,'unknown')
+  assert.equal(contract.validationItemId,'openapi')
+  assert.equal(contract.source,'factory')
+  assert.ok(contract.approvalId && contract.attemptReportId && contract.validationIdentity)
+  assert.equal(contract.recipeDigest,approved.checks[1].recipeDigest)
+  const report = await app.command('task.test-report',{id,mode:'openapi',baseline:task.baseline,attemptReportId:contract.attemptReportId})
+  assert.equal(report.validationItemId,'openapi')
+  const events = app.store.events(id)
+  const approval = events.findLast(item=>item.type==='merge_validation_approved').data
+  const checked = events.findLast(item=>item.type==='merge_validation_checked' && item.data.check==='openapi').data
+  assert.equal(approval.digest,approved.digest)
+  for (const item of [contract,report,checked]) {
+    assert.equal(item.approvalId,approval.id)
+    assert.equal(item.executionDigest,approved.checks[1].executionDigest)
+    assert.equal(item.source,'factory')
+    assert.equal(item.attemptReportId,contract.attemptReportId)
+  }
+  const baselineReport = await app.command('task.test-report',{id,mode:'openapi',baseline:task.baseline})
+  assert.equal(baselineReport.attemptReportId,contract.attemptReportId)
+  for (const saved of [report,baselineReport]) {
+    assert.doesNotMatch(JSON.stringify(saved),/synthetic-/)
+    for (const channel of [saved.stdout,saved.stderr]) {
+      const lines = channel.split('\n')
+      const [complete,escaped,truncated,unfinished,compact,compound,adjacent,consecutive,ambiguous,incomplete] = lines
+      assert.deepEqual(JSON.parse(complete),{url:'https://example.invalid/spec?token=[redacted]&format=json',detail:'visible'})
+      assert.deepEqual(JSON.parse(escaped),{url:'https://example.invalid/spec#auth=[redacted]&view=full',password:'[redacted]',detail:'visible'})
+      assert.deepEqual(JSON.parse(truncated),{url:'https://example.invalid/spec?key=[redacted]',detail:'visible'})
+      assert.equal(unfinished,'https://example.invalid/spec?token=[redacted]')
+      assert.equal(compact,'url=https://example.invalid/spec?token=[redacted],password="[redacted]",detail=visible')
+      assert.equal(compound,"url=https://example.invalid/spec#auth=[redacted];clientSecret='[redacted]',detail=visible")
+      assert.equal(adjacent,'url=https://example.invalid/spec?token=[redacted],password="[redacted]",detail=visible')
+      assert.equal(consecutive,`url=https://example.invalid/spec#auth=[redacted];clientSecret=[redacted],password="[redacted]";apiKey='[redacted]',detail=visible`)
+      assert.equal(ambiguous,'url=https://example.invalid/spec?key=[redacted]&format=json')
+      assert.equal(incomplete,'url=https://example.invalid/spec?token=[redacted]')
+      const generated = lines.slice(generatedStart,multilineStart)
+      const sanitizedJson = lines.slice(multilineStart,sharedUrlLines.length).join('\n')
+      assert.deepEqual(JSON.parse(sanitizedJson),jsonSeparators.map(()=>({
+        url:'https://example.invalid/spec?token=[redacted]',password:'[redacted]',detail:'visible',
+      })).concat(escapedKeyCases.map(()=>({
+        url:'https://example.invalid/spec?token=[redacted]',password:'[redacted]','detail "public"':'visible',
+      }))))
+      assert.equal(generated.length,urlCases.length)
+      for (const [index,[input,expected]] of urlCases.entries()) {
+        assert.equal(generated[index],expected,input)
+        if (input.startsWith('{')) assert.deepEqual(JSON.parse(generated[index]),JSON.parse(expected))
+      }
+    }
+    const [fields,quotedUrl,structured,options,commaOption,queryUrl,keyUrl,escapedUrl,emptyUrl,truncatedUrl] = saved.stdout.split('\n').slice(sharedUrlLines.length)
+    assert.equal(quotedUrl,'https://example.invalid/spec?token=[redacted]&format=json')
+    assert.deepEqual(JSON.parse(structured),{url:'https://example.invalid/spec?token=[redacted]',password:'[redacted]',detail:'visible'})
+    assert.deepEqual(JSON.parse(fields),{password:'[redacted]',detail:'visible'})
+    assert.equal(options,'--token [redacted] --api-key "[redacted]" --format json')
+    assert.equal(commaOption,'--api-key=[redacted] --format text')
+    assert.equal(queryUrl,'https://example.invalid/spec?token=[redacted]&format=json')
+    assert.equal(keyUrl,'https://example.invalid/spec?format=text&key=[redacted]')
+    assert.equal(escapedUrl,'https://example.invalid/spec?token=[redacted]&format=json')
+    assert.deepEqual(JSON.parse(emptyUrl),{url:'https://example.invalid/spec?token=[redacted]',password:'[redacted]',detail:'visible'})
+    assert.equal(truncatedUrl,'https://example.invalid/spec?token=[redacted]')
+    assert.equal(saved.stderr.split('\n').slice(sharedUrlLines.length).join('\n'),"uncertain failure token=[redacted] secret='[redacted]' detail=visible\n" +
+      "--password\t'[redacted]' --clientSecret [redacted] detail=visible\n" +
+      '--password [redacted] --format json\n' +
+      'password=[redacted],detail=visible\n' +
+      'https://example.invalid/spec?view=full&key=[redacted]&format=yaml\n' +
+      JSON.stringify({url:'https://example.invalid/spec#auth=[redacted]',password:'[redacted]',detail:'visible'}) + '\n' +
+      'https://example.invalid/spec?view=full&access_token=[redacted]&format=yaml\n' +
+      'https://example.invalid/spec#auth=[redacted] detail=visible\n' +
+      'https://example.invalid/spec?view=full&key=[redacted]\n' +
+      'https://example.invalid/spec#auth=[redacted]\n' +
+      'https://example.invalid/spec?token=[redacted]\n' +
+      'credential="[redacted]"')
+  }
+  for (const reportId of [contract.reportId,contract.attemptReportId]) {
+    const stored = app.store.get('test-reports',reportId)
+    assert.doesNotMatch(JSON.stringify(stored),/synthetic-/)
+    assert.equal(stored.stdout,report.stdout)
+    assert.equal(stored.stderr,report.stderr)
+  }
+  await assert.rejects(app.command('task.test-report',{id,mode:'typecheck',attemptReportId:contract.attemptReportId}),/does not belong/)
+  const inspect = () => app.command('task.inspect',{id})
+  const row = (view,mode) => view.mergeValidation.checks.find(item=>item.id===mode)
+  const current = await inspect()
+  const overview = await app.command('overview',{view:'dashboard',fresh:true})
+  for (const value of [current,await app.command('task.report',{id}),overview.tasks.find(item=>item.id===id).handoff]) {
+    assert.equal(row(value,'typecheck').status,'passed')
+    assert.equal(row(value,'openapi').status,'unknown')
+    assert.equal(row(value,'openapi').evidence.attemptReportId,contract.attemptReportId)
+    assert.equal(value.mergeValidation.checks.find(item=>item.kind==='condition').status,'pending')
+    assert.equal(JSON.stringify(value).includes('private fixture output'),false)
+  }
+  const manual = {id,digest:task.baseline,validationItemId:'openapi',coversItem:true,category:'openapi',status:'passed',reference:'ci/contract'}
+  await assert.rejects(app.command('task.evidence',{...manual,recipeDigest:types.recipeDigest}),/recipe/)
+  await assert.rejects(app.command('task.evidence',{...manual,category:'typecheck',recipeDigest:contract.recipeDigest}),/category/)
+  await app.command('task.evidence',{...manual,recipeDigest:contract.recipeDigest})
+  assert.equal(row(await inspect(),'openapi').source,'operator')
+  await configure({...recipes,openapi:{command:'node',args:['replacement.mjs']}})
+  const replaced = await inspect()
+  assert.equal(row(replaced,'openapi').status,'pending')
+  assert.equal(row(replaced,'typecheck').evidence.attemptReportId,types.attemptReportId)
+  assert.equal(replaced.reviewReport.digest,current.reviewReport.digest)
+  await configure({typecheck:recipes.typecheck})
+  await app.command('task.evidence',{id,digest:task.baseline,category:'openapi',status:'passed',reference:'ci/external-contract'})
+  const external = (await inspect()).mergeValidation.checks.find(item=>item.evidence?.reference==='ci/external-contract')
+  assert.equal(external.kind,'external')
+  assert.equal(external.evidence.category,'openapi')
+  assert.equal(sut.calls.length,0)
+})
+
+test('filtered merge checks execute in the approved order using only matching reviewed paths',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed text')
+  writeFileSync(join(sut.workspace.path,'reviewed spec.json'),'{}')
+  const task = paused(sut), id = task.id
+  const recipes = {
+    typecheck:{command:'node',args:['types.mjs','{paths}','--json','{pathsJson}'],pathPattern:'[.]txt$'},
+    openapi:{command:'node',args:['contract.mjs','{paths}','--json','{pathsJson}'],pathPattern:'[.]json$'},
+  }
+  await app.command('project.test-recipes',{id:task.projectId,recipes})
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const execution = []
+  app.workflows.focusedTestRunner = async(cwd,command,args)=>{
+    execution.push({cwd,command,args})
+    return {exitCode:0,durationMs:1}
+  }
+  await app.command('task.validation-check',{id})
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,
+    plan:{...task.plan,paths:['file.txt','reviewed spec.json','planned.json','planned.txt']},
+    results:[reviewWithPendingSuite(task.baseline)]})
+  const checkIds = ['openapi','typecheck']
+  const expected = [
+    {id:'openapi',scope:'touched-openapi',paths:['reviewed spec.json'],
+      args:['contract.mjs','reviewed spec.json','--json','["reviewed spec.json"]']},
+    {id:'typecheck',scope:'touched-typecheck',paths:['file.txt'],
+      args:['types.mjs','file.txt','--json','["file.txt"]']},
+  ]
+  const preview = await app.command('task.merge-validation-preview',{id,checkIds})
+  assert.deepEqual(preview.checkIds,checkIds)
+  assert.deepEqual(preview.checks.map(({id,scope,paths,args})=>({id,scope,paths,args})),expected)
+  assert.deepEqual(execution,[])
+  const outcome = await app.command('task.merge-validation-run',{id,checkIds,digest:preview.digest,
+    note:'Approve filtered checks in the displayed order'})
+  assert.equal(outcome.status,'completed')
+  assert.deepEqual(execution,expected.map(({args})=>({cwd:task.cwd,command:'node',args})))
+  assert.deepEqual(outcome.results.map(item=>item.id),checkIds)
+  for (const [index,{id:mode,scope,paths,args}] of expected.entries()) {
+    const {evidence} = outcome.results[index]
+    assert.equal(evidence.status,'passed')
+    assert.equal(evidence.validationItemId,mode)
+    assert.equal(evidence.baseline,task.baseline)
+    assert.equal(evidence.executionDigest,preview.checks[index].executionDigest)
+    assert.equal(evidence.scope,scope)
+    assert.deepEqual(evidence.paths,paths)
+    const report = await app.command('task.test-report',{id,mode,attemptReportId:evidence.attemptReportId})
+    assert.deepEqual(report.args,args)
+    assert.deepEqual(report.paths,paths)
+    const row = outcome.mergeValidation.checks.find(item=>item.id===mode)
+    assert.equal(row.status,'passed')
+    assert.equal(row.scope,scope)
+    assert.deepEqual(row.paths,paths)
+    assert.equal(row.evidence.attemptReportId,evidence.attemptReportId)
+  }
+  assert.equal(sut.calls.length,0)
+})
+
+test('explicit merge selection cannot run a subset when integration is unavailable',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut), id = task.id
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    integration:{command:'./missing-fixture-integration',args:['{paths}']},
+    typecheck:{command:'node',args:['check.mjs']},
+  }})
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  let runs = 0
+  app.workflows.focusedTestRunner = async()=>{runs++; return {exitCode:0,durationMs:1}}
+  const readiness = await app.command('task.validation-check',{id})
+  assert.equal(readiness.checks.integration.status,'missing_binary')
+  assert.equal(readiness.checks.typecheck.status,'ready')
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,
+    results:[reviewWithPendingSuite(task.baseline)]})
+  const checkIds = ['integration','typecheck']
+  const preview = await app.command('task.merge-validation-preview',{id,checkIds})
+  assert.deepEqual(preview.checkIds,checkIds)
+  assert.deepEqual(preview.checks.map(item=>item.id),['typecheck'])
+  assert.deepEqual(preview.excluded.find(item=>item.id==='integration'),{id:'integration',reason:'binary_not_found'})
+  const before = app.store.get('tasks',id)
+  const events = app.store.events(id)
+  const reports = app.store.list('test-reports')
+  await assert.rejects(app.command('task.merge-validation-run',{id,checkIds,digest:preview.digest,
+    note:'Approve both fixture checks',confirmDependenciesReady:true}),/selected checks are unavailable/)
+  assert.equal(runs,0)
+  assert.deepEqual(app.store.get('tasks',id),before)
+  assert.deepEqual(app.store.events(id),events)
+  assert.deepEqual(app.store.list('test-reports'),reports)
+  assert.equal(sut.calls.length,0)
+})
+
+test('invalid dependency metadata prevents approved project checks from starting',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'package.json'),'{invalid manifest')
+  const task = paused(sut), id = task.id
+  const checkIds = ['typecheck','openapi']
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    typecheck:{command:'node',args:['types.mjs']},
+    openapi:{command:'node',args:['contract.mjs']},
+  }})
+  let probes = 0, calls = 0
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>{probes++; return true}
+  app.workflows.focusedTestRunner = async()=>{calls++; return {exitCode:0,durationMs:1}}
+  const readiness = await app.command('task.validation-check',{id})
+  for (const mode of checkIds) {
+    assert.deepEqual(readiness.checks[mode],{status:'config_resolution_failed',reason:'invalid_dependency_inputs'})
+  }
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,
+    plan:{...task.plan,paths:['package.json']},results:[reviewWithPendingSuite(task.baseline)]})
+  const view = await app.command('task.merge-validation-preview',{id,checkIds})
+  assert.deepEqual(view.checks.map(item=>item.id),checkIds)
+  const outcome = await app.command('task.merge-validation-run',{id,checkIds,digest:view.digest,note:'Verify dependency safeguards'})
+  assert.equal(probes,0)
+  assert.equal(calls,0)
+  assert.equal(sut.calls.length,0)
+  assert.deepEqual(outcome.results.map(item=>item.id),checkIds)
+  const inspected = await app.command('task.inspect',{id})
+  for (const {id:mode,evidence} of outcome.results) {
+    assert.equal(evidence.status,'failed')
+    assert.equal(evidence.failureKind,'not_started')
+    assert.equal(evidence.reason,'invalid_dependency_inputs')
+    assert.ok(evidence.attemptReportId)
+    const report = await app.command('task.test-report',{id,mode,baseline:task.baseline,attemptReportId:evidence.attemptReportId})
+    assert.equal(report.validationItemId,mode)
+    assert.equal(report.failureKind,'not_started')
+    assert.equal(report.reason,'invalid_dependency_inputs')
+    assert.equal(report.exitCode,null)
+    for (const result of [outcome,inspected]) {
+      const row = result.mergeValidation.checks.find(item=>item.id===mode)
+      assert.equal(row.status,'did_not_start')
+      assert.equal(row.reason,'invalid_dependency_inputs')
+      assert.equal(row.source,'factory')
+      assert.equal(row.evidence.attemptReportId,evidence.attemptReportId)
+    }
+  }
+})
+
+test('project validation records startup failures without host fallback and rejects stale attempts',async t=>{
+  const sut = makeSut(t), {app} = sut
+  const task = paused(sut), id = task.id
+  const configure = recipes => app.command('project.test-recipes',{id:task.projectId,recipes})
+  const recipes = {typecheck:{command:'node',args:['check.mjs']},openapi:{command:'missing-fixture-validator',args:[]}}
+  await configure(recipes)
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>false
+  let calls = 0
+  app.workflows.focusedTestRunner = async()=>{calls++; return {exitCode:0,durationMs:1}}
+  const readiness = await app.command('task.validation-check',{id})
+  assert.equal(readiness.checks.typecheck.reason,'sandbox_unavailable')
+  assert.equal(readiness.checks.openapi.status,'missing_binary')
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,results:[reviewWithPendingSuite(task.baseline)]})
+  const preview = checkIds => app.command('task.merge-validation-preview',{id,checkIds})
+  const run = view => app.command('task.merge-validation-run',{id,checkIds:view.checkIds,digest:view.digest,note:'Approve fixture verification'})
+  const failed = await run(await preview(['typecheck','openapi']))
+  assert.equal(calls,0)
+  assert.deepEqual(failed.results.map(item=>item.evidence.failureKind),['not_started','not_started'])
+  assert.deepEqual(failed.results.map(item=>item.evidence.reason),['sandbox_unavailable','binary_not_found'])
+  assert.ok(failed.results.every(item=>item.evidence.attemptReportId))
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  const before = app.store.list('test-reports')
+  app.workflows.focusedTestRunner = async()=>{
+    await configure({...recipes,typecheck:{command:'node',args:['changed.mjs']}})
+    return {exitCode:0,durationMs:1}
+  }
+  await assert.rejects(run(await preview(['typecheck'])),/inputs changed/)
+  assert.deepEqual(app.store.list('test-reports'),before)
+  await configure(recipes)
+  app.workflows.focusedTestRunner = async()=>{
+    const current = app.store.get('tasks',id)
+    app.store.put('tasks',{...current,mergeValidationApproval:{...current.mergeValidationApproval,id:'superseded'}})
+    return {exitCode:0,durationMs:1}
+  }
+  await assert.rejects(run(await preview(['typecheck'])),/inputs changed/)
+  assert.deepEqual(app.store.list('test-reports'),before)
+  app.workflows.focusedTestRunner = async(_cwd,_command,_args,_timeout,signal)=>{
+    await app.command('task.stop',{id})
+    signal.throwIfAborted()
+  }
+  const interrupted = await run(await preview(['typecheck']))
+  assert.equal(interrupted.status,'interrupted')
+  assert.equal(interrupted.results[0].evidence.reason,'process_interrupted')
+  assert.equal(interrupted.results[0].evidence.failureKind,'environment')
+  await configure({typecheck:{...recipes.typecheck,pathPattern:'[.]unmatched$'}})
+  const detail = await app.command('task.inspect',{id})
+  assert.equal(detail.mergeValidation.checks.find(item=>item.id==='typecheck').status,'not_applicable')
+  await assert.rejects(preview(['typecheck']),/eligible/)
+  assert.equal(sut.calls.length,0)
+})
+
+test('bounded evidence history retains the latest compatible result for each reviewed recipe',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut), id = task.id
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    isolated:{command:'node',args:['unit.mjs']},
+    integration:{command:'node',args:['integration.mjs']},
+    typecheck:{command:'node',args:['types.mjs']},
+  }})
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  app.workflows.focusedTestRunner = async()=>({exitCode:0,durationMs:1})
+  const readiness = await app.command('task.validation-check',{id})
+  const entry = (mode,attemptReportId,overrides={}) => ({mode,attemptReportId,baseline:task.baseline,
+    recipeDigest:readiness.recipeDigests[mode],status:'passed',ranAt:'2026-01-01T00:00:00.000Z',...overrides})
+  const isolated = entry('isolated','reviewed-unit')
+  const integration = entry('integration','reviewed-integration')
+  const previousRecipe = entry('integration','previous-recipe',{recipeDigest:digest('previous recipe')})
+  const other = Array.from({length:17},(_,index)=>entry('integration','other-'+index,{baseline:digest('other baseline')}))
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,
+    results:[reviewWithPendingSuite(task.baseline)],focusedTests:[isolated,integration,previousRecipe,...other]})
+  const inspect = () => app.command('task.inspect',{id})
+  const check = (view,mode) => view.mergeValidation.checks.find(item=>item.id===mode)
+  assert.equal(check(await inspect(),'integration').evidence.attemptReportId,integration.attemptReportId)
+  const checkIds = ['typecheck']
+  const preview = await app.command('task.merge-validation-preview',{id,checkIds})
+  const outcome = await app.command('task.merge-validation-run',{id,checkIds,digest:preview.digest,note:'Approve fixture typecheck'})
+  const after = await inspect()
+  assert.equal(after.task.focusedTests.length,20)
+  assert.deepEqual(after.task.focusedTests.slice(0,3),[isolated,integration,previousRecipe])
+  assert.equal(after.task.focusedTests.some(item=>item.attemptReportId==='other-0'),false)
+  assert.equal(check(after,'isolated').evidence.attemptReportId,isolated.attemptReportId)
+  assert.equal(check(after,'integration').status,'passed')
+  assert.equal(check(after,'integration').evidence.attemptReportId,integration.attemptReportId)
+  assert.equal(check(after,'typecheck').evidence.attemptReportId,outcome.results[0].evidence.attemptReportId)
+
+  // Distinct historical recipes leave no duplicate to evict. A focused run may observe different bytes.
+  const distinct = Array.from({length:18},(_,index)=>entry('integration','old-'+index,{recipeDigest:digest(['old',index])}))
+  app.store.put('tasks',{...app.store.get('tasks',id),focusedTests:[integration,outcome.results[0].evidence,...distinct]})
+  writeFileSync(join(task.cwd,'file.txt'),'different bytes')
+  const input = {id,mode:'integration',confirmDependenciesReady:true,runTriage:false}
+  const focused = await app.command('task.tests.preview',input)
+  assert.notEqual(focused.baseline,task.baseline)
+  const ran = await app.command('task.tests.run',{...input,digest:focused.digest})
+  writeFileSync(join(task.cwd,'file.txt'),'reviewed bytes')
+  const restored = await inspect()
+  assert.equal(restored.task.focusedTests.length,20)
+  assert.equal(restored.task.focusedTests.at(-1).attemptReportId,ran.attemptReportId)
+  assert.equal(restored.task.focusedTests.some(item=>item.attemptReportId==='old-0'),false)
+  assert.equal(check(restored,'integration').evidence.attemptReportId,integration.attemptReportId)
+  assert.equal(check(restored,'typecheck').evidence.attemptReportId,outcome.results[0].evidence.attemptReportId)
+  assert.equal(sut.calls.length,0)
+})
+
+test('focused runs after reopening retain the delivered attempt at the history limit',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut), id = task.id
+  const integration = {command:process.execPath,args:['integration.mjs']}
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    integration,typecheck:{command:'node',args:['delivered-types.mjs']},
+  }})
+  app.workflows.workspaceDependencies.focusedSandboxProbe = async()=>true
+  app.workflows.focusedTestRunner = async()=>({exitCode:0,durationMs:1})
+  await app.command('task.validation-check',{id})
+  app.store.put('tasks',{...app.store.get('tasks',id),lintBeforeReview:false,
+    results:[reviewWithPendingSuite(task.baseline)]})
+  const checkIds = ['typecheck']
+  const preview = await app.command('task.merge-validation-preview',{id,checkIds})
+  const outcome = await app.command('task.merge-validation-run',{id,checkIds,digest:preview.digest,note:'Approve fixture typecheck'})
+  const deliveredAttempt = outcome.results[0].evidence
+  assert.equal(deliveredAttempt.status,'passed')
+  const other = Array.from({length:19},(_,index)=>({mode:'integration',baseline:task.baseline,
+    recipeDigest:digest(['historical recipe',index]),attemptReportId:'old-'+index,status:'passed'}))
+  app.store.put('tasks',{...app.store.get('tasks',id),focusedTests:[deliveredAttempt,...other]})
+  const plan = await app.command('git.plan',{taskId:id,groups:[{message:'Update fixture',paths:['file.txt']}]})
+  const receipt = await app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve fixture delivery',hooksAuthorized:true})
+  assert.equal(receipt.status,'completed')
+  assert.equal(receipt.testRecipesAtDelivery.typecheck.recipeDigest,deliveredAttempt.recipeDigest)
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{integration}})
+  const reopened = await app.command('task.organize',{id,action:'reopen',note:'Inspect the delivered fixture'})
+  assert.equal(reopened.organization.deliveryId,undefined)
+  assert.notEqual(reopened.finalDigest,receipt.baseline)
+  const inspect = () => app.command('task.inspect',{id})
+  const before = await inspect()
+  const types = before.mergeValidation.checks.find(item=>item.id==='typecheck')
+  assert.equal(types.status,'passed')
+  assert.equal(types.evidence.attemptReportId,deliveredAttempt.attemptReportId)
+  const input = {id,mode:'integration',confirmDependenciesReady:true,runTriage:false}
+  const focused = await app.command('task.tests.preview',input)
+  assert.equal(focused.baseline,reopened.finalDigest)
+  const ran = await app.command('task.tests.run',{...input,digest:focused.digest})
+  const after = await inspect()
+  assert.equal(after.task.focusedTests.length,20)
+  assert.equal(after.task.focusedTests[0].attemptReportId,deliveredAttempt.attemptReportId)
+  assert.equal(after.task.focusedTests.at(-1).attemptReportId,ran.attemptReportId)
+  assert.equal(after.task.focusedTests.some(item=>item.attemptReportId==='old-0'),false)
+  for (const view of [after,await app.command('task.report',{id})]) {
+    assert.deepEqual(view.mergeValidation,before.mergeValidation)
+    assert.deepEqual(view.reviewStatus,before.reviewStatus)
+  }
+  assert.equal(sut.calls.length,0)
 })
 
 test('merge retry is selective, serialized, and preserves reviewed state after a partial attempt',async t=>{

@@ -350,11 +350,49 @@ function projectsPage(){
   append(view,append(el('div',undefined,'row between'),el('p','Cada projeto mantém suas próprias instruções.','muted'),button('Preparar base / revisão Git',()=>gitPrepareForm(),'quiet'),button('Adicionar projeto',()=>projectForm())))
   if(!data.projects.length){empty('Comece pelo contexto','Cadastre o repositório e a pasta que contém as instruções atualizadas.');return}
   const grid=el('div',undefined,'grid');view.append(grid)
-  data.projects.forEach(item=>{const card=el('article',undefined,'card '+(item.id===selected?'selected':''));append(card,el('h2',item.name),el('small','REPOSITÓRIO'),el('p',item.repository,'path'),el('small','FONTE DE INSTRUÇÕES'),el('p',item.instructionsRef?item.instructionsRef+' · '+item.instructionsRoot:item.instructionsRoot,'path'),el('p',item.worktree?'Novos ambientes: .worktrees/ neste projeto':'Novos ambientes: clones privados do Engineer Factory','muted'),(item.customActivities?.length?el('p',item.customActivities.length+' atividade(s) customizada(s)','muted'):null),append(el('div',undefined,'actions'),Object.assign(button(item.id===selected?'Selecionado':'Selecionar',async()=>{selected=item.id;localStorage.setItem('engineer-project',selected);await refresh()}),{disabled:item.id===selected}),button('Iniciar atividade',()=>{selected=item.id;localStorage.setItem('engineer-project',selected);$('#project').value=selected;taskForm()},'quiet'),button('Skills e fluxos',()=>projectSkillsAndFlowsForm(item),'quiet'),button('Configurar',()=>projectForm(item),'quiet'),button('Verificar configuração',()=>readinessForm(item.id),'quiet')));grid.append(card)})
+  data.projects.forEach(item=>{const card=el('article',undefined,'card '+(item.id===selected?'selected':''));append(card,el('h2',item.name),el('small','REPOSITÓRIO'),el('p',item.repository,'path'),el('small','FONTE DE INSTRUÇÕES'),el('p',item.instructionsRef?item.instructionsRef+' · '+item.instructionsRoot:item.instructionsRoot,'path'),el('p',item.worktree?'Novos ambientes: .worktrees/ neste projeto':'Novos ambientes: clones privados do Engineer Factory','muted'),(item.customActivities?.length?el('p',item.customActivities.length+' atividade(s) customizada(s)','muted'):null),append(el('div',undefined,'actions'),Object.assign(button(item.id===selected?'Selecionado':'Selecionar',async()=>{selected=item.id;localStorage.setItem('engineer-project',selected);await refresh()}),{disabled:item.id===selected}),button('Iniciar atividade',()=>{selected=item.id;localStorage.setItem('engineer-project',selected);$('#project').value=selected;taskForm()},'quiet'),button('Skills e fluxos',()=>projectSkillsAndFlowsForm(item),'quiet'),button('Configurar',()=>projectForm(item),'quiet'),button(validationCopy('Receitas de validação','Validation recipes'),()=>projectRecipeForm(item),'quiet'),button('Verificar configuração',()=>readinessForm(item.id),'quiet')));grid.append(card)})
   for(const workspace of data.workspaces.filter(item=>item.readiness==='needs_attention')){
     const card=el('article',undefined,'card section');append(card,el('h3','Worktree precisa de atenção'),el('p',workspace.path,'path'),el('p','Branch: '+workspace.branch),el('p','O ambiente foi preservado após uma preparação incompleta. Confira o Git e conclua o bootstrap no editor ou terminal.'))
     card.append(button('Confirmar preparação manual',async()=>{const note=window.prompt('Descreva a preparação conferida neste ambiente:');if(note?.trim()){await api('workspace.recover',{id:workspace.id,note});await refresh()}},'quiet'));view.append(card)
   }
+}
+function projectRecipeForm(item) {
+  const copy = validationCopy
+  const body = modal(copy('Receitas de validação','Validation recipes')+' · '+item.name)
+  body.append(el('p',copy('Configure executáveis e argumentos sem credenciais. Salvar não executa verificações.','Configure credential-free executables and arguments. Saving does not run checks.')))
+  const editors = ['integration','typecheck','openapi'].map(mode => {
+    const recipe = item.testRecipes?.[mode]
+    const section = advanced(body,validationLabel({id:mode}))
+    const enabled = field(section,copy('Habilitar receita','Enable recipe'),mode+'Enabled','','checkbox')
+    enabled.checked = Boolean(recipe)
+    section.append(el('p',mode === 'integration'
+      ? copy('Execução no host com confirmação dos serviços.','Host execution with service confirmation.')
+      : copy('Sandbox de leitura na raiz do workspace. Sem filtro, a verificação cobre o projeto.','Read-only sandbox at the workspace root. Without a filter, the check covers the project.'),'muted'))
+    const command = field(section,copy('Executável','Executable'),mode+'Command',recipe?.command || '')
+    const args = field(section,copy('Argumentos em array JSON','Arguments as a JSON array'),mode+'Args',JSON.stringify(recipe?.args || []),'textarea')
+    const pattern = field(section,copy('Filtro de caminhos (opcional)','Path pattern (optional)'),mode+'Pattern',recipe?.pathPattern || '')
+    const prerequisites = field(section,copy('Pré-requisitos','Prerequisites'),mode+'Prerequisites',recipe?.prerequisites || '')
+    const timeout = field(section,copy('Tempo limite em ms','Timeout in ms'),mode+'Timeout',String(recipe?.timeoutMs ?? 120000),'number')
+    timeout.min = '5000'; timeout.max = '600000'
+    const update = () => {for (const node of [command,args,pattern,prerequisites,timeout]) node.disabled = !enabled.checked}
+    enabled.onchange = update; update()
+    return recipes => {
+      if (!enabled.checked) {delete recipes[mode]; return}
+      if (!command.value.trim()) invalid(copy('Informe o executável.','Enter the executable.'),command)
+      let values
+      try { values = JSON.parse(args.value) } catch { invalid(copy('Informe um array JSON de argumentos.','Enter a JSON argument array.'),args) }
+      if (!Array.isArray(values) || !values.every(value=>typeof value==='string')) invalid(copy('Use apenas argumentos de texto.','Use string arguments only.'),args)
+      const timeoutMs = Number(timeout.value)
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 5000 || timeoutMs > 600000) invalid(copy('Use de 5000 a 600000 ms.','Use 5000 to 600000 ms.'),timeout)
+      recipes[mode] = {command:command.value.trim(),args:values,pathPattern:pattern.value,prerequisites:prerequisites.value,timeoutMs}
+    }
+  })
+  body.append(button(copy('Salvar receitas','Save recipes'),async()=>{
+    const recipes = {...item.testRecipes}
+    for (const read of editors) read(recipes)
+    await api('project.test-recipes',{id:item.id,recipes,expectedDigest:item.testRecipesDigest ?? null})
+    dialog.close(); await refresh()
+  }))
 }
 function projectForm(item={}){
   if(item.id&&!item.instructionsRef){manualProjectForm(item);return}
@@ -720,6 +758,7 @@ function activityStation(stage, task) {
 const validationCopy = (pt,en) => locale === 'en' ? en : pt
 const validationNames = {
   eslint:['ESLint','ESLint'], isolated:['Testes isolados','Isolated tests'], integration:['Testes de integração','Integration tests'],
+  typecheck:['Verificação de tipos','Typecheck'], openapi:['Validação OpenAPI','OpenAPI validation'],
   external:['Evidência externa','External evidence'], condition:['Condição do parecer','Review condition'],
 }
 const validationStates = {
@@ -747,6 +786,9 @@ const mergeValidationReasons = {
   test_assertion_failed:['Os testes registraram falha de asserção.','Tests reported an assertion failure.'],
   cause_not_recorded:['A causa da falha está indeterminada.','The failure cause is unknown.'],
   validation_result_unavailable:['Resultado indisponível.','Result unavailable.'],
+  validation_preparation_failed:['Falha ao preparar a verificação.','Check preparation failed.'],
+  not_selected:['Fora da seleção.','Not selected.'],
+  not_pending:['Sem nova execução pendente.','No retry pending.'],
   no_matching_files:['Nenhum arquivo aplicável.','No matching files.'],
   skipped_no_paths:['Nenhum arquivo aplicável.','No matching files.'],
   not_declared:['Ferramenta ou receita ausente.','Tool or recipe not declared.'],
@@ -763,7 +805,15 @@ function mergeValidationPanel(task) {
   const panel = el('section',undefined,'handoff-summary')
   panel.dataset.mergeValidation = ''
   const {reviewStatus,mergeValidation} = task.handoff
-  let preview = null, approvalNote = '', confirmed = false, busy = false, errorText = ''
+  let preview = null, approvalNote = '', confirmed = false, busy = false, running = false, errorText = ''
+  const eligible = mergeValidation.checks.filter(item => item.kind === 'local' && ['pending','did_not_start'].includes(item.status) &&
+    (item.id === 'eslint' || item.recipeDigest))
+  let checkIds = eligible.filter(item=>['eslint','isolated','integration'].includes(item.id)).map(item=>item.id)
+  const invalidatePreview = () => {
+    preview = null
+    approvalNote = ''
+    confirmed = false
+  }
   const copy = validationCopy
   const act = async action => {
     busy = true; errorText = ''; panel.redraw()
@@ -771,7 +821,7 @@ function mergeValidationPanel(task) {
     catch (error) {
       if (error instanceof ObsoleteResponse) return
       errorText = error.message
-    } finally { busy = false; if (panel.isConnected) panel.redraw() }
+    } finally { busy = false; running = false; if (panel.isConnected) panel.redraw() }
   }
   panel.redraw = () => {
     const verdict = reviewVerdicts[reviewStatus?.verdict] || reviewVerdicts.unknown
@@ -783,8 +833,21 @@ function mergeValidationPanel(task) {
     for (const item of mergeValidation.checks) {
       const state = validationStates[item.status] || validationStates.unknown
       const source = validationSources[item.source] || validationSources.none
-      const details = [validationLabel(item), copy(...state), copy(...source), validationReason(item.reason), item.evidence?.reference].filter(Boolean)
+      const details = [validationLabel(item), copy(...state), copy(...source),
+        item.evidence?.status === 'failed' && item.status !== 'failed_code' ? copy('Tentativa falhou','Attempt failed') : null,
+        validationReason(item.reason), item.kind === 'external' ? item.evidence?.category : null, item.evidence?.reference].filter(Boolean)
       const entry = el('li',details.join(' · ')); entry.dataset.validationItem = item.id; list.append(entry)
+      const attemptReportId = item.evidence?.attemptReportId
+      if (attemptReportId && item.kind === 'local') {
+        entry.append(el('p',copy('Tentativa','Attempt')+' · '+attemptReportId,'path'))
+        entry.append(button(copy('Abrir relatório','Open report'),async()=>{
+          const input = {taskId:task.id,baseline:mergeValidation.baseline,attemptReportId}
+          const report = item.id === 'eslint' ? await api('task.lint-report',input)
+            : await api('task.test-report',{...input,mode:item.id})
+          const output = el('pre'); output.textContent = JSON.stringify(report,null,2)
+          entry.querySelector('pre')?.remove(); entry.append(output)
+        },'quiet'))
+      }
     }
     panel.append(list)
     const continuation = copy('O workspace revisado mudou. Crie uma continuação.','The reviewed workspace changed. Create a continuation.')
@@ -794,23 +857,50 @@ function mergeValidationPanel(task) {
       panel.append(el('p',continuation,'callout'))
       return
     }
+    if (eligible.length) {
+      const box = el('fieldset'); box.append(el('legend',copy('Verificações locais','Local checks')))
+      for (const item of eligible) {
+        const option = field(box,validationLabel(item),'mergeCheck','','checkbox')
+        option.value = item.id; option.checked = checkIds.includes(item.id); option.disabled = busy
+        option.onchange = () => {
+          checkIds = [...box.querySelectorAll('input:checked')].map(node=>node.value)
+          invalidatePreview()
+          errorText = ''; panel.redraw()
+        }
+      }
+      panel.append(box)
+    }
     const load = button(copy('Prévia das verificações pendentes','Preview pending checks'),()=>act(async()=>{
-      preview = await api('task.merge-validation-preview',{id:task.id}); approvalNote = ''; confirmed = false
+      invalidatePreview()
+      preview = await api('task.merge-validation-preview',{id:task.id,checkIds:[...checkIds]})
     }),'quiet')
     const record = button(copy('Registrar evidência externa','Record external evidence'),()=>evidenceForm(task),'quiet')
-    load.disabled = record.disabled = busy
+    record.disabled = busy; load.disabled = busy || !checkIds.length
     panel.append(load,record)
+    if (running) panel.append(button(copy('Interromper verificações','Stop checks'),()=>api('task.stop',{id:task.id}),'danger'))
     if (!preview) return
     panel.append(el('p',preview.digest,'path'))
+    if (preview.workspaceId) panel.append(el('p','Workspace · '+preview.workspaceId,'path'))
     for (const item of preview.excluded || []) panel.append(el('p',validationLabel(item)+' · '+validationReason(item.reason),'muted'))
     if (!preview.checks.length) {
       panel.append(el('p',copy('Nenhuma verificação local elegível.','No eligible local checks.')))
       return
     }
     for (const check of preview.checks) {
-      panel.append(el('p',validationLabel(check)+' · '+[check.command,...check.args].join(' '),'path'))
-      if (check.prerequisites) panel.append(el('p',check.prerequisites,'muted'))
+      panel.append(el('h4',validationLabel(check)))
+      const command = el('pre'); command.textContent = JSON.stringify([check.command,...check.args])
+      panel.append(command,el('p',[copy('Diretório','Working directory')+' · '+(check.cwd || '.'),
+        check.scope === 'project' ? copy('Projeto inteiro','Whole project') : copy('Arquivos alterados','Changed files'),
+        check.environment === 'host' || check.id === 'integration' ? copy('Host','Host') : copy('Sandbox de leitura','Read-only sandbox'),
+        check.timeoutMs ? check.timeoutMs+' ms' : null].filter(Boolean).join(' · '),'muted'))
+      if (check.recipeDigest) panel.append(el('p',copy('Digest da receita','Recipe digest')+' · '+check.recipeDigest,'path'))
+      if (check.readinessReason) panel.append(el('p',validationReason(check.readinessReason),'muted'))
+      if (check.prerequisites) panel.append(el('p',copy('Pré-requisitos','Prerequisites')+' · '+check.prerequisites,'muted'))
       if (check.paths?.length) panel.append(el('p',check.paths.join(', '),'path'))
+    }
+    if (preview.checks.length !== checkIds.length) {
+      panel.append(el('p',copy('Revise as exclusões e ajuste a seleção.','Review exclusions and adjust the selection.'),'callout'))
+      return
     }
     const needsConfirmation = preview.checks.some(check => check.requiresDependencyConfirmation)
     if (needsConfirmation) {
@@ -823,7 +913,9 @@ function mergeValidationPanel(task) {
       if (!note.value.trim()) invalid(copy('Informe o motivo da aprovação.','Enter an approval note.'),note)
       if (needsConfirmation && !confirmed) invalid(copy('Confirme os serviços de integração.','Confirm the integration services.'))
       await act(async()=>{
-        await api('task.merge-validation-run',{id:task.id,digest:preview.digest,note:note.value,confirmDependenciesReady:confirmed})
+        const digest = preview.digest
+        preview = null; running = true; panel.redraw()
+        await api('task.merge-validation-run',{id:task.id,checkIds:[...checkIds],digest,note:note.value,confirmDependenciesReady:confirmed})
         await inspect(task.id)
       })
     })
@@ -986,7 +1078,7 @@ function workspaceValidationPanel(task) {
     if (validation.packages === 'not_declared') panel.append(el('p',copy('O workspace não declara pacotes.','The workspace does not declare packages.')))
     if (sources[validation.dependencyOrigin]) panel.append(el('p',copy(...sources[validation.dependencyOrigin])))
     const list = el('ul')
-    const tools = {eslint:'ESLint',isolated:copy('Testes isolados','Isolated tests'),integration:copy('Testes de integração','Integration tests')}
+    const tools = Object.fromEntries(Object.entries(validationNames).map(([name,labels])=>[name,copy(...labels)]))
     for (const [name,check] of Object.entries(validation.checks || {})) {
       const row = el('li')
       const reason = reasons[check.reason] ? copy(...reasons[check.reason]) : check.reason
@@ -2630,7 +2722,7 @@ function evidenceForm(task) {
   const target = choices.length ? select(body,copy('Item de validação','Validation item'),[
     {id:'',label:copy('Registro avulso','Unlinked evidence')}, ...choices.map(item=>({id:item.id,label:validationLabel(item)})),
   ]) : null
-  const category = select(body,copy('Categoria','Category'),['unit','integration','typecheck','lint','migration','provider','manual'].map(id=>({id,label:id})))
+  const category = select(body,copy('Categoria','Category'),['unit','integration','typecheck','openapi','lint','migration','provider','manual'].map(id=>({id,label:validationNames[id] ? validationLabel({id}) : id})))
   const status = select(body,copy('Resultado','Result'),[
     {id:'passed',label:copy('Passou','Passed')}, {id:'code',label:copy('Falhou no código','Code failed')},
     {id:'environment',label:copy('Ambiente interrompeu a execução','Environment interrupted the run')},
@@ -2649,7 +2741,7 @@ function evidenceForm(task) {
     body.append(recipe)
     const update = () => {
       covers.checked = false; covers.parentElement.hidden = !target.value
-      const expected = {eslint:'lint',isolated:'unit',integration:'integration'}[target.value]
+      const expected = {eslint:'lint',isolated:'unit',integration:'integration',typecheck:'typecheck',openapi:'openapi'}[target.value]
       category.disabled = Boolean(expected)
       if (expected) category.value = expected
       const recipeDigest = selectedRecipeDigest()
@@ -2700,7 +2792,7 @@ function lifecycleActions(body,task,result,next=body){
   const utilities=active?advanced(group,'Outras ações da atividade'):group
   if(result.review)code(utilities,'Proveniência da revisão',result.review)
   utilities.append(button('Relatório e handoff',async()=>{const data=await api('task.report',{id:task.id});const output=modal('Relatório da atividade');code(output,'Ciclos, evidências e decisões',data)},'quiet'))
-  if(task.project?.testRecipes&&Object.keys(task.project.testRecipes).length){
+  if(configuredFocusedModes(task).length){
     utilities.append(button('Executar testes focados',()=>focusedTestsForm(task),'quiet'))
   }
   if(task.focusedTests?.length)code(utilities,'Testes focados registrados ('+task.focusedTests.length+')',task.focusedTests)
@@ -2821,9 +2913,15 @@ function renderCommitPlan(parent,plan){
   if(plan.summary)code(panel,'Contexto e verificações do planejamento',plan.summary)
   parent.append(panel);return panel
 }
+function configuredFocusedModes(task){
+  const current=task.target==='workspace'&&task.projectId
+    ? data.projects.find(item=>item.id===task.projectId)??task.project
+    : task.project
+  return ['isolated','integration'].filter(mode=>current?.testRecipes?.[mode])
+}
 function focusedTestsForm(task){
   const body=modal('Testes focados (isolado / integração)')
-  const available=Object.keys(task.project?.testRecipes||{}).map(id=>({id,label:id==='isolated'?'Isolado (bwrap · unitários)':'Integração (DB / Docker / rede local)'}))
+  const available=configuredFocusedModes(task).map(id=>({id,label:validationLabel({id})}))
   const mode=select(body,'Modo de execução',available,available[0]?.id||'isolated')
   const triageProviders=[{id:'',label:'Padrão da etapa test-triage'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'},{id:'codex',label:'Codex'},{id:'gemini',label:'Gemini (agy)'},{id:'claude',label:'Claude'}]
   const triageProvider=select(body,'Modelo para triagem de falhas (só executa se falhar)',triageProviders,'')

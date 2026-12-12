@@ -4,7 +4,7 @@ import { builtInCustomStages, customActivityFromSkill, validateCustomActivities,
 import { factoryProvider, factoryRouting, providerName, providerPolicy } from './provider-policy.mjs'
 import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting } from './provider-routing.mjs'
 import { readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
-import { previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
+import { appendTestEvidence, previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
 import { MergeValidation, recordedReviewBaseline } from './merge-validation.mjs'
 import { buildAgentContext } from './agent-context.mjs'
 import { DashboardCache, dashboardTask } from './dashboard-cache.mjs'
@@ -92,7 +92,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const workflows = new Workflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
   const workspaceDependencies = workflows.workspaceDependencies
   const mergeValidation = new MergeValidation(store,workflows)
-  function handoffFor(task, observeWorkspace) {
+  function completedReceiptFor(task) {
     let receipt
     let deliveryId = task.organization?.deliveryId
     if (!deliveryId && task.target === 'workspace' && task.finalDigest &&
@@ -104,7 +104,11 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       try { receipt = store.get('deliveries',deliveryId) }
       catch (error) { if (error.code !== 'ENOENT') throw error }
     }
-    if (receipt?.taskId === task.id && receipt.status === 'completed' && receipt.baseline) {
+    if (receipt?.taskId === task.id && receipt.status === 'completed' && receipt.baseline) return receipt
+  }
+  function handoffFor(task, observeWorkspace) {
+    const receipt = completedReceiptFor(task)
+    if (receipt) {
       return handoffSummary(task, {reviewedBaseline:receipt.baseline, testRecipesAtDelivery:receipt.testRecipesAtDelivery, observeWorkspace})
     }
     return handoffSummary(workspaceDependencies.withCurrentTestRecipes(task), {observeWorkspace})
@@ -313,7 +317,11 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       }
       case 'project.test-recipes': {
         const project = store.get('projects', input.id)
-        const { recipes, digest: recipeDigest } = validateTestRecipes(input.recipes ?? input)
+        const {id:projectId, recipes:declared, expectedDigest, ...flat} = input
+        assert(project.id === projectId && (expectedDigest === undefined || expectedDigest === (project.testRecipesDigest ?? null)),
+          'Project recipes changed. Refresh the project before saving.')
+        assert(declared === undefined || Object.keys(flat).length === 0, 'Supply one validation recipe collection.')
+        const { recipes, digest: recipeDigest } = validateTestRecipes(declared === undefined ? flat : declared)
         return store.put('projects', { ...project, testRecipes: recipes, testRecipesDigest: recipeDigest })
       }
       case 'task.validation-check': {
@@ -334,7 +342,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         assert(!busy(),'Wait until the activity stops.')
         return workspaceDependencies.approve(task,input,busy)
       }
-      case 'task.merge-validation-preview': return mergeValidation.preview(input.id)
+      case 'task.merge-validation-preview': return mergeValidation.preview(input.id, input.checkIds)
       case 'task.merge-validation-run': return mergeValidation.run(input)
       case 'task.tests.preview': {
         const task = workspaceDependencies.withCurrentTestRecipes(store.get('tasks', input.id))
@@ -372,7 +380,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           'Workspace validation inputs changed during focused tests. Generate a new preview.')
           const canReuseForReview = mode === 'isolated' && observedBaseline === activityBaseline
           const compact = saveTestReport(store,observedTask,outcome,(canReuseForReview && readinessIdentity) || outcome.digest)
-          const history = [...(latest.focusedTests || []).slice(-19), compact]
+          const history = appendTestEvidence(latest.focusedTests, compact, task, completedReceiptFor(latest))
           store.put('tasks', { ...latest, focusedTests: history, ...(canReuseForReview ? { testEvidence: compact } : {}), updatedAt: now() })
           const {scope, status, exitCode, durationMs, paths, reportId, attemptReportId, validationIdentity, failureKind, reason} = compact
           store.event(latest, 'focused_tests', {mode, scope, status, exitCode, durationMs, paths, reportId,
@@ -555,7 +563,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'project.prepare': return projectSetup.prepare(input)
       case 'project.setup-preview': return projectSetup.preview(input)
       case 'project.setup': return projectSetup.save(input)
-      case 'project.save': return projects.save(input)
+      case 'project.save': return projects.save({...input, testRecipes:undefined})
       case 'settings.notifications': {
         assert(typeof input.enabled === 'boolean', 'Escolha se deseja receber notificações no desktop.')
         if (input.enabled) {
