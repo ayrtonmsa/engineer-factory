@@ -1861,7 +1861,7 @@ test('commit delivery accepts two approved multiline messages and a ticket in th
   const cwd = sut.workspace.path
   const branch = 'feature/FIX-42'
   git(cwd, ['switch', '-c', branch])
-  git(cwd, ['config', '--local', 'i18n.commitEncoding', 'UTF-8'])
+  git(cwd, ['config', '--local', 'i18n.commitEncoding', 'ISO-8859-1'])
   git(cwd, ['config', '--local', 'i18n.logOutputEncoding', 'ISO-8859-1'])
   writeFileSync(join(cwd, 'file.txt'), 'after')
   writeFileSync(join(cwd, 'migration.sql'), 'select 1;\n')
@@ -1872,7 +1872,7 @@ test('commit delivery accepts two approved multiline messages and a ticket in th
   sut.app.store.put('tasks', { ...task, branch })
   const trailer = 'Co-Authored-By: Fixture Contributor <coauthor@example.invalid>'
   const firstBody = `\n\nExplain the café fixture change.\n  Preserve this indentation.\n\n${trailer}`
-  const secondMessage = `chore: add a migration\n\nExplain the second group.\n\n\n# Keep this comment in the approved message.\n\n${trailer}`
+  const secondMessage = `chore: add a migration\n\nExplain the second café fixture group.\n\n\n# Keep this comment in the approved message.\n\n${trailer}`
   const plan = await sut.app.command('git.plan', { taskId: task.id, groups: [
     { message: `fix: update fixture \t${firstBody}\n\n`, paths: ['file.txt'] },
     { message: secondMessage, paths: ['migration.sql'] },
@@ -1883,9 +1883,13 @@ test('commit delivery accepts two approved multiline messages and a ticket in th
   assert.equal(shas.length, 2)
   assert.deepEqual(delivery.completed.map(commit => commit.sha), shas)
   assert.deepEqual(delivery.completed.map(commit => commit.subject), ['fix(FIX-42): update fixture', 'chore: add a migration'])
-  assert.deepEqual(shas.map(sha => git(cwd, ['show', '-s', '--encoding=UTF-8', '--format=%B', sha])), [
-    `fix(FIX-42): update fixture${firstBody}`, secondMessage,
-  ])
+  const messages = [`fix(FIX-42): update fixture${firstBody}`, secondMessage]
+  assert.deepEqual(shas.map(sha => git(cwd, ['show', '-s', '--encoding=UTF-8', '--format=%B', sha])), messages)
+  for (const [index, sha] of shas.entries()) {
+    const commit = git(cwd, ['cat-file', 'commit', sha])
+    assert.equal(commit.slice(commit.indexOf('\n\n') + 2), messages[index])
+  }
+  assert.equal(git(cwd, ['config', '--local', '--get', 'i18n.commitEncoding']), 'ISO-8859-1')
 })
 
 test('a changed commit body blocks the next group and an approved retry', async t => {

@@ -29,7 +29,7 @@ import { snapshot, diagnose, checkoutReference, defaultStageSkills, expectedImpl
 import { analysisSkills, validateFeatureAnalysis, splitCandidate } from './feature-analysis.mjs'
 import { triageSchema, triagePrompt, triageResult } from './backlog-triage.mjs'
 import { stagePrompt, analysisResultSchema, documentationCheckSchema, workspaceProposalSchema, reviewResultSchema } from './model.mjs'
-import { proposalBaseHashes, frozenBaseHashes, buildProposal, prepareProposal, decideProposal, assertProposalPath, proposalDigest } from './proposals.mjs'
+import { proposalBaseHashes, frozenBaseHashes, bindProposalBaseHashes, buildProposal, prepareProposal, decideProposal, assertProposalPath, proposalDigest } from './proposals.mjs'
 import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, remediationTail } from './documentation.mjs'
 import { runtimeIdentity } from './runtime.mjs'
 import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, separateQualityCorroboration } from './stage-contract.mjs'
@@ -643,9 +643,11 @@ export class Workflows {
       let schema = analysisSkills[task.stage] ? analysisResultSchema : undefined
       if (task.stage === 'documentation-check') schema = documentationCheckSchema
       const customStep = isSkillStage(task.stage) ? currentCustomStep(task, task.stage) : null
-      const customWrite = isCustomWriteStage(task, task.stage)
+      const workspaceWriteStage = ['execute','remediate','simplify','openapi','documentation'].includes(task.stage) ||
+        isCustomWriteStage(task, task.stage)
       const customRead = isCustomReadStage(task, task.stage)
-      if (task.target === 'workspace' && task.plan?.approval && (['execute','remediate','simplify','openapi','documentation'].includes(task.stage) || customWrite)) {
+      const workspaceProposal = task.target === 'workspace' && task.plan?.approval && workspaceWriteStage
+      if (workspaceProposal) {
         const allowed = proposalPaths(task)
         const paths = task.pendingOutput ? allowed.filter(path => task.pendingOutput.missing.includes(path)) : allowed
         promptTask = { ...task, proposalBaseHashes: proposalBaseHashes(task, paths) }
@@ -723,10 +725,12 @@ export class Workflows {
       const priorClaims = (previousInvalid?.claimedPaths || []).filter(path => !task.pendingOutput || task.pendingOutput.missing.includes(path))
       const planning = task.stage === 'plan'
       const documentationCheck = task.stage === 'documentation-check'
-      const checkExecution = (['execute','simplify','remediate','documentation','openapi'].includes(task.stage) || customWrite) && task.contractVersion >= 2 && task.plan?.approval && task.plan.approval.digest === task.plan.digest
+      const checkExecution = workspaceWriteStage && task.contractVersion >= 2 &&
+        task.plan?.approval && task.plan.approval.digest === task.plan.digest
       const recovered = task.stage === 'execute' && checkExecution && !task.pendingOutput && !task.proposalIds.length
         ? this.recoverRepeatedDeletions(task) : null
       for (let repair = 0; repair < 2; repair++) {
+        const reusedOutcome = repair === 0 ? recovered : null
         let countedUsage = 0
         try {
         const goalText = triage
@@ -737,10 +741,9 @@ export class Workflows {
         const reviewPaths = promptTask.requiredReviewPaths || promptTask.writablePaths || task.plan?.paths || []
         const relatedTests = routing.project.provider && routing.project.provider !== 'codex' && ['quality','review'].includes(task.stage)
           ? [...new Set((promptTask.changeEvidence?.testCandidates || []).map(item => item.path))].filter(path => !reviewPaths.includes(path)).slice(0, 6) : []
-        const reuse = !repair && recovered
-        const attemptId = reuse ? null : id()
+        const attemptId = reusedOutcome ? null : id()
         if (attemptId) this.store.event(task, 'runtime_selected', { ...requestedRuntime, attemptId })
-        outcome = reuse || await this.model.run({ project: routing.project, evidence:{packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
+        outcome = reusedOutcome ?? await this.model.run({ project: routing.project, evidence:{packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
           prompt: prompt + correction, onEvent: event => {
             this.store.event(task, 'model', event)
             if (event.type !== 'usage') return
@@ -768,7 +771,15 @@ export class Workflows {
         outcome.contextMetrics = { promptCharacters: (prompt + correction).length }
         assert(!controller.signal.aborted, 'Operation interrupted.')
         assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during the read-only stage.')
-        if (outcome !== recovered && !countedUsage) task.tokens += (outcome.usage?.input_tokens || 0) + (outcome.usage?.output_tokens || 0)
+        if (!reusedOutcome && !countedUsage) task.tokens += (outcome.usage?.input_tokens || 0) + (outcome.usage?.output_tokens || 0)
+        // Persist the binding with this response so resuming only missing paths keeps the earlier bases.
+        if (workspaceProposal && !reusedOutcome) {
+          const bound = bindProposalBaseHashes(outcome.result, promptTask.proposalBaseHashes)
+          if (bound !== outcome.result) {
+            outcome.originalResult ??= outcome.result
+            outcome.result = bound
+          }
+        }
         const coverageCheck = task.contractVersion >= 2 && ['quality','review'].includes(task.stage)
         if (!documentationCheck && !checkExecution && !planning && !coverageCheck) break
         try {
@@ -787,7 +798,7 @@ export class Workflows {
           if (checkExecution) {
             const normalized = normalizeRepeatedDeletions(outcome.result)
             if (normalized !== outcome.result) {
-              outcome.originalResult = outcome.result
+              outcome.originalResult ??= outcome.result
               outcome.result = normalized
             }
           }
@@ -985,7 +996,7 @@ export class Workflows {
         task.understanding = { ...report, paths: result.paths, baseline: task.baseline, instructionDigest: frozen.digest, at: now() }
         if (task.target !== 'read' && result.findings.some(item => item.severity === 'required')) task.status = 'awaiting_findings_decision'
         else this.next(task)
-      } else if (['execute', 'remediate', 'simplify', 'openapi', 'documentation', 'propose'].includes(task.stage) || customWrite) {
+      } else if (workspaceWriteStage || task.stage === 'propose') {
         if (task.stage === 'simplify') assert(result.summary.trim(), 'Explain simplifications or the no-change decision.')
         if (task.target === 'instructions') assert(snapshot(task.project, task.profile === 'onboarding').digest === frozen.digest, 'Instruction source changed. Create a new analysis before proposing updates.')
         const root = task.target === 'instructions' ? task.project.instructionsRoot : task.cwd

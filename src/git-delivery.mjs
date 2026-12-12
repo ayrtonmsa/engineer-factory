@@ -209,7 +209,7 @@ export class GitDelivery {
         const group=record.groups[index],before=hashes(),parent=git(task.cwd,['rev-parse','HEAD'])
         assert(JSON.stringify(inventory())===JSON.stringify([...record.groups.slice(index).flatMap(g=>g.paths),...excluded.map(item=>item.path)].sort()),'Remaining file inventory changed.')
         hookGit(task.cwd,record.hooks,['--literal-pathspecs','add','--',...group.paths])
-        measure('git_commit',['commit','--cleanup=verbatim','-m',normalizeCommitMessage(group.message)],index)
+        measure('git_commit',['-c','i18n.commitEncoding=UTF-8','commit','--cleanup=verbatim','-m',normalizeCommitMessage(group.message)],index)
         const sha = git(task.cwd, ['rev-parse', 'HEAD'])
         const message = readMessage(sha)
         const { subject } = message
