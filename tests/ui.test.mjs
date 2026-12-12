@@ -990,6 +990,120 @@ for (const [locale, saveLabel, confirmation] of [
   })
 }
 
+for (const locale of ['pt-BR', 'en']) {
+  test('manual connection registration and fixed CLI reads are explicit in ' + locale, async t => {
+    const en = locale === 'en', label = (pt, english) => en ? english : pt
+    let selected = false, disconnected = false
+    const sut = await makeSut(t, { state: { settings: { locale, concurrency: 2 } }, commands: {
+      'connector.profiles': () => [{ profileId: 'demo', kind: 'cli', account: 'demo-user', revision: 'profile-v1', connection: selected && !disconnected ? { id: 'local_demo', status: 'connected', revision: 'verified', readTools: [] } : null }],
+      'connector.select': input => { assert.deepEqual(input, { profileId: 'demo', revision: 'profile-v1' }); selected = true; return { id: 'local_demo', status: 'not_verified', revision: 'selected', readTools: [] } },
+      'connector.connect': input => { assert.deepEqual(input, { id: 'local_demo', revision: 'selected' }); return { status: 'connected', revision: 'verified', tools: [{ name: 'listIssues', parameters: [] }], readTools: [] } },
+      'connector.tools': input => { assert.deepEqual(input, { id: 'local_demo', revision: 'verified', readTools: ['listIssues'] }); return { revision: 'allowed', readTools: input.readTools } },
+      'connector.read': input => { assert.deepEqual(input, { id: 'local_demo', revision: 'allowed', tool: 'listIssues' }); return { text: '<img src=x> fixture issues' } },
+      'connector.disconnect': input => { assert.deepEqual(input, { id: 'local_demo', revision: 'allowed' }); disconnected = true; return { status: 'not_verified' } },
+    } })
+    await sut.navigate('connections')
+    await sut.click(label('Adicionar conexão', 'Add connection'))
+    await sut.click(label('Conta CLI', 'CLI account'))
+    const dialog = sut.document.querySelector('dialog')
+    assert.match(dialog.textContent, /connection-profiles.json/)
+    assert.match(dialog.textContent, /demo-user/)
+    assert.equal(dialog.querySelector('[name=executable], [name=args], input[type=password]'), null)
+    await sut.click(label('Atualizar perfis', 'Refresh profiles'))
+    assert.equal(sut.calls.some(item => item.command === 'connector.connect'), false)
+    await sut.click(label('Selecionar perfil', 'Select profile'))
+    await sut.click(label('Testar / conectar', 'Test / connect'))
+    const checkbox = dialog.querySelector('input[type=checkbox]')
+    assert.equal(checkbox.checked, false)
+    assert.equal(sut.calls.some(item => item.command === 'connector.read'), false)
+    checkbox.checked = true
+    await sut.click(label('Salvar leituras selecionadas', 'Save selected reads'))
+    await sut.click(label('Executar leitura', 'Run read'))
+    assert.match(dialog.textContent, /fixture issues/)
+    assert.equal(dialog.querySelector('img'), null)
+    await sut.click(label('Desconectar', 'Disconnect'))
+    assert.equal(disconnected, true)
+    assert.doesNotMatch(dialog.textContent, /fixture issues/)
+  })
+}
+
+for (const locale of ['pt-BR', 'en']) {
+  test('legacy MCP environment recovery is explicit and requires a fresh check in ' + locale, async t => {
+    const en = locale === 'en', label = (pt, english) => en ? english : pt
+    const connector = { id: 'legacy', kind: 'mcp', name: 'Legacy MCP', endpoint: 'https://mcp.example.com/mcp', tokenEnv: 'MCP_TOKEN', readTools: ['listIssues'], taskTool: 'listIssues', taskArguments: { id: '$url' }, ...(en ? { revision: 'failed-check' } : {}) }
+    const tokenEnv = 'EF_CONNECTION_LEGACY_FIXTURE'
+    const sut = await makeSut(t, { state: { connectors: [connector], settings: { locale, concurrency: 2 } }, commands: {
+      'connector.rebind': input => {
+        Object.assign(connector, { tokenEnv: input.tokenEnv, revision: 'recovered', readTools: [], connection: { status: 'not_verified' } })
+        return { status: 'not_verified', revision: 'recovered', readTools: [] }
+      },
+      'connector.connect': () => ({ status: 'connected', revision: 'verified', tools: [], readTools: [] }),
+    } })
+    await sut.navigate('connections')
+    const recover = label('Recuperar referência de ambiente', 'Recover environment reference')
+    const replace = label('Substituir referência', 'Replace reference')
+    await sut.click(recover)
+    const dialog = sut.document.querySelector('dialog')
+    assert.ok(dialog.textContent.includes(connector.endpoint))
+    assert.equal(dialog.querySelector('[name=endpoint]'), null)
+    assert.equal(dialog.querySelector('input[type=password]'), null)
+    const reference = dialog.querySelector('[name=tokenEnv]')
+    assert.equal(reference.value, '')
+    reference.value = 'MCP_TOKEN'
+    await sut.click(replace)
+    assert.equal(sut.calls.some(item => item.command === 'connector.rebind'), false)
+    reference.value = tokenEnv
+    await sut.click(replace)
+    assert.deepEqual(sut.calls.filter(item => item.command === 'connector.rebind').map(item => item.input), [{ id: 'legacy', revision: en ? 'failed-check' : null, tokenEnv }])
+    assert.equal(sut.calls.some(item => ['connector.save', 'connector.connect', 'connector.tools', 'connector.read'].includes(item.command)), false)
+    assert.equal(dialog.open, false)
+    assert.equal([...sut.document.querySelectorAll('button')].some(node => node.textContent === recover), false)
+    await sut.click(label('Verificar / autorizar', 'Verify / authorize'))
+    assert.deepEqual(sut.calls.find(item => item.command === 'connector.connect').input, { id: 'legacy', revision: 'recovered' })
+  })
+}
+
+test('environment recovery is unavailable for OAuth, current bindings and specialized connectors', async t => {
+  const connectors = [null, 'EF_CONNECTION_DEMO', 'MCP_TOKEN'].map((tokenEnv, index) => ({ id: 'fixture-' + index, kind: index === 2 ? 'linear' : 'mcp', name: 'Fixture', endpoint: 'https://mcp.example.com/mcp', tokenEnv, readTools: [] }))
+  const sut = await makeSut(t, { state: { connectors } })
+  await sut.navigate('connections')
+  assert.equal([...sut.document.querySelectorAll('button')].some(node => node.textContent === 'Recuperar referência de ambiente'), false)
+})
+
+test('manual remote setup keeps OAuth separate from environment references and registration', async t => {
+  const sut = await makeSut(t, { commands: {
+    'connector.save': input => ({ ...input, id: 'manual', revision: 'one', connection: { status: 'not_verified' } }),
+    'connector.disconnect': () => ({ status: 'not_verified' }),
+  } })
+  await sut.navigate('connections'); await sut.click('Adicionar conexão'); await sut.click('MCP remoto · HTTPS')
+  const dialog = sut.document.querySelector('dialog')
+  const endpoint = dialog.querySelector('[name=endpoint]'), reference = dialog.querySelector('[name=tokenEnv]')
+  assert.equal(endpoint.value, '')
+  assert.equal(reference.parentElement.hidden, true)
+  assert.equal(dialog.querySelector('input[type=password]'), null)
+  endpoint.value = 'https://mcp.example.com/mcp'
+  await sut.click('Cadastrar servidor')
+  assert.equal(sut.calls.some(item => item.command === 'connector.connect'), false)
+  assert.deepEqual(sut.calls.find(item => item.command === 'connector.save').input, { kind: 'mcp', name: '', endpoint: endpoint.value })
+  await sut.click('Testar / conectar')
+  assert.equal(dialog.querySelector('a').href, 'https://provider.example/authorize')
+  await sut.click('Desconectar')
+  assert.deepEqual(sut.calls.find(item => item.command === 'connector.disconnect').input, { id: 'manual' })
+})
+
+test('empty and invalid private registries offer terminal recovery without starting a client', async t => {
+  let invalid = false
+  const sut = await makeSut(t, { commands: { 'connector.profiles': () => { if (invalid) throw new Error('private diagnostic'); return [] } } })
+  await sut.navigate('connections'); await sut.click('Perfis MCP locais')
+  const dialog = sut.document.querySelector('dialog')
+  assert.match(dialog.textContent, /Nenhum perfil/)
+  invalid = true
+  await sut.click('Atualizar perfis')
+  assert.match(dialog.textContent, /Registro inválido/)
+  assert.doesNotMatch(dialog.textContent, /private diagnostic/)
+  assert.equal(sut.calls.some(item => item.command === 'connector.connect'), false)
+})
+
 test('connector authorization is shown as an operator link, not automatically followed', async t => {
   const sut = await makeSut(t, { state: { connectors: [{ id: 'connector', name: 'Fixture MCP', kind: 'mcp', endpoint: 'https://provider.example/mcp', readTools: [] }] } })
   await sut.navigate('connections'); await sut.click('Verificar / autorizar')

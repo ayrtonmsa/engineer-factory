@@ -48,6 +48,7 @@ import { Projects, inspectProjectHooks, diagnose, snapshot, checkoutReference } 
 import { Model, intentSchema } from './model.mjs'
 import { Workflows } from './workflows.mjs'
 import { Connectors } from './connectors.mjs'
+import { fields as connectionFields } from './connection-profiles.mjs'
 import { profiles } from './profiles.mjs'
 import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
@@ -736,13 +737,30 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'feedback.save': return saveFeedback(store, input)
       case 'feedback.list': return store.list('feedback').filter(value => value.projectId === input.projectId)
       case 'history.import': return importHistory(store, input.projectId, input.directory)
+      case 'connector.profiles': {
+        connectionFields(input, [])
+        return connectors.profiles.profiles()
+      }
+      case 'connector.select': return connectors.profiles.select(input)
+      case 'connector.disconnect': return connectors.manual('disconnect', input)
+      case 'connector.rebind': return connectors.manual('rebind', input)
       case 'connector.save': return connectors.save(input)
-      case 'connector.connect': return connectors.connect(input.id)
+      case 'connector.connect': {
+        connectionFields(input, ['id', 'revision'])
+        if (typeof input.id === 'string' && input.id.startsWith('local_')) return connectors.manual('connect', input)
+        return connectors.connect(input.id, input.revision)
+      }
       case 'connector.jira.configure': return connectors.configureJira(input)
       case 'connector.resolve': return connectors.resolve(input.id, input.url)
-      case 'connector.read': return connectors.read(input.id, input)
+      case 'connector.read': {
+        if (typeof input.id === 'string' && input.id.startsWith('local_')) return connectors.manual('read', input)
+        if (input.id !== 'github-account') connectors.record(input.id)
+        return connectors.read(input.id, input)
+      }
       case 'connector.tools': {
-        const connector = store.get('connectors', input.id)
+        if (typeof input.id === 'string' && input.id.startsWith('local_')) return connectors.manual('tools', input)
+        const connector = connectors.record(input.id)
+        if (connector.kind === 'mcp') return connectors.manual('tools', input)
         assert(Array.isArray(input.readTools) && input.readTools.every(name => /^(get|list|search|fetch|read)(?:$|[A-Z_])/.test(name)), 'Select read tool names from discovery.')
         delete connector.jiraSite
         connector.readTools = input.readTools
@@ -759,7 +777,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'local.jira': {
         const candidate=await local.jiraSelection(input)
         const existing=store.list('connectors').find(item=>item.kind==='jira'&&item.endpoint===candidate.endpoint&&item.tokenEnv===candidate.tokenEnv)
-        return existing || connectors.save({kind:'jira',name:'Jira · ambiente local',endpoint:candidate.endpoint,tokenEnv:candidate.tokenEnv})
+        return existing || connectors.save({kind:'jira',name:'Jira · ambiente local',endpoint:candidate.endpoint,tokenEnv:candidate.tokenEnv}, true)
       }
       case 'auth.verify': return local.verify(input.kind)
       case 'connector.endpoint': return connectors.correctJiraEndpoint(input.id)
@@ -829,6 +847,6 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
   return { store, projects, workflows, connectors, command,
-    isIdle: () => mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
-    close: () => { for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+    isIdle: () => connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
+    close: () => { connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
 }

@@ -124,6 +124,12 @@ Engineer Factory shines most when you treat it as a **parallel engineering contr
 | **Claude Code** | `claude` CLI | **Validated** | Validated live across all activity profiles, delivery planning, test triage and Factory Reviews. Requires `claude auth login` with extra usage disabled on Linux file-backed OAuth sessions, supports approved PNG/JPEG/WebP attachments, and uses native hook settings. |
 | **OpenAI-compatible** | Ollama / vLLM / HTTP | **Partially validated (Ollama)** | Live-validated on local Ollama (`qwen2.5-coder:7b`) for `readiness`, structured `test-triage`, and read-only `question`; full multi-stage `plan`/`execute`/`code-review` flows require larger context windows than Ollama's 4096-token default and stronger models than 7B (recommended for lightweight stages while keeping Codex/Gemini as primary). Configure in **Connections → Local / OpenAI-compatible endpoint** (or via `ENGINEER_FACTORY_OPENAI_BASE_URL`, `ENGINEER_FACTORY_OPENAI_MODEL`, and optional `ENGINEER_FACTORY_OPENAI_API_KEY`). Requires HTTPS or loopback HTTP, runs read-only with tools disabled. |
 
+### Manual connections
+
+Open **Connections → Add connection** (`Conexões → Adicionar conexão`) to register a generic remote Streamable HTTP MCP server with OAuth or an authorized environment reference, select a local stdio MCP server or verify a native CLI account. Discover compatible reads, approve the ones you trust and run them explicitly. These connections do not change worker routing or grant agents additional tools.
+
+Local clients use fixed commands in an operator-owned private registry. The browser selects registered profiles and never accepts executable definitions or raw credentials. See [Add a manual connection](docs/HOW_TO_USE.md#c-add-a-manual-connection), [Private connection profiles](docs/OPERATIONS.md#private-connection-profiles) and the [command contract](docs/API_CONTRACT.md#manual-mcp-and-cli-connections) for setup, examples and compatibility limits.
+
 ### Installation and routing
 
 - **Optional dependencies.** The Factory pins `@openai/codex-sdk` to `0.177.1`. A normal `pnpm install --frozen-lockfile` or `npm ci` includes the optional SDK and its CLI. Use `npm ci --omit=optional` if you do not need Codex.

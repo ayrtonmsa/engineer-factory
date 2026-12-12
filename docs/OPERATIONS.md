@@ -8,6 +8,102 @@ Implementation writes require an owned clone or linked worktree. Project instruc
 
 A single-server lock protects each data directory. Workspace locks coordinate this application's instances for the same local user, but cannot stop manual editors or other tools. External edits invalidate reviewed baselines and approvals.
 
+## Private connection profiles
+
+The operator maintains `connection-profiles.json` directly under the initialized Factory data directory. Keep the registry, working directories and native account state outside version control. Use the same data root and operating-system account as the running instance. The browser can list and select profiles but cannot edit executable definitions. These instructions assume a POSIX environment.
+
+### Register a local client
+
+1. Choose a trusted, non-interactive executable outside registered projects and workspaces. Review its behavior, configuration sources and every fixed argument. A read-like name cannot guarantee that a program is harmless. Do not use a shell, an interpreter with inline code or a project-controlled launcher to implement a profile.
+2. In a terminal, change to the existing private data directory. Confirm its ownership and permissions before editing. Preserve existing entries and merge only the profiles and bindings you need. The following example prepares two separate working directories for fictional clients.
+
+```sh
+umask 077
+mkdir -p connection-work/demo-cli connection-work/demo-mcp
+chmod 700 connection-work connection-work/demo-cli connection-work/demo-mcp
+${EDITOR:-vi} connection-profiles.json
+chmod 600 connection-profiles.json
+```
+
+3. Adapt this synthetic registry to the actual clients. Replace the example executable paths before refreshing. Omit unused profiles and bindings. Keep `profiles` as an empty array for a registry containing only remote bindings.
+
+```json
+{
+  "version": 1,
+  "profiles": [
+    {
+      "id": "demo-cli",
+      "kind": "cli",
+      "account": "demo-user",
+      "executable": "/opt/example/bin/account-client",
+      "args": [],
+      "cwd": "demo-cli",
+      "env": [],
+      "status": ["auth", "status", "--json"],
+      "reads": [
+        {"name": "listIssues", "args": ["issues", "list", "--json"]}
+      ]
+    },
+    {
+      "id": "demo-mcp",
+      "kind": "stdio",
+      "account": "demo-user",
+      "executable": "/opt/example/bin/mcp-server",
+      "args": ["--stdio"],
+      "cwd": "demo-mcp",
+      "env": ["EF_CONNECTION_DEMO_CONFIG"]
+    }
+  ],
+  "bindings": [
+    {
+      "endpoint": "https://mcp.example.com/mcp",
+      "tokenEnv": "EF_CONNECTION_EXAMPLE"
+    }
+  ]
+}
+```
+
+4. Make every listed environment variable available to the Factory process through your private launch environment. Restart the instance through its normal lifecycle if the process environment has changed. Registry-only edits can be picked up with **Connections → Add connection → Local MCP · stdio** or **CLI account → Refresh profiles**. Refresh does not launch a client.
+
+### Registry requirements
+
+- Use UTF-8 JSON, version `1`, at most 128 KiB, up to 32 profiles and up to 32 optional bindings. Unknown fields, duplicate profile IDs and duplicate normalized endpoint bindings are rejected. A missing registry represents an empty catalog.
+- The data root, `connection-work`, each selected working directory and the registry must belong to the current user with no group or other permissions. Use mode `0700` for directories and `0600` for the regular, single-link registry file. Use real paths without symbolic links. `cwd` is a directory identifier under `connection-work`, never a browser-supplied path.
+- Use unique profile IDs and directory identifiers matching `^[a-z][a-z0-9_-]{0,47}$`. Account labels match `^[A-Za-z0-9][A-Za-z0-9_.@+-]{0,95}$`. IDs and account labels appear in the UI. Keep them free of secrets.
+- Each executable must be an absolute, canonical, single-link regular file with execute permission, owned by the operator or root and without group or other write permission. Its parent directories must also have trusted ownership and permissions. The validator allows root-owned sticky shared directories. Keep the working directory private and separate from project content.
+- `args` is the fixed argument prefix. CLI profiles append either the nonempty `status` array or the selected read's nonempty `args` array. Each array allows up to 32 strings of up to 512 characters without NUL or line breaks. CLI profiles require 1–24 uniquely named reads. Use supported read names such as `listIssues` or `get_issue`. Never put credentials in arguments.
+- `env` allows up to eight distinct names matching `^EF_CONNECTION_[A-Z][A-Z0-9_]{0,63}$`. Every listed value must be present and nonempty. The child receives only these variables. Do not rely on inherited `HOME`, `PATH` or a shell. Choose a client that can find its private configuration in this environment. The Factory runs the executable directly with its fixed arguments and working directory. This is a trust boundary for the operator, not an operating-system sandbox.
+
+### Native CLI authentication
+
+Sign in with the client's own interactive command in a separate operator terminal, using the same private account configuration that the fixed commands will see. For the fictional client above the login command would be `/opt/example/bin/account-client auth login`. Never put the login command in `status` or `reads`.
+
+The fixed status command must exit successfully and print JSON such as `{"authenticated":true,"account":"demo-user"}` to stdout. A version check, a zero exit code alone or a different account cannot establish access. A client that cannot report this identity in the required format is incompatible with the generic CLI check. CLI stdin and stderr are ignored. Both status and read stdout are limited to 64 KiB per invocation. The check runs again before every read.
+
+Stdio servers must speak MCP over stdin and stdout without interactive prompts. Stdio output is limited to 512 KiB and 128 messages per transport. Server-initiated requests are rejected. The Factory attempts to stop the subprocess group when the operation ends or is cancelled. Only trust clients whose startup and discovery behavior you understand.
+
+### Remote environment references and OAuth
+
+For an environment-backed remote connection, bind the exact normalized endpoint, including its path, to an approved variable name in `bindings`. The example uses `EF_CONNECTION_EXAMPLE`. Supply its value privately to the Factory process and enter only the name in the browser. Generic remote access rechecks the binding before using the bearer credential. New manual Jira or Linear registrations with a token reference also require a matching binding. Avoid sharing a variable across unrelated destinations.
+
+For generic OAuth, omit the environment reference and use the authorization link from an explicit connection check. The public HTTPS endpoint must resolve to public IPv4 addresses on the default HTTPS port. Generic transport and OAuth requests must stay on that origin. Redirects, compressed responses, IPv6-only destinations and separate OAuth origins are unsupported. Complete the callback and verify access again. See the [manual connection contract](API_CONTRACT.md#manual-mcp-and-cli-connections) for request and output limits.
+
+### Recover a legacy remote MCP environment reference
+
+Use this procedure for an existing generic remote MCP connection whose saved variable name predates the `EF_CONNECTION_*` requirement, such as `MCP_TOKEN`. Recover the existing registration to keep its ID, endpoint and task mapping. A new registration starts without a task mapping.
+
+1. Open **Recover environment reference** on the existing connection and confirm the displayed endpoint, including its path. This action is available only for an incompatible saved environment reference.
+2. In the private `connection-profiles.json`, add or update the `bindings` entry for that exact normalized endpoint. Use a variable name matching `^EF_CONNECTION_[A-Z][A-Z0-9_]{0,63}$`, such as `EF_CONNECTION_EXAMPLE`. Supply its value privately to the Factory process. Keep the value out of the registry, browser and command input.
+3. Enter only the authorized variable name and choose **Replace reference**. The browser sends `connector.rebind` with the existing ID, the displayed revision and the new variable name. For an older record without a revision, it sends an explicit `null`. If the connection changed, refresh and review the current registration before retrying. If an operation is active, wait for it to finish.
+4. Choose **Verify / authorize** and review the newly discovered tools. Save the intended reads again, including the mapped task tool if it remains eligible and you need task imports. Replacing the reference clears stored OAuth credentials, pending authorization, the previous catalog and read permissions. The preserved task mapping can be used only after the required tool is verified and selected again.
+
+### Recovery and revocation
+
+- If the registry is invalid, check JSON structure, ownership, permissions, executable paths, private directories and every profile and binding. One invalid entry rejects the entire registry. A failed profile refresh revokes existing local selections. Correct the registry, refresh and select the profiles again.
+- A changed profile, replaced executable or recreated working directory can invalidate its revision. Refresh after edits, verify the intended account and select the reads again. If CLI authentication fails, use the native terminal client to inspect or renew the intended session privately.
+- If a catalog changes or a read fails, reopen the connection and verify it again. Review the current tools before saving a new selection. Do not broaden permissions to work around an incompatible schema or oversized response.
+- Use **Disconnect** before retiring a profile or remote binding. Disconnect clears Factory access and pending OAuth state for that connection. Remove any obsolete registry entry separately. Native logout and provider-side revocation remain operator actions. Keep credentials, authorization links and raw diagnostics out of support reports and Git.
+
 ## Instructions and project preparation
 
 Branch-based sources read committed instructions from the selected local ref. New activities capture its current contents; existing activities retain their snapshots. Folder-based sources also include selected uncommitted files. Neither mode silently falls back to another checkout.
