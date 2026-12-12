@@ -8,6 +8,7 @@ import {extname,join} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {createRequire} from 'node:module'
 import {digest} from '../src/files.mjs'
+import {nativeEffort} from '../src/model-policy.mjs'
 import {cases,inputFor,assess,schema} from './fixtures.mjs'
 
 const exec=promisify(execFile)
@@ -31,6 +32,28 @@ export function readSavedOpenAiCompatible(root){
   const file=join(root,'settings','openai-compatible.json')
   if(!existsSync(file))return null
   try{return validateOpenAiCompatibleSettings(JSON.parse(readFileSync(file,'utf8')))}catch{return null}
+}
+function openaiCompatibleIdentity({baseUrl,model}){
+  return digest([baseUrl,model])
+}
+export class EndpointChangedError extends Error {
+  constructor(){super('The authorized endpoint changed or is no longer configured.')}
+}
+function reviewEndpoint(root,identity){
+  let config
+  try{config=openaiCompatibleConfig(root)}catch(error){
+    if(identity)throw new EndpointChangedError()
+    throw error
+  }
+  if(identity && (!config || identity!==openaiCompatibleIdentity(config)))throw new EndpointChangedError()
+  if(!config)throw Error('OpenAI-compatible endpoint is not configured.')
+  return config
+}
+export function openaiCompatibleTarget(root){
+  try{
+    const config=openaiCompatibleConfig(root)
+    return config ? {model:config.model,identity:openaiCompatibleIdentity(config)} : null
+  }catch{return null}
 }
 function openaiCompatibleConfig(root){
   const envBase=(process.env.ENGINEER_FACTORY_OPENAI_BASE_URL||'').trim().replace(/\/+$/,'')
@@ -181,8 +204,7 @@ export function claudeReportedModel(out) {
   if (!entries.length) return 'unknown'
   return entries.sort(([,a],[,b]) => (b?.outputTokens || 0) - (a?.outputTokens || 0))[0][0]
 }
-const claudeEfforts = ['low','medium','high','xhigh','max']
-export async function readiness(provider,cwd,signal,home,root){
+export async function readiness(provider,cwd,signal,home,root,codexConnection){
   if(!providers.includes(provider))throw Error('Unknown provider.')
   if(provider==='openai-compatible'){
     try{
@@ -191,7 +213,7 @@ export async function readiness(provider,cwd,signal,home,root){
       const headers=cfg.apiKey?{Authorization:`Bearer ${cfg.apiKey}`}:{}
       const timer=AbortSignal.timeout(8000)
       const combined=signal?AbortSignal.any([signal,timer]):timer
-      const res=await fetch(`${cfg.baseUrl}/models`,{method:'GET',headers,signal:combined})
+      const res=await fetch(`${cfg.baseUrl}/models`,{method:'GET',headers,redirect:'error',signal:combined})
       if(!res.ok)return {provider,status:'blocked',reason:'endpoint_unreachable'}
       return {provider,status:'ready',version:`openai-compatible (${cfg.model})`.slice(0,100)}
     }catch(error){
@@ -199,12 +221,13 @@ export async function readiness(provider,cwd,signal,home,root){
       return {provider,status:'blocked',reason:'endpoint_unreachable'}
     }
   }
-  const env=personalEnv()
+  const env=provider==='codex'&&codexConnection?{...codexConnection.env}:personalEnv()
   if(home)env.HOME=home
   try{
     const version=await invoke(provider,['--version'],env,cwd,signal)
     if(provider==='codex'){
-      const {stdout,stderr}=await exec(executable(provider),['login','status'],{env,cwd,signal,timeout:10000})
+      const settings=codexConnection?.fileAuth?['-c','cli_auth_credentials_store="file"']:[]
+      const {stdout,stderr}=await exec(executable(provider),[...settings,'login','status'],{env,cwd,signal,timeout:10000})
       if(!/logged in using chatgpt/i.test(stdout+stderr))throw Error('authentication')
     }else if(provider==='claude'){
       const status=JSON.parse(await invoke(provider,[...claudeSettings(),'auth','status','--json'],env,cwd,signal))
@@ -220,10 +243,11 @@ export async function readiness(provider,cwd,signal,home,root){
     return {provider,status:'blocked',reason:error.code==='ENOENT'?'cli_missing':'personal_login_or_quota_unverified'}
   }
 }
-export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,mcpRead=null,onEvent=null}={}){
+export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,serviceTier,endpointIdentity,mcpRead=null,onEvent=null}={}){
   if(!providers.includes(provider))throw Error('Unknown provider.')
   const env=personalEnv()
   if(home)env.HOME=home
+  const effort=nativeEffort(provider,reasoning)
   let answer
       if(provider==='codex'){
         const {Codex}=await import('@openai/codex-sdk')
@@ -235,8 +259,9 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         const env={...personalEnv(),CODEX_HOME:sessionHome}
         const login=await exec(executable('codex'),['login','status'],{env,cwd,signal,timeout:10000})
         if(!/logged in using chatgpt/i.test(login.stdout+login.stderr))throw Error('Personal login unavailable')
-        const sdk=new Codex({env,config:{cli_auth_credentials_store:'file',project_doc_max_bytes:0,features:{shell_tool:false,memories:false}}})
-        const thread=sdk.startThread({workingDirectory:cwd,sandboxMode:'read-only',approvalPolicy:'never',skipGitRepoCheck:true,networkAccessEnabled:false,webSearchMode:'disabled'})
+        const sdk=new Codex({env,config:{cli_auth_credentials_store:'file',project_doc_max_bytes:0,features:{shell_tool:false,memories:false},...(serviceTier && {service_tier:serviceTier})}})
+        if(model)record.requestedModel=model
+        const thread=sdk.startThread({workingDirectory:cwd,sandboxMode:'read-only',approvalPolicy:'never',skipGitRepoCheck:true,networkAccessEnabled:false,webSearchMode:'disabled',...(model && {model}),...(effort && {modelReasoningEffort:effort})})
         let result
         for await(const event of (await thread.runStreamed(prompt,{outputSchema:schema,signal})).events){
           if(event.type==='item.completed'&&event.item.type==='agent_message')result=event.item.text
@@ -246,22 +271,21 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         answer=parseFinalAnswer(result)
         } finally {rmSync(sessionHome,{recursive:true,force:true})}
       }else if(provider==='gemini'){
-        record.requestedModel=model || 'gemini-4-neon-medium'
+        if(model)record.requestedModel=model
         const permissions=mcpRead
           ? {allow:['mcp(factory_read/*)'],deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)']}
           : {deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','mcp(*)']}
-        const out=await invokeGeminiStream(['--settings',JSON.stringify({useG1Credits:false,permissions}),'--model',record.requestedModel,'--mode','plan','--sandbox','--disable-slash-commands','--print-timeout','8m','--input-format','stream-json','--output-format','stream-json','--json-schema',JSON.stringify(schema)],env,cwd,signal,JSON.stringify({event:'user',message:{content:prompt}})+'\n',onEvent)
+        const out=await invokeGeminiStream(['--settings',JSON.stringify({useG1Credits:false,permissions}),...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),'--mode','plan','--sandbox','--disable-slash-commands','--print-timeout','8m','--input-format','stream-json','--output-format','stream-json','--json-schema',JSON.stringify(schema)],env,cwd,signal,JSON.stringify({event:'user',message:{content:prompt}})+'\n',onEvent)
         if(out?.status!=='SUCCESS')throw Error('Incomplete provider result')
         record.model=out.model||'unknown'
         record.usage=out.usage
         answer=out.structured_output ?? (typeof out.response==='string'?parseFinalAnswer(out.response):out.response)
       }else if(provider==='openai-compatible'){
-        const cfg=openaiCompatibleConfig(root)
-        if(!cfg)throw Error('OpenAI-compatible endpoint is not configured.')
-        record.requestedModel=cfg.model
+        const cfg=reviewEndpoint(root,endpointIdentity)
+        record.requestedModel=model || cfg.model
         const headers={'Content-Type':'application/json',...(cfg.apiKey?{Authorization:`Bearer ${cfg.apiKey}`}:{})}
         const body={
-          model:cfg.model,
+          model:record.requestedModel,
           temperature:0,
           messages:[
             {role:'system',content:'You are a read-only engineering stage. Return only valid JSON matching the requested schema.'},
@@ -271,13 +295,13 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         }
         const timer=AbortSignal.timeout(180000)
         const combined=signal?AbortSignal.any([signal,timer]):timer
-        const res=await fetch(`${cfg.baseUrl}/chat/completions`,{method:'POST',headers,body:JSON.stringify(body),signal:combined})
+        const res=await fetch(`${cfg.baseUrl}/chat/completions`,{method:'POST',headers,body:JSON.stringify(body),redirect:'error',signal:combined})
         if(!res.ok)throw Error(`OpenAI-compatible provider returned HTTP ${res.status}`)
         const out=await res.json()
         if(out?.usage)record.usage=out.usage
         const text=out?.choices?.[0]?.message?.content
         if(typeof text!=='string' || !text.trim())throw Error('Incomplete OpenAI-compatible result.')
-        record.model=out.model||cfg.model
+        record.model=out.model||'unknown'
         answer=parseFinalAnswer(text)
       }else{
         let input=prompt
@@ -296,7 +320,7 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         const mcpArgs=mcpRead?.claudeMcpConfigPath ? ['--allowedTools','mcp__factory_read__*'] : []
         const claudeTimeout=mcpRead?.claudeMcpConfigPath ? 510000 : 120000
         const args=[...claudeSettings(hooks),'-p','--tools','','--no-session-persistence',
-          ...(model?['--model',model]:[]),...(claudeEfforts.includes(reasoning)?['--effort',reasoning]:[]),
+          ...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),
           '--strict-mcp-config','--mcp-config',mcpConfigArg,...mcpArgs,
           ...(images.length?['--input-format','stream-json','--output-format','stream-json','--verbose']:['--output-format','json']),
           '--json-schema',JSON.stringify(schema)]

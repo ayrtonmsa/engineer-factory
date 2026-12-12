@@ -1,6 +1,7 @@
 import { assert } from './files.mjs'
 import { isSkillStage } from './custom-activities.mjs'
 import { modelStages } from './model-policy.mjs'
+import { openaiCompatibleTarget } from '../factory/pilot.mjs'
 
 export function providerName(value) {
   assert(['codex', 'claude', 'gemini', 'openai-compatible'].includes(value), 'Selecione Codex, Claude, Gemini ou OpenAI-compatible.')
@@ -15,7 +16,7 @@ export function factoryProvider(store) {
 export function factoryRouting(store) {
   try {
     const saved = store.get('settings', 'routing')
-    if (!saved || !saved.stages || !Object.keys(saved.stages).length) return null
+    if (!saved?.stages || (!Object.keys(saved.stages).length && !['primary', 'mixed'].includes(saved.mode))) return null
     return saved
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
@@ -32,31 +33,38 @@ export function validateStageProviders(stages) {
   return stages
 }
 
-export function providerPolicy(store, input = {}) {
-  const routing = store ? factoryRouting(store) : null
+export function withStageProviders(policy, overrides) {
+  const stages = validateStageProviders({ ...policy.stages, ...validateStageProviders(overrides) })
+  const { stageDefaults: defaults, ...base } = policy
+  const stageDefaults = Object.fromEntries(Object.entries(defaults || {}).filter(([stage, spec]) =>
+    !overrides[stage] || overrides[stage] === spec.provider))
+  return { ...base, stages, ...(Object.keys(stageDefaults).length ? { stageDefaults } : {}) }
+}
+
+export function providerPolicy(store, input = {}, routing = store ? factoryRouting(store) : null) {
   const explicitProvider = input.provider !== undefined && input.provider !== null
   const explicitStages = input.stageProviders !== undefined && input.stageProviders !== null
   const inheritRouting = Boolean(routing && (!explicitProvider || input.useFactoryRouting === true))
-  const routedStageProviders = inheritRouting
-    ? Object.fromEntries(Object.entries(routing.stages).map(([stage, spec]) => [stage, providerName(spec.provider)]))
-    : {}
-  const stageDefaults = inheritRouting
-    ? Object.fromEntries(Object.entries(routing.stages).map(([stage, spec]) => [stage, {
-        provider: providerName(spec.provider),
-        model: spec.model ?? null,
-        reasoning: spec.reasoning || 'default',
-      }]))
-    : {}
-  const overrides = explicitStages ? validateStageProviders(input.stageProviders) : {}
-  const stages = validateStageProviders({ ...routedStageProviders, ...overrides })
-  // If an explicit stage provider override replaces a routed stage with a different provider, drop its stale routed model.
-  for (const [stage, provider] of Object.entries(overrides)) {
-    if (stageDefaults[stage] && stageDefaults[stage].provider !== provider) delete stageDefaults[stage]
-  }
   const provider = providerName(input.provider ?? (inheritRouting ? routing.defaultProvider : null) ?? factoryProvider(store))
-  return {
-    provider,
-    stages,
-    ...(Object.keys(stageDefaults).length ? { stageDefaults } : {}),
+  const managed = inheritRouting && ['primary', 'mixed'].includes(routing.mode)
+  const stages = {}
+  const stageDefaults = {}
+  if (inheritRouting) {
+    for (const stage of managed ? modelStages : Object.keys(routing.stages)) {
+      const spec = routing.stages[stage]
+      const selected = providerName(spec?.provider ?? routing.defaultProvider)
+      if (!managed || selected !== routing.defaultProvider) stages[stage] = selected
+      stageDefaults[stage] = {
+        provider: selected,
+        model: spec?.model || (managed && selected === routing.defaultProvider ? routing.defaultModel || null : null),
+        reasoning: spec?.reasoning ?? (managed ? null : 'default'),
+      }
+    }
   }
+  const localModel = openaiCompatibleTarget(store?.root)?.model || null
+  return withStageProviders({
+    provider, stages, stageDefaults,
+    ...(managed ? { primary: { provider: routing.defaultProvider, model: routing.defaultModel || null, reasoning: null } } : {}),
+    ...(localModel ? { localModel } : {}),
+  }, explicitStages ? input.stageProviders : {})
 }

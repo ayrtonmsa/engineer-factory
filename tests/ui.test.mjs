@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs'
 import { JSDOM } from 'jsdom'
 import { profiles } from '../src/profiles.mjs'
 import { defaultInstructionPaths } from '../src/projects.mjs'
-import { modelPreview } from '../src/model-policy.mjs'
+import { modelPreview, stagePolicy } from '../src/model-policy.mjs'
+import { providerPolicy } from '../src/provider-policy.mjs'
 
 async function makeSut(t, overrides = {}) {
   const dom = new JSDOM(readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'), { url: overrides.url || 'http://127.0.0.1:4328/' })
@@ -1990,7 +1991,7 @@ test('custom activity creation previews the model, effort and speed of each sele
   assert.deepEqual(rows(), [
     ['Fixture Codex', 'gpt-6.2-astra', 'high', 'Fast'],
     ['Fixture Claude', 'sonnet', 'low', 'Não aplicado · Fast'],
-    ['Fixture answer', 'gpt-6.2-sol', 'high', 'Fast'],
+    ['Fixture answer', 'gpt-6.2-sol', 'medium', 'Fast'],
   ])
 
   const provider = sut.document.querySelector('[name=provider-answer]')
@@ -2009,16 +2010,71 @@ test('custom activity creation previews the model, effort and speed of each sele
   ])
 })
 
+test('explicit flow review preview follows project model ownership when routing is discarded and restored', async t => {
+  for (const [model, expected] of [['qwen3-coder', 'qwen3-coder'], ['organization/model:tag', null]]) {
+    const sut = await makeSut(t)
+    const project = sut.state.projects[0]
+    project.model = model
+    const route = { mode: 'mixed', defaultProvider: 'openai-compatible', stages: {
+      review: { provider: 'claude', model: 'opus' },
+    } }
+    sut.state.factoryRouting = route
+    const policy = input => providerPolicy(null, input, route)
+    project.modelPreviews = { yellow: modelPreview({ ...project, providerPolicy: policy({}) }, 'yellow') }
+    await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+    const review = () => [...sut.document.querySelectorAll('[data-model-preview] tr')]
+      .find(row => row.cells[0].textContent === 'Code review')
+    const flow = [...sut.document.querySelectorAll('select')].find(node => node.parentElement.textContent.includes('Executor do fluxo'))
+    const stage = sut.document.querySelector('[name=provider-review]')
+    assert.equal(review().cells[1].textContent, 'opus')
+    stage.value = 'gemini'; stage.onchange()
+    assert.equal(review().cells[5].textContent, 'gemini')
+    assert.equal(review().cells[1].textContent, 'Decidido pelo executor')
+    flow.value = 'openai-compatible'; flow.onchange()
+    stage.value = 'claude'; stage.onchange()
+    const input = { provider: flow.value, stageProviders: { review: stage.value } }
+    const runtime = stagePolicy({ ...project, providerPolicy: policy(input) }, 'review', 'yellow')
+    assert.equal(runtime.provider, 'claude')
+    assert.equal(runtime.model, expected)
+    assert.equal(review().cells[5].textContent, runtime.provider)
+    assert.equal(review().cells[1].textContent, runtime.model ?? 'Decidido pelo executor')
+    flow.value = ''; flow.onchange()
+    assert.equal(review().cells[1].textContent, 'opus')
+  }
+})
+
+test('stage preview restores the primary model while an explicit flow bypasses it', async t => {
+  const sut = await makeSut(t)
+  const project = sut.state.projects[0]
+  const primary = { provider: 'gemini', model: 'fixture-main', reasoning: null }
+  const review = { provider: 'claude', model: 'opus', reasoning: 'low' }
+  sut.state.factoryRouting = { mode: 'mixed', defaultProvider: 'gemini', defaultModel: primary.model, stages: { review } }
+  project.modelPreviews = { yellow: modelPreview({ ...project, providerPolicy: {
+    provider: 'gemini', primary, stages: { review: 'claude' }, stageDefaults: { review },
+  } }, 'yellow') }
+  await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
+  const model = () => [...sut.document.querySelectorAll('[data-model-preview] tr')]
+    .find(row => row.cells[0].textContent === 'Code review').cells[1].textContent
+  const stage = sut.document.querySelector('[name=provider-review]')
+  assert.equal(model(), 'opus')
+  stage.value = 'gemini'; stage.onchange()
+  assert.equal(model(), 'fixture-main')
+  const flow = [...sut.document.querySelectorAll('select')].find(node => node.parentElement.textContent.includes('Executor do fluxo'))
+  flow.value = 'gemini'; flow.onchange()
+  assert.equal(model(), 'Decidido pelo executor')
+})
+
 test('continuation speed preview and submission use the parent provider policy', async t => {
   const frozenRoute = { provider: 'claude', model: 'sonnet', reasoning: 'high' }
   const activeRoute = { ...frozenRoute, reasoning: 'low' }
   const parentPolicy = {
     provider: 'claude', stages: { execute: 'claude', review: 'codex' },
-    stageDefaults: { execute: frozenRoute },
+    stageDefaults: { execute: frozenRoute }, localModel: 'organization/first:tag',
   }
   const sut = await makeSut(t, { commands: {
     'task.continuation-model-previews': () => ({
-      yellow: modelPreview({ ...sut.state.projects[0], providerPolicy: parentPolicy }, 'yellow'),
+      yellow: modelPreview({ ...sut.state.projects[0], providerPolicy: parentPolicy }, 'yellow', undefined, undefined,
+        { provider: 'claude', stages: {}, localModel: 'organization/second:tag' }),
     }),
   } })
   const project = sut.state.projects[0]
@@ -2047,10 +2103,12 @@ test('continuation speed preview and submission use the parent provider policy',
   assert.equal(runtime('Code review')[2], 'Fast')
 
   const provider = sut.document.querySelector('[name=provider-execute]')
+  provider.value = 'openai-compatible'; provider.onchange()
+  assert.equal(runtime('Implementação')[0], 'organization/second:tag')
   provider.value = 'codex'; provider.onchange()
   assert.equal(runtime('Implementação')[2], 'Fast')
   provider.value = 'claude'; provider.onchange()
-  assert.deepEqual(runtime('Implementação'), ['claude', 'default', 'Não aplicado · Fast'])
+  assert.deepEqual(runtime('Implementação'), ['Decidido pelo executor', 'default', 'Não aplicado · Fast'])
   provider.value = ''; provider.onchange()
   assert.deepEqual(runtime('Implementação'), ['sonnet', 'high', 'Não aplicado · Fast'])
   assert.equal(runtime('Code review')[2], 'Fast')
@@ -2755,14 +2813,206 @@ test('project Skills e fluxos modal promotes discovered skills and lets taskForm
   assert.equal(created.input.customActivityId, 'skill-security-audit')
 })
 
+test('routing preserves explicit automatic effort independently of inherited project effort', async t => {
+  const saved = { mode: 'primary', defaultProvider: 'codex', defaultModel: null, stages: {
+    execute: { provider: 'codex', model: null, reasoning: 'auto' },
+  } }
+  let pending
+  const sut = await makeSut(t, { state: { defaultProvider: 'codex', factoryRouting: saved }, commands: {
+    'factory.routing.preview': input => {
+      pending = input
+      return { ...input, digest: 'effort-preview', detected: [], effectiveStages: {} }
+    },
+    'factory.routing.apply': () => { sut.state.factoryRouting = pending; return pending },
+  } })
+  const project = sut.state.projects[0]
+  Object.assign(project, { reasoning: 'high', automaticRouting: false })
+  const resolve = route => stagePolicy({ ...project, providerPolicy: providerPolicy(null, {}, route) }, 'execute', 'yellow').reasoning
+  const effort = stage => sut.document.querySelector(`[name="routingEffort-${stage}"]`)
+  await sut.navigate('connections')
+  assert.equal(effort('execute').value, 'auto')
+  assert.equal(effort('plan').value, '')
+  assert.equal(effort('plan').selectedOptions[0].textContent, 'Herdar esforço')
+  assert.equal(resolve(saved), 'medium')
+  effort('plan').value = 'low'; effort('plan').onchange()
+  await sut.click('Conferir roteamento')
+  assert.deepEqual(pending.stages, { plan: { reasoning: 'low' }, execute: { reasoning: 'auto' } })
+  await sut.click('Confirmar roteamento exibido')
+  assert.deepEqual(sut.calls.findLast(call => call.command === 'factory.routing.apply').input, { digest: 'effort-preview' })
+  assert.deepEqual(sut.state.factoryRouting, pending)
+  assert.equal(resolve(sut.state.factoryRouting), 'medium')
+  assert.equal(effort('plan').value, 'low')
+  assert.equal(effort('execute').value, 'auto')
+  effort('execute').value = ''; effort('execute').onchange()
+  await sut.click('Conferir roteamento')
+  assert.deepEqual(pending.stages, { plan: { reasoning: 'low' } })
+  assert.equal(resolve(pending), 'high')
+  effort('execute').value = 'auto'; effort('execute').onchange()
+  await sut.click('Conferir roteamento')
+  assert.equal(pending.stages.execute.reasoning, 'auto')
+  assert.equal(resolve(pending), 'medium')
+})
+
+test('primary mode clears foreign stage settings and retains efforts already bound to the primary', async t => {
+  const saved = { mode: 'mixed', defaultProvider: 'gemini', defaultModel: 'fixture-main', stages: {
+    plan: { provider: 'gemini', reasoning: 'low' },
+    execute: { provider: 'gemini', reasoning: 'auto' },
+    review: { provider: 'codex', model: 'fixture-review', reasoning: 'high' },
+  } }
+  const sut = await makeSut(t, { state: { factoryRouting: saved }, commands: {
+    'factory.routing.preview': input => ({ ...input, digest: 'mode-preview', detected: [], effectiveStages: {} }),
+  } })
+  await sut.navigate('connections')
+  const field = name => sut.document.querySelector(`[name="${name}"]`)
+  const mode = field('routingMode')
+  assert.equal(mode.value, 'mixed')
+  assert.equal(field('routingEffort-review').value, 'high')
+  await sut.click('Conferir roteamento')
+  mode.value = 'primary'; mode.onchange()
+  assert.equal([...sut.document.querySelectorAll('button')].some(node => node.textContent === 'Confirmar roteamento exibido'), false)
+  assert.equal(field('routingProvider-review').value, '')
+  assert.equal(field('routingModel-review').value, '')
+  assert.equal(field('routingEffort-review').value, '')
+  assert.equal(field('routingEffort-plan').value, 'low')
+  assert.equal(field('routingEffort-execute').value, 'auto')
+  await sut.click('Conferir roteamento')
+  assert.deepEqual(sut.calls.findLast(call => call.command === 'factory.routing.preview').input, {
+    mode: 'primary', defaultProvider: 'gemini', defaultModel: 'fixture-main',
+    stages: { plan: { reasoning: 'low' }, execute: { reasoning: 'auto' } },
+  })
+  mode.value = 'mixed'; mode.onchange()
+  assert.equal(field('routingProvider-review').value, '')
+  assert.equal(field('routingEffort-review').value, '')
+  field('routingProvider-plan').value = 'claude'; field('routingProvider-plan').onchange()
+  assert.equal(field('routingEffort-plan').value, '')
+})
+
+test('English routing confirmation and activity previews preserve literal model IDs', async t => {
+  const model = 'Planejamento'
+  const saved = { mode: 'primary', defaultProvider: 'openai-compatible', defaultModel: model, stages: {} }
+  const sut = await makeSut(t, { state: { defaultProvider: saved.defaultProvider, factoryRouting: saved }, commands: {
+    'factory.routing.preview': input => ({ ...input, digest: 'literal-model', detected: [], effectiveStages: {
+      plan: { provider: input.defaultProvider, model: input.defaultModel, reasoning: 'medium', appliedReasoning: null },
+    } }),
+    'factory.routing.apply': input => input,
+  } })
+  const project = sut.state.projects[0]
+  project.modelPreviews = { yellow: modelPreview({ ...project, providerPolicy: providerPolicy(null, {}, saved) }, 'yellow') }
+  await sut.navigate('connections'); await sut.click('EN')
+  assert.equal(sut.document.querySelector('[name=routingEffort-plan]').selectedOptions[0].textContent, 'Inherit effort')
+  await sut.click('Preview routing')
+  const confirm = [...sut.document.querySelectorAll('button')].find(node => node.textContent === 'Confirm displayed routing')
+  const row = confirm.closest('section').querySelectorAll('tr')[1]
+  assert.equal(row.cells[0].textContent, 'Planning')
+  assert.equal(row.cells[2].textContent, model)
+  assert.equal(sut.calls.findLast(call => call.command === 'factory.routing.preview').input.defaultModel, model)
+  await sut.click('Confirm displayed routing')
+  assert.deepEqual(sut.calls.findLast(call => call.command === 'factory.routing.apply').input, { digest: 'literal-model' })
+  await sut.navigate('tasks'); await sut.click('New feature')
+  const plan = [...sut.document.querySelectorAll('[data-model-preview] tr')].find(item => item.cells[0].textContent === 'Planning')
+  assert.equal(plan.cells[1].textContent, model)
+})
+
+test('routing restores extended effort choices and shows the exact applied values', async t => {
+  const saved = { mode: 'mixed', defaultProvider: 'codex', defaultModel: null, stages: {
+    plan: { reasoning: 'max' }, execute: { reasoning: 'ultra' }, remediate: { reasoning: 'persistent' },
+    quality: { provider: 'gemini', reasoning: 'none' }, review: { provider: 'gemini', reasoning: 'xhigh' },
+  } }
+  const sut = await makeSut(t, { state: { defaultProvider: 'codex', factoryRouting: saved }, commands: {
+    'factory.routing.preview': input => ({ ...input, digest: 'effort-' + input.stages.execute.reasoning, detected: [],
+      effectiveStages: Object.fromEntries(Object.entries(input.stages).map(([stage, spec]) => [stage, {
+        provider: spec.provider || input.defaultProvider, model: null, reasoning: spec.reasoning, appliedReasoning: spec.reasoning,
+      }])),
+    }),
+    'factory.routing.apply': input => input,
+  } })
+  await sut.navigate('connections')
+  const effort = stage => sut.document.querySelector(`[name="routingEffort-${stage}"]`)
+  for (const [stage, spec] of Object.entries(saved.stages)) assert.equal(effort(stage).value, spec.reasoning)
+  const help = sut.document.querySelector('#view').textContent
+  assert.ok(help.includes('Só o Gemini aceita none.'))
+  assert.ok(help.includes('Só o Codex aceita minimal, ultra e persistent.'))
+  await sut.click('Conferir roteamento')
+  assert.deepEqual(sut.calls.findLast(call => call.command === 'factory.routing.preview').input, saved)
+  const confirm = () => [...sut.document.querySelectorAll('button')].find(node => node.textContent === 'Confirmar roteamento exibido')
+  const rows = [...confirm().closest('section').querySelectorAll('tr')].slice(1)
+  const labels = { plan: 'Planejamento', execute: 'Implementação', remediate: 'Ajustes', quality: 'Qualidade', review: 'Code review' }
+  assert.equal(rows.length, Object.keys(saved.stages).length)
+  for (const [stage, { reasoning }] of Object.entries(saved.stages)) {
+    const row = rows.find(item => item.cells[0].textContent === labels[stage])
+    assert.ok(row, stage)
+    assert.deepEqual([...row.cells].slice(-2).map(cell => cell.textContent), [reasoning, reasoning], stage)
+  }
+  const stale = confirm()
+  effort('execute').value = 'persistent'; effort('execute').onchange()
+  assert.equal(confirm(), undefined)
+  await stale.onclick()
+  assert.equal(sut.calls.some(call => call.command === 'factory.routing.apply'), false)
+  await sut.click('Conferir roteamento')
+  assert.equal(sut.calls.findLast(call => call.command === 'factory.routing.preview').input.stages.execute.reasoning, 'persistent')
+  await sut.click('Confirmar roteamento exibido')
+  assert.deepEqual(sut.calls.findLast(call => call.command === 'factory.routing.apply').input, { digest: 'effort-persistent' })
+})
+
+test('routing edits invalidate pending previews and restore deliberate mixed selections', async t => {
+  let resolveFirst
+  const first = new Promise(resolve => { resolveFirst = resolve })
+  let count = 0
+  const preview = (input, digest) => ({ ...input, digest, detected: [{ provider: input.defaultProvider, status: 'blocked', reason: 'cli_missing' }],
+    effectiveStages: { review: { provider: input.stages.review?.provider || input.defaultProvider, model: input.stages.review?.model || input.defaultModel, reasoning: 'high', appliedReasoning: null } },
+  })
+  const saved = { mode: 'mixed', defaultProvider: 'gemini', defaultModel: 'fixture-main', stages: { review: { provider: 'claude', model: 'fixture-review', reasoning: 'high' } } }
+  const sut = await makeSut(t, { state: { defaultProvider: 'gemini', factoryRouting: saved }, commands: {
+    'factory.routing.preview': async input => ++count === 1 ? first : preview(input, 'current-digest'),
+    'factory.routing.apply': input => input,
+  } })
+  await sut.navigate('connections')
+  const field = name => sut.document.querySelector('[name="' + name + '"]')
+  const confirm = () => [...sut.document.querySelectorAll('button')].find(node => node.textContent === 'Confirmar roteamento exibido')
+  assert.equal(field('routingMode').value, 'mixed')
+  assert.equal(field('routingProvider-review').value, 'claude')
+  assert.equal(field('routingModel-review').value, 'fixture-review')
+  assert.equal(field('routingEffort-review').value, 'high')
+  const pending = sut.click('Conferir roteamento')
+  field('routingProvider').value = 'openai-compatible'; field('routingProvider').onchange()
+  assert.equal(field('routingMode').value, 'primary')
+  assert.equal(field('routingProvider-review').value, '')
+  assert.equal(field('routingModel-review').value, '')
+  field('routingModel').value = 'organization/model:tag'; field('routingModel').oninput()
+  resolveFirst(preview(saved, 'obsolete-digest'))
+  await pending
+  const lastPreviewInput = () => sut.calls.findLast(call => call.command === 'factory.routing.preview').input
+  assert.deepEqual(lastPreviewInput(), saved)
+  assert.equal(confirm(), undefined)
+  assert.equal(sut.document.querySelector('#view').textContent.includes('obsolete-digest'), false)
+  await sut.click('Conferir roteamento')
+  assert.match(sut.document.querySelector('#view').textContent, /Indisponível/)
+  const stale = confirm()
+  assert.ok(stale)
+  assert.deepEqual([...stale.closest('section').querySelectorAll('th')].map(node => node.textContent),
+    ['Etapa', 'Provedor', 'Modelo solicitado', 'Esforço solicitado', 'Esforço enviado'])
+  assert.deepEqual([...stale.closest('section').querySelectorAll('td')].map(node => node.textContent),
+    ['Code review', 'openai-compatible', 'organization/model:tag', 'high', '—'])
+  field('routingEffort-plan').value = 'low'; field('routingEffort-plan').onchange()
+  assert.equal(confirm(), undefined)
+  await stale.onclick()
+  assert.equal(sut.calls.some(call => call.command === 'factory.routing.apply'), false)
+  await sut.click('Conferir roteamento')
+  assert.deepEqual(lastPreviewInput(), { mode: 'primary', defaultProvider: 'openai-compatible', defaultModel: 'organization/model:tag', stages: { plan: { reasoning: 'low' } } })
+  await sut.click('Confirmar roteamento exibido')
+  assert.deepEqual(sut.calls.find(call => call.command === 'factory.routing.apply').input, { digest: 'current-digest' })
+})
+
 test('EN locale translates lint delegation, test-before-review, per-stage routing and re-run analysis strings while keeping PT-BR default', async t => {
   const routingPreview = {
     digest: 'routing-digest',
     availableCount: 2,
     defaultProvider: 'codex',
     availableProviders: ['codex', 'gemini'],
-    detected: { codex: { ok: true }, gemini: { ok: true } },
-    stages: { plan: { provider: 'codex', model: 'gpt-5', reasoning: 'medium', reason: 'Primary planner' } },
+    mode: 'primary',
+    detected: [{ provider: 'codex', status: 'ready' }, { provider: 'gemini', status: 'ready' }],
+    stages: {},
+    effectiveStages: { plan: { provider: 'codex', model: null, reasoning: 'medium', appliedReasoning: 'medium' } },
   }
   const sut = await makeSut(t, {
     commands: {
@@ -2834,14 +3084,24 @@ test('EN locale translates lint delegation, test-before-review, per-stage routin
 
   await sut.navigate('connections')
   let viewText = sut.document.querySelector('#view').textContent
-  assert.ok(viewText.includes('Automatic per-stage routing'))
-  assert.ok(viewText.includes('Detects which of the 4 providers'))
-  assert.ok(viewText.includes('No automatic per-stage routing saved. New activities use only the default provider selected above.'))
-  await sut.click('Analyze providers and suggest defaults')
+  assert.ok(viewText.includes('Per-stage routing'))
+  assert.ok(viewText.includes('Primary provider only'))
+  assert.ok(viewText.includes('Mixed with per-stage overrides'))
+  assert.ok(viewText.includes('Only Gemini accepts none.'))
+  assert.ok(viewText.includes('Only Codex accepts minimal, ultra and persistent.'))
+  assert.ok(viewText.includes('Factory omits effort for the executor default, unsupported values and the compatible endpoint.'))
+  assert.equal(viewText.includes('Só o Gemini aceita none.'), false)
+  assert.equal(sut.document.querySelector('[name=routingMode]').value, 'primary')
+  await sut.click('Preview routing')
   viewText = sut.document.querySelector('#view').textContent
-  assert.ok(viewText.includes('Detected providers (2/4 working)'))
-  assert.ok(viewText.includes('Suggested routing for your working providers'))
-  await sut.click('Apply suggested defaults to Factory')
+  assert.ok(viewText.includes('Choices for new activities'))
+  const confirmRouting = [...sut.document.querySelectorAll('button')].find(node => node.textContent === 'Confirm displayed routing')
+  assert.deepEqual([...confirmRouting.closest('section').querySelectorAll('th')].map(node => node.textContent),
+    ['Stage', 'Provider', 'Requested model', 'Requested effort', 'Applied effort'])
+  assert.ok(viewText.includes('Executor default'))
+  assert.ok(viewText.includes('routing-digest'))
+  await sut.click('Confirm displayed routing')
+  assert.deepEqual(sut.calls.find(call => call.command === 'factory.routing.apply').input, { digest: 'routing-digest' })
   assert.equal(sut.document.querySelector('#notice').textContent, 'Routing defaults applied to Factory.')
   viewText = sut.document.querySelector('#view').textContent
   assert.ok(viewText.includes('Active Factory per-stage defaults'))

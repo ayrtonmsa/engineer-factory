@@ -20,7 +20,7 @@ import { prepareReadMcpSession } from './factory-read-mcp.mjs'
 import { workspaceContext } from './workspace-context.mjs'
 import { assert } from './files.mjs'
 import { documentationSkill } from './documentation.mjs'
-import { validateServiceTier } from './model-policy.mjs'
+import { validateServiceTier, nativeEffort, stageProvider } from './model-policy.mjs'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -154,7 +154,7 @@ export class Model {
           prompt.slice(0,boundary) + advisory + context + prompt.slice(boundary)
         let result, usage
         try {
-          result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,...(['claude','gemini'].includes(project.provider) && {model:project.model || undefined,reasoning:project.reasoning})})
+          result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,model:project.model || undefined,reasoning:project.reasoning})
           session?.verify()
         } finally {
           usage = normalizeUsage(receipt.usage, project.provider)
@@ -185,9 +185,11 @@ export class Model {
       return new Codex(options)
     })
     const codex = await create({ env, config: { service_tier: serviceTier, ...(this.local.settings().codex.mode==='local'?{cli_auth_credentials_store:'file'}:{}), features: { memories: false, shell_tool: schema !== intentSchema }, project_doc_max_bytes: 0 } })
+    const modelReasoningEffort = nativeEffort('codex', project.reasoning)
     // A neutral cwd prevents target-worktree skill/config discovery from replacing the frozen source.
     const thread = codex.startThread({ sandboxMode: 'read-only', approvalPolicy: 'never', workingDirectory: this.directory, skipGitRepoCheck: true,
-      networkAccessEnabled: false, webSearchMode: 'disabled', modelReasoningEffort: project.reasoning || 'medium',
+      networkAccessEnabled: false, webSearchMode: 'disabled',
+      ...(modelReasoningEffort ? { modelReasoningEffort } : {}),
       ...(project.model ? { model: project.model } : {}) })
     const input = `${prompt}\n\nImplementation checkout: ${JSON.stringify(cwd)}. Use this absolute directory for source inspections. The process cwd is intentionally neutral; it is not the implementation checkout.`
     const stream = await thread.runStreamed(images.length ? [{ type: 'text', text: input }, ...images.map(path => ({ type: 'local_image', path }))] : input, { outputSchema: schema, signal })
@@ -217,7 +219,7 @@ export class Model {
     assert(final, 'The model returned no structured result.')
     const result = parseFinalAnswer(final)
     normalizeChanges(result, schema)
-    return { result, usage, threadId: thread.id, ...(hooks && {projectHooks:{digest:agentHooks.digest,events:hooks.evidence()}}) }
+    return { result, usage, threadId: thread.id, ...(project.model && { requestedModel: project.model }), ...(hooks && {projectHooks:{digest:agentHooks.digest,events:hooks.evidence()}}) }
     } finally {
       try {
         if (hooks) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:compactHookEvidence(hooks.evidence())})
@@ -276,9 +278,9 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const simplifyName = project.skills?.simplify || 'repo-simplify'
   const simplifyPath = resolveSkillPath(frozen.files, simplifyName)
   const simplifyGuide = reviewSimplify && frozen.files.find(file => file.path === simplifyPath && file.content.trim())
-  const stageProvider = project.provider ?? project.providerPolicy?.stages?.[stage] ?? project.providerPolicy?.stageDefaults?.[stage]?.provider ?? project.providerPolicy?.provider
+  const selectedProvider = project.provider ?? stageProvider(project, stage, task)
   // These workers run without direct file tools (Gemini and Claude may use read-only factory_read MCP), so each prompt must carry its selected instructions inline.
-  const inlineTextProvider = ['gemini', 'claude', 'openai-compatible'].includes(stageProvider)
+  const inlineTextProvider = ['gemini', 'claude', 'openai-compatible'].includes(selectedProvider)
   const inlineQuestion = stage === 'answer' && task.profile === 'question' && inlineTextProvider
   const inlineProposal = (['plan','execute','remediate','simplify','documentation','openapi','documentation-check','quality','review','understanding','intake','feature-decompose','feature-split-prs','propose'].includes(stage) || isSkillStage(stage)) && inlineTextProvider
   const inlineDraftPr = stage === 'draft-pr' && inlineTextProvider
@@ -317,7 +319,7 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const skillInstructions = renderInstructions([...primarySkillFiles, ...refFiles])
   const operatorLanguage = proseLanguage(task.locale)
   if (inlineQuestion) {
-    const toolGuidance = ['gemini', 'claude'].includes(stageProvider)
+    const toolGuidance = ['gemini', 'claude'].includes(selectedProvider)
       ? 'Use the read-only factory_read MCP tools (list_changed_files, get_file_diff, read_file, search_code) whenever needed to inspect checkout files, diffs, symbols, consumers or tests. Never edit files or run shell commands.'
       : 'No edits or tool calls.'
     return [

@@ -8,7 +8,7 @@ import { Model, intentSchema } from '../src/model.mjs'
 import { providerPolicy } from '../src/provider-policy.mjs'
 import { stagePolicy } from '../src/model-policy.mjs'
 import { Store } from '../src/store.mjs'
-import { readiness, structuredReview } from '../factory/pilot.mjs'
+import { readiness, structuredReview, openaiCompatibleTarget, EndpointChangedError } from '../factory/pilot.mjs'
 
 async function makeSut(t, handler) {
   const root = mkdtempSync(join(tmpdir(), 'factory-openai-compat-'))
@@ -62,6 +62,49 @@ test('openai-compatible readiness blocks cleanly when unconfigured or non-loopba
   assert.equal(insecure.reason, 'endpoint_unreachable')
 })
 
+test('compatible readiness and review dispatch reject redirects without contacting another recipient', async t => {
+  const alternate = await makeSut(t, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ data: [], choices: [{ message: { content: '{}' } }] }))
+  })
+  let redirectProbe = true
+  const { root, store, baseUrl, requests } = await makeSut(t, (req, res) => {
+    if (req.method === 'GET' && !redirectProbe) {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ data: [] }))
+      return
+    }
+    res.writeHead(req.method === 'GET' ? 308 : 307, { Location: alternate.baseUrl + '/recipient' })
+    res.end()
+  })
+  process.env.ENGINEER_FACTORY_OPENAI_BASE_URL = baseUrl
+  process.env.ENGINEER_FACTORY_OPENAI_MODEL = 'organization/review:tag'
+  process.env.ENGINEER_FACTORY_OPENAI_API_KEY = 'synthetic-key'
+  const endpointIdentity = openaiCompatibleTarget(store.root).identity
+  const signal = new AbortController().signal
+  const probe = () => readiness('openai-compatible', root, signal, undefined, store.root)
+  assert.deepEqual(await probe(), { provider: 'openai-compatible', status: 'blocked', reason: 'endpoint_unreachable' })
+  assert.deepEqual(alternate.requests, [])
+  redirectProbe = false
+  assert.equal((await probe()).status, 'ready')
+  const dispatch = () => structuredReview('openai-compatible', 'Synthetic review context', intentSchema, root, {}, signal, {
+    root: store.root, endpointIdentity,
+  })
+  await assert.rejects(dispatch, TypeError)
+  assert.deepEqual(requests.map(({ method, url }) => [method, url]), [
+    ['GET', '/v1/models'], ['GET', '/v1/models'], ['POST', '/v1/chat/completions'],
+  ])
+  assert.equal(requests.at(-1).body.messages.at(-1).content, 'Synthetic review context')
+  assert.deepEqual(alternate.requests, [])
+  process.env.ENGINEER_FACTORY_OPENAI_MODEL = 'organization/other:tag'
+  await assert.rejects(dispatch, EndpointChangedError)
+  delete process.env.ENGINEER_FACTORY_OPENAI_BASE_URL
+  delete process.env.ENGINEER_FACTORY_OPENAI_MODEL
+  await assert.rejects(dispatch, EndpointChangedError)
+  assert.equal(requests.length, 3)
+  assert.deepEqual(alternate.requests, [])
+})
+
 test('openai-compatible dispatches read-only structured JSON without tools and never leaks API keys', async t => {
   const secret = 'sk-fixture-secret-value-1234567890'
   const { store, model, baseUrl, requests } = await makeSut(t, (req, res, body) => {
@@ -99,6 +142,15 @@ test('openai-compatible dispatches read-only structured JSON without tools and n
   assert.deepEqual(output.usage, { input_tokens: 42, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 18, reasoning_output_tokens: 0 })
   assert.equal(JSON.stringify(output).includes(secret), false)
   assert.equal(requests.find(r => r.url === '/v1/chat/completions')?.auth, `Bearer ${secret}`)
+  assert.equal(project.model, 'qwen3-coder')
+  assert.equal(requests.at(-1).body.model, 'qwen3-coder')
+  const selected = stagePolicy({ providerPolicy: policy, stageModels: { answer: { model: 'organization/model:tag' } } }, 'answer')
+  const override = await model.run({ project: selected.project, prompt: 'Inspect the override', schema: intentSchema })
+  assert.equal(requests.at(-1).body.model, 'organization/model:tag')
+  assert.equal(requests.at(-1).body.reasoning_effort, undefined)
+  assert.equal(override.requestedModel, 'organization/model:tag')
+  assert.equal(override.reportedModel, 'qwen3-coder-local')
+  assert.equal(JSON.stringify({ policy, override }).includes(secret), false)
 })
 
 test('openai-compatible retains reported usage when message content is missing', async t => {

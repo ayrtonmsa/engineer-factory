@@ -2739,7 +2739,9 @@ test('plain and dollar-prefixed commit requests resolve only against a fresh fro
   const route=await resolve('repo-commit')
   assert.deepEqual(route,await resolve('$repo-commit'))
   assert.equal(route.command,'git.suggest')
-  assert.equal(route.runtime.model,'gpt-6.2-sol')
+  assert.equal(route.runtime.model,null)
+  assert.equal(route.runtime.source,'automatic')
+  assert.equal(route.runtime.reason,'delivery')
   assert.equal(route.runtime.reasoning,'low')
   assert.equal(sut.calls.length,0)
   writeFileSync(join(task.cwd,'file.txt'),'changed after review')
@@ -2918,6 +2920,74 @@ test('custom skill previews use the provider of each frozen step', async t => {
     [0, 'codex', 'fast', 'fast', true],
     [1, 'claude', 'fast', null, false],
   ])
+})
+
+test('overview, frozen activity, continuation and execution agree after a primary change', async t => {
+  const sut = makeSut(t, [result({ answerDetails: {
+    shortAnswer: 'The fixture file contains before.',
+    evidence: ['file.txt'], assumptions: [], unverified: [],
+    recommendation: 'Use file.txt as the fixture baseline.',
+  } })])
+  const { app, project } = sut
+  const route = await app.command('factory.routing.preview', {
+    mode: 'primary', defaultProvider: 'gemini', defaultModel: 'fixture-main', providers: ['gemini'],
+    stages: { answer: { reasoning: 'low' } },
+  })
+  await app.command('factory.routing.apply', { digest: route.digest })
+  const overview = await app.command('overview', { view: 'dashboard' })
+  const row = overview.projects.find(item => item.id === project.id).modelPreviews.yellow.find(item => item.stage === 'answer')
+  const input = { projectId: project.id, profile: 'question', goal: 'Explain the fixture', risk: 'yellow' }
+  const task = await app.command('task.create', input)
+  await app.command('factory.provider', { provider: 'claude' })
+  const inherited = await app.command('task.continuation-model-previews', { id: task.id, projectId: project.id })
+  const child = await app.command('task.create', { ...input, parentTaskId: task.id })
+  const childRow = (await app.command('task.inspect', { id: child.id })).modelPreview.find(item => item.stage === 'answer')
+  const fields = value => [value.provider, value.model, value.reasoning, value.serviceTier]
+  assert.deepEqual(fields(row), ['gemini', 'fixture-main', 'low', null])
+  assert.deepEqual(fields(inherited.yellow.find(item => item.stage === 'answer')), fields(row))
+  assert.deepEqual(fields(childRow), fields(row))
+  const fresh = await app.command('task.create', input)
+  assert.equal(fresh.project.providerPolicy.provider, 'claude')
+  assert.equal(fresh.project.providerPolicy.stageDefaults, undefined)
+  task.status = 'queued'
+  app.store.put('tasks', task)
+  await app.workflows.perform(task, new AbortController())
+  const inspected = await app.command('task.inspect', { id: task.id })
+  assert.deepEqual(fields(inspected.task.results[0].requestedRuntime), fields(row))
+  assert.equal(sut.calls[0].project.model, 'fixture-main')
+  assert.equal(sut.calls[0].project.provider, 'gemini')
+})
+
+test('continuation previews retain the parent connection and refresh explicit local choices', async t => {
+  const { app, project } = makeSut(t)
+  for (const key of ['ENGINEER_FACTORY_OPENAI_BASE_URL', 'ENGINEER_FACTORY_OPENAI_MODEL']) {
+    const previous = process.env[key]
+    delete process.env[key]
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous })
+  }
+  const configure = model => app.command('factory.openai-compatible', { baseUrl: 'http://127.0.0.1:11434/v1', model })
+  const input = { projectId: project.id, profile: 'question', goal: 'Explain the fixture', risk: 'yellow' }
+  await configure('organization/first:tag')
+  const parent = await app.command('task.create', { ...input, provider: 'gemini', stageProviders: { answer: 'openai-compatible' } })
+  await configure('organization/second:tag')
+  const previews = await app.command('task.continuation-model-previews', { id: parent.id, projectId: project.id })
+  const row = previews.yellow.find(item => item.stage === 'answer')
+  assert.equal(row.model, 'organization/first:tag')
+  assert.equal(row.unrouted['openai-compatible'].model, 'organization/second:tag')
+  const child = async overrides => {
+    const created = await app.command('task.create', { ...input, parentTaskId: parent.id, ...overrides })
+    const inspected = await app.command('task.inspect', { id: created.id })
+    return inspected.modelPreview.find(item => item.stage === 'answer')
+  }
+  assert.equal((await child({})).model, row.model)
+  for (const overrides of [{ provider: 'openai-compatible' }, { stageProviders: { answer: 'openai-compatible' } }]) {
+    const selected = await child(overrides)
+    assert.equal(selected.provider, 'openai-compatible')
+    assert.equal(selected.model, row.unrouted['openai-compatible'].model)
+    assert.equal(selected.reasoning, row.unrouted['openai-compatible'].reasoning)
+  }
+  assert.equal((await child({ stageProviders: {} })).provider, 'gemini')
+  assert.equal(app.store.get('tasks', parent.id).project.providerPolicy.localModel, 'organization/first:tag')
 })
 
 test('continuations apply Codex speed according to the inherited or selected stage provider', async t => {
