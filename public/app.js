@@ -194,6 +194,24 @@ const EN_MAP = {
   'Base de comparação':'Comparison base',
   'Partida':'Starting ref',
   'Perfil':'Profile',
+  'Explorar ideia':'Explore an idea','Avaliar divisão da feature':'Assess feature split','Avaliar divisão em PRs':'Assess PR split',
+  'Simplificar código':'Simplify code','Entender entrega ou fluxo':'Understand delivery or workflow','Auditar checkout':'Audit checkout',
+  'Correção de problema':'Hotfix','Revisar alteração':'Review changes','Corrigir apontamentos':'Fix findings',
+  'Documentação':'Documentation','Melhorar instruções do projeto':'Improve project instructions','Perguntar ao projeto':'Ask the project','Personalizado':'Custom',
+  'Objetivo e critérios de aceite':'Goal and acceptance criteria','Dar um título (opcional)':'Add a title (optional)','Título (opcional)':'Title (optional)',
+  'Nome':'Name','Descrição (opcional)':'Description (optional)','Modo da atividade':'Activity mode','Etapa padrão':'Built-in stage',
+  'Skill do projeto':'Project skill','Modo da skill':'Skill mode','Escrita (propostas)':'Write (proposals)','Plano':'Plan',
+  'Provedor / modelo opcional desta etapa':'Optional provider and model for this stage','Herdar padrão':'Inherit default',
+  'Modelo (opcional)':'Model (optional)','Esforço':'Reasoning effort','Provedor':'Provider',
+  'Adicione uma ou mais etapas abaixo para montar o fluxo.':'Add one or more stages to build the flow.',
+  'Etapas de escrita exigem Planejamento (plan) com aprovação humana antes da primeira alteração.':'Writing stages require Planning (plan) and human approval before the first change.',
+  'Informe um nome para a atividade customizada.':'Enter a name for the custom activity.',
+  'Adicione ao menos uma etapa ao fluxo.':'Add at least one stage to the flow.',
+  'Imagens para a investigação':'Investigation images','Já tem links da atividade?':'Activity links',
+  'Alterar base ou ambiente da atividade':'Change base or activity environment','Modelos que vão trabalhar nesta atividade':'Models for this activity',
+  'Código e branch da atividade':'Activity code and branch','Escolher branch':'Choose branch','Usar esta branch':'Use this branch',
+  'Branch da atividade':'Activity branch','Branch no novo ambiente':'Branch in the new environment','Adicionar imagens':'Add images',
+  'Ao criar, a atividade fica preparada. Na próxima tela você inicia a execução; planos e alterações continuam sujeitos às aprovações do fluxo.':'Creating an activity prepares it. Start execution on the next screen. Plans and changes remain subject to workflow approvals.',
   'Branch de trabalho':'Working branch',
   'Base esperada':'Expected base',
   'Snapshot Git':'Git snapshot',
@@ -323,6 +341,7 @@ function stageLabel(stage, taskOrSteps) {
   if (typeof stage === 'string' && stage.startsWith('skill:')) return 'Skill · ' + stage.slice(6)
   return stage || ''
 }
+const stepLabel=step=>step.stage.startsWith('skill:')?step.label||step.skillName||stageLabel(step.stage):tr(step.label||stageLabel(step.stage))
 function el(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = tr(text); if (className) node.className = className; return node }
 function literal(tag, text, className) { return Object.assign(el(tag, undefined, className), {textContent:text}) }
 function append(parent, ...children) { children.filter(Boolean).forEach(child => parent.append(child)); return parent }
@@ -540,7 +559,7 @@ function projectsPage(){
   const intro=el('div',undefined,'floor-heading')
   const copy=el('div')
   append(copy,el('h2',active?'Linha de produção':'Conecte seu primeiro projeto'),active?el('p',undefined,'muted'):el('p','Cadastre o repositório e a pasta que contém as instruções atualizadas.','muted'))
-  append(intro,copy,active?button('Nova atividade',()=>taskForm(),'primary-action'):button('Adicionar projeto',()=>projectForm(),'primary-action'))
+  append(intro,copy,active?button('Nova atividade',activityChooser,'primary-action'):button('Adicionar projeto',()=>projectForm(),'primary-action'))
   const floor=el('section',undefined,'production-floor');floor.id='production-floor';floor.setAttribute('aria-label',tr('Linha de produção'))
   for(const [index,[id,label]] of productionStations.entries()){
     const control=button('',()=>openStation(id),'floor-station');control.dataset.station=id
@@ -560,7 +579,7 @@ function projectsPage(){
         await refresh()
       },'quiet',()=>selected===item.id)
       selectButton.dataset.selectProject=''
-      const start=button('Iniciar atividade',()=>{selectProject(item.id);renderPage();return taskForm()},'quiet')
+      const start=button('Iniciar atividade',()=>{selectProject(item.id);renderPage();return activityChooser()},'quiet')
       start.setAttribute('aria-label',tr('Iniciar atividade')+' · '+item.name)
       append(card,append(el('div',undefined,'row between'),name,el('small',undefined,'project-total')),el('small','REPOSITÓRIO'),literal('p',item.repository||'','path'),el('small','FONTE DE INSTRUÇÕES'),literal('p',[item.instructionsRef,item.instructionsRoot].filter(Boolean).join(' · '),'path'),append(el('div',undefined,'actions'),selectButton,start))
       const options=advanced(card,'Opções do projeto')
@@ -670,11 +689,19 @@ function manualProjectForm(item={}){const body=modal(item.id?'Configurar projeto
   const routing=automaticRoutingField(body,item),autoConduct=autoConductField(body,item);const model=field(body,'Modelo padrão do projeto','model',item.model);const skills=field(extra,'Skills por etapa (JSON; opcional)','skills',item.skills?JSON.stringify(item.skills,null,2):'','textarea');const baseBranch=field(extra,'Branch base padrão','baseBranch',item.baseBranch||'develop');const hotfixBase=field(extra,'Branch base de hotfix (opcional)','hotfixBaseBranch',item.hotfixBaseBranch||'');const stageModels=modelFields(body,item);const riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||'');const reasoning=select(body,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto'));append(body,button('Salvar projeto',async()=>{await api('project.save',{id:item.id,name:name.value,repository:repository.value,instructionsRoot:instructions.value,entryInstruction:entry.value,instructionPaths:pathList(paths),
     requiredInstructionPaths: item.requiredInstructionPaths || requiredPaths.value.trim() ? pathList(requiredPaths) : undefined,
     autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,reasoning:reasoning.value,baseBranch:baseBranch.value,hotfixBaseBranch:hotfixBase.value.trim()||null,stageModels:stageModels(),riskModel:riskModel.value,...(skills.value.trim()?{skills:JSON.parse(skills.value)}:{})});dialog.close();await refresh()}))}
-async function projectSkillsAndFlowsForm(item){
-  const body=modal('Skills do projeto e atividades customizadas · '+item.name)
-  body.append(el('p','Carregando skills e fluxos do projeto…','muted'))
-  const info=await api('project.custom-activities',{id:item.id,action:'list'})
-  body.replaceChildren(el('h2','Skills do projeto e atividades customizadas · '+item.name))
+async function projectSkillsAndFlowsForm(item,{builder=false,activityId=null}={}){
+  const heading=(builder?validationCopy('Editor de fluxo','Flow editor'):tr('Skills do projeto e atividades customizadas'))+' · '+item.name
+  const body=modal(heading,literal)
+  const generation=modalGeneration
+  const loading=el('p',validationCopy('Carregando skills e fluxos do projeto…','Loading project skills and flows…'),'muted')
+  loading.setAttribute('role','status');body.append(loading)
+  let info
+  try{info=await api('project.custom-activities',{id:item.id,action:'list'})}catch(error){
+    if(generation===modalGeneration&&dialog.open){loading.remove();showError(error);if(builder)body.append(button(validationCopy('Voltar à seleção','Back to chooser'),activityChooser,'quiet'))}
+    return
+  }
+  if(generation!==modalGeneration||!dialog.open||builder&&selected!==item.id)return
+  body.replaceChildren(literal('h2',heading))
   const discoveredSection=el('section',undefined,'section')
   discoveredSection.append(el('h3','Skills descobertas no projeto'),el('p','Skills encontradas na fonte de instruções selecionada (.codex/skills, .claude/skills, .agents/skills, .gemini/skills e skills/). Transforme qualquer skill em atividade ou vincule-a a uma etapa padrão.','muted'))
   const bindableStages=['plan','execute','remediate','quality','review','simplify','understanding','draft-pr','intake','answer','commit-plan','openapi','propose']
@@ -706,44 +733,89 @@ async function projectSkillsAndFlowsForm(item){
     })
     discoveredSection.append(list)
   }
-  body.append(discoveredSection)
+  if(!builder)body.append(discoveredSection)
 
   const customSection=el('section',undefined,'section')
   customSection.append(el('h3','Atividades customizadas do projeto'))
   let editingId=null
   let draftSteps=[]
-  const renderBuilder=()=>{
+  const loadActivity=act=>{
+    editingId=act.id
+    builderName.value=act.label
+    builderDesc.value=act.description||''
+    targetSelect.value=act.target
+    draftSteps=act.steps.map(step=>({...step}))
+    renderBuilder();builderName.focus()
+  }
+  const requiresWorkspace=step=>step.mode==='write'||step.mode==='plan'||step.stage==='documentation-check'
+  const insertStep=step=>{
+    if(draftSteps.length>=15)invalid(validationCopy('O fluxo admite até 15 etapas.','A flow supports up to 15 stages.'),position)
+    const index=Number(position.value)
+    draftSteps.splice(index,0,step)
+    if(requiresWorkspace(step))targetSelect.value='workspace'
+    renderBuilder(index)
+  }
+  const renderBuilder=focusIndex=>{
     stepsList.replaceChildren()
+    position.replaceChildren()
+    for(let index=0;index<=draftSteps.length;index++){
+      const label=index===draftSteps.length?validationCopy('No final','At the end'):validationCopy('Antes de ','Before ')+(index+1)+' · '+stepLabel(draftSteps[index])
+      position.append(Object.assign(literal('option',label),{value:String(index)}))
+    }
+    position.value=String(draftSteps.length)
+    stepCount.textContent=draftSteps.length+' / 15'
+    const readConflict=targetSelect.value==='read'&&draftSteps.some(requiresWorkspace)
     const hasWriteBeforePlan=(()=>{let seenPlan=false;for(const s of draftSteps){if(s.stage==='plan')seenPlan=true;if((s.mode==='write'||s.stage==='documentation-check')&&!seenPlan)return true}return false})()
     guardNote.replaceChildren()
+    if(readConflict)guardNote.append(el('p',validationCopy('Selecione o modo com alterações em workspace para estas etapas.','Select workspace changes for these stages.'),'stop-reason'))
     if(hasWriteBeforePlan){
       append(guardNote,el('p','Etapas de escrita exigem Planejamento (plan) com aprovação humana antes da primeira alteração.','stop-reason'),button('Inserir Planejamento antes',()=>{
-        draftSteps.unshift({stage:'plan',label:'Planejamento',mode:'plan'})
+        const existing=draftSteps.findIndex(step=>step.stage==='plan')
+        if(existing<0&&draftSteps.length>=15)invalid(validationCopy('Remova uma etapa para inserir o plano.','Remove a stage to insert planning.'),position)
+        const plan=existing<0?{stage:'plan',label:'Planejamento',mode:'plan'}:draftSteps.splice(existing,1)[0]
+        draftSteps.unshift(plan)
         targetSelect.value='workspace'
-        renderBuilder()
+        renderBuilder(0)
       },'quiet'))
     }
     if(!draftSteps.length){
-      stepsList.append(el('p','Adicione uma ou mais etapas abaixo para montar o fluxo.','muted'))
+      stepsList.append(el('li','Adicione uma ou mais etapas abaixo para montar o fluxo.','muted'))
+      if(Number.isInteger(focusIndex))position.focus()
       return
     }
     draftSteps.forEach((step,index)=>{
-      const card=el('div',undefined,'card')
-      const head=el('div',undefined,'actions')
-      append(head,el('strong',`${index+1}. ${step.label||stageLabel(step.stage)}`),el('span',step.stage,'path'),el('span',step.mode==='write'?'Escrita (propostas)':step.mode==='plan'?'Plano':'Somente leitura','badge'))
-      if(index>0)head.append(button('↑',()=>{const [moved]=draftSteps.splice(index,1);draftSteps.splice(index-1,0,moved);renderBuilder()},'quiet'))
-      if(index<draftSteps.length-1)head.append(button('↓',()=>{const [moved]=draftSteps.splice(index,1);draftSteps.splice(index+1,0,moved);renderBuilder()},'quiet'))
-      head.append(button('Remover',()=>{draftSteps.splice(index,1);renderBuilder()},'quiet'))
-      card.append(head)
+      const card=el('li',undefined,'flow-node')
+      card.tabIndex=-1;card.dataset.stage=step.stage
+      const label=stepLabel(step)
+      const head=el('div',undefined,'row')
+      append(head,literal('strong',`${index+1}. ${label}`),literal('span',step.stage,'path'),el('span',step.mode==='write'?'Escrita (propostas)':step.mode==='plan'?'Plano':'Somente leitura','badge'))
+      if(step.stage==='plan'||step.mode==='write')head.append(el('span',step.stage==='plan'?validationCopy('Aprovação humana do plano','Human plan approval'):validationCopy('Propostas sujeitas à aprovação','Proposals subject to approval'),'badge hold'))
+      if(['quality','review'].includes(step.stage))head.append(el('span',validationCopy('Revisão','Review'),'badge good'))
+      const controls=el('div',undefined,'actions')
+      const move=offset=>{
+        const [moved]=draftSteps.splice(index,1)
+        draftSteps.splice(index+offset,0,moved)
+        renderBuilder(index+offset)
+      }
+      const control=(text,action,description)=>{
+        const node=button(text,action,'quiet')
+        node.setAttribute('aria-label',description+' · '+(index+1)+' · '+label)
+        controls.append(node)
+      }
+      if(index>0)control('↑',()=>move(-1),validationCopy('Mover para cima','Move up'))
+      if(index<draftSteps.length-1)control('↓',()=>move(1),validationCopy('Mover para baixo','Move down'))
+      control('Remover',()=>{draftSteps.splice(index,1);renderBuilder(Math.min(index,draftSteps.length-1))},tr('Remover'))
+      append(card,head,controls)
       const rt=advanced(card,'Provedor / modelo opcional desta etapa')
       const prov=select(rt,'Provedor',[{id:'',label:'Herdar padrão'},...['codex','claude','gemini','openai-compatible'].map(id=>({id,label:id}))],step.provider||'')
       prov.onchange=()=>{step.provider=prov.value||undefined}
       const mod=field(rt,'Modelo (opcional)','stepModel',step.model||'')
       mod.oninput=()=>{step.model=mod.value.trim()||undefined}
-      const eff=select(rt,'Esforço',[{id:'',label:'Herdar padrão'},...['minimal','low','medium','high','xhigh'].map(id=>({id,label:id}))],step.reasoning||'')
+      const eff=select(rt,'Esforço',[{id:'',label:'Herdar padrão'},...['minimal','low','medium','high','xhigh','max'].map(id=>({id,label:id}))],step.reasoning||'')
       eff.onchange=()=>{step.reasoning=eff.value||undefined}
       stepsList.append(card)
     })
+    if(Number.isInteger(focusIndex))stepsList.children[focusIndex]?.focus()
   }
 
   if(!info.customActivities.length){
@@ -756,15 +828,7 @@ async function projectSkillsAndFlowsForm(item){
       const row=el('div',undefined,'actions')
       row.append(
         button('Iniciar',()=>{selectProjectOnFloor(item.id);return taskForm({profile:'custom:'+act.id})}),
-        button('Editar',()=>{
-          editingId=act.id
-          builderName.value=act.label
-          builderDesc.value=act.description||''
-          targetSelect.value=act.target
-          draftSteps=act.steps.map(s=>({...s}))
-          renderBuilder()
-          builderName.focus()
-        },'quiet'),
+        button('Editar',()=>loadActivity(act),'quiet'),
         button('Remover',async()=>{
           await api('project.custom-activities',{id:item.id,action:'delete',activityId:act.id})
           await refresh(false)
@@ -775,50 +839,70 @@ async function projectSkillsAndFlowsForm(item){
       customSection.append(card)
     })
   }
-  body.append(customSection)
+  if(!builder)body.append(customSection)
 
-  const builderSection=el('section',undefined,'section')
+  const builderSection=el('section',undefined,'section flow-builder')
+  if(builder)builderSection.append(button(validationCopy('Voltar à seleção','Back to chooser'),activityChooser,'quiet'))
   builderSection.append(el('h3','Construtor de atividade customizada'))
   const builderName=field(builderSection,'Nome','customActivityName','')
   const builderDesc=field(builderSection,'Descrição (opcional)','customActivityDescription','')
   const targetSelect=select(builderSection,'Modo da atividade',[{id:'read',label:'Somente leitura'},{id:'workspace',label:'Com alterações em workspace'}],'read')
+  builderName.maxLength=80;builderDesc.maxLength=300
+  targetSelect.onchange=()=>renderBuilder()
+  const position=select(builderSection,validationCopy('Inserir etapa','Insert stage'),[])
+  position.name='flowPosition'
   const addRow=el('div',undefined,'actions')
-  const builtInPick=select(addRow,'Etapa padrão',info.builtInStages.map(s=>({id:s.id,label:`${s.label} (${s.id})`})),'plan')
+  const builtInPick=select(addRow,'Etapa padrão',info.builtInStages.map(s=>({id:s.id,label:`${tr(s.label)} (${s.id})`})),info.builtInStages.some(s=>s.id==='plan')?'plan':info.builtInStages[0]?.id)
+  builtInPick.name='flowStage'
   addRow.append(button('+ Etapa padrão',()=>{
     const found=info.builtInStages.find(s=>s.id===builtInPick.value)
     if(!found)return
-    draftSteps.push({stage:found.id,label:found.label,mode:found.mode})
-    if(found.mode==='write'||found.mode==='plan')targetSelect.value='workspace'
-    renderBuilder()
+    insertStep({stage:found.id,label:found.label,mode:found.mode})
   },'quiet'))
   builderSection.append(addRow)
   if(info.skills.length){
     const skillRow=el('div',undefined,'actions')
     const skillPick=select(skillRow,'Skill do projeto',info.skills.map(s=>({id:s.name,label:`${s.label||s.name} (${s.source})`})),info.skills[0].name)
     const modePick=select(skillRow,'Modo da skill',[{id:'read',label:'Somente leitura'},{id:'write',label:'Escrita (propostas)'}],info.skills[0].access==='workspace-write'?'write':'read')
+    skillPick.name='flowSkill';modePick.name='flowSkillMode'
     skillPick.onchange=()=>{const s=info.skills.find(x=>x.name===skillPick.value);if(s)modePick.value=s.access==='workspace-write'?'write':'read'}
     skillRow.append(button('+ Skill do projeto',()=>{
       const s=info.skills.find(x=>x.name===skillPick.value)
       if(!s)return
-      draftSteps.push({stage:'skill:'+s.name,label:s.label||s.name,mode:modePick.value,skillName:s.name,skillPath:s.path})
-      if(modePick.value==='write')targetSelect.value='workspace'
-      renderBuilder()
+      insertStep({stage:'skill:'+s.name,label:s.label||s.name,mode:modePick.value,skillName:s.name,skillPath:s.path})
     },'quiet'))
     builderSection.append(skillRow)
   }
-  const guardNote=el('div'),stepsList=el('div')
-  builderSection.append(el('h4','Etapas do fluxo'),guardNote,stepsList)
+  const guardNote=el('div'),stepsList=el('ol',undefined,'flow-path'),stepCount=el('span',undefined,'badge')
+  guardNote.setAttribute('role','status');stepCount.setAttribute('aria-live','polite')
+  stepsList.setAttribute('aria-label',tr('Etapas do fluxo'))
+  builderSection.append(append(el('div',undefined,'row between'),el('h4','Etapas do fluxo'),stepCount),guardNote,stepsList)
   renderBuilder()
   const saveRow=el('div',undefined,'actions')
   saveRow.append(button('Salvar atividade customizada',async()=>{
-    if(!builderName.value.trim())invalid('Informe um nome para a atividade customizada.',builderName)
-    if(!draftSteps.length)invalid('Adicione ao menos uma etapa ao fluxo.',builderName)
-    await api('project.custom-activities',{id:item.id,action:'upsert',activity:{...(editingId?{id:editingId}:{}),label:builderName.value.trim(),description:builderDesc.value.trim(),target:targetSelect.value,steps:draftSteps}})
+    const label=builderName.value.trim()
+    if(!label)invalid('Informe um nome para a atividade customizada.',builderName)
+    if(!draftSteps.length)invalid('Adicione ao menos uma etapa ao fluxo.',position)
+    if(guardNote.childElementCount)invalid(validationCopy('Corrija o destino ou a ordem das etapas antes de salvar.','Correct the target or stage order before saving.'),position)
+    const slug=label.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,64)||'custom-activity'
+    if(!editingId&&info.customActivities.some(act=>act.id===slug))invalid(validationCopy('Esse nome corresponde a um fluxo existente. Edite o fluxo ou escolha outro nome.','This name matches an existing flow. Edit it or choose another name.'),builderName)
+    const result=await api('project.custom-activities',{id:item.id,action:'upsert',activity:{...(editingId?{id:editingId}:{}),label,description:builderDesc.value.trim(),target:targetSelect.value,steps:draftSteps}})
+    editingId=result.activity.id
     await refresh(false)
+    if(generation!==modalGeneration||!dialog.open)return
+    if(builder){if(selected===item.id)activityChooser({focusProfile:'custom:'+editingId});return}
     await projectSkillsAndFlowsForm(data.projects.find(p=>p.id===item.id)||item)
   }))
   builderSection.append(saveRow)
   body.append(builderSection)
+  if(activityId){
+    const activity=info.customActivities.find(act=>act.id===activityId)
+    if(activity)loadActivity(activity)
+    else{
+      builderSection.replaceChildren(el('p',validationCopy('Este fluxo não está mais disponível.','This flow is no longer available.'),'stop-reason'),button(validationCopy('Voltar à seleção','Back to chooser'),activityChooser,'quiet'))
+      builderSection.querySelector('button').focus()
+    }
+  }else if(builder)builderName.focus()
 }
 function cancelGoalSearch(){
   if(goalSearch)window.clearTimeout(goalSearch.timer)
@@ -877,15 +961,175 @@ document.addEventListener('keydown',event=>{
   const input=$('#activity-search')
   if(input){event.preventDefault();input.focus();input.select()}
 })
+const activityPriority=['feature','hotfix','code-review','fix-code-review','review-fix','simplify','understanding','question','pr-draft','documentation','audit','feature-decompose','feature-split-prs','onboarding','improvement','workspace']
+function activityReadiness(p,id){
+  return id.startsWith('custom:')?p.readiness?.customActivities?.find(item=>item.id===id.slice(7)):p.readiness?.activities?.find(item=>item.id===id)
+}
+async function activityDiscoveryAvailable(id){
+  try{
+    const catalog=await api('project.skills',{id})
+    return catalog.some(skill=>skill.name==='repo-feature-brainstorm')
+  }catch{return undefined}
+}
+function supportsConditionalIntake(spec){
+  return ['feature','hotfix'].includes(spec.id)
+}
+function activityDisplayStages(spec,stages=spec.stages,discoveryAvailable=false){
+  if(spec.id==='custom'||spec.target!=='workspace')return stages
+  if(spec.id==='review-fix')return ['review','plan','execute','simplify','documentation-check','quality','review','understanding']
+  const intake=discoveryAvailable&&supportsConditionalIntake(spec)
+  return [...(intake?['intake']:[]),...stages.slice(0,2),'simplify','documentation-check',...stages.slice(2),'understanding']
+}
+function activityReadinessReason(readiness){
+  const configuration=(readiness.configuration||[]).map(message=>{
+    if(locale!=='en')return message
+    switch(message){
+      case 'Não foi possível ler a fonte de instruções. Confira a pasta, a referência e os arquivos selecionados.':return 'Could not read the instruction source. Check the folder, reference and selected files.'
+      case 'Confira a pasta do repositório Git.':return 'Check the Git repository folder.'
+      case 'Caminho de modelo de PR inválido na skill selecionada.':return 'Invalid PR template path in the selected skill.'
+      case 'Há vários modelos de PR. Selecione um caminho na skill com PR template: `caminho.md` e crie uma atividade com a fonte atualizada.':return 'Multiple PR templates found. Select a path in the skill using PR template: `path.md` and create an activity with the updated source.'
+    }
+    return message.replace(/^Falta o arquivo de instruções (.+)$/,'Missing instruction file: $1')
+      .replace(/^Modelo de PR ausente ou vazio na fonte fixada: (.+)\. Confira a fonte e crie uma atividade com as instruções atualizadas\.$/,'Missing or empty PR template in the pinned source: $1. Check the source and create an activity with the updated instructions.')
+  })
+  const missing=(readiness.missing||[]).map(({message,skill,stage})=>{
+    if(locale!=='en')return message
+    const absent=message.match(/^Falta (?:a skill )?(.+) na fonte selecionada\.$/)
+    if(absent)return `Skill ${skill||absent[1]} is missing from the selected source.`
+    const unbound=message.match(/^Configure a skill da etapa (.+) em Skills por etapa\.$/)
+    if(unbound)return `Configure the skill for stage ${stage||unbound[1]} in Skills by stage.`
+    return message
+  })
+  return [...configuration,...missing].join(' ')
+}
+function activityChooser({focusProfile=''}={}){
+  const p=project(),body=modal(tr('Nova atividade')+' · '+p.name,literal)
+  const generation=modalGeneration
+  const current=()=>dialog.open&&generation===modalGeneration&&selected===p.id
+  const panel=el('section',undefined,'activity-picker')
+  const bar=el('div',undefined,'row between')
+  const search=field(bar,validationCopy('Buscar por nome ou etapa','Search by name or stage'),'activitySearch','','search')
+  search.autocomplete='off'
+  const edit=activityId=>{if(current())return projectSkillsAndFlowsForm(project(p.id),{builder:true,activityId})}
+  bar.append(button(validationCopy('Criar novo fluxo','Create new flow'),()=>edit(null),'primary-action'))
+  const status=el('p',undefined,'muted'),grid=el('div',undefined,'activity-options')
+  status.setAttribute('role','status');grid.id='activity-results';search.setAttribute('aria-controls',grid.id)
+  append(panel,bar,status,grid);body.append(panel)
+  const history=new Map(data.tasks.filter(task=>task.projectId===p.id).map(task=>[task.id,task]))
+  let discoveryAvailable
+  const entries=data.profiles.map((spec,index)=>({key:spec.id,profile:spec.id,name:tr(spec.label),original:spec.label,spec,stages:activityDisplayStages(spec),rank:activityPriority.includes(spec.id)?activityPriority.indexOf(spec.id):activityPriority.length+index}))
+  for(const flow of p.customActivities||[])entries.push({key:'custom:'+flow.id,profile:'custom:'+flow.id,name:flow.label,flow,stages:flow.steps.map(step=>step.stage),rank:100})
+  const localizedStageLabels=entry=>entry.flow?entry.flow.steps.map(stepLabel):entry.stages.map(stage=>tr(stageLabel(stage)))
+  const matches=new Map(),counts=new Map()
+  const countHistory=()=>{
+    counts.clear()
+    for(const task of history.values()){
+      const key=task.profile==='custom'?'custom:'+task.customActivity?.id:matches.get(task.id)||task.profile
+      counts.set(key,(counts.get(key)||0)+1)
+    }
+  }
+  countHistory()
+  const normalize=value=>value.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase()
+  let message=validationCopy('Carregando modelos…','Loading templates…')
+  const draw=()=>{
+    if(!current())return
+    const focused=grid.contains(document.activeElement)?document.activeElement:null
+    const query=normalize(search.value.trim())
+    const visible=entries.filter(entry=>normalize([entry.name,entry.original,entry.profile,entry.template?.id,...entry.stages,...localizedStageLabels(entry),...(entry.flow?.steps.map(step=>step.label)||[])].join(' ')).includes(query))
+    visible.sort((a,b)=>(counts.get(b.key)||0)-(counts.get(a.key)||0)||a.rank-b.rank||a.name.localeCompare(b.name,fmtLocale())||a.key.localeCompare(b.key))
+    const cards=[]
+    for(const entry of visible){
+      if(!entry.card){
+        const card=el('article',undefined,'activity-pick')
+        const action=button('',()=>{
+          if(!current())return
+          return taskForm({profile:entry.profile,discoveryAvailable,...(entry.template?{factoryTemplate:entry.template}:{})})
+        },'activity-option')
+        action.dataset.profile=entry.profile;action.dataset.choice=entry.key
+        const readiness=activityReadiness(p,entry.profile)
+        action.disabled=readiness?.available===false
+        const kind=entry.flow?validationCopy('Fluxo do projeto','Project flow'):entry.template?validationCopy('Modelo','Template')+' · '+entry.template.id.slice(0,12):tr('Perfil')
+        entry.path=literal('span',localizedStageLabels(entry).join(' → '))
+        append(action,literal('small',kind),literal('strong',entry.name),entry.path)
+        card.append(action)
+        if(action.disabled){
+          const reason=activityReadinessReason(readiness)
+          card.append(literal('span',validationCopy('Configuração pendente','Setup required')+(reason?' · '+reason:''),'activity-blocked'))
+        }
+        if(entry.flow){
+          const change=button('Editar',()=>edit(entry.flow.id),'quiet')
+          change.setAttribute('aria-label',tr('Editar')+' · '+entry.name);card.append(change)
+        }
+        entry.card=card
+      }
+      cards.push(entry.card)
+    }
+    grid.replaceChildren(...cards)
+    if(focused?.isConnected)focused.focus({preventScroll:true})
+    status.textContent=[visible.length?visible.length+validationCopy(' opções · mais usadas neste projeto primeiro',' options · most used in this project first'):validationCopy('Nenhum resultado. Tente outro nome ou etapa.','No results. Try another name or stage.'),message].filter(Boolean).join(' · ')
+  }
+  search.oninput=draw;draw()
+  const saved=entries.find(entry=>entry.key===focusProfile)?.card
+  ;(saved?.querySelector('button:not(:disabled)')||search).focus()
+  async function loadTemplates(){
+    let templates
+    try{templates=await api('factory.templates')}catch{
+      message=validationCopy('Modelos indisponíveis.','Templates unavailable.');draw();return
+    }
+    if(!current())return
+    const queue=[]
+    const profilesWithHistory=new Set([...history.values()].map(task=>task.profile))
+    for(const template of templates){
+      const {profile,name,stages}=template.value
+      const spec=data.profiles.find(item=>item.id===profile)
+      if(!spec)continue
+      const entry={key:'template:'+template.id,profile,name,spec,stages:activityDisplayStages(spec,stages,discoveryAvailable),template,rank:101}
+      entries.push(entry)
+      if(profilesWithHistory.has(profile))queue.push(entry)
+    }
+    message=queue.length?validationCopy('Consultando histórico dos modelos…','Checking template history…'):'';draw()
+    const failed=new Set()
+    async function worker(){
+      while(current()&&queue.length){
+        const entry=queue.shift()
+        try{
+          const {ids}=await api('task.search-goals',{projectId:p.id,query:'Factory template revision: '+entry.template.id})
+          if(!current())return
+          for(const id of new Set(ids)){
+            if(history.get(id)?.profile!==entry.profile)continue
+            matches.set(id,matches.has(id)?null:entry.key)
+          }
+        }catch{failed.add(entry.profile)}
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(3,queue.length)},worker))
+    if(!current())return
+    for(const [id,task] of history)if(failed.has(task.profile))matches.delete(id)
+    countHistory()
+    message=failed.size?validationCopy('Histórico de alguns modelos indisponível.','Some template history is unavailable.'):''
+    draw()
+  }
+  void loadTemplates()
+  void activityDiscoveryAvailable(p.id).then(available=>{
+    if(!current()||available===undefined)return
+    discoveryAvailable=available
+    if(!available)return
+    for(const entry of entries){
+      if(!entry.spec)continue
+      entry.stages=activityDisplayStages(entry.spec,entry.template?.value.stages,available)
+      if(entry.path)entry.path.textContent=localizedStageLabels(entry).join(' → ')
+    }
+    draw()
+  })
+}
 function tasksPage(){
   if(!selected){empty('Escolha um projeto para começar','Selecione um projeto no topo da página ou cadastre um em Projetos.');return}
   const chooser=el('section',undefined,'activity-chooser');chooser.setAttribute('aria-labelledby','activity-choice-heading')
   const heading=el('h2','Escolha o que você quer fazer','visually-hidden');heading.id='activity-choice-heading'
-  append(chooser,heading,button('Nova atividade',()=>taskForm(),'primary-action'))
+  append(chooser,heading,button('Nova atividade',activityChooser,'primary-action'))
   const readinessButton=button('Ver o que falta configurar',()=>readinessForm(selected),'quiet')
-  const priority=['feature','hotfix','code-review','fix-code-review','review-fix','simplify','understanding','question','pr-draft','documentation','audit','feature-decompose','feature-split-prs','onboarding','improvement','workspace']
-  const addChoices=(parent,items)=>{const grid=el('div',undefined,'activity-options');for(const item of items){const action=button('',()=>taskForm({profile:item.id}),'activity-option');action.setAttribute('aria-label',tr(item.label));action.dataset.profile=item.id;const readiness=project().readiness?.activities.find(value=>value.id===item.id);if(readiness&&!readiness.available){action.disabled=true;action.title=[...readiness.configuration,...readiness.missing.map(value=>value.message)].join(' ')}append(action,el('strong',item.label),el('span',item.description));grid.append(action)}parent.append(grid)}
-  addChoices(advanced(chooser,'Ver todos os tipos de atividade'),[...priority.map(id=>data.profiles.find(item=>item.id===id)).filter(Boolean),...data.profiles.filter(item=>!priority.includes(item.id))])
+  const addChoices=(parent,items)=>{const grid=el('div',undefined,'activity-options');for(const item of items){const action=button('',()=>taskForm({profile:item.id}),'activity-option');action.setAttribute('aria-label',item.id==='code-review'?tr('Nova atividade')+' · '+tr(item.label):tr(item.label));action.dataset.profile=item.id;const readiness=project().readiness?.activities.find(value=>value.id===item.id);if(readiness&&!readiness.available){action.disabled=true;action.title=[...readiness.configuration,...readiness.missing.map(value=>value.message)].join(' ')}append(action,el('strong',item.label),el('span',item.description));grid.append(action)}parent.append(grid)}
+  addChoices(advanced(chooser,'Ver todos os tipos de atividade'),[...activityPriority.map(id=>data.profiles.find(item=>item.id===id)).filter(Boolean),...data.profiles.filter(item=>!activityPriority.includes(item.id))])
   const templatesButton=button('Modelos de fluxo',async()=>{
     const body=modal('Modelos de fluxo'),templates=await api('factory.templates')
     const editor=(preset={})=>{
@@ -946,7 +1190,11 @@ function stageCards(task){
     const state=task.status==='incomplete'&&task.stage==='done'&&recorded?(recorded.result.reviewAssessment?.objectiveGate==='partial'?'Inspeção incompleta':'Etapa analisada'):active?(task.status==='running'?'Em andamento':task.status==='queued'?'Na fila':task.status==='draft'?'Pronta para iniciar':labels[task.status]||task.status):done?'Concluída':'A executar'
     const card=el('li',undefined,'stage-card'+(active?' current':'')+(done?' finished':''));card.dataset.stage=stage
     if(active)card.setAttribute('aria-current','step')
-    append(card,el('small',`Etapa ${index+1}`),el('strong',stageLabel(stage,task)),el('span',state,'stage-state'));flow.append(card)
+    const step=task.customSteps?.[index]
+    const isSkill=stage.startsWith('skill:')
+    const label=isSkill&&step?.stage===stage?stepLabel(step):stageLabel(stage,task)
+    const name=isSkill?literal('strong',label):el('strong',label)
+    append(card,el('small',`Etapa ${index+1}`),name,el('span',state,'stage-state'));flow.append(card)
   })
   return flow
 }
@@ -1638,9 +1886,11 @@ async function taskForm(prefill={}){
   const modelPreviews = parentTask
     ? await api('task.continuation-model-previews', { id: parentTask.id, projectId: p.id })
     : p.modelPreviews
-  const body = modal('Nova atividade · '+p.name)
+  const body = modal(tr('Nova atividade')+' · '+p.name,literal)
   const inheritedPolicy = parentTask?.project?.providerPolicy
-  body.append(el('p','Conte o que precisa. As configurações do projeto já estão selecionadas; ajuste apenas se necessário.','muted'))
+  const selectedFlow=el('div',undefined,'selected-flow row between')
+  const selectedName=el('strong');selectedName.setAttribute('aria-live','polite')
+  selectedFlow.append(selectedName);body.append(selectedFlow)
   const title=field(body,'Título (opcional)','title',prefill.title),goal=field(body,'Objetivo e critérios de aceite','goal',prefill.goal,'textarea');goal.required=true;goal.maxLength=99999
   const customActs=p.customActivities||[]
   const resolveSpec=value=>{
@@ -1651,34 +1901,21 @@ async function taskForm(prefill={}){
     return data.profiles.find(item=>item.id===value)
   }
   const profileOptions=[...data.profiles.map(item=>({id:item.id,label:item.label})),...customActs.map(act=>({id:'custom:'+act.id,label:'Custom · '+act.label}))]
-  const profileSelect=select(body,'Perfil',profileOptions,prefill.profile||'feature');profileSelect.name='profile';for(const option of profileSelect.options){const isCustom=option.value.startsWith('custom:');const status=isCustom?p.readiness?.customActivities?.find(item=>item.id===option.value.slice(7)):p.readiness?.activities.find(item=>item.id===option.value);if(status&&!status.available){option.disabled=true;option.textContent+=' · configuração pendente'}};if(profileSelect.selectedOptions[0]?.disabled)profileSelect.value=[...profileSelect.options].find(option=>!option.disabled)?.value||profileSelect.value
-  const intent=el('fieldset',undefined,'task-intents');intent.append(el('legend','O que você precisa?'));goal.parentElement.before(intent)
-  const presets=[['feature','Implementar','Adicionar ou melhorar algo'],['hotfix','Corrigir','Resolver um problema'],['code-review','Revisar','Analisar o código'],['question','Entender','Investigar e tirar dúvidas'],['backlog-triage','Triar backlog','Comparar cards Jira/Linear com a branch base']]
-  const intentInputs=[]
-  function addIntent(value, label, description, disabled) {
-    const radio = el('input')
-    radio.type = 'radio'
-    radio.name = 'taskIntent'
-    radio.value = value
-    radio.disabled = disabled
-    radio.onchange = () => {
-      profileSelect.value = value
-      setProfileBase()
-    }
-    const text = append(el('span'), el('strong', label), el('small', description))
-    intent.append(append(el('label'), radio, text))
-    intentInputs.push(radio)
+  const requestedProfile=prefill.profile==='custom'&&parentTask?.customActivity?.id?'custom:'+parentTask.customActivity.id:prefill.profile||'feature'
+  const profileSelect=select(body,'Perfil',profileOptions,requestedProfile);profileSelect.name='profile'
+  for(const option of profileSelect.options){
+    const status=activityReadiness(p,option.value)
+    if(status&&!status.available){option.disabled=true;option.textContent+=validationCopy(' · configuração pendente',' · setup required')}
   }
-  for (const [id, label, description] of presets) {
-    if (!data.profiles.some(item => item.id === id)) continue
-    addIntent(id, label, description, p.readiness?.activities.find(item => item.id === id)?.available === false)
+  if(!resolveSpec(profileSelect.value)||profileSelect.selectedOptions[0]?.disabled&&prefill.factoryTemplate){
+    body.append(el('p',validationCopy('O fluxo selecionado não está disponível neste projeto.','The selected flow is unavailable in this project.'),'stop-reason'),button(validationCopy('Voltar à seleção','Back to chooser'),activityChooser,'quiet'))
+    return
   }
-  for (const act of customActs) {
-    const flow = act.steps.map(step => step.label || stageLabel(step.stage)).join(' → ')
-    addIntent('custom:' + act.id, act.label, flow, p.readiness?.customActivities?.find(item => item.id === act.id)?.available === false)
-  }
-  const workflow=advanced(body,'Outros tipos de atividade e etapas');workflow.append(profileSelect.parentElement)
-  const readProviderFields=providerFields(workflow,prefill.factoryTemplate?.value,()=>explain({preserveWorkflowOpen:true}))
+  if(!prefill.profile&&profileSelect.selectedOptions[0]?.disabled)profileSelect.value=[...profileSelect.options].find(option=>!option.disabled)?.value||profileSelect.value
+  const workflow=advanced(body,validationCopy('Tipo, etapas e controles de execução','Type, stages and execution controls'));workflow.append(profileSelect.parentElement)
+  if(!prefill.factoryTemplate)selectedFlow.append(button(validationCopy('Alterar tipo','Change type'),()=>{workflow.open=true;profileSelect.focus()},'quiet'))
+  else selectedFlow.append(literal('span',validationCopy('Revisão fixa','Fixed revision')+' · '+prefill.factoryTemplate.id.slice(0,12),'badge hold'))
+  const readProviderFields=providerFields(workflow,prefill.factoryTemplate?.value,()=>explain())
   const readProviders=()=>{
     const providers = readProviderFields()
     // An empty stage map replaces the parent's stage overrides in task.create.
@@ -1693,9 +1930,9 @@ async function taskForm(prefill={}){
   const prepareWrapper=el('input');prepareWrapper.type='checkbox';prepareWrapper.name='prepareWorktreeWrapper'
   const wrapperOption=append(el('label'),prepareWrapper,el('span','Propor scripts/worktree.cjs para copiar ou preparar os arquivos que este projeto precisa'))
   body.append(hookOption,wrapperOption)
-  goal.parentElement.classList.add('task-request');goal.placeholder='Descreva o problema ou a mudança desejada e como saberemos que ficou pronto.'
+  goal.parentElement.classList.add('task-request');goal.placeholder=validationCopy('Descreva o problema ou a mudança desejada e como saberemos que ficou pronto.','Describe the problem or change and how to verify the outcome.')
   const naming=advanced(body,'Dar um título (opcional)');naming.append(title.parentElement)
-  const attachments=el('section');goal.parentElement.after(attachments)
+  const attachments=advanced(body,validationCopy('Anexar imagens · Ctrl+V','Attach images · Ctrl+V'));goal.parentElement.after(attachments)
   attachments.append(el('h3','Imagens para a investigação'),el('p','Anexe prints do email ou do problema, ou use Ctrl+V para colar uma imagem neste formulário. Claude e Codex aceitam até 5 imagens PNG, JPEG ou WebP, com até 10 MB cada. O executor Gemini (agy) aceita somente texto nesta integração: a atividade continua normalmente sem enviar as imagens e registra a conferência visual como pendência. Inclua no objetivo o assunto do email e o que deveria aparecer.','muted'))
   const picker=field(attachments,'Adicionar imagens','imageUploads','','file');picker.multiple=true;picker.accept='image/png,image/jpeg,image/webp'
   const selectedImages=[],imageList=el('div');imageList.setAttribute('aria-live','polite');attachments.append(imageList)
@@ -1703,7 +1940,7 @@ async function taskForm(prefill={}){
   const addImages=files=>{
     if(selectedImages.length+files.length>5)invalid('Anexe no máximo 5 imagens.',picker)
     if(files.some(file=>!['image/png','image/jpeg','image/webp'].includes(file.type)||!file.size||file.size>10*1024*1024))invalid('Use imagens PNG, JPEG ou WebP de até 10 MB.',picker)
-    clearNotice();selectedImages.push(...files);renderImages()
+    clearNotice();selectedImages.push(...files);attachments.open=true;renderImages()
   }
   picker.onchange=()=>guard(async()=>{const files=Array.from(picker.files);picker.value='';addImages(files)})
   body.onpaste=event=>{
@@ -1728,7 +1965,7 @@ async function taskForm(prefill={}){
   const custom=el('div');custom.dataset.profileFields='custom'
   const quality=el('input');quality.type='checkbox';quality.checked=true;const review=el('input');review.type='checkbox';review.checked=true
   append(custom,append(el('label','Incluir Quality'),quality),append(el('label','Incluir Code Review'),review));workflow.append(custom)
-  const sourcePanel=el('section');body.append(sourcePanel);sourcePanel.append(el('h3','Já tem links da atividade?'))
+  const sourcePanel=advanced(body,'Já tem links da atividade?');sourcePanel.open=Boolean(prefill.sourceUrl)
   const sourceUrl=field(sourcePanel,'Card, comentário Jira, Linear ou GitHub (um link por linha)','url',prefill.sourceUrl||'','textarea')
   const connector=select(sourcePanel,'Conexão para ler o link',[{id:'',label:'Detectar automaticamente pelo link'},...data.connectors.map(item=>({id:item.id,label:item.name}))],prefill.connectorId||'');connector.name='connector'
   let sourceImport=null,sourceVersion=0
@@ -1778,8 +2015,7 @@ async function taskForm(prefill={}){
       }
     }
   },'quiet'),imported)
-  const cardPanel=el('section',undefined,'card section');body.append(cardPanel)
-  cardPanel.append(el('h3','Branch da atividade'))
+  const cardPanel=advanced(body,'Branch da atividade')
   const cardSelect=select(cardPanel,'Card principal',[]);cardSelect.name='cardUrl'
   const branchName=field(cardPanel,'Branch no novo ambiente','workspaceBranch');branchName.placeholder='feature/DEMO-123-add-content'
   cardPanel.append(el('p','Use feature/CARD ou fix/CARD, com descrição opcional após o número. Sem card importado, deixe em branco para gerar o nome.','muted'))
@@ -1791,6 +2027,7 @@ async function taskForm(prefill={}){
     const supported=['feature','hotfix'].includes(profileSelect.value)&&!workspace.value
     cardPanel.hidden=!supported
     cardSelect.parentElement.hidden=!sourceImport?.items.some(item=>item.card)
+    if(supported&&!cardSelect.parentElement.hidden)cardPanel.open=true
     const card=selectedCard()
     const context=[p.id,profileSelect.value,card?.key||'',supported].join('/')
     if(context!==branchContext){
@@ -1977,21 +2214,14 @@ async function taskForm(prefill={}){
   function updateSummary(){const spec=resolveSpec(profileSelect.value);baseSummary.textContent=spec.id==='backlog-triage'?'Base da triagem: origin/'+(p.baseBranch||'develop')+' será buscada e fixada na criação.':spec.target==='instructions'?'Código consultado: '+checkoutLabel(p.currentCheckout)+'. Destino das propostas: instruções do projeto.':workspace.value?'Ambiente: '+(workspaces.find(item=>item.id===workspace.value)?.path||workspace.value)+' · '+checkoutLabel(workspaces.find(item=>item.id===workspace.value)?.currentCheckout):baseMode.value==='remote'?'Base remota: '+remoteHead.value+' → '+remoteBase.value+(preparedGit?' · SHAs conferidos.':' · confira os SHAs antes de criar.'):spec.target==='read'?analysisWorktree.value.trim()?'Worktree selecionado: '+analysisWorktree.value.trim()+' · branch e commit serão registrados na criação.':'Código local (somente de leitura): '+checkoutLabel(p.currentCheckout)+' · sem atualizar o remoto.':(p.worktree?'Worktree em '+p.repository+'/.worktrees/'+(branchName.value?branchName.value.replaceAll('/','-'):'activity-<id>')+' a partir de ':'Ambiente separado a partir de ')+revision.value+' local · sem atualizar o remoto.'}
   revision.oninput=invalidateBase;analysisWorktree.oninput=updateSummary
   const baseChanged=updateBase;workspace.onchange=()=>{baseChanged();syncCard();updateSummary()};baseMode.onchange=workspace.onchange
-  const plannedFlow=el('section');workflow.after(plannedFlow)
-  const explain=({preserveWorkflowOpen=false}={})=>{
-    const item=resolveSpec(profileSelect.value)
+  const plannedFlow=el('section');workflow.append(plannedFlow)
+  let discoveryAvailable=prefill.discoveryAvailable
+  const renderStagePreview=item=>{
     const isCustom=item.id==='custom'
-    autoConduct.parentElement.hidden=delegateProposals.parentElement.hidden=delegateLintFixes.parentElement.hidden=lintBeforeReview.parentElement.hidden=item.target!=='workspace'
-    testBeforeReview.parentElement.hidden=item.target!=='workspace'||!p.testRecipes?.isolated
-    wrapperOption.hidden=hookOption.hidden=item.id!=='onboarding'
-    preparationMode.parentElement.hidden=item.id!=='onboarding'
-    limits.maxRemediationRounds.max=item.id==='hotfix'?'1':'5'
-    intentInputs.forEach(radio=>{radio.checked=radio.value===profileSelect.value})
-    if(!preserveWorkflowOpen)workflow.open=!presets.some(([id])=>id===profileSelect.value)&&!isCustom
-    syncCard();updateSummary()
     const stages=item.id==='workspace'?['plan','execute',...(quality.checked?['quality']:[]),...(review.checked?['review']:[])]:item.stages
-    const displayStages=isCustom?stages:item.target==='workspace'?(item.id==='review-fix'?['review','plan','execute','simplify','documentation-check','quality','review','understanding']:[...stages.slice(0,2),'simplify','documentation-check',...stages.slice(2),'understanding']):stages
-    detail.textContent=item.description+' Etapas: '+displayStages.map(stage=>stageLabel(stage,item.customSteps)).join(' → ')+(!isCustom&&item.target==='workspace'?'. OpenAPI e documentação complementar entram conforme o escopo aprovado.':'')
+    const displayStages=activityDisplayStages(item,stages,discoveryAvailable)
+    const path=isCustom?item.customSteps.map(stepLabel):displayStages.map(stage=>tr(stageLabel(stage)))
+    detail.textContent=item.description+validationCopy(' Etapas: ',' Stages: ')+path.join(' → ')+(!isCustom&&item.target==='workspace'?validationCopy('. OpenAPI e documentação complementar entram conforme o escopo aprovado.','. OpenAPI and additional documentation depend on the approved scope.'):'')
     plannedFlow.replaceChildren(stageCards({stages:displayStages,customSteps:item.customSteps}))
     const chosen = readModel()
     const providers = readProviders()
@@ -2027,7 +2257,21 @@ async function taskForm(prefill={}){
         ...previewServiceTier(provider, requestedServiceTier),
       }
     }
-    renderModels(modelsPanel,records,isCustom?displayStages:item.target==='workspace'?[...stages.slice(0,2),'simplify','documentation-check',...stages.slice(2),'understanding','openapi','documentation','remediate']:stages)
+    renderModels(modelsPanel,records,!isCustom&&item.target==='workspace'?[...displayStages,'openapi','documentation','remediate']:displayStages)
+  }
+  const explain=()=>{
+    const item=resolveSpec(profileSelect.value)
+    const isCustom=item.id==='custom'
+    autoConduct.parentElement.hidden=delegateProposals.parentElement.hidden=delegateLintFixes.parentElement.hidden=lintBeforeReview.parentElement.hidden=item.target!=='workspace'
+    testBeforeReview.parentElement.hidden=item.target!=='workspace'||!p.testRecipes?.isolated
+    wrapperOption.hidden=hookOption.hidden=item.id!=='onboarding'
+    preparationMode.parentElement.hidden=item.id!=='onboarding'
+    limits.maxRemediationRounds.max=item.id==='hotfix'?'1':'5'
+    selectedName.textContent=prefill.factoryTemplate?.value.name||(isCustom?item.label:tr(item.label))
+    if(item.id==='backlog-triage'||prefill.sourceUrl)sourcePanel.open=true
+    if(item.id==='workspace'&&!prefill.factoryTemplate)workflow.open=true
+    syncCard();updateSummary()
+    renderStagePreview(item)
     analysisWorktree.parentElement.hidden=!['feature-decompose','feature-split-prs'].includes(item.id);if(!analysisWorktree.parentElement.hidden)workspacePanel.open=true
     skillPanel.hidden=isCustom||(item.target!=='workspace'&&item.id!=='question');if(skillPanel.hidden){selectedSkill='';skillInputs={}}
     revision.parentElement.hidden=item.target==='read'||baseMode.value==='remote'||Boolean(workspace.value)
@@ -2037,8 +2281,22 @@ async function taskForm(prefill={}){
     }
     if(!feedbackPanel.hidden&&!feedbackReady&&!feedbackLoading){feedbackLoading=true;feedbackList.textContent='Carregando feedbacks…';const generation=modalGeneration;guard(async()=>{try{const values=await api('feedback.list',{projectId:p.id});if(generation!==modalGeneration)return;feedbackList.replaceChildren();selectedFeedback=choices(feedbackList,'Feedbacks para análise',values.map(value=>({id:value.id,label:value.text})),prefill.feedbackIds||[]);feedbackReady=true}finally{feedbackLoading=false}})}
   }
+  let discoveryPending=false
+  function loadDiscovery(spec){
+    if(!supportsConditionalIntake(spec)||discoveryAvailable!==undefined||discoveryPending)return
+    discoveryPending=true
+    const generation=modalGeneration
+    void activityDiscoveryAvailable(p.id).then(available=>{
+      discoveryPending=false
+      if(!dialog.open||generation!==modalGeneration||selected!==p.id||available===undefined)return
+      discoveryAvailable=available
+      const item=resolveSpec(profileSelect.value)
+      if(available&&supportsConditionalIntake(item))renderStagePreview(item)
+    })
+  }
   function setProfileBase(){
     const spec=resolveSpec(profileSelect.value)
+    loadDiscovery(spec)
     const branch=(spec.id==='hotfix'&&p.hotfixBaseBranch)||p.baseBranch||'develop'
     revision.value=branch
     if(selectedPull){
@@ -2091,8 +2349,8 @@ async function taskForm(prefill={}){
     const task=await api('task.create',{projectId:p.id,...baseConfirmation,...readProviders(),...(prefill.factoryTemplate?{factoryTemplateId:prefill.factoryTemplate.id}:{}),...(spec.target==='workspace'?{...delegationInput(),...(p.testRecipes?.isolated?{testBeforeReview:testBeforeReview.checked}:{})}:{}),activityModel:readModel(),...(['feature-decompose','feature-split-prs'].includes(spec.id)&&analysisWorktree.value.trim()?{analysisWorktree:analysisWorktree.value.trim()}:{}),workspaceId:triage||spec.target==='instructions'?null:workspace.value||null,createWorkspace:spec.target==='workspace'&&!workspace.value&&!useRemote,revision:useRemote?undefined:revision.value.trim(),...(useRemote?{gitSnapshotId:preparedGit.id,gitSnapshotDigest:preparedGit.digest}:{}),parentTaskId:parentTask?.id||null,profile:spec.id,...(spec.customActivityId?{customActivityId:spec.customActivityId}:{}),...(spec.id==='onboarding'?{preparationMode:preparationMode.value,prepareAgentHooks:needsHooks,...(prepareWrapper.checked && {prepareWorktreeWrapper:true})}:{}),...(spec.id==='workspace'?{stages:['plan','execute',...(quality.checked?['quality']:[]),...(review.checked?['review']:[])]}:{}),title:title.value,goal:goal.value.trim(),dependencies:dependencies(),feedbackIds:usesFeedback?selectedFeedback():[],sourceImportId:sourceImport?.id||null,...(!cardPanel.hidden&&branchName.value?{...(cardSelect.value?{cardUrl:cardSelect.value}:{}),workspaceBranch:branchName.value.trim()}:{}),sourceUrl:sourceImport?'':sourceUrl.value.trim(),connectorId:connector.value,since:usesFeedback?since.value||null:null,until:usesFeedback&&until.value?until.value+'T23:59:59.999Z':null,limits:budget,risk:risk.value,intakeMode:intake.value,images:[...localImages,...uploadedImages],executionSkill:selectedSkill||null,skillInput:Object.fromEntries(Object.entries(skillInputs).map(([key,node])=>[key,node.dataset.skillType==='boolean'?(node.value===''?undefined:node.value==='true'):node.dataset.skillType==='number'?(node.value===''?undefined:Number(node.value)):node.dataset.skillType==='string-list'?node.value.split('\n').map(value=>value.trim()).filter(Boolean):node.value]))})
     await refresh(false);if(generation===modalGeneration&&dialog.open)await inspect(task.id)
   }))
-  if(prefill.factoryTemplate){profileSelect.disabled=true;intentInputs.forEach(n=>n.disabled=true);quality.checked=prefill.factoryTemplate.value.stages.includes('quality');review.checked=prefill.factoryTemplate.value.stages.includes('review');quality.disabled=review.disabled=true;explain()}
-  goal.focus()
+  if(prefill.factoryTemplate){profileSelect.disabled=true;quality.checked=prefill.factoryTemplate.value.stages.includes('quality');review.checked=prefill.factoryTemplate.value.stages.includes('review');quality.disabled=review.disabled=true;explain()}
+  if(!prefill.chooseBranch)goal.focus()
 }
 function renderFeatureAnalysis(parent,analysis,freshness){
   const section=el('section',undefined,'card section');parent.append(section)
@@ -3565,7 +3823,7 @@ function renderModels(parent,records,stages){
     const row=el('tr')
     const model=modelCell(record.model,'Decidido pelo executor')
     const source=tr(sources[record.source]||record.source)+(record.source==='automatic' && reasons[record.reason] ? ' · '+tr(reasons[record.reason]) : '')
-    row.append(el('td',record.label||stageLabel(record.stage)),model,el('td',record.reasoning||'—'),el('td',serviceTierLabel(record)),el('td',source),el('td',record.provider||'codex'))
+    row.append(literal('td',stepLabel(record)),model,el('td',record.reasoning||'—'),el('td',serviceTierLabel(record)),el('td',source),el('td',record.provider||'codex'))
     table.append(row)
     if(record.escalation){const note=el('tr');const cell=el('td','Decisions pode selecionar '+record.escalation+' nesta etapa.');cell.colSpan=6;note.append(cell);table.append(note)}
   })

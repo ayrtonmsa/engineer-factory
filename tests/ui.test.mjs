@@ -34,6 +34,7 @@ async function makeSut(t, overrides = {}) {
     'proposal.revise': () => proposal,
     'feedback.list': () => [],
     'project.metrics': () => ({ feedback: 0, proposals: 0 }),
+    'project.skills': () => [],
     'connector.connect': () => ({ status: 'authorization_required', authorizationUrl: 'https://provider.example/authorize' }),
     ...overrides.commands,
   }
@@ -756,7 +757,11 @@ test('selecting the hotfix intent replaces the feature base and requires a fresh
   assert.equal(previews()[0].profile, 'feature')
   assert.equal(previews()[0].headBranch, 'develop')
 
-  sut.document.querySelector('[name=taskIntent][value=hotfix]').click()
+  await sut.click('Alterar tipo')
+  const selectedProfile = sut.document.querySelector('[name=profile]')
+  assert.equal(sut.document.activeElement, selectedProfile)
+  selectedProfile.value = 'hotfix'; await selectedProfile.onchange()
+  assert.equal(sut.document.querySelector('[name=goal]').value, 'Fix the retry behavior')
   assert.equal(sut.document.querySelector('[name=profile]').value, 'hotfix')
   for (const name of ['quickBranch', 'remoteBase', 'remoteHead']) {
     assert.equal(sut.document.querySelector(`[name=${name}]`).value, 'release')
@@ -1389,6 +1394,437 @@ test('analysis result explains dependencies without implying application', async
 })
 
 
+test('new activity ranks project history by identity and keeps search and goal focus local', async t => {
+  const sut=await makeSut(t,{commands:{'factory.templates':()=>[]}})
+  const flow={id:'inspect',label:'Análise renovada',target:'read',steps:[{stage:'answer',label:'Investigation',mode:'read'}]}
+  sut.state.projects[0].customActivities=[flow]
+  sut.state.projects.push({...sut.state.projects[0],id:'other',name:'Second project'})
+  const activity=(id,profile,projectId='project')=>({...sut.task,id,objectiveId:id,projectId,profile,status:'draft',customActivity:profile==='custom'?{id:'inspect',label:'Old name'}:undefined})
+  sut.state.tasks=[activity('one','custom'),activity('two','custom'),activity('three','hotfix'),...['a','b','c'].map(id=>activity(id,'question','other'))]
+  await sut.navigate('tasks');await sut.click('Nova atividade')
+  const dialog=sut.document.querySelector('dialog')
+  const choices=()=>[...dialog.querySelectorAll('[data-choice]')].map(node=>node.dataset.choice)
+  assert.deepEqual(choices().slice(0,3),['custom:inspect','hotfix','feature'])
+  const search=dialog.querySelector('[name=activitySearch]')
+  assert.equal(sut.document.activeElement,search)
+  search.value='no such flow';search.oninput()
+  assert.deepEqual(choices(),[]);assert.match(dialog.querySelector('[role=status]').textContent,/Nenhum resultado/)
+  search.value='analise renovada';search.oninput()
+  assert.deepEqual(choices(),['custom:inspect'])
+  await dialog.querySelector('[data-choice]').onclick()
+  const goal=dialog.querySelector('[name=goal]')
+  assert.equal(sut.document.activeElement,goal)
+  assert.equal(dialog.querySelector('input,textarea,select'),goal)
+  assert.equal(dialog.querySelector('[name=profile]').value,'custom:inspect')
+  assert.equal(dialog.querySelector('[name=profile]').closest('details').open,false)
+  assert.match(dialog.querySelector('.selected-flow').textContent,/Análise renovada/)
+  assert.equal(sut.calls.some(call=>call.command.startsWith('task.')),false)
+  goal.value='Inspect the fixture';await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.deepEqual([input.projectId,input.profile,input.customActivityId],['project','custom','inspect'])
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+for(const locale of ['pt-BR','en']){
+  const en=locale==='en'
+  const discovery=en?'Discovery':'Descoberta'
+  const planning=en?'Planning':'Planejamento'
+  const open=en?'New activity':'Nova atividade'
+  const shortcut=en?'New feature':'Nova funcionalidade'
+  const skill={name:'repo-feature-brainstorm',label:'Fixture analysis',access:'read-only',executable:false}
+  const templates=['feature','hotfix'].map((profile,index)=>({id:(index?'b':'a').repeat(64),value:{version:1,name:'Fixture '+profile,profile,stages:['plan','execute','quality','review']}}))
+  const settle=()=>new Promise(resolve=>setImmediate(resolve))
+  const preview=dialog=>[...dialog.querySelectorAll('.stage-flow .stage-card')].map(card=>card.dataset.stage)
+  const implementation=['plan','execute','simplify','documentation-check','quality','review','understanding']
+  for(const available of [false,true])test(`conditional discovery is ${available?'present':'absent'} in chooser, search and template form in ${locale}`,async t=>{
+    let finishTemplates
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'project.skills':()=>available?[skill]:[{name:'repo-feature-brainstorm-extra',label:skill.name,executable:true}],
+      'factory.templates':()=>new Promise(resolve=>{finishTemplates=resolve}),
+    }})
+    sut.state.projects[0].customActivities=[{id:'limited',label:'Fixture flow',target:'workspace',steps:[{stage:'plan',mode:'plan'},{stage:'skill:check',skillName:'check',label:'Planejamento',mode:'read'}]}]
+    await sut.navigate('tasks');await sut.click(open);await settle()
+    const dialog=sut.document.querySelector('dialog')
+    const choice=key=>dialog.querySelector(`[data-choice="${key}"]`)
+    const path=key=>choice(key).querySelector('span').textContent
+    const base=path('feature').split(' → ')
+    assert.equal(base[0],available?discovery:planning)
+    assert.equal(base.filter(label=>label===discovery).length,available?1:0)
+    assert.equal(base.length,implementation.length+Number(available))
+    assert.equal(path('discovery'),discovery)
+    assert.equal(path('custom:limited'),planning+' → Planejamento')
+    assert.equal(path('review-fix').includes(discovery),false)
+    finishTemplates(templates);await settle()
+    const keys=['feature','hotfix',...templates.map(template=>'template:'+template.id)]
+    for(const key of keys)assert.equal(path(key),base.join(' → '))
+    const search=dialog.querySelector('[name=activitySearch]')
+    search.value=discovery;search.oninput()
+    for(const key of keys)assert.equal(Boolean(choice(key)),available)
+    assert.ok(choice('discovery'));assert.equal(choice('custom:limited'),null)
+    assert.equal(choice('review-fix'),null)
+    search.value='';search.oninput()
+    await choice('template:'+templates[1].id).onclick();await settle()
+    assert.equal(dialog.querySelector('[name=profile]').value,'hotfix')
+    assert.equal(dialog.querySelector('[name=profile]').disabled,true)
+    assert.deepEqual(preview(dialog),available?['intake',...implementation]:implementation)
+    assert.ok([...dialog.querySelectorAll('p')].some(node=>node.textContent.includes(base.join(' → '))))
+    assert.deepEqual(sut.calls.filter(call=>call.command==='project.skills').map(call=>call.input),[{id:'project'}])
+    assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  })
+
+  test(`custom activity cards and model previews preserve literal project skill labels in ${locale}`,async t=>{
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{'factory.templates':()=>[]}})
+    const project=sut.state.projects[0]
+    project.customActivities=[{id:'literal-labels',label:'Fixture flow',target:'read',steps:[
+      {stage:'quality',label:'Qualidade',mode:'read'},
+      {stage:'skill:fixture-check',skillName:'fixture-check',label:'Plano',mode:'read'},
+      {stage:'skill:fixture-check',skillName:'fixture-check',label:'Planejamento',mode:'read'},
+    ]}]
+    project.modelPreviews={yellow:modelPreview(project,'yellow')}
+    await sut.navigate('tasks');await sut.click(open);await settle()
+    const dialog=sut.document.querySelector('dialog')
+    const choice=dialog.querySelector('[data-choice="custom:literal-labels"]')
+    const expected=[en?'Quality':'Qualidade','Plano','Planejamento']
+    assert.equal(choice.querySelector('span').textContent,expected.join(' → '))
+    await choice.onclick();await settle()
+    assert.ok([...dialog.querySelectorAll('p')].some(node=>node.textContent.includes(expected.join(' → '))))
+    assert.deepEqual([...dialog.querySelectorAll('.stage-flow .stage-card strong')].map(node=>node.textContent),expected)
+    assert.deepEqual([...dialog.querySelectorAll('[data-model-preview] tr > td:first-child:not([colspan])')].map(cell=>cell.textContent),expected)
+    assert.equal(sut.calls.some(call=>['task.create','task.start'].includes(call.command)),false)
+  })
+
+  test(`late discovery updates cached cards and the active search in ${locale}`,async t=>{
+    let finish
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'project.skills':()=>new Promise(resolve=>{finish=resolve}),
+      'factory.templates':()=>templates,
+    }})
+    await sut.navigate('tasks');await sut.click(open);await settle()
+    const dialog=sut.document.querySelector('dialog')
+    const choice=key=>dialog.querySelector(`[data-choice="${key}"]`)
+    const feature=choice('feature'),template=choice('template:'+templates[0].id)
+    assert.ok(feature.querySelector('span').textContent.startsWith(planning+' → '))
+    assert.ok(template.querySelector('span').textContent.startsWith(planning+' → '))
+    const search=dialog.querySelector('[name=activitySearch]')
+    search.focus();search.value=discovery;search.oninput()
+    assert.equal(choice('feature'),null);assert.equal(choice('template:'+templates[0].id),null)
+    finish([skill]);await settle()
+    assert.equal(sut.document.activeElement,search);assert.equal(search.value,discovery)
+    assert.equal(choice('feature'),feature);assert.equal(choice('template:'+templates[0].id),template)
+    for(const node of [feature,template,choice('hotfix'),choice('template:'+templates[1].id)]){
+      assert.ok(node.querySelector('span').textContent.startsWith(discovery+' → '+planning+' → '))
+    }
+    await feature.onclick()
+    assert.deepEqual(preview(dialog),['intake',...implementation])
+  })
+
+  test(`pending discovery keeps drafts editable and ignores obsolete chooser responses in ${locale}`,async t=>{
+    const pending=[]
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'project.skills':()=>new Promise(resolve=>pending.push(resolve)),
+      'factory.templates':()=>[],
+    }})
+    await sut.navigate('tasks');await sut.click(open)
+    const dialog=sut.document.querySelector('dialog')
+    await dialog.querySelector('[data-choice=feature]').onclick()
+    const goal=dialog.querySelector('[name=goal]');goal.value='Keep the draft'
+    const profile=dialog.querySelector('[name=profile]')
+    profile.value='hotfix';profile.onchange()
+    assert.equal(pending.length,2);assert.deepEqual(preview(dialog),implementation)
+    pending[0]([skill]);await settle()
+    assert.deepEqual(preview(dialog),implementation)
+    pending[1]([skill]);await settle()
+    assert.deepEqual(preview(dialog),['intake',...implementation])
+    assert.equal(dialog.querySelector('[name=goal]'),goal);assert.equal(goal.value,'Keep the draft')
+    profile.value='question';profile.onchange();assert.deepEqual(preview(dialog),['answer'])
+    profile.value='feature';profile.onchange();assert.deepEqual(preview(dialog),['intake',...implementation])
+    assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  })
+
+  test(`direct shortcuts defer discovery until an eligible profile is selected in ${locale}`,async t=>{
+    let finish
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'project.skills':()=>new Promise(resolve=>{finish=resolve}),
+    }})
+    await sut.navigate('tasks');await sut.click(en?'Ask the project':'Perguntar ao projeto')
+    const dialog=sut.document.querySelector('dialog')
+    const profile=dialog.querySelector('[name=profile]')
+    const goal=dialog.querySelector('[name=goal]');goal.value='Keep this draft'
+    const catalogCalls=()=>sut.calls.filter(call=>call.command==='project.skills')
+    assert.equal(profile.value,'question')
+    assert.deepEqual(preview(dialog),['answer'])
+    assert.equal(catalogCalls().length,0)
+    profile.value='feature';profile.onchange()
+    assert.deepEqual(catalogCalls().map(call=>call.input.id),['project'])
+    assert.deepEqual(preview(dialog),implementation)
+    profile.value='hotfix';profile.onchange()
+    assert.equal(catalogCalls().length,1)
+    finish([skill]);await settle()
+    assert.deepEqual(preview(dialog),['intake',...implementation])
+    profile.value='question';profile.onchange()
+    assert.deepEqual(preview(dialog),['answer'])
+    profile.value='feature';profile.onchange()
+    assert.deepEqual(preview(dialog),['intake',...implementation])
+    assert.equal(catalogCalls().length,1)
+    assert.equal(dialog.querySelector('[name=goal]'),goal);assert.equal(goal.value,'Keep this draft')
+    assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  })
+
+  test(`direct shortcuts stay usable through delayed and rejected skill catalogs in ${locale}`,async t=>{
+    let finish,failed=false
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'project.skills':()=>{if(failed)throw new Error('Catalog unavailable');return new Promise(resolve=>{finish=resolve})},
+      'factory.templates':()=>templates,
+    }})
+    await sut.navigate('tasks');await sut.click(shortcut)
+    const dialog=sut.document.querySelector('dialog')
+    const goal=dialog.querySelector('[name=goal]');goal.value='Direct draft'
+    const profile=dialog.querySelector('[name=profile]')
+    profile.value='question';profile.onchange()
+    finish([skill]);await settle()
+    assert.deepEqual(preview(dialog),['answer'])
+    profile.value='hotfix';profile.onchange()
+    assert.deepEqual(preview(dialog),['intake',...implementation]);assert.equal(goal.value,'Direct draft')
+    dialog.close();failed=true
+    await sut.click(open);await settle()
+    assert.ok(dialog.querySelector('[data-choice=hotfix] span').textContent.startsWith(planning+' → '))
+    await dialog.querySelector('[data-choice=hotfix]').onclick();await settle()
+    assert.deepEqual(preview(dialog),implementation)
+    dialog.close();await sut.click(shortcut);await settle()
+    assert.deepEqual(preview(dialog),implementation)
+    assert.equal(sut.document.activeElement,dialog.querySelector('[name=goal]'))
+    assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  })
+}
+
+test('a previous project catalog cannot change a new activity form',async t=>{
+  let finish
+  const sut=await makeSut(t,{state:{projects:[{id:'project',name:'First project'},{id:'other',name:'Other project'}]},commands:{
+    'project.skills':({id})=>id==='project'?new Promise(resolve=>{finish=resolve}):[],
+  }})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const dialog=sut.document.querySelector('dialog');dialog.close()
+  const picker=sut.document.querySelector('#project');picker.value='other';picker.onchange()
+  await sut.click('Nova funcionalidade')
+  const goal=dialog.querySelector('[name=goal]');goal.value='Other project draft'
+  finish([{name:'repo-feature-brainstorm',executable:false}]);await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(sut.calls.filter(call=>call.command==='project.skills').map(call=>call.input.id),['project','other'])
+  assert.equal(dialog.querySelector('.stage-card').dataset.stage,'plan')
+  assert.equal(dialog.querySelector('[name=goal]'),goal);assert.equal(goal.value,'Other project draft')
+})
+
+for(const locale of ['pt-BR','en'])test(`activity chooser shows and searches effective stage sequences in ${locale}`,async t=>{
+  const en=locale==='en'
+  const template={id:'d'.repeat(64),value:{version:1,name:'Fixture workflow',profile:'workspace',stages:['plan','execute','review']}}
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{'factory.templates':()=>[template]}})
+  sut.state.projects[0].customActivities=[{id:'limited',label:'Fixture custom flow',target:'workspace',steps:[{stage:'plan',mode:'plan'},{stage:'execute',mode:'write'}]}]
+  await sut.navigate('tasks');await sut.click(en?'New activity':'Nova atividade')
+  await new Promise(resolve=>setImmediate(resolve))
+  const dialog=sut.document.querySelector('dialog')
+  const choice=key=>dialog.querySelector(`[data-choice="${key}"]`)
+  const path=key=>choice(key).querySelector('span').textContent
+  const [plan,execute,simplify,impact,quality,review,understanding]=en
+    ?['Planning','Implementation','Simplification','Documentation impact','Quality','Code Review','Delivery explanation']
+    :['Planejamento','Implementação','Simplificação','Impacto documental','Qualidade','Code review','Entendimento da entrega']
+  const implementation=[plan,execute,simplify,impact,quality,review,understanding]
+  assert.equal(path('feature'),implementation.join(' → '))
+  assert.equal(path('review-fix'),[review,...implementation].join(' → '))
+  assert.equal(path('template:'+template.id),[plan,execute,simplify,impact,review,understanding].join(' → '))
+  assert.equal(path('custom:limited'),[plan,execute].join(' → '))
+  const search=dialog.querySelector('[name=activitySearch]')
+  for(const term of [simplify,impact,understanding]){
+    search.value=term;search.oninput()
+    assert.ok(choice('feature'));assert.ok(choice('review-fix'));assert.ok(choice('template:'+template.id))
+    assert.equal(choice('custom:limited'),null);assert.equal(choice('question'),null)
+  }
+  search.value=quality;search.oninput()
+  assert.ok(choice('feature'));assert.equal(choice('template:'+template.id),null)
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+})
+
+test('English chooser keeps stable defaults and remains usable without templates', async t => {
+  const sut=await makeSut(t,{state:{settings:{locale:'en',concurrency:2}},commands:{'factory.templates':()=>{throw new Error('Unavailable')}}})
+  await sut.navigate('projects');await sut.click('New activity')
+  await new Promise(resolve=>setImmediate(resolve))
+  const dialog=sut.document.querySelector('dialog')
+  assert.match(dialog.querySelector('[role=status]').textContent,/Templates unavailable/)
+  assert.deepEqual([...dialog.querySelectorAll('[data-choice]')].slice(0,3).map(node=>node.dataset.choice),['feature','hotfix','code-review'])
+  const search=dialog.querySelector('[name=activitySearch]')
+  search.value='hotfix';search.oninput()
+  assert.equal(dialog.querySelector('[data-choice]').dataset.choice,'hotfix')
+  assert.match(dialog.textContent,/Create new flow/)
+  await dialog.querySelector('[data-choice]').onclick()
+  assert.equal(sut.document.activeElement.name,'goal')
+  assert.equal(dialog.querySelector('[name=profile]').value,'hotfix')
+  assert.equal(sut.calls.some(call=>call.command==='task.search-goals'),false)
+})
+
+test('template ranking uses complete compatible revisions once and keeps the selected revision fixed', async t => {
+  const revision=(letter,name,profile='question')=>({id:letter.repeat(64),value:{name,profile,stages:profile==='question'?['answer']:['plan','execute'],version:1}})
+  const first=revision('a','First'),second=revision('b','Second'),unused=revision('c','Unused','workspace')
+  const sut=await makeSut(t,{commands:{
+    'factory.templates':()=>[first,second,unused],
+    'task.search-goals':input=>({ids:input.query.endsWith(second.id)?['one','two','both','foreign','wrong']:['both']}),
+  }})
+  const activity=(id,profile='question',projectId='project')=>({...sut.task,id,objectiveId:id,profile,projectId,status:'draft'})
+  sut.state.tasks=[activity('one'),activity('two'),activity('both'),activity('foreign','question','other'),activity('wrong','hotfix')]
+  await sut.navigate('tasks');await sut.click('Nova atividade');await new Promise(resolve=>setImmediate(resolve))
+  const dialog=sut.document.querySelector('dialog')
+  const choices=[...dialog.querySelectorAll('[data-choice]')]
+  assert.deepEqual(choices.slice(0,3).map(node=>node.dataset.choice),['template:'+second.id,'hotfix','question'])
+  assert.deepEqual(sut.calls.filter(call=>call.command==='task.search-goals').map(call=>call.input),[first,second].map(item=>({projectId:'project',query:'Factory template revision: '+item.id})))
+  await choices[0].onclick()
+  assert.equal(dialog.querySelector('[name=profile]').disabled,true)
+  assert.equal(dialog.querySelector('[name=profile]').value,'question')
+  assert.match(dialog.querySelector('.selected-flow').textContent,/Second/)
+  dialog.querySelector('[name=goal]').value='Check this fixture';await sut.click('Criar atividade')
+  const input=sut.calls.find(call=>call.command==='task.create').input
+  assert.equal(input.factoryTemplateId,second.id);assert.equal(input.profile,'question')
+  assert.equal(sut.calls.some(call=>call.command==='task.start'),false)
+})
+
+test('partial template history failures restore only the affected profile ranking and keep templates selectable',async t=>{
+  const first={id:'a'.repeat(64),value:{name:'First question',profile:'question',stages:['answer'],version:1}}
+  const second={id:'b'.repeat(64),value:{...first.value,name:'Second question'}}
+  const feature={id:'c'.repeat(64),value:{name:'Feature workflow',profile:'feature',stages:['plan','execute','quality','review'],version:1}}
+  const sut=await makeSut(t,{commands:{
+    'factory.templates':()=>[first,second,feature],
+    'task.search-goals':input=>{
+      if(input.query.endsWith(second.id))throw new Error('History unavailable')
+      return {ids:input.query.endsWith(first.id)?['q1','q2','q3']:['f1','f2']}
+    },
+  }})
+  const activity=(id,profile)=>({...sut.task,id,objectiveId:id,profile,status:'draft'})
+  sut.state.tasks=[activity('q1','question'),activity('q2','question'),activity('q3','question'),activity('f1','feature'),activity('f2','feature')]
+  await sut.navigate('tasks');await sut.click('Nova atividade');await new Promise(resolve=>setImmediate(resolve))
+  const dialog=sut.document.querySelector('dialog')
+  const choices=[...dialog.querySelectorAll('[data-choice]')]
+  assert.deepEqual(choices.slice(0,3).map(node=>node.dataset.choice),['question','template:'+feature.id,'feature'])
+  assert.match(dialog.querySelector('[role=status]').textContent,/Histórico de alguns modelos indisponível/)
+  const option=choices.find(node=>node.dataset.choice==='template:'+first.id)
+  assert.equal(option.disabled,false)
+  await option.onclick()
+  assert.equal(dialog.querySelector('[name=profile]').value,'question')
+  assert.equal(dialog.querySelector('[name=profile]').disabled,true)
+  assert.match(dialog.querySelector('.selected-flow').textContent,/First question/)
+  assert.equal(sut.document.activeElement.name,'goal')
+  assert.equal(sut.calls.some(call=>['task.create','task.start'].includes(call.command)),false)
+})
+
+test('a delayed template response cannot replace a selected activity or its draft',async t=>{
+  let finish
+  const sut=await makeSut(t,{commands:{'factory.templates':()=>new Promise(resolve=>{finish=resolve})}})
+  await sut.navigate('tasks');await sut.click('Nova atividade')
+  const dialog=sut.document.querySelector('dialog')
+  assert.match(dialog.querySelector('[role=status]').textContent,/Carregando modelos/)
+  await dialog.querySelector('[data-choice=question]').onclick()
+  const goal=dialog.querySelector('[name=goal]');goal.value='Keep the draft'
+  finish([{id:'a'.repeat(64),value:{name:'Late',profile:'question',stages:['answer']}}])
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(dialog.querySelector('[name=goal]'),goal);assert.equal(goal.value,'Keep the draft')
+  assert.equal(dialog.querySelector('.activity-picker'),null)
+  assert.equal(sut.calls.some(call=>call.command==='task.search-goals'),false)
+})
+
+test('English flow positions, saved cards and search translate built-in stages and preserve project skill labels',async t=>{
+  const builtInStages=[{id:'plan',label:'Planejamento',mode:'plan'},{id:'quality',label:'Qualidade',mode:'read'}]
+  const skill={name:'fixture-check',label:'Planejamento',source:'project',path:'skills/fixture-check/SKILL.md',access:'read-only'}
+  const sut=await makeSut(t,{state:{settings:{locale:'en',concurrency:2}},commands:{
+    'factory.templates':()=>[],
+    'project.custom-activities':input=>{
+      const project=sut.state.projects[0]
+      if(input.action==='list')return {projectId:project.id,skills:[skill],stageBindings:{},builtInStages,customActivities:project.customActivities}
+      assert.equal(input.action,'upsert')
+      const activity={...input.activity,id:'mixed-flow'}
+      project.customActivities.push(activity)
+      return {activity,customActivities:project.customActivities}
+    },
+  }})
+  sut.state.projects[0].customActivities=[{id:'skill-only',label:'Skill only',target:'read',steps:[{stage:'skill:'+skill.name,label:skill.label,skillName:skill.name,skillPath:skill.path,mode:'read'}]}]
+  await sut.navigate('tasks');await sut.click('New activity');await sut.click('Create new flow')
+  const dialog=sut.document.querySelector('dialog')
+  const positions=()=>[...dialog.querySelectorAll('[name=flowPosition] option')].map(option=>option.textContent)
+  await sut.click('+ Built-in stage')
+  assert.deepEqual(positions(),['Before 1 · Planning','At the end'])
+  await sut.click('+ Project skill')
+  dialog.querySelector('[name=flowPosition]').value='1'
+  dialog.querySelector('[name=flowStage]').value='quality'
+  await sut.click('+ Built-in stage')
+  assert.deepEqual(positions(),['Before 1 · Planning','Before 2 · Quality','Before 3 · Planejamento','At the end'])
+  await dialog.querySelector('[data-stage=quality] button[aria-label^="Move up"]').onclick()
+  assert.deepEqual(positions(),['Before 1 · Quality','Before 2 · Planning','Before 3 · Planejamento','At the end'])
+  assert.deepEqual([...dialog.querySelectorAll('.flow-node strong')].map(node=>node.textContent),['1. Quality','2. Planning','3. Planejamento'])
+  assert.equal(sut.calls.some(call=>call.input.action==='upsert'),false)
+  dialog.querySelector('[name=customActivityName]').value='Mixed flow'
+  await sut.click('Save custom activity')
+  const choice=id=>dialog.querySelector(`[data-choice="custom:${id}"]`)
+  assert.equal(choice('mixed-flow').querySelector('span').textContent,'Quality → Planning → Planejamento')
+  assert.equal(choice('skill-only').querySelector('span').textContent,'Planejamento')
+  const search=dialog.querySelector('[name=activitySearch]')
+  search.value='Planejamento';search.oninput()
+  assert.ok(choice('skill-only'));assert.ok(choice('mixed-flow'))
+  search.value='Planning';search.oninput()
+  assert.equal(choice('skill-only'),null);assert.ok(choice('mixed-flow'))
+  assert.equal(sut.calls.some(call=>['task.start','task.create'].includes(call.command)),false)
+})
+
+test('flow editor inserts, reorders, validates, retries and reopens a saved flow without starting it',async t=>{
+  const skill={name:'fixture-check',label:'Fixture check',source:'project',path:'skills/fixture-check/SKILL.md',access:'workspace-write'}
+  const builtInStages=[{id:'plan',label:'Planning',mode:'plan'},{id:'review',label:'Review',mode:'read'}]
+  let fail=true
+  const sut=await makeSut(t,{commands:{
+    'factory.templates':()=>[],
+    'project.custom-activities':input=>{
+      const project=sut.state.projects[0]
+      if(input.action==='list')return {projectId:project.id,skills:[skill],stageBindings:{},builtInStages,customActivities:project.customActivities||[]}
+      assert.equal(input.action,'upsert')
+      if(fail){fail=false;throw new Error('Fixture save rejected')}
+      const activity={...input.activity,id:input.activity.id||'fixture-flow'}
+      project.customActivities=[activity];return {activity,customActivities:[activity]}
+    },
+  }})
+  await sut.navigate('tasks');await sut.click('Nova atividade');await sut.click('Criar novo fluxo')
+  const dialog=sut.document.querySelector('dialog')
+  const field=name=>dialog.querySelector(`[name=${name}]`)
+  const stages=()=>[...dialog.querySelectorAll('.flow-node')].map(node=>node.dataset.stage)
+  assert.equal(sut.document.activeElement,field('customActivityName'))
+  field('customActivityName').value='Fixture flow';field('customActivityDescription').value='Generic fixture'
+  await sut.click('+ Skill do projeto')
+  assert.match(dialog.textContent,/aprovação humana/)
+  await sut.click('Salvar atividade customizada')
+  assert.equal(sut.calls.some(call=>call.input.action==='upsert'),false)
+  await sut.click('Inserir Planejamento antes')
+  assert.deepEqual(stages(),['plan','skill:fixture-check'])
+  const skillNode=dialog.querySelectorAll('.flow-node')[1]
+  const provider=skillNode.querySelector('select');provider.value='claude';provider.onchange()
+  const model=skillNode.querySelector('[name=stepModel]');model.value='fixture-model';model.oninput()
+  const effort=skillNode.querySelectorAll('select')[1];effort.value='high';effort.onchange()
+  field('flowPosition').value='1';field('flowStage').value='review';await sut.click('+ Etapa padrão')
+  assert.deepEqual(stages(),['plan','review','skill:fixture-check'])
+  assert.equal(sut.document.activeElement.dataset.stage,'review')
+  await dialog.querySelector('[data-stage=review] button[aria-label^="Mover para baixo"]').onclick()
+  assert.deepEqual(stages(),['plan','skill:fixture-check','review'])
+  assert.equal(sut.document.activeElement.dataset.stage,'review')
+  await sut.click('Salvar atividade customizada')
+  assert.ok(dialog.querySelector('[role=alert]'));assert.equal(field('customActivityName').value,'Fixture flow')
+  await sut.click('Salvar atividade customizada')
+  assert.equal(sut.calls.some(call=>['task.start','task.create'].includes(call.command)),false)
+  const saved=dialog.querySelector('[data-choice="custom:fixture-flow"]')
+  assert.equal(sut.document.activeElement,saved)
+  await sut.click('Editar · Fixture flow')
+  assert.equal(field('customActivityDescription').value,'Generic fixture')
+  assert.equal(dialog.querySelectorAll('.flow-node')[1].querySelector('[name=stepModel]').value,'fixture-model')
+  await dialog.querySelector('[data-stage=review] button[aria-label^="Remover"]').onclick()
+  field('customActivityName').value='Renamed flow';await sut.click('Salvar atividade customizada')
+  const updated=sut.calls.filter(call=>call.input.action==='upsert').at(-1).input.activity
+  assert.deepEqual([updated.id,updated.label,updated.target],['fixture-flow','Renamed flow','workspace'])
+  assert.deepEqual(updated.steps[1],{stage:'skill:fixture-check',label:'Fixture check',mode:'write',skillName:skill.name,skillPath:skill.path,provider:'claude',model:'fixture-model',reasoning:'high'})
+  assert.deepEqual(updated.steps.map(step=>step.stage),['plan','skill:fixture-check'])
+  await dialog.querySelector('[data-choice="custom:fixture-flow"]').onclick()
+  assert.equal(field('profile').value,'custom:fixture-flow');assert.equal(sut.document.activeElement,field('goal'))
+  assert.equal(sut.calls.some(call=>['task.start','task.create'].includes(call.command)),false)
+})
+
 test('activity choice opens the selected profile without creating or starting work', async t => {
   const sut = await makeSut(t)
   await sut.navigate('tasks')
@@ -1420,6 +1856,8 @@ test('project shortcut binds the activity to the clicked project rather than the
   const buttons = [...sut.document.querySelectorAll('#view button')].filter(node => node.textContent === 'Iniciar atividade')
   await buttons[1].onclick()
   assert.match(sut.document.querySelector('#dialog-content h2').textContent, /Second project/)
+  assert.equal(sut.document.querySelector('[name=goal]'), null)
+  await sut.document.querySelector('#dialog [data-choice=feature]').onclick()
   assert.equal(sut.document.querySelector('[name=remoteBase]').value, 'release')
   sut.document.querySelector('[name=goal]').value = 'Implement this change'
   await sut.click('Buscar base e conferir SHAs');await sut.click('Criar atividade')
@@ -1588,7 +2026,8 @@ test('the hotfix profile confirms an imported pull without a card before creatin
   Object.assign(sut.state.projects[0], { baseBranch: 'develop', hotfixBaseBranch: 'release' })
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
   const dialog = sut.document.querySelector('dialog')
-  dialog.querySelector('[name=taskIntent][value=hotfix]').click()
+  const selectedProfile = dialog.querySelector('[name=profile]')
+  selectedProfile.value = 'hotfix'; await selectedProfile.onchange()
   dialog.querySelector('[name=url]').value = url
   await sut.click('Importar informações dos links')
   const preview = sut.calls.find(call => call.command === 'task.base-preview').input
@@ -1793,7 +2232,7 @@ test('parallelism can be saved as fifty or unlimited and invalid values stay in 
 test('multiple imported PRs require choosing the review code and never silently select the first',async t=>{
   const pulls=[1,2].map(n=>({provider:'github',kind:'pull',url:`https://github.com/org/repo/pull/${n}`,title:'PR',pull:{base:{ref:'develop'},head:{ref:'feature-'+n}}}))
   const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items:pulls,errors:[]}),'git.prepare-imported-pr':()=>({id:'chosen',digest:'digest',baseBranch:'develop',headBranch:'feature-2',baseSha:'base',headSha:'head'})}})
-  await sut.navigate('tasks');await sut.click('Revisar alteração')
+  await sut.navigate('tasks');await sut.click('Nova atividade · Revisar alteração')
   sut.document.querySelector('[name=url]').value=pulls.map(p=>p.url).join('\n')
   await sut.click('Importar informações dos links');await sut.click('Criar atividade')
   assert.ok(!sut.calls.some(c=>['git.prepare-imported-pr','task.create'].includes(c.command)))
@@ -1805,7 +2244,7 @@ test('multiple imported PRs require choosing the review code and never silently 
 test('editing imported links during PR fetch invalidates the prepared code',async t=>{
   let finish
   const sut=await makeSut(t,{commands:{'source.import':()=>({id:'import',items:[{provider:'github',kind:'pull',url:'https://github.com/org/repo/pull/1',title:'PR',pull:{base:{ref:'develop'},head:{ref:'feature'}}}],errors:[]}),'git.prepare-imported-pr':()=>new Promise(resolve=>{finish=resolve})}})
-  await sut.navigate('tasks');await sut.click('Revisar alteração')
+  await sut.navigate('tasks');await sut.click('Nova atividade · Revisar alteração')
   const links=sut.document.querySelector('[name=url]');links.value='https://github.com/org/repo/pull/1'
   const pending=sut.click('Importar informações dos links')
   while(!finish)await new Promise(resolve=>setImmediate(resolve))
@@ -1850,7 +2289,8 @@ test('investigation accepts visible image uploads and removes selected files bef
   await sut.navigate('tasks');await sut.click('Nova funcionalidade')
   const profile=sut.document.querySelector('[name=profile]');profile.value='question';profile.onchange()
   const picker=sut.document.querySelector('[name=imageUploads]')
-  assert.equal(picker.closest('details'),null)
+  assert.equal(picker.closest('details').open,false)
+  picker.closest('details').open=true
   const bytes=new Uint8Array([137,80,78,71,13,10,26,10,0])
   const files=[new sut.dom.window.File([bytes],'email.png',{type:'image/png'}),new sut.dom.window.File([bytes],'remove.png',{type:'image/png'})]
   Object.defineProperty(picker,'files',{configurable:true,value:files});await picker.onchange()
@@ -2321,6 +2761,41 @@ test('product improvements display recommendations and open existing activity ev
 })
 
 
+for(const locale of ['pt-BR','en'])test(`activity chooser localizes readiness reasons and keeps unavailable choices disabled in ${locale}`,async t=>{
+  const en=locale==='en'
+  const template={id:'e'.repeat(64),value:{version:1,name:'Fixture template',profile:'feature',stages:['plan','execute','quality','review']}}
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{'factory.templates':()=>[template]}})
+  const project=sut.state.projects[0]
+  project.customActivities=[{id:'fixture-flow',label:'Fixture flow',target:'read',steps:[{stage:'skill:fixture',skillName:'Fixture Skill',mode:'read'}]}]
+  project.readiness={activities:[{
+    id:'feature',available:false,
+    configuration:['Não foi possível ler a fonte de instruções. Confira a pasta, a referência e os arquivos selecionados.','Confira a pasta do repositório Git.','Falta o arquivo de instruções docs/Fixture Guide.md','Fixture diagnostic: keep <value>'],
+    missing:[{stage:'plan',skill:'repo-plan',message:'Falta repo-plan na fonte selecionada.'},{stage:'execute',skill:null,message:'Configure a skill da etapa execute em Skills por etapa.'},{message:'Falta repo-review na fonte selecionada.'},{message:'Unknown fixture reason.'}]
+  },{
+    id:'pr-draft',available:false,configuration:['Modelo de PR ausente ou vazio na fonte fixada: docs/Fixture PR.md. Confira a fonte e crie uma atividade com as instruções atualizadas.'],missing:[]
+  }],customActivities:[{id:'fixture-flow',available:false,configuration:[],missing:[{stage:'skill:fixture',skill:'Fixture Skill',path:'skills/fixture/SKILL.md',message:'Falta a skill Fixture Skill na fonte selecionada.'}]}]}
+  await sut.navigate('tasks');await sut.click(en?'New activity':'Nova atividade')
+  await new Promise(resolve=>setImmediate(resolve))
+  const dialog=sut.document.querySelector('#dialog')
+  const featureReason=en
+    ?'Could not read the instruction source. Check the folder, reference and selected files. Check the Git repository folder. Missing instruction file: docs/Fixture Guide.md Fixture diagnostic: keep <value> Skill repo-plan is missing from the selected source. Configure the skill for stage execute in Skills by stage. Skill repo-review is missing from the selected source. Unknown fixture reason.'
+    :'Não foi possível ler a fonte de instruções. Confira a pasta, a referência e os arquivos selecionados. Confira a pasta do repositório Git. Falta o arquivo de instruções docs/Fixture Guide.md Fixture diagnostic: keep <value> Falta repo-plan na fonte selecionada. Configure a skill da etapa execute em Skills por etapa. Falta repo-review na fonte selecionada. Unknown fixture reason.'
+  for(const [key,reason] of [
+    ['feature',featureReason],
+    ['template:'+template.id,featureReason],
+    ['custom:fixture-flow',en?'Skill Fixture Skill is missing from the selected source.':'Falta a skill Fixture Skill na fonte selecionada.'],
+    ['pr-draft',en?'Missing or empty PR template in the pinned source: docs/Fixture PR.md. Check the source and create an activity with the updated instructions.':'Modelo de PR ausente ou vazio na fonte fixada: docs/Fixture PR.md. Confira a fonte e crie uma atividade com as instruções atualizadas.']
+  ]){
+    const choice=dialog.querySelector(`[data-choice="${key}"]`)
+    assert.equal(choice.disabled,true,key)
+    assert.equal(choice.parentElement.querySelector('.activity-blocked').textContent,(en?'Setup required':'Configuração pendente')+' · '+reason,key)
+    await choice.onclick()
+    assert.equal(dialog.querySelector('[name=goal]'),null,key)
+  }
+  assert.equal(dialog.querySelector('[data-choice=question]').disabled,false)
+  assert.equal(sut.calls.some(call=>['task.create','task.start'].includes(call.command)),false)
+})
+
 test('unavailable activities are disabled and configuration explains missing skills and connections', async t => {
   const report={source:'/fixture/instructions',ref:'develop',revision:'abc123',activities:[{id:'feature',label:'Nova funcionalidade',available:false,configuration:[],missing:[{message:'Falta repo-plan na fonte selecionada.'}]}],connections:{codex:{status:'login_required'},github:{status:'not_verified'}},connectors:[],note:'Local source check only.'}
   const sut=await makeSut(t,{commands:{'project.readiness':()=>report}})
@@ -2332,8 +2807,13 @@ test('unavailable activities are disabled and configuration explains missing ski
   assert.match(sut.document.querySelector('#dialog-content').textContent,/Não conectado/)
   assert.equal(sut.calls.some(item=>item.command==='task.create'),false)
   await sut.navigate('tasks');await sut.click('Nova atividade')
+  const unavailable=sut.document.querySelector('#dialog [data-choice=feature]')
+  assert.equal(unavailable.disabled,true)
+  assert.match(unavailable.parentElement.textContent,/Falta repo-plan/)
+  await unavailable.onclick()
+  assert.equal(sut.document.querySelector('[name=goal]'),null)
+  await sut.document.querySelector('#dialog [data-choice=question]').onclick()
   assert.equal(sut.document.querySelector('[name=profile] option[value=feature]').disabled,true)
-  assert.equal(sut.document.querySelector('[name=taskIntent][value=feature]').disabled,true)
 })
 
 
@@ -2674,7 +3154,8 @@ test('custom activity creation previews the model, effort and speed of each sele
   }
   project.modelPreviews = { yellow: modelPreview(project, 'yellow') }
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
-  sut.document.querySelector('[name=taskIntent][value="custom:fixture-flow"]').click()
+  const selectedProfile = sut.document.querySelector('[name=profile]')
+  selectedProfile.value = 'custom:fixture-flow'; await selectedProfile.onchange()
   const rows = () => [...sut.document.querySelectorAll('[data-model-preview] tr')].slice(1)
     .map(row => [...row.cells].slice(0, 4).map(cell => cell.textContent))
   assert.deepEqual(rows(), [
@@ -3500,6 +3981,24 @@ test('the workspace panel observes readiness and can cancel its pending installa
   assert.doesNotMatch(panel.textContent,/Check the installation and generate a new preview/)
   assert.equal(sut.calls.filter(call=>call.command==='task.install-approve').length,1)
   assert.equal(sut.calls.filter(call=>call.command==='task.stop').length,1)
+})
+
+for(const locale of ['pt-BR','en'])test('review creation shortcut stays distinct from pending changes in '+locale,async t=>{
+  const sut=await makeSut(t)
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const en=locale==='en'
+  if(en)await sut.click('EN')
+  const shortcut=en?'New activity · Review changes':'Nova atividade · Revisar alteração'
+  const review=en?'Review changes':'Revisar alterações'
+  const option=sut.document.querySelector('.activity-chooser [data-profile="code-review"]')
+  assert.equal(option.getAttribute('aria-label'),shortcut)
+  await sut.click(shortcut)
+  assert.equal(sut.document.querySelector('#dialog [name=profile]').value,'code-review')
+  sut.document.querySelector('#dialog').close()
+  await sut.click(review)
+  assert.equal(sut.document.querySelector('#dialog .activity-detail-header').dataset.roomState,'awaiting_changes_approval')
+  assert.equal(sut.calls.some(call=>['task.create','task.start'].includes(call.command)),false)
 })
 
 test('language switcher toggles dashboard chrome and activity labels between PT-BR and EN', async t => {

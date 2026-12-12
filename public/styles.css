@@ -65,6 +65,31 @@ summary{padding:5px 0;line-height:1.5}details{padding-top:15px;margin:20px 0}.st
 .task-intents label:has(:checked){border-color:var(--green);background:#203d35}.task-intents input{width:16px;height:16px;min-height:0;flex-shrink:0;accent-color:var(--green)}
 .task-intents strong,.task-intents small{display:block}.task-intents strong{color:#e8f5ef;font-size:14px}.task-intents small{margin-top:6px;color:var(--muted);line-height:1.5}
 .task-request textarea{min-height:140px;font-size:16px;line-height:1.6}.task-context{padding:12px 16px;border-radius:8px;background:#0e1922;color:var(--muted);overflow-wrap:anywhere;line-height:1.6}
+/* Activity selection and the shared flow builder. */
+dialog:has(.activity-picker),dialog:has(.selected-flow),dialog:has(.flow-builder){width:min(880px,94vw);scroll-padding:18px}
+.activity-picker,.flow-builder,.selected-flow{min-width:0;overflow-wrap:anywhere}
+.activity-picker>.row{align-items:end;gap:12px}.activity-picker>.row>label{flex:1 1 230px;margin:0}.activity-picker>.row>button{min-height:44px}
+.activity-picker>[role=status]{font-size:13px;line-height:1.5;margin:14px 0}
+.activity-picker .activity-options{grid-template-columns:repeat(auto-fit,minmax(min(100%,218px),1fr));gap:10px}
+.activity-pick{min-width:0;display:flex;flex-direction:column;gap:6px;padding:6px;background:#101a30;border:1px solid var(--line);border-radius:12px}
+.activity-pick:focus-within{border-color:var(--green)}.activity-pick>.activity-option{width:100%;flex:1;gap:7px;padding:13px;text-align:left;align-items:flex-start;overflow-wrap:anywhere}
+.activity-pick>.activity-option>*{max-width:100%;white-space:normal}.activity-pick>.activity-option small{font:600 11px/1.4 var(--mono);color:var(--green);letter-spacing:.04em}
+.activity-pick>.activity-option small:before,.selected-flow>strong:before{content:'';display:inline-block;width:7px;height:7px;margin:0 12px 2px 0;background:var(--green);box-shadow:4px 4px 0 #6477ca}
+.activity-pick>.activity-option span{font-size:12px;line-height:1.45}.activity-pick>.activity-option:disabled{cursor:not-allowed;opacity:.72}
+.activity-pick>.quiet{align-self:flex-start;min-height:36px;padding:6px 12px}.activity-blocked{padding:5px 10px;color:var(--gold);font-size:12px;line-height:1.5}
+#dialog-content .selected-flow{padding:10px 14px;background:#182641;border:1px solid #354d74;border-radius:10px;gap:10px}.selected-flow>strong{font-size:16px;flex:1 1 180px}.selected-flow>button{min-height:38px}
+#dialog-content:has(>.selected-flow)>.task-request{margin-top:18px;font-size:14px;color:#e4ecff}#dialog-content:has(>.selected-flow)>details{margin:7px 0;padding-top:5px}
+#dialog-content:has(>.selected-flow) :is(label,fieldset,select,input,textarea),.flow-builder :is(label,select,input){min-width:0;max-width:100%}
+#dialog-content:has(>.selected-flow) table{display:block;max-width:100%;overflow-x:auto}
+.flow-builder>.actions{align-items:end;gap:10px;margin:10px 0}.flow-builder>.actions>label{flex:1 1 180px;margin:0}.flow-builder>.actions>button{min-height:42px}
+.flow-path{list-style:none;padding:0 0 0 18px;margin:12px 0 20px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+.flow-node{position:relative;background:#101a30;border:1px solid #394f77;border-radius:10px;padding:16px;min-width:0;scroll-margin:18px}
+.flow-node:before{content:'';position:absolute;top:22px;left:-19px;width:9px;height:9px;background:var(--sky);box-shadow:3px 3px 0 #435d91}
+.flow-node:not(:last-child):after{content:'';position:absolute;left:-15px;top:35px;bottom:-42px;width:2px;background:#506b9e}
+.flow-node[data-stage=plan]{border-color:#826735}.flow-node[data-stage=plan]:before{background:var(--gold)}.flow-node:is([data-stage=quality],[data-stage=review]){border-color:#39796e}.flow-node:is([data-stage=quality],[data-stage=review]):before{background:var(--green)}
+.flow-node>.row{gap:8px}.flow-node>.row>strong{flex:1 1 180px}.flow-node>.actions{gap:8px;margin-top:12px}.flow-node>.actions>button{min-height:40px;min-width:42px;flex:0 1 auto}.flow-node>details{margin:12px 0 0}
+.flow-node:focus,.activity-picker :focus-visible,.flow-builder :focus-visible,.selected-flow :focus-visible{outline:3px solid var(--green);outline-offset:3px}
+@media(max-width:550px){.activity-picker>.row>button,.flow-builder>.actions>button{width:100%;flex-basis:100%}.activity-picker .activity-options{grid-template-columns:minmax(0,1fr)}.flow-node{padding:12px}.flow-builder>.actions>label{flex-basis:100%}.selected-flow>button{width:100%}.flow-node>.actions>button{padding:8px 12px}.activity-picker input,.flow-builder select{font-size:16px}}
 @media(max-width:650px){.task-intents{grid-template-columns:repeat(2,minmax(0,1fr))}.task-intents label{padding:12px}}
 
 [hidden]{display:none!important}

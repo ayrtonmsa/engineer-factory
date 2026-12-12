@@ -100,17 +100,28 @@ Choose the track that matches your repository today:
 
 1. Register any local Git checkout under **Projects** (no `AGENTS.md` edits required to try a bounded review).
 2. Either:
-   - Open **Activities → New activity → Code review (`Revisar`)**, paste a GitHub PR link (plus optional Jira/Linear issue links), and run; or
+   - Open **Activities → New activity → Review changes** (`Revisar alteração`), enter the review goal, paste a GitHub PR link (plus optional Jira/Linear issue links), create the draft and start the review, or
    - Open **Factory Reviews** (`Reviews da Factory`), choose two local Git refs (`base` and `head`), check the Quality and Code Review selections, and preview the exact packet. Both stages can use one provider, or you can select a different provider for either stage. Inspect each recipient, model and applicable effort before authorizing the displayed digest. Code Review also receives the Quality report.
 3. Read the consolidated verdict, PR-impact findings, CI validation gaps, and contextual Q&A in the dashboard, or export a standalone HTML report. Nothing is mutated locally or posted to GitHub.
 
 ### Find work on the production floor
 
-**Projects** opens on the production floor. Choose **Add project** for your first checkout. Once a project is active, choose **New activity** or use **Start activity** on a specific project card to open its creation form. Expand **Project options** on the card for configuration, skills, validation recipes, setup checks and Git preparation.
+**Projects** opens on the production floor. Choose **Add project** for your first checkout. Choose **New activity** (`Nova atividade`) for the active project or **Start activity** (`Iniciar atividade`) on a specific project card to open that project's activity chooser. Expand **Project options** on the card for configuration, skills, validation recipes, setup checks and Git preparation.
 
 - **Planning**, **Implementation** and **Review** show open activities for the active project, with running, queued and waiting counts. Select a station to open its activities. **Review** includes work awaiting human review even after the last automated stage finishes.
 - Expand the attention summary to see pending actions and usage warnings across projects. **Open** selects the corresponding project and displays the activity without starting it or approving anything.
 - In **Activities**, expand **Execution settings** for readiness checks, workflow templates, concurrency and desktop notifications. **Stage visuals** (`Sala em pixel art`) toggles the pixel-art view.
+
+### Choose an activity or workflow
+
+Open **New activity** on **Projects** or **Activities**. The chooser shows built-in profiles, reusable flows saved for the selected project and workflow templates when supported. Each option shows its stage sequence. Options marked **Setup required** remain visible with the configuration details available for that project.
+
+- Type in **Search by name or stage** to filter the choices. Search ignores case and accents. Clear the field to restore the list. Profiles and project flows remain usable while templates load or if templates are unavailable.
+- The most used choices appear first. Each activity in the project's history counts once, including drafts. Opening the chooser and searching do not count. Renaming a saved flow preserves its history. With equal counts or no history, built-in profiles follow their default priority, followed by project flows and templates sorted by name within each group.
+- Template usage is an estimate. The chooser checks activity goals for a matching template revision marker in the same project and profile. A single compatible match counts toward that revision. Missing or ambiguous matches count toward the underlying profile, as do activities for a profile whose template history lookup failed. A copied marker can affect the ranking. The ranking never grants approval or changes the selected revision.
+- Select a profile, flow or template to open its form. Choose **Create new flow** (`Criar novo fluxo`) to build a reusable workflow, or **Edit** on a saved flow to change it. See [section 7](#7-turn-existing-project-skills-into-stages--custom-activities).
+
+On **Activities**, **View all activity types** still offers direct profile shortcuts. Actions with a prefilled request can open the form directly. Links to existing activities and findings open their requested details.
 
 ### Search and filter activities
 
@@ -122,9 +133,9 @@ Status counts reflect the current search and station. **Running** includes queue
 
 ## 4. Run your first Feature Delivery activity (`Implementar`)
 
-1. Select the active project in the top bar and choose **New activity** on **Projects** or **Activities**. Expand **View all activity types** on **Activities** to browse the available profiles.
-2. Choose **New feature** / **Implementar** or select the hotfix profile for a fix. You can import a Jira/Linear link via your configured connector for context. For an identified card, the hotfix working branch is `fix/<CARD>`.
-3. Write a bounded goal and acceptance criteria, then select a workspace and any per-stage worker routing. For a new implementation workspace, prepare the default remote base and check the remote name, comparison and starting refs, full SHAs and working branch. If the fetch fails, retry it or explicitly select a local revision and check its resolved SHA. You can also select an existing workspace.
+1. Select the active project in the top bar and choose **New activity** on **Projects** or **Activities**. Select **New feature** (`Nova funcionalidade`) or **Hotfix** for a fix.
+2. The form focuses the goal first. Describe the intended outcome and acceptance criteria. Expand the optional title, image attachments or source import controls as needed. You can import a Jira/Linear link via your configured connector for context. For an identified card, the hotfix working branch is `fix/<CARD>`.
+3. Check the selected workflow and choose a workspace. Expand **Type, stages and execution controls** to inspect the stages and adjust worker routing. Use **Change type** to select another profile or project flow. A template shows **Fixed revision** and locks its profile and stage selection. For a new implementation workspace, prepare the default remote base and check the remote name, comparison and starting refs, full SHAs and working branch. If the fetch fails, retry it or explicitly select a local revision and check its resolved SHA. You can also select an existing workspace.
 4. Check the comparison and starting refs against the expected branch for the selected profile. A new hotfix workspace created from an imported PR also requires base confirmation. If the preview reports a conflict, change the selection and preview again or enter a reason for the displayed exception. Create the draft and inspect its recorded base before starting.
 5. Review the delegation settings before starting. You still approve the displayed plan digest. `autoConduct` can apply verified proposals and route required in-scope fixes after plan approval. `delegateProposals` lets an authorized agent decide in-plan proposals. `delegateLintFixes` covers eligible ESLint fixes on changed lines in approved paths. Decisions use the applicable digests. The activity stops at `ready_for_manual_review`, and delivery requires separate authorization.
 
@@ -278,10 +289,13 @@ To look up a manual run on different content, use the `baseline` returned by `ta
 
 If your repository already has skills under `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, or `skills/`, Engineer Factory discovers them automatically from the configured instruction source:
 
-1. Open **Projects** and choose **Project options → Skills & flows** (`Opções do projeto → Skills e fluxos`) on your project card.
+1. To build a flow directly, choose **New activity → Create new flow** (`Nova atividade → Criar novo fluxo`) and continue at step 3. To manage skill bindings or create a flow from one skill, open **Projects** and choose **Project options → Skills & flows** (`Opções do projeto → Skills e fluxos`) on your project card. Both routes use the same builder.
 2. Under **Discovered project skills**:
    - Click **Create activity** to turn a skill into a reusable activity in one click (read-only skills become `[skill:<name>]`; write skills become `[plan, skill:<name>, review]`).
    - Or choose a standard stage (`plan`, `execute`, `quality`, `review`, `draft-pr`, etc.) and click **Bind** to wire your existing skill directly to that built-in stage without renaming files.
-3. Under **Custom activity builder**, chain built-in stages and project `skill:<name>` stages in any order, optionally overriding provider, model, or reasoning effort per step (for example `skill:domain-check → plan → skill:migration-helper → skill:security-audit`).
-   - Safety boundary: write skill stages always require `plan` (with human approval) earlier in the flow, and all file edits go through digest-bound proposals.
-4. Saved custom activities appear directly inside **New Activity** (`Nova atividade`) for that project and can also be launched via CLI with `profile: "custom"` + `customActivityId` (or `profile: "custom:<id>"`).
+3. Name the flow, optionally describe it and choose read-only or workspace mode. Build a sequence of 1–15 stages.
+   - Use **Insert stage** (`Inserir etapa`) to choose the end of the path or a position before an existing stage. Add a built-in stage or select a skill from the project's configured catalog and check its access mode. For example, a workspace flow can use `plan → skill:migration-helper → review` when the project provides that skill for writing proposals.
+   - Follow the connected, numbered steps to check execution order. Labels identify access, reviews, human plan approval and proposals subject to approval. Use **Move up** (↑), **Move down** (↓) or **Remove** with the keyboard or pointer. Expand a step's settings to override its provider, model or reasoning effort.
+   - Read-only flows cannot contain `plan`, `documentation-check` or write stages. In workspace mode, place `plan` before the first write stage and before `documentation-check`. If the editor flags the order, use its planning action to insert or move `plan` to the start, or reorder the steps yourself. Correct any mode or ordering errors before saving. Execution still requires human plan approval and applies the existing digest-bound proposal controls.
+4. Save the flow. When opened from **New activity**, the editor returns to the chooser with the saved flow selected for keyboard focus. Saving only updates the project's reusable definition. Choose **Edit** beside its name to revise it, or select the flow by name to enter a goal and create a draft. Inspect the draft and start it separately.
+5. Saved custom activities can also be launched via CLI with `profile: "custom"` + `customActivityId` (or `profile: "custom:<id>"`).
