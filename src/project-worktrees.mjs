@@ -5,8 +5,26 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { basename, dirname, join } from 'node:path'
 import { assert, digest, git, id, now, safePath } from './files.mjs'
 
-const common = root => realpathSync(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
-const admin = root => realpathSync(git(root, ['rev-parse', '--absolute-git-dir']))
+export const common = root => realpathSync(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']))
+export const admin = root => realpathSync(git(root, ['rev-parse', '--absolute-git-dir']))
+
+export function withWorktreeLock(project, operation, run) {
+  const lock = join(common(project.repository), 'engineer-loop-worktree-create.lock')
+  acquireProcessLock(lock, 'worktree-' + operation + ':' + project.id)
+  try { return run() } finally { unlinkSync(lock) }
+}
+
+export function currentWorkspace(workspace) {
+  if (!workspace?.path || !existsSync(workspace.path)) return false
+  if (workspace.kind !== 'project-worktree') return true
+  try {
+    if (realpathSync(workspace.path) !== workspace.path || !lstatSync(join(workspace.path,'.git')).isFile()) return false
+    const marker = ownershipMarker(admin(workspace.path))
+    if (!lstatSync(marker).isFile()) return false
+    const owner = JSON.parse(readFileSync(marker,'utf8'))
+    return owner.projectId === workspace.projectId && owner.workspaceId === workspace.id && owner.path === workspace.path
+  } catch { return false }
+}
 
 export function ownershipMarker(directory) {
   const previous = join(directory, 'engineer-loop-owner')
@@ -51,7 +69,7 @@ export function existingWorktrees(store, projectId) {
   const project = store.get('projects', projectId)
   assert(project.worktree, 'Configure as worktrees do projeto primeiro.')
   const directory = safePath(project.repository, '.worktrees')
-  const environments = store.list('workspaces').filter(item => item.projectId === projectId)
+  const environments = store.list('workspaces').filter(item => item.projectId === projectId && (item.readiness === 'needs_attention' || currentWorkspace(item)))
   const records = git(project.repository, ['worktree', 'list', '--porcelain', '-z']).split('\0\0')
   const candidates = []
   for (const record of records) {
@@ -78,9 +96,7 @@ export function assertExistingCheckout(project, candidate) {
 
 export function registerExistingWorktree(store, input) {
   const project = store.get('projects', input.projectId)
-  const lock = join(common(project.repository), 'engineer-loop-worktree-create.lock')
-  acquireProcessLock(lock, 'worktree-register:' + project.id)
-  try {
+  return withWorktreeLock(project,'register',() => {
     const candidate = existingWorktrees(store, project.id).find(item => item.path === input.path)
     assert(candidate && candidate.branch === input.branch && candidate.head === input.head, 'A worktree mudou. Confira a branch e o commit novamente.')
     if (candidate.workspaceId) return assertProjectWorktree(store, project, store.get('workspaces', candidate.workspaceId))
@@ -95,14 +111,11 @@ export function registerExistingWorktree(store, input) {
       assertProjectWorktree(store, project, workspace)
       return store.put('workspaces', workspace)
     } catch (error) { unlinkSync(marker); throw error }
-  } finally { unlinkSync(lock) }
+  })
 }
 
 export function createProjectWorktree(store, project, revision, sourceRepository, branchName) {
-  const lock = join(common(project.repository), 'engineer-loop-worktree-create.lock')
-  acquireProcessLock(lock, 'worktree-create:' + project.id)
-  try { return createLockedWorktree(store, project, revision, sourceRepository, branchName) }
-  finally { unlinkSync(lock) }
+  return withWorktreeLock(project,'create',() => createLockedWorktree(store, project, revision, sourceRepository, branchName))
 }
 
 function createLockedWorktree(store, project, revision, sourceRepository, branchName) {

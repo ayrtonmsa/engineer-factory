@@ -26,7 +26,8 @@ import { canReuseDocumentationAssessment, TaskRecovery, budgetView, remediationE
 import { exportReviewHtml } from './review-html.mjs'
 import { handoffSummary, reviewReport, recordReviewResponse } from './review-report.mjs'
 import { organizeTask } from './task-organization.mjs'
-import { configureWorktrees, recoverProjectWorktree, existingWorktrees, registerExistingWorktree } from './project-worktrees.mjs'
+import { configureWorktrees, recoverProjectWorktree, existingWorktrees, registerExistingWorktree, currentWorkspace } from './project-worktrees.mjs'
+import { cleanupWorktrees, originalCheckoutPresent } from './worktree-cleanup.mjs'
 import { promoteTriagedCards, triageCards, updateTriageEffort } from './backlog-triage.mjs'
 import { importedCard } from './imported-card.mjs'
 import { LocalIntegrations } from './local-integrations.mjs'
@@ -53,7 +54,7 @@ import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
 import { assert, id, now, digest, workspaceDigest } from './files.mjs'
 
-export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver }) {
+export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
   const store = new Store(root)
   const dashboard = new DashboardCache()
   const dashboardBaselines = new Map()
@@ -98,7 +99,22 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   configureNotifications()
   const decisions = new Decisions(store)
-  const workflows = new Workflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
+  class ApplicationWorkflows extends Workflows {
+    assertDependencyCheckouts(task) {
+      if (task.dependencies?.length) assertCheckouts(new Set([task.id,...task.dependencies]))
+    }
+    checkDependencies(task) {
+      // Queued work and delegated decisions can run after the original command returns.
+      this.assertDependencyCheckouts(task)
+      return super.checkDependencies(task)
+    }
+    findings(key, decision, note, selected = null) {
+      // Automatic conduct calls findings directly, before the execution-time check.
+      if (decision === 'remediate') this.assertDependencyCheckouts(this.store.get('tasks',key))
+      return super.findings(key,decision,note,selected)
+    }
+  }
+  const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
   const workspaceDependencies = workflows.workspaceDependencies
   const mergeValidation = new MergeValidation(store,workflows)
   function completedReceiptFor(task) {
@@ -115,7 +131,53 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     }
     if (receipt?.taskId === task.id && receipt.status === 'completed' && receipt.baseline) return receipt
   }
-  function handoffFor(task, observeWorkspace) {
+  function removedTaskIds(taskId, history = store.list('worktree-removals')) {
+    const records = history.filter(record => !taskId || record.taskIds.includes(taskId))
+    const removed = new Set(records.filter(record => !record.pending).flatMap(record => record.taskIds))
+    for (const record of records) {
+      if (!record.pending || (taskId ? removed.has(taskId) : record.taskIds.every(id => removed.has(id)))) continue
+      if (!originalCheckoutPresent(record)) for (const id of record.taskIds) removed.add(id)
+    }
+    return removed
+  }
+  function unavailableCheckout(task, workspaces, removedTasks = removedTaskIds(task.id)) {
+    if (removedTasks.has(task.id)) return true
+    if (!task.workspaceId) return false
+    let workspace
+    if (workspaces) workspace = workspaces.get(task.workspaceId)
+    else {
+      try { workspace = store.get('workspaces',task.workspaceId) }
+      catch (error) { if (error.code === 'ENOENT') return true; throw error }
+    }
+    return !workspace || workspace.projectId !== task.projectId || workspace.path !== task.cwd ||
+      (!workspaces && !currentWorkspace(workspace))
+  }
+  function assertCheckouts(taskIds) {
+    const checkoutError = 'The original task checkout is unavailable. Create a new activity.'
+    // Reject confirmed removals across the whole group before checking physical identities.
+    const history = store.list('worktree-removals')
+    assert(!history.some(item => !item.pending && item.taskIds.some(id => taskIds.has(id))), checkoutError)
+    const participants = [...taskIds].map(id => store.get('tasks',id))
+    for (const task of participants) {
+      assert(!unavailableCheckout(task,undefined,removedTaskIds(task.id,history)), checkoutError)
+    }
+  }
+  function onlyRevokesDelegation(task, input) {
+    const permissions = [
+      [!!task.delegateProposals,input.enabled],
+      [!!task.autoConduct,input.enabled === false ? false : input.autoConduct ?? !!task.autoConduct],
+      [!!task.delegateLintFixes,input.lintFixes ?? !!task.delegateLintFixes]
+    ]
+    return permissions.every(([current,next]) => typeof next === 'boolean' && (!next || current)) &&
+      permissions.some(([current,next]) => current && !next)
+  }
+  function checkoutHistory() {
+    const removedTasks = removedTaskIds()
+    const workspaces = new Map(store.list('workspaces').filter(currentWorkspace).map(workspace => [workspace.id,workspace]))
+    return {workspaces,unavailable:task => unavailableCheckout(task,workspaces,removedTasks)}
+  }
+  function handoffFor(task, unavailable, availableObserver) {
+    const observeWorkspace = unavailable ? () => null : availableObserver
     const receipt = completedReceiptFor(task)
     if (receipt) {
       return handoffSummary(task, {reviewedBaseline:receipt.baseline, testRecipesAtDelivery:receipt.testRecipesAtDelivery, observeWorkspace})
@@ -134,7 +196,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const pullRequests = new PullRequests(store, workflows, null, undefined, local)
   const checkpoints = new Checkpoints(store, workflows, model)
   const artifacts = new Artifacts(store, workflows, projects)
-  workflows.contextProvider = task => checkpoints.context(task)
+  workflows.contextProvider = task => checkpoints.context(task,unavailableCheckout(task))
   const connectors = new Connectors(store, origin, local)
   function usesNewFeatureOrHotfixWorkspace({ profile, workspaceId }) {
     return !workspaceId && ['feature', 'hotfix'].includes(profile)
@@ -211,7 +273,11 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
-    if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
+    const related = name === 'git.publish-plan' ? store.get('deliveries',input.deliveryId)
+      : name === 'pr.plan' ? store.get('publications',input.publicationId)
+      : name === 'dependencies.approve' ? store.get('integrations',input.id)
+      : collection && input.id ? store.get(collection,input.id) : null
+    if (related) affectedTask = related.taskId
     const isReadCommand = ['overview','factory.runtimes','task.inspect','task.progress','task.search-goals','task.report','task.review-html',
       'task.lint-report','task.test-report','task.tests.preview','task.continuation-model-previews','auth.inspect'].includes(name)
     if (!isReadCommand && name !== 'question.cancel') {
@@ -227,6 +293,44 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         (name === 'git.commit' && input.id === task.organization.deliveryId ||
          ['git.publish-plan','git.publish','pr.draft','pr.draft-file-preview','pr.save-draft','pr.plan','pr.publish'].includes(name))
       assert(afterCommit || !['closed','archived'].includes(task?.organization?.state), 'Reabra a atividade antes de alterar sua execução.')
+    }
+    // Reopening an activity does not restore the identity of its removed checkout.
+    // Resolve the same identifier as the handler, even when both input keys are present.
+    const checkoutByTaskId = ['context.promote','task.revise-plan','question.research','question.resolve','question.reuse',
+      'findings.select','findings.scope-approve','decisions.advise','split.preview','split.approve','split.answer','split.keep',
+      'dependencies.prepare','pr.draft-file-preview','pr.save-draft',
+      'task.scope-preview','task.scope-amend',
+      'task.documentation-omit-preview','task.omit-documentation','task.documentation-retry-preview','task.retry-documentation',
+      'task.recovery-preview','task.recover-delivery']
+    const checkoutById = ['task.start','task.resume-output','task.approve-plan','task.answer','task.findings','task.integrate','task.delegation',
+      'task.evidence','task.reconcile-instructions','task.review-response','review.ask-finding','task.validation-check',
+      'task.install-preview','task.install-approve','task.merge-validation-preview','task.merge-validation-run',
+      'task.tests.preview','task.tests.run']
+    const usesRecordForCheckout = ['git.publish-plan','git.publish','pr.plan','pr.publish','dependencies.approve','proposal.decide','git.correct-hook'].includes(name)
+    const checksDependencies = ['dependencies.prepare','dependencies.approve','task.integrate','task.start','task.resume-output',
+      'task.approve-plan','task.answer','task.findings','findings.select','findings.scope-approve','proposal.decide',
+      'task.delegation','task.retry-documentation','task.omit-documentation','task.scope-amend','git.correct-hook',
+      'split.answer','split.keep'].includes(name) ||
+      (input.continue === true && ['task.revise-plan','question.resolve'].includes(name))
+    const usesTaskIdForCheckout = checkoutByTaskId.includes(name)
+    if (name === 'split.advance-preview' || name === 'split.advance') {
+      const record = store.get('splits',input.taskId)
+      const taskIds = new Set([input.taskId,record.taskId])
+      for (const node of [...record.nodes,...record.joins,record.integration]) {
+        if (node?.taskId != null) taskIds.add(node.taskId)
+      }
+      assertCheckouts(taskIds)
+    } else if (usesTaskIdForCheckout || checkoutById.includes(name) || usesRecordForCheckout) {
+      const taskId = usesRecordForCheckout ? related?.taskId : usesTaskIdForCheckout ? input.taskId : input.id
+      const task = store.get('tasks',taskId)
+      const taskIds = new Set([task.id])
+      if (checksDependencies && !(name === 'task.delegation' && onlyRevokesDelegation(task,input))) {
+        for (const id of task.dependencies || []) taskIds.add(id)
+        if (name === 'dependencies.approve') {
+          for (const id of Object.keys(related.predecessors)) taskIds.add(id)
+        }
+      }
+      assertCheckouts(taskIds)
     }
     switch (name) {
       case 'split.preview': return splits.preview(input)
@@ -284,12 +388,14 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           const readiness = compact ? dashboard.readiness(project,currentCheckout) : projectReadiness(project,false,currentCheckout)
           return {...project,readiness,currentCheckout,modelPreviews:modelPreviewsByRisk({...project,providerPolicy:defaultPolicy},decisionStatus)}
         })
+        const history = checkoutHistory()
         const tasks = store.list('tasks').map(task => {
           const usage = taskUsage(task,store.stageUsageEvents(task.id))
-          return {...(compact ? dashboardTask(task) : task),handoff:handoffFor(task,compact ? dashboardWorkspaceDigest : undefined),progress:progressFor(task),
+          const unavailable = history.unavailable(task)
+          return {...(compact ? dashboardTask(task) : task),...(unavailable && {checkoutUnavailable:true}),handoff:handoffFor(task,unavailable,compact ? dashboardWorkspaceDigest : undefined),progress:progressFor(task),
             timing:activityTiming(task,store.timingEvents(task.id)),usage:compact ? {warningMilestone:usage.warningMilestone} : usage}
         })
-        return {projects:projectViews,workspaces:store.list('workspaces').map(workspace=>({...workspace,currentCheckout:checkout(workspace.path)})),tasks,profiles,settings,defaultProvider,
+        return {projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
         factoryRouting: activeRouting,
         openaiCompatible: readSavedOpenAiCompatible(root),
         compatibleModel: openaiCompatibleTarget(root)?.model || null,
@@ -564,8 +670,9 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.review-html': return exportReviewHtml(store,store.get('tasks',input.id),input.includeHtml === true,input.locale ? validateLocale(input.locale) : factoryLocale(store))
       case 'task.report': {
         const task = store.get('tasks',input.id)
-        const handoff = handoffFor(task)
-        return {...checkpoints.report(task), ...validationViews(handoff), objectiveMetrics:cycleMetrics(task),
+        const unavailable = unavailableCheckout(task)
+        const handoff = handoffFor(task,unavailable)
+        return {...checkpoints.report(task,unavailable), ...validationViews(handoff), objectiveMetrics:cycleMetrics(task),
           flowMetrics:flowMetrics(task,store.events(task.id),store.list('proposals')), reviewReport:reviewReportFor(task,handoff)}
       }
       case 'dependencies.prepare': return artifacts.integrate(input)
@@ -584,6 +691,19 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'project.worktree.configure': return configureWorktrees(store, input)
       case 'proposal.transfer-preview': return transferPreview(store, projects, input)
       case 'proposal.transfer': return applyTransfer(store, projects, workflows, input)
+      case 'workspace.cleanup-preview':
+      case 'workspace.cleanup-apply': {
+        const active = (path,tasks,environments) => {
+          const usesPath = cwd => cwd === path || cwd?.startsWith(path + '/')
+          return [...workflows.reserved,...deliveryPlanning.planners.keys(),...workspaceDependencies.jobs.keys()].some(usesPath) ||
+            [...mergeValidation.active.values()].some(run => usesPath(run.cwd)) ||
+            tasks.some(task => [workflows.active,checkpoints.active,workspaceDependencies.approvals,workspaceDependencies.checks,mergeValidation.active].some(map => map.has(task.id))) ||
+            activePreviews().some(key => environments.some(workspace => workspace.id === key))
+        }
+        const result = cleanupWorktrees(store,input,name === 'workspace.cleanup-apply',active,path => workflows.resourceLock(path))
+        if (name === 'workspace.cleanup-apply') clearDashboard()
+        return result
+      }
       case 'workspace.existing': return existingWorktrees(store, input.projectId)
       case 'workspace.register': return registerExistingWorktree(store, input)
       case 'workspace.recover': return recoverProjectWorktree(store, input)
@@ -696,13 +816,14 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const proposals = store.list('proposals')
         const tasks = store.list('tasks')
         const delivery = deliveryOverview(task, tasks, proposals)
-        const handoff = handoffFor(task)
+        const unavailable = unavailableCheckout(task)
+        const handoff = handoffFor(task,unavailable)
         const pendingModel = workflows.scheduledModel(task.id)?.settings
         const { serviceTierConfigured, serviceTier, ...pendingSettings } = pendingModel ?? {}
         const scheduledModel = pendingModel && {
           ...pendingSettings, ...(serviceTierConfigured === true ? { serviceTier } : {}),
         }
-        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: gitDelivery.reviewPacket(task) }
+        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: unavailable ? null : gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)

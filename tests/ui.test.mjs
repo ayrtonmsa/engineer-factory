@@ -56,6 +56,111 @@ async function makeSut(t, overrides = {}) {
 }
 
 for (const locale of ['pt-BR','en']) {
+  test('optional cleanup requires a fresh selection and explicit confirmation in '+locale,async t=>{
+    const en=locale==='en',title=en?'Clean up worktrees':'Limpar worktrees',apply=en?'Remove selected':'Remover selecionadas'
+    const preview={projectId:'project',digest:'displayed-digest',candidates:[
+      {id:'principal',path:'/fixture/repository',branch:'main',head:'base',status:'blocked',blockers:['principal'],preserve:[]},
+      {id:'eligible',path:'/fixture/linked',branch:null,head:'head',status:'eligible',blockers:[],preserve:[{path:'local/settings',kind:'file',ignored:true},{path:'node_modules',kind:'directory',ignored:true}]},
+    ]}
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'workspace.cleanup-preview':()=>preview,
+      'workspace.cleanup-apply':()=>({results:[{id:'eligible',status:'removed',recoveryId:'private-copy',recoveryRef:'refs/engineer-factory/recovery/fixture'}]}),
+    }})
+    await sut.navigate('projects');await sut.click(title)
+    const dialog=sut.document.querySelector('dialog[open]')
+    const [blocked,eligible,confirm]=dialog.querySelectorAll('input[type=checkbox]')
+    assert.equal(blocked.disabled,true);assert.equal(eligible.checked,false);assert.equal(confirm.checked,false)
+    assert.match(dialog.textContent,/displayed-digest/);assert.match(dialog.textContent,/local\/settings/)
+    assert.ok(dialog.textContent.includes(en?'Principal checkout':'Checkout principal'))
+    assert.ok(dialog.textContent.includes(en?'node_modules · ignored · move entire directory':'node_modules · ignorado · mover diretório inteiro'))
+    assert.ok(dialog.textContent.includes(en?'remain in recovery even if removal fails':'permanecerão na recuperação mesmo se a remoção falhar'))
+    const remove=[...dialog.querySelectorAll('button')].find(node=>node.textContent===apply)
+    assert.equal(remove.disabled,true);eligible.click();assert.equal(remove.disabled,true)
+    confirm.click();assert.equal(remove.disabled,false)
+    await remove.onclick()
+    assert.deepEqual(sut.calls.find(call=>call.command==='workspace.cleanup-apply').input,{projectId:'project',candidateIds:['eligible'],digest:'displayed-digest',confirm:true})
+    assert.equal(dialog.open,true)
+    assert.match(dialog.textContent,/worktree-recovery-private-copy/);assert.equal(dialog.querySelectorAll('input:checked').length,0)
+    assert.match(dialog.textContent,/refs\/engineer-factory\/recovery\/fixture/)
+    await [...dialog.querySelectorAll('button')].find(node=>node.textContent===(en?'Close':'Fechar')).onclick()
+    assert.equal(dialog.open,false)
+  })
+
+  for(const outcome of ['partial','expired'])test('cleanup keeps a pending '+outcome+' response visible in '+locale,async t=>{
+    const en=locale==='en',title=en?'Clean up worktrees':'Limpar worktrees'
+    const candidates=['first','second'].map(id=>({id,path:'/fixture/'+id,branch:id,head:'head',status:'eligible',blockers:[],preserve:[]}))
+    const request=Promise.withResolvers()
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'workspace.cleanup-preview':()=>({projectId:'project',digest:'fresh',candidates}),
+      'workspace.cleanup-apply':()=>request.promise,
+    }})
+    await sut.navigate('projects');await sut.click(title)
+    const dialog=sut.document.querySelector('dialog[open]')
+    const find=text=>[...dialog.querySelectorAll('button')].find(node=>node.textContent===text)
+    const cancelLabel=en?'Cancel':'Cancelar'
+    await find(cancelLabel).onclick()
+    assert.equal(dialog.open,false)
+    assert.equal(sut.calls.some(call=>call.command==='workspace.cleanup-apply'),false)
+    await sut.click(title)
+    const [first,second,confirm]=dialog.querySelectorAll('input[type=checkbox]')
+    first.click();second.click();confirm.click()
+    const remove=find(en?'Remove selected':'Remover selecionadas'),cancel=find(cancelLabel),close=dialog.querySelector('button.close')
+    const applying=remove.onclick()
+    assert.equal(sut.calls.filter(call=>call.command==='workspace.cleanup-apply').length,1)
+    assert.equal(cancel.disabled,true);assert.equal(close.disabled,true)
+    assert.ok(dialog.textContent.includes(en?'Removal in progress':'Remoção em andamento'))
+    await cancel.onclick();close.click()
+    const event=name=>new sut.dom.window.Event(name,{cancelable:true})
+    assert.equal(dialog.dispatchEvent(event('cancel')),false)
+    assert.equal(close.form.dispatchEvent(event('submit')),false)
+    assert.equal(dialog.open,true)
+    if(outcome==='expired')request.reject(Error('Cleanup preview expired'))
+    else request.resolve({results:[{id:'first',status:'removed'},{id:'second',status:'failed',reason:'git',recoveryId:'retained'}]})
+    await applying
+    assert.equal(dialog.open,true);assert.equal(close.disabled,false)
+    assert.equal(dialog.dispatchEvent(event('cancel')),true)
+    assert.equal(close.form.dispatchEvent(event('submit')),true)
+    assert.equal(dialog.querySelectorAll('input:checked').length,0)
+    assert.equal(sut.calls.filter(call=>call.command==='workspace.cleanup-apply').length,1)
+    assert.ok(sut.calls.some(call=>call.command==='overview'&&call.input.fresh===true))
+    if(outcome==='expired'){
+      assert.ok(dialog.textContent.includes(en?'This preview could not be confirmed':'Não foi possível confirmar esta prévia'))
+      assert.equal(remove.disabled,true);assert.equal(cancel.disabled,false)
+      await find(title).onclick()
+      assert.equal(dialog.open,true)
+      assert.equal(dialog.querySelectorAll('input:checked').length,0)
+      assert.equal(find(en?'Remove selected':'Remover selecionadas').disabled,true)
+    }else{
+      assert.ok(dialog.textContent.includes(en?'Git refused removal':'O Git recusou a remoção'))
+      assert.match(dialog.textContent,/worktree-recovery-retained/)
+      assert.match(dialog.textContent,/\/fixture\/first/)
+      assert.match(dialog.textContent,/\/fixture\/second/)
+    }
+  })
+
+  test('closing and archiving only offer cleanup in '+locale,async t=>{
+    const en=locale==='en'
+    for(const action of ['close','archive']){
+      const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+        'task.organize':()=>({}),
+        'workspace.cleanup-preview':()=>({projectId:'project',digest:'offered',candidates:[]}),
+      }})
+      sut.state.tasks=[sut.task];await sut.navigate('tasks')
+      await sut.document.querySelector('[data-card-action=organize]').onclick()
+      const dialog=sut.document.querySelector('dialog[open]')
+      dialog.querySelector('[name=organizationAction]').value=action
+      dialog.querySelector('[name=organizationNote]').value='Fixture decision'
+      await dialog.querySelector('button[type=button]').onclick()
+      assert.equal(sut.calls.find(call=>call.command==='task.organize')?.input.action,action)
+      assert.equal(sut.calls.some(call=>call.command.startsWith('workspace.cleanup-')),false)
+      assert.equal(dialog.open,true)
+      const offer=[...dialog.querySelectorAll('button')].find(node=>node.textContent===(en?'Clean up worktrees':'Limpar worktrees'))
+      assert.ok(offer);await offer.onclick()
+      assert.equal(dialog.open,true);assert.match(dialog.textContent,/offered/)
+      assert.equal(sut.calls.some(call=>call.command==='workspace.cleanup-apply'),false)
+    }
+  })
+
   test('runtime diagnostics are explicit, copyable and refreshable in '+locale,async t=>{
     const en=locale==='en'
     let count=0

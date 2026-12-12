@@ -205,6 +205,40 @@ GitHub PR reads include description, base/head refs and SHAs, change counts, com
 Linked workspaces carry `kind: project-worktree`, `slug`, `branch`, `readiness`, instruction provenance and bootstrap information. Ownership is checked through Git common-directory identity, actual branch, registered worktree path and a marker in the worktree's Git administrative directory. Remote snapshots import pinned objects into a private ref namespace in the common repository without moving project branches.
 
 A failed or interrupted creation retains its record as `needs_attention`. `workspace.recover` accepts `id` and a nonempty operator `note`; it verifies path/common directory, branch, base SHA and clean status before accepting manually completed preparation. Worktrees are never automatically deleted by task-creation rollback. No lifecycle cleanup or branch reuse is implicit.
+
+### Optional worktree cleanup
+
+Both commands use the authenticated `POST /api/command` envelope described above. Closing, archiving or completing an activity never starts cleanup. Inputs must contain exactly the documented fields.
+
+`workspace.cleanup-preview` accepts `{projectId}` for a registered principal checkout. It reads `git worktree list --porcelain -z` from that checkout, including externally created linked worktrees. Discovery does not require a worktree creation recipe or prior workspace registration. The preview leaves worktrees, refs and workspace records unchanged.
+
+The response is `{projectId,digest,candidates}`. The digest covers the assessed inventory, including identities and preservation state. Each candidate contains:
+
+- `id`, an opaque selection identifier, and `path`, the local checkout path.
+- `branch` and `head` (nullable), plus `detached`.
+- `status` (`eligible` or `blocked`) and `blockers`, an array of reason codes.
+- `preserve`, an array of `{path,kind,ignored}` entries relative to the checkout. `kind` is `file`, `link` or `directory`. A directory represents an entire eligible ignored dependency tree. File contents and link targets are omitted. Inspection can stop early for blocked candidates, so an empty list on a blocked item does not establish that it contains no local files.
+
+Blocker codes group the following conditions:
+
+| Codes | Condition |
+| --- | --- |
+| `principal`, `runtime`, `protected` | Principal checkout, running Factory or private state, registered repository or instruction source |
+| `locked`, `missing`, `prunable`, `conflict` | Git lock, unavailable directory, stale Git entry, conflict or ambiguous identity |
+| `ownership`, `activity`, `active` | Inconsistent workspace registration, unfinished activity, active operation or static preview |
+| `nested`, `submodule`, `operation`, `index` | Nested repository or worktree, submodule, Git operation in progress or unsupported index state |
+| `modified`, `unsafe` | Unsupported changes, unsafe paths or links, unreadable data or failed safety checks |
+
+`workspace.cleanup-apply` accepts `{projectId,candidateIds,digest,confirm}`. `candidateIds` must be a nonempty array of distinct eligible IDs from the preview. `digest` must match the current inventory exactly and `confirm` must be the boolean `true`. Paths cannot authorize removal. Invalid input, a stale digest or an invalid selection rejects the request before processing the batch. Obtain a new preview and review the selection again.
+
+The response is `{projectId,results}` in selection order. Each result has `id`, `status` (`removed` or `failed`) and optional `reason`, `recoveryId` and `recoveryRef`. Inspect every result even after a successful HTTP response. Each checkout is rechecked independently and earlier removals are retained if another item fails.
+
+- `busy`, `stale`, `preservation`, `reference` and `git` identify lock, revalidation, preservation, recovery-ref or Git removal problems.
+- `record` accompanies `failed` when the pending removal record linking the checkout to its tasks cannot be saved or verified. Git removal is skipped and the worktree remains in place. `record` accompanies `removed` when Git succeeded but subsequent verification or registration failed. A lock-release problem can also attach `busy` to a completed removal. Check the actual inventory before retrying.
+- `recoveryId` identifies private recovery data. `recoveryRef` identifies a local detached-HEAD recovery ref. Retain both when present, including on failures. Before restoring files, compare the recovery manifest with the current Git inventory and the preserved data.
+
+When the historical checkout is unavailable, `overview` and `task.inspect` mark the task with `checkoutUnavailable: true`. Inspection returns `currentCheckout: null`, `review: null` and `analysisFreshness: "unavailable"`. Stored activity history remains accessible. A replacement checkout at the same path does not restore the removed workspace's identity.
+
 # Review annotations and stage protocol
 
 `task.review-response` accepts `{ id, digest, subject, text, source }`. The digest must match the currently displayed consolidated report; subject must match a report question or causal key; the current workspace must match its recorded baseline. The task must be idle and open. This appends an attributed response without changing findings, approvals, execution status or technical verdict. New continuations capture the prior report and responses as historical context, not executable authority.
