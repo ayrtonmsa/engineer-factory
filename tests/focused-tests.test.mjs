@@ -203,6 +203,7 @@ test('a rejected focused-test triage retains valid Codex usage in its attempt re
   const { app, project } = await makeSut(t, { modelStub: {
     async run({ project: runtime, onEvent }) {
       assert.equal(runtime.serviceTier, 'fast')
+      assert.equal(runtime.reasoning, 'persistent')
       onEvent({ type: 'usage', usage })
       onEvent({ type: 'usage', usage: { input_tokens: -1, output_tokens: 0 } })
       throw new Error('Invalid triage response')
@@ -214,16 +215,28 @@ test('a rejected focused-test triage retains valid Codex usage in its attempt re
   const task = await app.command('task.create', {
     projectId: project.id, profile: 'question', goal: 'Explain the test failure', activityModel: { serviceTier: 'fast' },
   })
-  app.workflows.focusedTestRunner = async () => ({
-    exitCode: 1, durationMs: 1, stdout: '', stderr: 'AssertionError: fixture failed',
-  })
+  let runs = 0
+  app.workflows.focusedTestRunner = async () => {
+    runs++
+    return { exitCode: 1, durationMs: 1, stdout: '', stderr: 'AssertionError: fixture failed' }
+  }
   const selection = { id: task.id, mode: 'integration' }
   const { digest } = await app.command('task.tests.preview', selection)
-  const outcome = await app.command('task.tests.run', { ...selection, digest, confirmDependenciesReady: true })
+  const run = options => app.command('task.tests.run', { ...selection, digest, confirmDependenciesReady: true, runTriage: true, ...options })
+  await assert.rejects(run({ triageReasoning: 'invalid' }), /Invalid triage effort/)
+  await assert.rejects(run({ triageReasoning: false }), /Invalid triage effort/)
+  await assert.rejects(run({ triageProvider: 'unknown' }), /Codex, Claude, Gemini/)
+  await assert.rejects(run({ digest: 'stale', triageReasoning: 'invalid' }), /preview expired/)
+  assert.equal(runs, 0)
+  assert.equal(app.store.get('tasks', task.id).focusedTests?.length || 0, 0)
+  assert.deepEqual(app.store.list('test-reports'), [])
+  const outcome = await run({ triageReasoning: 'persistent' })
+  assert.equal(runs, 1)
   const report = await app.command('task.test-report', { ...selection, attemptReportId: outcome.attemptReportId })
   assert.equal(report.triage, null)
   assert.equal(report.triageMeta.status, 'triage_failed')
   assert.equal(report.triageMeta.reason, 'Invalid triage response')
+  assert.equal(report.triageMeta.requestedRuntime.reasoning, 'persistent')
   assert.equal(report.triageMeta.requestedRuntime.serviceTier, 'fast')
   assert.deepEqual(report.triageMeta.usage, usage)
   assert.deepEqual(outcome.triageMeta, report.triageMeta)
@@ -284,7 +297,7 @@ test('failed focused tests redact secrets and run pluggable test-triage via save
     title: 'Run focused integration tests',
     goal: 'Check integration test with DB running',
   })
-  const withPlan = { ...task, project: { ...configured, activityModel: activityModelSettings({serviceTier:'fast'}) }, plan: { paths: ['tests/calc.test.mjs'] } }
+  const withPlan = { ...task, project: { ...configured, providerPolicy: { ...task.project.providerPolicy, stageDefaults: { 'test-triage': { provider: 'codex', model: 'gpt-fixture', reasoning: 'high' } } }, activityModel: activityModelSettings({serviceTier:'fast'}) }, plan: { paths: ['tests/calc.test.mjs'] } }
   const preview = previewFocusedTests(withPlan, 'integration')
   assert.equal(preview.requiresDependencyConfirmation, true)
   assert.match(preview.prerequisites, /Postgres/)
@@ -330,6 +343,11 @@ test('failed focused tests redact secrets and run pluggable test-triage via save
   assert.equal(outcome.triage.failures[0].file, 'tests/calc.test.mjs')
   assert.equal(outcome.triageMeta.provider, 'openai-compatible')
   assert.equal(outcome.triageMeta.model, 'qwen3:8b')
+  assert.equal(outcome.triageMeta.requestedRuntime.model, 'qwen3:8b')
+  assert.equal(outcome.triageMeta.requestedRuntime.reasoning, 'low')
+  assert.equal(outcome.triageMeta.requestedModel, 'qwen3:8b')
+  assert.equal(outcome.triageMeta.reportedModel, 'qwen3:8b')
+  assert.equal(withPlan.project.providerPolicy.stageDefaults['test-triage'].model, 'gpt-fixture')
   assert.equal(outcome.triageMeta.requestedRuntime.requestedServiceTier,'fast')
   assert.equal(outcome.triageMeta.requestedRuntime.serviceTier,null)
   assert.equal(outcome.triageMeta.requestedRuntime.serviceTierApplied,false)
@@ -696,7 +714,8 @@ test('automatic testBeforeReview gate runs isolated tests before quality/review 
   const debugTask = await app.command('task.inspect', { id: task.id })
   assert.equal(finalProgress.status, 'ready_for_manual_review', `stage=${debugTask.task.stage} error=${debugTask.task.error}`)
   assert.equal(testRunnerCalls, 1)
-  assert.equal(triageModelSeen.model, 'gpt-6.2-sol')
+  assert.equal(triageModelSeen.model, null)
+  assert.equal(triageModelSeen.provider, 'codex')
   assert.equal(triageModelSeen.reasoning, 'low')
   // Watcher/progress never leaks raw test logs
   assert.equal(JSON.stringify(finalProgress).includes(rawSecretLog), false)

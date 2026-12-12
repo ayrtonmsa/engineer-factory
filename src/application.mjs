@@ -1,9 +1,10 @@
 import { factoryLocale, normalizeLocale, proseLanguage, validateLocale } from './locale.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { builtInCustomStages, customActivityFromSkill, validateCustomActivities, validateCustomActivity } from './custom-activities.mjs'
-import { factoryProvider, factoryRouting, providerName, providerPolicy } from './provider-policy.mjs'
-import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting } from './provider-routing.mjs'
-import { readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
+import { isDeepStrictEqual } from 'node:util'
+import { factoryProvider, factoryRouting, providerPolicy } from './provider-policy.mjs'
+import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting, saveFactoryProvider, probeAvailableProviders } from './provider-routing.mjs'
+import { openaiCompatibleTarget, readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
 import { previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
 import { MergeValidation, recordedReviewBaseline } from './merge-validation.mjs'
 import { buildAgentContext } from './agent-context.mjs'
@@ -68,7 +69,14 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     dashboardBaselines.set(cwd,{value,expires:Date.now()+15000})
     return value
   }
-  store.onRecordSaved = collection => {
+  const routingPreviews = new Map()
+  let routingRevision = 0
+  const routingState = () => digest([routingRevision, factoryProvider(store), factoryRouting(store), openaiCompatibleTarget(root), local.settings().codex])
+  store.onRecordSaved = (collection, record) => {
+    if (collection === 'settings' && ['provider', 'routing', 'openai-compatible'].includes(record.id)) {
+      routingRevision++
+      routingPreviews.clear()
+    }
     if (['projects','workspaces','proposals','deliveries','artifacts'].includes(collection)) clearDashboard()
   }
   store.origin=origin
@@ -184,9 +192,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     const proposals = task.status === 'awaiting_changes_approval' ? task.proposalIds.map(id => store.get('proposals', id)) : []
     return activityProgress(task, events || (task.status === 'running' ? store.events(task.id) : []), proposals)
   }
-  const routingPreviews = new Map()
-  const modelPreviewsByRisk = (project, decisionStatus) => Object.fromEntries(['green','yellow','red'].map(risk =>
-    [risk, modelPreview(project, risk, decisionStatus)]))
+  const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
+    [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
   async function command(name, input = {}) {
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
@@ -255,8 +262,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         if (compact && input.fresh === true) clearDashboard()
         const checkout = path => compact ? dashboard.checkout(path) : checkoutReference(path)
         const decisionStatus = decisions.status()
-        const defaultProvider = factoryProvider(store)
         const activeRouting = factoryRouting(store)
+        const defaultProvider = activeRouting?.defaultProvider ?? factoryProvider(store)
         const defaultPolicy = providerPolicy(store, {})
         const projectViews = store.list('projects').map(project => {
           const currentCheckout = checkout(project.repository)
@@ -271,14 +278,18 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         return {projects:projectViews,workspaces:store.list('workspaces').map(workspace=>({...workspace,currentCheckout:checkout(workspace.path)})),tasks,profiles,settings,defaultProvider,
         factoryRouting: activeRouting,
         openaiCompatible: readSavedOpenAiCompatible(root),
+        compatibleModel: openaiCompatibleTarget(root)?.model || null,
         connectors: store.list('connectors'), conversations: store.list('conversations'), history: store.list('history'),
         decisions: decisionStatus, localIntegrations: local.status(), connectionStatus: local.connectionStatus(),
         auth: { codex: local.settings().codex.mode==='local' ? 'local_selected_not_verified' : existsSync(join(root, 'codex', 'auth.json')) ? 'credentials_present_not_verified' : 'login_required' } }
       }
-      case 'factory.provider': return store.put('settings', {id:'provider', provider:providerName(input.provider)})
+      case 'factory.provider': return saveFactoryProvider(store, input.provider)
       case 'factory.routing.preview': {
-        const preview = await previewFactoryRouting(store, root, input, { cwd: root, probe: providerReadiness })
-        routingPreviews.set(preview.digest, { preview, at: Date.now() })
+        const state = routingState()
+        const preview = await previewFactoryRouting(store, root, structuredClone(input), { cwd: root, probe: providerReadiness, local })
+        assert(state === routingState(), 'Routing changed during analysis. Request a new preview.')
+        preview.digest = digest({ state, preview, nonce: id() })
+        routingPreviews.set(preview.digest, { preview: structuredClone(preview), state, simulated: Array.isArray(input.providers), at: Date.now() })
         if (routingPreviews.size > 20) {
           const oldest = routingPreviews.keys().next().value
           if (oldest) routingPreviews.delete(oldest)
@@ -286,16 +297,21 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         return preview
       }
       case 'factory.routing.apply': {
-        let payload = input
-        if (input.digest && !input.stages) {
-          const cached = routingPreviews.get(input.digest)
-          assert(cached && Date.now() - cached.at <= 10 * 60_000, 'O preview de roteamento expirou. Execute uma nova análise antes de aplicar.')
-          payload = cached.preview
-        } else if (input.digest && input.stages) {
-          const cached = routingPreviews.get(input.digest)
-          assert(cached && Date.now() - cached.at <= 10 * 60_000, 'O preview de roteamento expirou. Execute uma nova análise antes de aplicar.')
+        if (!Object.hasOwn(input, 'digest')) {
+          assert((input.mode === undefined || ['manual', 'auto'].includes(input.mode)) && input.defaultProvider && input.stages && !Object.hasOwn(input, 'defaultModel') && !Object.hasOwn(input, 'effectiveStages'), 'This routing mode requires a preview digest.')
+          return saveFactoryRouting(store, input)
         }
-        return saveFactoryRouting(store, payload)
+        const cached = routingPreviews.get(input.digest)
+        const fresh = () => cached && routingPreviews.get(input.digest) === cached && Date.now() - cached.at <= 10 * 60_000 && cached.state === routingState()
+        assert(fresh(), 'O preview de roteamento expirou. Execute uma nova análise antes de aplicar.')
+        assert(Object.entries(input).every(([key, value]) => Object.hasOwn(cached.preview, key) && isDeepStrictEqual(value, cached.preview[key])), 'Routing choices differ from the displayed preview.')
+        if (!cached.simulated) {
+          const detected = await probeAvailableProviders({ root, cwd: root, probe: providerReadiness, local })
+          const ready = detected.filter(item => item.status === 'ready').map(item => item.provider)
+          assert(isDeepStrictEqual(ready, cached.preview.availableProviders), 'Provider availability changed. Request a new routing preview.')
+        }
+        assert(fresh(), 'O preview de roteamento expirou. Execute uma nova análise antes de aplicar.')
+        return saveFactoryRouting(store, cached.preview)
       }
       case 'factory.routing.clear': return clearFactoryRouting(store)
       case 'factory.locale': {
@@ -614,7 +630,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         assert(parent.projectId === input.projectId, 'Continuation belongs to another project.')
         const project = store.get('projects', parent.projectId)
         const inheritedPolicy = workflows.activityProviderPolicy({}, parent)
-        return modelPreviewsByRisk({ ...project, providerPolicy: inheritedPolicy, activityModel: {} }, decisions.status())
+        const explicitPolicy = workflows.activityProviderPolicy({ stageProviders: {} }, parent)
+        return modelPreviewsByRisk({ ...project, providerPolicy: inheritedPolicy, activityModel: {} }, decisions.status(), explicitPolicy)
       }
       case 'task.create': {
         assert(!input.rejectedPlanDigest && !input.continuePlanDigest, 'Use the rejected execution continuation command.')

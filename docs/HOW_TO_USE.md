@@ -30,14 +30,22 @@ Open **Connections** in the left sidebar. Connections are split into **execution
 
 | Worker | Status | How to configure |
 | --- | --- | --- |
-| **Codex** | **Validated (primary)** | Default worker. Sign in through **Connections → Connect Codex** (isolated account, recommended) or adopt an existing local Codex login. |
+| **Codex** | **Validated** | Initial selection on an unconfigured installation. Sign in through **Connections → Connect Codex** (isolated account, recommended) or adopt an existing local Codex login. |
 | **Gemini (`agy`)** | **Validated** | Install Google Antigravity CLI (`agy`) on `PATH` and sign in interactively with `agy`. |
 | **Claude Code** | **Validated** | Install `claude` on `PATH`, run `claude auth login` on Linux (file-backed OAuth session), and disable extra usage on that account. |
 | **OpenAI-compatible (Ollama / vLLM)** | **Partially validated (Ollama)** | Expand **Connections → Local / OpenAI-compatible endpoint (Ollama / vLLM)** and save `Base URL` (for example `http://127.0.0.1:11434/v1` for Ollama, or any `https://` endpoint), `Model` (for example `qwen2.5-coder:7b`), and an optional **API key env var name** (only the variable name is stored; secret values are never saved in metadata or logs). Live-validated on local Ollama for `readiness`, structured `test-triage`, and read-only `question`; heavier `plan`/`execute`/`code-review` flows are recommended on Codex/Gemini or larger-context models. |
 
-Select your default worker under **Executor da Factory** and click **Save provider**.
+1. Under **Connections → Primary provider**, select Codex, Gemini, Claude or OpenAI-compatible. For a compatible endpoint, save its final API base URL and model first. Include the API prefix, such as `/v1`, if required. The Factory appends `/models` and `/chat/completions` to that URL. Both paths must respond directly because the Factory rejects HTTP redirects. You can use the compatible endpoint as the only worker.
+2. Choose **Primary provider only** to keep every Factory stage on that provider. Enter a free-form **Primary model** ID or leave it blank. Codex, Gemini and Claude can select their native default. The compatible endpoint uses its configured model. IDs such as `organization/model:tag` retain their namespace and tag.
+3. Expand **Edit effort and per-stage overrides**. Choose **Inherit effort** to preserve the project policy, including a fixed Codex project effort. Choose **Automatic by stage and risk** to request automatic calculation even when the project has a fixed default. Editing another stage preserves this explicit choice. **Executor default** asks the adapter to omit the effort parameter when that choice takes effect. You can also request a specific effort for each stage.
 
-> **Tip — Per-stage routing:** Every activity and workflow template lets you override the worker per stage (`stageProviders`), so you can run heavy stages (`plan`, `execute`, `review`) on **Codex** or **Gemini (`agy`)** and route lightweight stages (`test-triage`, `simplify`, `documentation-check`, `draft-pr`, `commit-plan`) to a local **Ollama / OpenAI-compatible** model or a lower-effort setting.
+   To choose another provider or model for a stage, switch to **Mixed with per-stage overrides**. Changing a stage provider clears that stage's model and resets its effort to **Inherit effort**. Switching back to **Primary provider only** clears overrides for stages assigned to another provider and retains effort choices for stages already using the primary. Changing the primary provider clears the primary model and all stage overrides in the editor and returns to primary-only mode.
+4. Select **Preview routing** (`Conferir roteamento`). Check the selected provider, requested model, requested effort and applied effort for each stage. Codex, Gemini and Claude can receive `low`, `medium`, `high`, `xhigh` and `max`. Codex also accepts `minimal`, `ultra` and `persistent`. Gemini also accepts `none`, which sends `--effort none`. A dash under **Applied effort** means the adapter omits the parameter. This happens for the executor default, unsupported choices and all OpenAI-compatible requests.
+5. Review unavailable providers and the displayed digest, then select **Confirm displayed routing** (`Confirmar roteamento exibido`). The Factory retains your selection even when unavailable. Restore that provider's connection before running its stages. Any edit invalidates the confirmation. Preview again if the configuration or availability changes, the server restarts or ten minutes elapse.
+
+> **Choosing overrides.** A mixed route can keep `plan` and `execute` on the primary, assign `test-triage` to a local endpoint and choose separate providers for `quality` and `review`. Existing saved routes remain active until you replace them or use **Clear per-stage routing**. Clearing removes the Factory model and stage defaults while retaining the primary provider.
+
+Before creating an activity, inspect its stage preview with the intended project and risk settings. Project models, individual stages, custom steps and activity choices can override Factory defaults. An explicit flow provider normally bypasses the saved route. Workflow templates can retain flow and stage selections. Existing activities keep their frozen routing. Leave provider choices inherited on a continuation to retain the parent's policy. See the [routing contract](API_CONTRACT.md#factory-routing) for precedence and CLI inputs.
 
 ### B. Optional context & delivery connectors
 
@@ -83,7 +91,7 @@ Choose the track that matches your repository today:
 1. Register any local Git checkout under **Projects** (no `AGENTS.md` edits required to try a bounded review).
 2. Either:
    - Open **Activities → New activity → Code review (`Revisar`)**, paste a GitHub PR link (plus optional Jira/Linear issue links), and run; or
-   - Open **Factory Reviews** (`Reviews da Factory`), choose two local Git refs (`base` and `head`), pick a Quality worker and an independent Code Review worker, preview the exact packet and recipients, and authorize the run.
+   - Open **Factory Reviews** (`Reviews da Factory`), choose two local Git refs (`base` and `head`), check the Quality and Code Review selections, and preview the exact packet. Both stages can use one provider, or you can select a different provider for either stage. Inspect each recipient, model and applicable effort before authorizing the displayed digest. Code Review also receives the Quality report.
 3. Read the consolidated verdict, PR-impact findings, CI validation gaps, and contextual Q&A in the dashboard, or export a standalone HTML report. Nothing is mutated locally or posted to GitHub.
 
 ---
@@ -157,7 +165,7 @@ If integration passed and its recipe was replaced before delivery, the earlier p
 Instead of burning subscription tokens by running full test suites inside an AI agent loop, Engineer Factory separates **deterministic test execution** from **optional AI failure triage**:
 
 - **If tests pass (`exit 0`):** **0 AI tokens are spent.** The activity records compact evidence, including `status`, `scope`, `paths` and `durationMs`. Quality and Code Review can reuse a manual isolated run when its baseline matches the activity and, on a prepared workspace, its validation identity matches the current readiness check.
-- **If tests fail (`exit != 0`):** Redacted logs (credentials stripped automatically) can be summarized by the read-only **`test-triage`** stage using **any worker and effort level you choose** — such as a local **Ollama** model (`openai-compatible`, zero subscription cost) or a low-effort subscription model (`codex` with `low` effort). The stronger model in `remediate` receives only compact structured failures instead of thousands of log lines.
+- **If tests fail (`exit != 0`):** The optional read-only **`test-triage`** stage summarizes eligible failures from redacted logs using its configured provider and model. Automatic triage requests `low` effort. A supported adapter can apply an explicit effort override. For example, choose a local Ollama endpoint in mixed mode to handle triage while keeping remediation on the primary provider. The next stage receives compact structured failure evidence. Inspect the test report for requested and reported model details.
 
 ### Two explicit project-owned test modes
 

@@ -1,4 +1,5 @@
 import { assert, digest, id, now } from './files.mjs'
+import { stageProvider } from './model-policy.mjs'
 
 const model = 'gpt-6-luna'
 const operations = ['model_routing', 'planning_resolution', 'review_duplicates', 'execution_blocker', 'qna_reuse']
@@ -81,8 +82,7 @@ export class Decisions {
     } catch { return { ...record, reason: signal?.aborted ? 'interrupted' : 'request_failed' } }
   }
   async assess(task, operation, state, criteria, signal) {
-    const policy = task.project?.providerPolicy
-    if (policy && (policy.stages[state.stage || task.stage] ?? policy.provider) !== 'codex') return null
+    if (stageProvider(task.project, state.stage || task.stage, task) !== 'codex') return null
     const config = this.config()
     if (!config.enabled || !config.operations.includes(operation)) return null
     if ((task.decisionCalls || 0) >= config.maxCallsPerTask) return { id: id(), operation, at: now(), status: 'unavailable', reason: 'call_budget', applied: false, providerRequests: 0, usage: null }
@@ -95,7 +95,7 @@ export class Decisions {
   }
   async route(task, signal, effectiveProject = task.project) {
     const baseline = effectiveProject
-    if (baseline.model || task.stage === 'plan' || !this.config().escalatedModel) return { project: baseline, assessment: null }
+    if (stageProvider(task.project, task.stage, task) !== 'codex' || (baseline.provider && baseline.provider !== 'codex') || baseline.model || ['plan','backlog-triage','test-triage'].includes(task.stage) || !this.config().escalatedModel) return { project: baseline, assessment: null }
     const assessment = await this.assess(task, 'model_routing', { stage: task.stage, goal: task.goal, plan: task.plan?.summary, baseline: task.baseline, snapshotId: task.snapshotId, risk: task.risk }, { baseline: 'Routine bounded work with established patterns.', escalate: 'Security, ownership, migrations, concurrency or cross-component design requiring stronger reasoning.', insufficient_evidence: 'Scope is ambiguous.' }, signal)
     const current = this.config()
     if (assessment?.status === 'accepted' && assessment.choice === 'escalate' && assessment.mode === 'active' && current.enabled && current.mode === 'active' && current.operations.includes('model_routing') && digest(current) === assessment.configDigest && !signal?.aborted) {

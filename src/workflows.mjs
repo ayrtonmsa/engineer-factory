@@ -137,14 +137,14 @@ export class Workflows {
   }
   activityProviderPolicy(input, parent) {
     const inherited = parent?.project.providerPolicy
+    if (inherited && input.provider == null && input.stageProviders == null && input.useFactoryRouting !== true) {
+      return structuredClone(inherited)
+    }
     const policy = providerPolicy(this.store, {
       provider: input.provider ?? inherited?.provider ?? (parent ? 'codex' : undefined),
       stageProviders: input.stageProviders ?? inherited?.stages,
       ...(input.useFactoryRouting === true ? { useFactoryRouting: true } : {}),
     })
-    if (!input.provider && !input.stageProviders && inherited?.stageDefaults && !policy.stageDefaults) {
-      policy.stageDefaults = inherited.stageDefaults
-    }
     return policy
   }
   create(input, taskId = id(), replay = null) {
@@ -390,7 +390,7 @@ export class Workflows {
   enqueue(key, resumeOutput = false) {
     const task = this.store.get('tasks', key)
     this.assertRuntime(task)
-    if ((task.project.providerPolicy?.stages[task.stage] ?? task.project.providerPolicy?.provider ?? 'codex') === 'codex') this.decisions?.assertReady()
+    if (stagePolicy(task.project, task.stage, task.risk, {}, task).provider === 'codex') this.decisions?.assertReady()
     assert(['draft', 'interrupted', 'blocked', 'failed'].includes(task.status) || (resumeOutput && task.status === 'revision_required'), 'Task cannot be started in this state.')
     assert(!this.active.has(key), 'Task is still stopping.')
     assert(task.attempts < task.limits.maxAttempts, 'Task stage limit exhausted.')
@@ -627,7 +627,7 @@ export class Workflows {
       const { project: effectiveProject, escalation: _, ...selectedRuntime } = stagePolicy(task.project, task.stage, task.risk, undefined, task)
       task.context = this.contextProvider ? this.contextProvider(task) : []
       const triage = task.stage === 'backlog-triage'
-      const routing = this.decisions && !triage && (!effectiveProject.provider || effectiveProject.provider === 'codex') ? await this.decisions.route(task, controller.signal, effectiveProject) : { project: effectiveProject, assessment: null }
+      const routing = this.decisions && !triage && effectiveProject.provider === 'codex' ? await this.decisions.route(task, controller.signal, effectiveProject) : { project: effectiveProject, assessment: null }
       task.decisionAssessments ||= []
       if (routing.assessment) { task.decisionAssessments.push(routing.assessment); this.save(task, 'decision_assessed', routing.assessment) }
       assert(!controller.signal.aborted, 'Stage interrupted.')

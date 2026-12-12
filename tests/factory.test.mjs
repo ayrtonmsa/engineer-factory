@@ -12,9 +12,10 @@ test('comparison binds findings to supplied evidence and keeps denied reads inco
 
 import {readFileSync,rmSync,writeFileSync} from 'node:fs'
 import {dirname,join} from 'node:path'
-import {git} from '../src/files.mjs'
+import {digest,git} from '../src/files.mjs'
 import { snapshot } from '../src/projects.mjs'
-import {coverage} from '../factory/review.mjs'
+import {coverage,executeReview} from '../factory/review.mjs'
+import {installFixtureCli} from './native-cli-fixture.mjs'
 import { makeFactorySut as makeSut } from './parity-fixture.mjs'
 test('a Factory review pins both recipients, rules and changes before a decision',async t=>{
   const {app,root,base,head}=makeSut(t)
@@ -26,6 +27,124 @@ test('a Factory review pins both recipients, rules and changes before a decision
   assert.equal(preview.packet.rules[0].content,'Review behavior using literal evidence.')
   assert.equal(coverage(preview.packet,{files:[{path:'limit.js',verdict:'finding',excerpt:'count <= 3',reason:'Check the boundary'}]}),true)
   assert.equal(coverage(preview.packet,{files:[]}),false)
+})
+
+test('Factory reviews freeze distinct routed models and effort before authorization',async t=>{
+  const {app,root,base,head}=makeSut(t)
+  const project=await app.command('project.save',{name:'Synthetic',repository:root,instructionsRoot:root,instructionPaths:['AGENTS.md']})
+  const choices={mode:'mixed',defaultProvider:'gemini',defaultModel:'fixture-main',providers:['gemini','claude'],stages:{
+    quality:{provider:'claude',model:'fixture-audit',reasoning:'high'},
+    review:{provider:'gemini',model:'fixture-review',reasoning:'medium'},
+  }}
+  const route=await app.command('factory.routing.preview',choices)
+  await app.command('factory.routing.apply',{digest:route.digest})
+  const preview=await app.command('factory.preview',{projectId:project.id,base,head})
+  assert.deepEqual(preview.packet.stages.map(({provider,model,reasoning,appliedReasoning})=>[provider,model,reasoning,appliedReasoning]),[
+    ['claude','fixture-audit','high','high'],['gemini','fixture-review','medium','medium'],
+  ])
+  const primary=await app.command('factory.preview',{projectId:project.id,base,head,quality:'gemini'})
+  assert.equal(primary.packet.stages[0].provider,'gemini')
+  assert.equal(primary.packet.stages[0].model,'fixture-main')
+  assert.equal(primary.packet.stages[0].appliedReasoning,'medium')
+  assert.equal(primary.packet.stages[1].model,'fixture-review')
+  await app.command('factory.provider',{provider:'codex'})
+  const frozen=await app.command('factory.inspect',{id:preview.id})
+  assert.deepEqual(frozen.packet.stages,preview.packet.stages)
+  const next=await app.command('factory.preview',{projectId:project.id,base,head})
+  assert.notEqual(next.digest,preview.digest)
+  await assert.rejects(app.command('factory.start',{id:next.id,digest:preview.digest,authorize:true}))
+  assert.equal((await app.command('factory.inspect',{id:next.id})).status,'preview')
+})
+
+test('Gemini reviews dispatch only the effort frozen in the authorized packet',async t=>{
+  const {app,root}=makeSut(t)
+  const calls=installFixtureCli(t,'gemini',root)
+  const report={files:[{path:'limit.js',verdict:'no_finding',excerpt:'count <= 3',reason:'The boundary is included.'}]}
+  writeFileSync(join(root,'reply.json'),JSON.stringify(report))
+  const packet={
+    rules:[{path:'fixture.md',content:'CHECKOUT EVIDENCE'}],
+    changes:[{path:'limit.js',diff:'count <= 3'}],
+    stages:[
+      {stage:'quality',provider:'gemini',model:null,reasoning:'high',appliedReasoning:null},
+      {stage:'review',provider:'gemini',model:null,reasoning:'max',appliedReasoning:'max'},
+    ],
+  }
+  const record={id:'frozen-effort',packet,digest:digest(packet),status:'running',results:[]}
+  await executeReview(app.store,record,new AbortController().signal)
+  assert.equal(record.status,'awaiting_human_review')
+  assert.equal(digest(record.packet),record.digest)
+  const args=readFileSync(calls,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.includes('--json-schema'))
+  assert.equal(args.length,2)
+  assert.equal(args[0].includes('--effort'),false)
+  assert.equal(args[1][args[1].indexOf('--effort')+1],'max')
+  assert.ok(args.every(row=>!row.includes('--model')))
+  assert.deepEqual(record.results.map(row=>row.appliedReasoning),[null,'max'])
+})
+
+test('compatible reviews require a bound endpoint before any dispatch and retain model receipts',async t=>{
+  const {app,root,base,head}=makeSut(t)
+  for(const key of ['ENGINEER_FACTORY_OPENAI_BASE_URL','ENGINEER_FACTORY_OPENAI_MODEL','ENGINEER_FACTORY_OPENAI_API_KEY']){
+    const previous=process.env[key]
+    delete process.env[key]
+    t.after(()=>{if(previous===undefined)delete process.env[key];else process.env[key]=previous})
+  }
+  const requests=[]
+  let duringProbe
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    requests.push({url,redirect:options.redirect,body:options.body?JSON.parse(options.body):null})
+    if(options.method==='GET'){
+      if(duringProbe)await duringProbe()
+      return Response.json({data:[]})
+    }
+    const report={files:[{path:'limit.js',verdict:'no_finding',excerpt:'count <= 3',reason:'The boundary is included.'}]}
+    return Response.json({model:'fixture-reported',choices:[{message:{content:JSON.stringify(report)}}]})
+  })
+  const project=await app.command('project.save',{repository:root,instructionsRoot:root,instructionPaths:['AGENTS.md'],stageModels:{review:{model:'organization/review:tag'}}})
+  const configure=port=>app.command('factory.openai-compatible',{baseUrl:`http://127.0.0.1:${port}/v1`,model:'organization/base:tag'})
+  const preview=()=>app.command('factory.preview',{projectId:project.id,base,head,quality:'openai-compatible',review:'openai-compatible'})
+  const start=async record=>{
+    await app.command('factory.start',{id:record.id,digest:record.digest,authorize:true})
+    for(let attempt=0;attempt<100&&!app.isIdle();attempt++)await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(app.isIdle(),true)
+    return app.command('factory.inspect',{id:record.id})
+  }
+  await configure(11434)
+  const legacy=await preview()
+  const stored=app.store.get('factory-reviews',legacy.id)
+  stored.packet.stages=stored.packet.stages.map(({stage,provider})=>({stage,provider}))
+  stored.digest=digest(stored.packet)
+  app.store.put('factory-reviews',stored)
+  const old=await start(stored)
+  assert.equal(old.status,'blocked')
+  assert.equal(old.reason,'endpoint_preview_required')
+  assert.deepEqual(old.packet,stored.packet)
+  assert.deepEqual(old.results,[])
+  const changed=await preview()
+  await configure(11435)
+  assert.equal((await start(changed)).reason,'endpoint_changed_or_unconfigured')
+  assert.deepEqual(requests,[])
+  const pending=await preview()
+  duringProbe=()=>configure(11436)
+  const blocked=await start(pending)
+  duringProbe=null
+  assert.equal(blocked.status,'blocked')
+  assert.equal(blocked.reason,'endpoint_changed_or_unconfigured')
+  assert.equal(blocked.digest,pending.digest)
+  assert.deepEqual(blocked.results,[])
+  assert.deepEqual(requests,[{url:'http://127.0.0.1:11435/v1/models',redirect:'error',body:null}])
+  await assert.rejects(app.command('factory.start',{id:pending.id,digest:pending.digest,authorize:true}))
+  await configure(11435)
+  const current=await preview()
+  const reviewed=await start(current)
+  assert.equal(reviewed.status,'awaiting_human_review')
+  assert.ok(requests.every(item=>item.redirect==='error'))
+  const posts=requests.filter(item=>item.body)
+  assert.deepEqual(posts.map(item=>item.url),Array(2).fill('http://127.0.0.1:11435/v1/chat/completions'))
+  assert.deepEqual(posts.map(item=>item.body.model),['organization/base:tag','organization/review:tag'])
+  assert.deepEqual(reviewed.results.map(item=>[item.requestedModel,item.reportedModel,item.covered]),[
+    ['organization/base:tag','fixture-reported',true],['organization/review:tag','fixture-reported',true],
+  ])
+  assert.equal(reviewed.digest,current.digest)
 })
 
 import {StaticPreviews} from '../factory/previews.mjs'

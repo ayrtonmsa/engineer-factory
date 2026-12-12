@@ -56,6 +56,24 @@ test('shadow routing does not change execution and active routing only escalates
   assert.equal((await sut.decisions.route(task)).assessment, null)
   assert.equal(sut.requests.length, 2)
 })
+test('Decisions follows the current repeated custom step and protects explicit models', async t => {
+  const sut = makeSut(t)
+  sut.decisions.save({ ...sut.config, mode: 'active' })
+  const task = { id: 'fixture', stage: 'review', stageIndex: 0, tokens: 0, goal: 'Review synthetic evidence',
+    project: { providerPolicy: { provider: 'codex', stages: {} } },
+    customSteps: [{ stage: 'review', provider: 'claude' }, { stage: 'review', provider: 'codex' }],
+  }
+  assert.equal((await sut.decisions.route(task)).assessment, null)
+  assert.equal(await sut.decisions.assess(task, 'review_duplicates', {}, criteria), null)
+  assert.equal(sut.requests.length, 0)
+  task.stageIndex = 1
+  assert.equal((await sut.decisions.route(task, undefined, { provider: 'codex', model: 'fixture-selected' })).assessment, null)
+  assert.equal(sut.requests.length, 0)
+  const routed = await sut.decisions.route(task, undefined, { provider: 'codex', model: null })
+  assert.equal(routed.project.model, sut.config.escalatedModel)
+  assert.equal(sut.requests.length, 1)
+})
+
 test('configuration changed during request prevents applying an accepted routing choice', async t => {
   const sut = makeSut(t)
   sut.decisions.save({ ...sut.config, mode: 'active' })

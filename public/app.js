@@ -7,6 +7,8 @@ const ROOM_MODE_KEY = 'engineer-factory-rooms'
 const LOCALE_KEY = 'engineer-factory-locale'
 const roomModeEnabled = () => localStorage.getItem(ROOM_MODE_KEY) !== 'false'
 let locale = localStorage.getItem(LOCALE_KEY) === 'en' ? 'en' : 'pt-BR'
+const reasoningOptions = ['none','minimal','low','medium','high','xhigh','max','ultra','persistent'].map(id=>({id,label:id}))
+const effortHelp = 'Codex, Gemini e Claude aceitam low, medium, high, xhigh e max. Só o Codex aceita minimal, ultra e persistent. Só o Gemini aceita none. A Factory omite o esforço para o padrão do executor, valores sem suporte e o endpoint compatível.'
 const EN_MAP = {
   'Velocidade do Codex':'Codex speed',
   'Herdar velocidade':'Inherit speed',
@@ -99,13 +101,45 @@ const EN_MAP = {
   'Saída completa dos testes isolados':'Full isolated test output',
   'Revogar aplicação automática do ESLint':'Revoke automatic ESLint fixes',
   'Aplicar correções do ESLint automaticamente':'Apply ESLint fixes automatically',
-  'Roteamento automático por etapa':'Automatic per-stage routing',
-  'Detecta quais dos 4 provedores (Codex, Gemini, Claude e OpenAI-compatible) estão funcionais nesta máquina e sugere automaticamente provedor, modelo e effort ideais por etapa (incluindo modelo econômico para test-triage e revisão cross-model quando houver 2+ provedores).':'Detects which of the 4 providers (Codex, Gemini, Claude, and OpenAI-compatible) work on this machine and automatically suggests ideal per-stage provider, model, and effort (including an economical model for test-triage and cross-model review when 2+ providers are available).',
-  'Nenhum roteamento automático por etapa salvo. Novas atividades usam apenas o provedor padrão selecionado acima.':'No automatic per-stage routing saved. New activities use only the default provider selected above.',
+  'Roteamento por etapa':'Per-stage routing',
+  'Modo de roteamento':'Routing mode',
+  'Somente o provedor principal':'Primary provider only',
+  'Misto com substituições por etapa':'Mixed with per-stage overrides',
+  'Provedor principal':'Primary provider',
+  'Modelo principal (vazio usa o padrão do executor)':'Primary model (blank uses the executor default)',
+  'Esforço automático por etapa e risco':'Automatic effort by stage and risk',
+  'Modelo padrão do projeto':'Project default model',
+  'Editar esforço e substituições por etapa':'Edit effort and per-stage overrides',
+  'Herdar principal':'Inherit primary',
+  'Modelo da etapa':'Stage model',
+  'Herdar esforço':'Inherit effort',
+  'Automático por etapa e risco':'Automatic by stage and risk',
+  'Herdar esforço preserva a política do projeto. Automático por etapa e risco solicita o cálculo automático mesmo com um esforço padrão fixado no projeto.':'Inherit effort preserves the project policy. Automatic by stage and risk requests automatic calculation even when the project has a fixed default effort.',
+  'Padrão do executor':'Executor default',
+  'Decidido pelo executor':'Selected by the executor',
+  'Etapa':'Stage',
+  'Modelo solicitado':'Requested model',
+  'Conferir roteamento':'Preview routing',
+  'Confirmar roteamento exibido':'Confirm displayed routing',
+  'Escolhas para novas atividades':'Choices for new activities',
+  'Disponível':'Available',
+  'Indisponível':'Unavailable',
+  'A disponibilidade não altera sua seleção. Uma etapa indisponível será bloqueada.':'Availability does not change your selection. An unavailable stage will be blocked.',
+  'Ao trocar o principal, as substituições anteriores são removidas. Escolha o modo misto para configurar novas substituições.':'Changing the primary removes previous overrides. Select mixed mode to configure new overrides.',
+  [effortHelp]:'Codex, Gemini and Claude accept low, medium, high, xhigh and max. Only Codex accepts minimal, ultra and persistent. Only Gemini accepts none. Factory omits effort for the executor default, unsupported values and the compatible endpoint.',
+  'Esforço da triagem':'Triage effort',
+  'Esforço de raciocínio':'Reasoning effort',
+  'Regra do projeto':'Project policy',
+  'A prévia perdeu a validade. Confira novamente o roteamento.':'The preview is no longer valid. Preview the routing again.',
+  'Confira o provedor e o identificador do modelo.':'Check the provider and model ID.',
+  'Modelo efetivo da conexão':'Effective connection model',
+  'Roteamento da Factory':'Factory routing',
+  'Provedor':'Provider',
+  'Esforço solicitado':'Requested effort',
+  'Esforço enviado':'Applied effort',
+  'Modelo reportado':'Reported model',
+  'Padrão da etapa':'Stage default',
   'Defaults ativos da Factory por etapa':'Active Factory per-stage defaults',
-  'Analisar provedores e sugerir defaults':'Analyze providers and suggest defaults',
-  'Roteamento sugerido para seus provedores funcionais':'Suggested routing for your working providers',
-  'Aplicar defaults sugeridos na Factory':'Apply suggested defaults to Factory',
   'Defaults de roteamento aplicados na Factory.':'Routing defaults applied to Factory.',
   'Limpar roteamento por etapa':'Clear per-stage routing',
   'Roteamento por etapa removido.':'Per-stage routing removed.',
@@ -315,7 +349,7 @@ function factoryPage(){void guard(async()=>{
     const panel=append(el('section',undefined,'card'),el('h2','Revisar comparação Git'))
     const base=field(panel,'Revisão base','factoryBase',project().baseBranch||'develop')
     const head=field(panel,'Revisão final','factoryHead','HEAD')
-    const quality=select(panel,'Auditoria',names,data.defaultProvider||'codex'),review=select(panel,'Revisão',names,data.defaultProvider||'codex')
+    const quality=select(panel,'Auditoria',names,factoryStageProvider('quality')),review=select(panel,'Revisão',names,factoryStageProvider('review'))
     panel.append(button('Conferir contexto e destinatários',async()=>{
       const run=await api('factory.preview',{projectId:selected,base:base.value,head:head.value,quality:quality.value,review:review.value})
       const body=modal('Autorizar envio do contexto')
@@ -366,7 +400,7 @@ function autoConductField(parent,item) {
   return input
 }
 function automaticRoutingField(parent, item) {
-  const input = field(parent, 'Escolher Sol ou Astra automaticamente por etapa', 'automaticRouting', '', 'checkbox')
+  const input = field(parent, 'Esforço automático por etapa e risco', 'automaticRouting', '', 'checkbox')
   input.checked = item.automaticRouting ?? !item.id
   return input
 }
@@ -379,7 +413,7 @@ function branchProjectForm(item={}){
   body.append(button('Usar arquivos de uma pasta local',()=>manualProjectForm({...item,name:name.value,repository:repository.value,instructionsRoot:item.instructionsRoot||repository.value,baseBranch:base.value,hotfixBaseBranch:hotfixBase.value.trim()||null}),'quiet'))
   extra.append(el('p','A branch da atividade pode ser main ou outra referência. As instruções continuam vindo da branch selecionada acima.'))
   const routing=automaticRoutingField(extra,item),autoConduct=autoConductField(extra,item)
-  const model=field(extra,'Modelo padrão com seleção automática desativada','model',item.model||''),riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||''),reasoning=select(extra,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto')),stageModels=modelFields(extra,item)
+  const model=field(extra,'Modelo padrão do projeto','model',item.model||''),riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||''),reasoning=select(extra,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto')),stageModels=modelFields(extra,item)
   const nativeWorktree=el('input')
   nativeWorktree.type='checkbox'
   nativeWorktree.checked=true
@@ -404,7 +438,7 @@ function branchProjectForm(item={}){
 function manualProjectForm(item={}){const body=modal(item.id?'Configurar projeto':'Adicionar projeto');body.append(el('p','Cada nova atividade lê os arquivos atuais desta pasta, inclusive alterações sem commit. Atividades já criadas conservam a versão de suas instruções.'),button('Usar instruções de uma branch',()=>branchProjectForm(item),'quiet'));const name=field(body,'Nome','name',item.name),repository=field(body,'Pasta do repositório','repository',item.repository),instructions=field(body,'Pasta das docs e skills atualizadas','instructions',item.instructionsRoot),entry=field(body,'Arquivo de entrada','entry',item.entryInstruction||'AGENTS.md');const extra=advanced(body);extra.append(entry.parentElement);const paths=field(extra,'Arquivos ou diretórios de instruções (um por linha)','paths',(item.instructionPaths||['AGENTS.md','CLAUDE.md','GEMINI.md','.github/copilot-instructions.md','CONTRIBUTING.md','.codex/skills','.claude/skills','.agents/skills','.gemini/skills','skills','docs/ARCHITECTURE.md','docs/CONVENTIONS.md','docs/TESTING.md','docs/API_CONTRACT.md']).join('\n'),'textarea');
   const requiredPaths = field(extra,'Arquivos de instruções obrigatórios (um por linha)','requiredInstructionPaths',(item.requiredInstructionPaths || []).join('\n'),'textarea')
   const pathList = node => node.value.split('\n').map(path => path.trim()).filter(Boolean)
-  const routing=automaticRoutingField(body,item),autoConduct=autoConductField(body,item);const model=field(body,'Modelo padrão com seleção automática desativada','model',item.model);const skills=field(extra,'Skills por etapa (JSON; opcional)','skills',item.skills?JSON.stringify(item.skills,null,2):'','textarea');const baseBranch=field(extra,'Branch base padrão','baseBranch',item.baseBranch||'develop');const hotfixBase=field(extra,'Branch base de hotfix (opcional)','hotfixBaseBranch',item.hotfixBaseBranch||'');const stageModels=modelFields(body,item);const riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||'');const reasoning=select(body,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto'));append(body,button('Salvar projeto',async()=>{await api('project.save',{id:item.id,name:name.value,repository:repository.value,instructionsRoot:instructions.value,entryInstruction:entry.value,instructionPaths:pathList(paths),
+  const routing=automaticRoutingField(body,item),autoConduct=autoConductField(body,item);const model=field(body,'Modelo padrão do projeto','model',item.model);const skills=field(extra,'Skills por etapa (JSON; opcional)','skills',item.skills?JSON.stringify(item.skills,null,2):'','textarea');const baseBranch=field(extra,'Branch base padrão','baseBranch',item.baseBranch||'develop');const hotfixBase=field(extra,'Branch base de hotfix (opcional)','hotfixBaseBranch',item.hotfixBaseBranch||'');const stageModels=modelFields(body,item);const riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||'');const reasoning=select(body,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto'));append(body,button('Salvar projeto',async()=>{await api('project.save',{id:item.id,name:name.value,repository:repository.value,instructionsRoot:instructions.value,entryInstruction:entry.value,instructionPaths:pathList(paths),
     requiredInstructionPaths: item.requiredInstructionPaths || requiredPaths.value.trim() ? pathList(requiredPaths) : undefined,
     autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,reasoning:reasoning.value,baseBranch:baseBranch.value,hotfixBaseBranch:hotfixBase.value.trim()||null,stageModels:stageModels(),riskModel:riskModel.value,...(skills.value.trim()?{skills:JSON.parse(skills.value)}:{})});dialog.close();await refresh()}))}
 async function projectSkillsAndFlowsForm(item){
@@ -1559,8 +1593,15 @@ async function taskForm(prefill={}){
         : step?.provider ?? stageProviders?.[record.stage] ?? flowProvider ?? baselineProvider
       const projectTier = p.stageServiceTierConfigured === true ? p.stageModels?.[record.stage]?.serviceTier : null
       const requestedServiceTier = chosen.serviceTier ?? (record.requestedServiceTier === undefined ? projectTier : record.requestedServiceTier) ?? null
-      const unrouted = provider !== baselineProvider || dropsStageDefaults ? record.unrouted?.[provider] : null
-      const useActivityModel = !step || compatiblePreviewModel(provider, chosen.model)
+      const primary = flowProvider ?? data.factoryRouting?.defaultProvider ?? data.defaultProvider ?? 'codex'
+      let unrouted = null
+      if (provider !== baselineProvider || dropsStageDefaults) {
+        unrouted = record.unrouted?.[provider]
+        const retainsPrimaryBinding = !dropsStageDefaults || !record.secondaryRequiresPrimary
+        if (provider !== primary && retainsPrimaryBinding) unrouted = record.secondary?.[provider] ?? unrouted
+        else if (provider === primary && !dropsStageDefaults) unrouted = record.primaryOverride ?? unrouted
+      }
+      const useActivityModel = compatiblePreviewModel(provider, chosen.model, primary)
       return {
         ...record,
         ...(provider !== baselineProvider ? { model:null, reasoning:null, escalation:null } : {}),
@@ -2207,7 +2248,7 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
     'Tentativas descartadas (segundos)':result.flowMetrics.discardedAttemptSeconds,
     'Segundos medidos por etapa':result.flowMetrics.measuredStageSeconds,'Propostas revisadas':result.flowMetrics.proposalRevisions
   })
-  const runtimeDetails=advanced(technical,'Modelos e execução');const modelPanel=el('section');runtimeDetails.append(modelPanel);renderModels(modelPanel,result.modelPreview,task.stages);for(const record of task.results||[])if(record.requestedRuntime)code(modelPanel,'Modelo solicitado · '+stageLabel(record.stage,task),record.requestedRuntime)
+  const runtimeDetails=advanced(technical,'Modelos e execução');const modelPanel=el('section');runtimeDetails.append(modelPanel);renderModels(modelPanel,result.modelPreview,task.stages);for(const record of task.results||[])if(record.requestedRuntime)code(modelPanel,tr('Modelo solicitado')+' · '+stageLabel(record.stage,task),{...record.requestedRuntime,requestedModel:record.requestedModel||record.requestedRuntime.model||null,reportedModel:record.reportedModel||null})
   const actions=el('div',undefined,'actions');next.append(actions);if(task.deliveryPreparation?.status==='running')append(next,el('p','Preparando a entrega nesta worktree…'),button('Interromper preparação',async()=>{await api('task.stop',{id:key});await inspect(key)},'quiet'));if(task.deliveryPreparation?.status==='failed')append(next,el('p','A preparação da entrega falhou. Confira o motivo e tente novamente.'),el('p',task.deliveryPreparation.error,'stop-reason'))
 
   if(task.plan && ((task.stage==='execute' && task.status==='failed') || task.status==='awaiting_plan_approval') && !task.proposalIds?.length && !task.pendingOutput) {
@@ -2455,40 +2496,97 @@ function copyField(body,label,value){
 }
 function connectionsPage(){
   const section=append(el('section',undefined,'card'),el('h2','Executor da Factory'))
-  const provider=select(section,'Padrão para novas atividades',[{id:'codex',label:'Codex'},{id:'claude',label:'Claude'},{id:'gemini',label:'Gemini · Antigravity'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'}],data.defaultProvider||'codex')
+  const saved=data.factoryRouting
+  const names=[{id:'codex',label:'Codex'},{id:'claude',label:'Claude'},{id:'gemini',label:'Gemini · Antigravity'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'}]
+  const provider=select(section,'Provedor principal',names,saved?.defaultProvider||data.defaultProvider||'codex')
+  provider.name='routingProvider'
+  const mode=select(section,'Modo de roteamento',[{id:'primary',label:'Somente o provedor principal'},{id:'mixed',label:'Misto com substituições por etapa'}],saved&&saved.mode!=='primary'?'mixed':'primary')
+  mode.name='routingMode'
+  const primaryModel=field(section,'Modelo principal (vazio usa o padrão do executor)','routingModel',saved?.defaultModel||'')
+  section.append(el('p','Ao trocar o principal, as substituições anteriores são removidas. Escolha o modo misto para configurar novas substituições.','muted'))
   section.append(el('p','Para Claude, use claude auth login e desative o uso extra na conta. Para Gemini, entre na sua conta Google pelo agy. Para Ollama / vLLM, configure o endpoint local abaixo e use em qualquer etapa.'))
-  section.append(button('Salvar provedor',async()=>{await api('factory.provider',{provider:provider.value});await refresh()}))
   view.append(section)
-  const routingCard=append(el('section',undefined,'card'),el('h2','Roteamento automático por etapa'))
-  routingCard.append(el('p','Detecta quais dos 4 provedores (Codex, Gemini, Claude e OpenAI-compatible) estão funcionais nesta máquina e sugere automaticamente provedor, modelo e effort ideais por etapa (incluindo modelo econômico para test-triage e revisão cross-model quando houver 2+ provedores).','muted'))
-  const routingResult=el('div')
-  const renderRoutingSummary=(target,routing,title)=>{
-    target.replaceChildren()
-    if(!routing||!routing.stages||!Object.keys(routing.stages).length){
-      target.append(el('p','Nenhum roteamento automático por etapa salvo. Novas atividades usam apenas o provedor padrão selecionado acima.','muted'))
+  const routingCard=append(el('section',undefined,'card'),el('h2','Roteamento por etapa'))
+  routingCard.append(el('p','A disponibilidade não altera sua seleção. Uma etapa indisponível será bloqueada.','muted'),el('p','Herdar esforço preserva a política do projeto. Automático por etapa e risco solicita o cálculo automático mesmo com um esforço padrão fixado no projeto.','muted'),el('p',effortHelp,'muted'))
+  if(saved)code(routingCard,'Defaults ativos da Factory por etapa',saved)
+  const editor=advanced(routingCard,'Editar esforço e substituições por etapa')
+  const routingResult=el('div'),routingActions=el('div',undefined,'actions')
+  let generation=0
+  const invalidate=()=>{generation++;routingResult.replaceChildren()}
+  const rows=Object.entries(stageLabels).filter(([stage])=>stage!=='done').map(([stage,label])=>{
+    const initial=saved?.stages?.[stage]
+    const box=append(el('section',undefined,'card'),el('h3',label));editor.append(box)
+    const worker=select(box,'Provedor da etapa',[{id:'',label:'Herdar principal'},...names],initial?.provider===provider.value?'':initial?.provider)
+    worker.name='routingProvider-'+stage
+    const model=field(box,'Modelo da etapa','routingModel-'+stage,initial?.model||'')
+    const effort=select(box,'Esforço solicitado',[{id:'',label:'Herdar esforço'},{id:'auto',label:'Automático por etapa e risco'},{id:'default',label:'Padrão do executor'},...reasoningOptions],initial?.reasoning??'')
+    effort.name='routingEffort-'+stage
+    const reset=()=>{model.value='';effort.value=''}
+    worker.onchange=()=>{reset();invalidate()}
+    effort.onchange=model.oninput=invalidate
+    return {stage,worker,model,effort,reset}
+  })
+  const syncMode=()=>{
+    const primary=mode.value==='primary'
+    for(const {worker,model,reset} of rows){
+      if(primary&&worker.value&&worker.value!==provider.value){worker.value='';reset()}
+      worker.parentElement.hidden=model.parentElement.hidden=primary
+    }
+    invalidate()
+  }
+  mode.onchange=syncMode
+  provider.onchange=()=>{
+    primaryModel.value='';mode.value='primary'
+    for(const {worker,reset} of rows){worker.value='';reset()}
+    syncMode()
+  }
+  primaryModel.oninput=invalidate
+  syncMode()
+  const readRouting=()=>{
+    const stages={}
+    const mixed=mode.value==='mixed'
+    for(const {stage,worker,model,effort} of rows){
+      const stageProvider=mixed?worker.value:''
+      const stageModel=mixed?model.value.trim():''
+      if(!effort.value&&!stageProvider&&!stageModel)continue
+      stages[stage]={...(effort.value?{reasoning:effort.value}:{}),...(stageProvider?{provider:stageProvider}:{}),...(stageModel?{model:stageModel}:{})}
+    }
+    return {mode:mode.value,defaultProvider:provider.value,defaultModel:primaryModel.value.trim()||null,stages}
+  }
+  routingActions.append(button('Conferir roteamento',async()=>{
+    invalidate()
+    const token=generation,choices=readRouting(),fingerprint=JSON.stringify(choices)
+    const current=()=>generation===token&&fingerprint===JSON.stringify(readRouting())
+    let preview
+    try{preview=await api('factory.routing.preview',choices)}catch(error){
+      if(current()&&!(error instanceof ObsoleteResponse))notice(tr('Confira o provedor e o identificador do modelo.'),true)
       return
     }
-    const rows=Object.entries(routing.stages).map(([stage,spec])=>({etapa:stage,provedor:spec.provider,modelo:spec.model||'default',effort:spec.reasoning||'default',motivo:spec.reason||''}))
-    code(target,title,{padrao:routing.defaultProvider,provedoresFuncionais:routing.availableProviders||[],etapas:rows})
-  }
-  renderRoutingSummary(routingResult,data.factoryRouting,'Defaults ativos da Factory por etapa')
-  const routingActions=el('div',undefined,'actions')
-  routingActions.append(button('Analisar provedores e sugerir defaults',async()=>{
-    const preview=await api('factory.routing.preview',{preferredProvider:provider.value})
-    const previewBox=el('div')
-    code(previewBox,'Provedores detectados ('+preview.availableCount+'/4 funcionais)',preview.detected)
-    const summaryBox=el('div')
-    renderRoutingSummary(summaryBox,preview,'Roteamento sugerido para seus provedores funcionais')
-    previewBox.append(summaryBox)
-    const confirmRow=el('div',undefined,'actions')
-    confirmRow.append(button('Aplicar defaults sugeridos na Factory',async()=>{
-      await api('factory.routing.apply',{digest:preview.digest})
+    if(!current())return
+    const box=append(el('section'),el('h3','Escolhas para novas atividades'),el('p',preview.digest,'path'))
+    for(const item of preview.detected){
+      box.append(el('p',item.provider+' · '+tr(item.status==='ready'?'Disponível':'Indisponível')+(item.reason?' · '+item.reason:'')))
+    }
+    const table=el('table'),head=el('tr')
+    for(const label of ['Etapa','Provedor','Modelo solicitado','Esforço solicitado','Esforço enviado'])head.append(el('th',label))
+    table.append(head)
+    for(const [stage,spec] of Object.entries(preview.effectiveStages)){
+      const row=el('tr')
+      row.append(el('td',stageLabel(stage)),el('td',spec.provider),modelCell(spec.model,'Padrão do executor'),el('td',spec.reasoning),el('td',spec.appliedReasoning||'—'))
+      table.append(row)
+    }
+    box.append(table,button('Confirmar roteamento exibido',async()=>{
+      if(!current())return
+      invalidate()
+      try{await api('factory.routing.apply',{digest:preview.digest})}catch(error){
+        if(!(error instanceof ObsoleteResponse))notice(tr('A prévia perdeu a validade. Confira novamente o roteamento.'),true)
+        return
+      }
       await refresh();notice('Defaults de roteamento aplicados na Factory.')
     }))
-    previewBox.append(confirmRow)
-    routingResult.replaceChildren(previewBox)
+    routingResult.replaceChildren(box)
   }))
-  if(data.factoryRouting?.stages&&Object.keys(data.factoryRouting.stages).length){
+  if(saved){
     routingActions.append(button('Limpar roteamento por etapa',async()=>{
       await api('factory.routing.clear',{})
       await refresh();notice('Roteamento por etapa removido.')
@@ -2498,6 +2596,7 @@ function connectionsPage(){
   view.append(routingCard)
   const localEndpoint=advanced(view,'Endpoint local / OpenAI-compatible (Ollama / vLLM)')
   const savedLocal=data.openaiCompatible||{}
+  if(data.compatibleModel)localEndpoint.append(el('p',tr('Modelo efetivo da conexão')+' · '+data.compatibleModel,'muted'))
   const baseUrl=field(localEndpoint,'URL base (ex.: http://127.0.0.1:11434/v1)','openaiBaseUrl',savedLocal.baseUrl||'')
   const localModel=field(localEndpoint,'Modelo (ex.: qwen3:8b)','openaiModel',savedLocal.model||'')
   const apiKeyEnv=field(localEndpoint,'Variável de ambiente da chave (opcional)','openaiApiKeyEnv',savedLocal.apiKeyEnv||'')
@@ -2827,7 +2926,8 @@ function focusedTestsForm(task){
   const mode=select(body,'Modo de execução',available,available[0]?.id||'isolated')
   const triageProviders=[{id:'',label:'Padrão da etapa test-triage'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'},{id:'codex',label:'Codex'},{id:'gemini',label:'Gemini (agy)'},{id:'claude',label:'Claude'}]
   const triageProvider=select(body,'Modelo para triagem de falhas (só executa se falhar)',triageProviders,'')
-  const triageReasoning=select(body,'Esforço da triagem',[{id:'',label:'Padrão (low)'},{id:'low',label:'low'},{id:'medium',label:'medium'},{id:'high',label:'high'}],'')
+  const triageReasoning=select(body,'Esforço da triagem',[{id:'',label:'Padrão da etapa'},{id:'default',label:'Padrão do executor'},...reasoningOptions],'')
+  body.append(el('p',effortHelp,'muted'))
   const runTriage=el('input');runTriage.type='checkbox';runTriage.checked=true
   body.append(append(el('label','Resumir falhas via IA se os testes falharem (se passar: 0 tokens)'),runTriage))
   const previewBox=el('div',undefined,'section')
@@ -2915,15 +3015,15 @@ function readModelSettings(model, reasoning, tier) {
   }
 }
 
-function compatiblePreviewModel(provider, model) {
+function compatiblePreviewModel(provider, model, primary) {
   // Keep the browser overlay for unsaved input aligned with modelProviderHint in model-policy.mjs.
   const hints = [
     ['gemini', /^gemini(?:$|-|\.)/i],
     ['claude', /^(?:claude(?:$|-|\.)|haiku(?:$|-)|sonnet(?:$|-)|opus(?:$|-))/i],
     ['codex', /^(?:gpt-|o[134](?:$|-)|codex(?:$|-))/i],
   ]
-  const hint = hints.find(([, pattern]) => pattern.test(model || ''))?.[0]
-  return !hint || hint === provider
+  const hint = /[/:]/.test(model || '') ? null : hints.find(([, pattern]) => pattern.test(model || ''))?.[0]
+  return (hint || primary) === provider
 }
 
 function factoryStageProvider(stage) {
@@ -2961,26 +3061,32 @@ function modelFields(parent,project){
 }
 function activityModelFields(parent, initial = {}, changed = () => {}) {
   const model = field(parent, 'Modelo (vazio usa a regra do projeto)', 'activityModel', initial.model || '')
-  const efforts = ['minimal','low','medium','high','xhigh','max','ultra','persistent']
-  const effort = select(parent, 'Esforço de raciocínio', [{ id: '', label: 'Regra do projeto' }, ...efforts.map(id => ({ id, label: id }))], initial.reasoning)
+  const effort = select(parent, 'Esforço de raciocínio', [{ id: '', label: 'Regra do projeto' }, ...reasoningOptions], initial.reasoning)
+  parent.append(el('p',effortHelp,'muted'))
   const tier=serviceTierField(parent,'activityServiceTier',initial.serviceTier)
   model.oninput = effort.onchange = tier.onchange = changed
   return () => readModelSettings(model, effort, tier)
+}
+
+function modelCell(model,fallback){
+  const cell=el('td')
+  cell.textContent=model||tr(fallback)
+  return cell
 }
 
 function renderModels(parent,records,stages){
   parent.replaceChildren(el('h3','Modelos por etapa'))
   if(!records){parent.append(el('p','Atualize a página para carregar a prévia dos modelos.','muted'));return}
   const reasons={planning:'planejamento',replanning:'replanejamento','required-fix':'correção obrigatória de alta prioridade','high-risk':'risco alto','after-remediation':'ajuste anterior','recurring-finding':'achado obrigatório recorrente','documentation-fix':'correção documental',delivery:'documentação ou entrega',standard:'etapa de rotina'}
-  const sources={automatic:'Seleção automática',activity:'Escolha da atividade',stage:'Configuração da etapa',custom_step:'Configuração do passo',project:'Padrão do projeto',executor:'Padrão do executor — não resolvido',risk:'Regra de risco',decisions:'Decisions'}
-  const table=el('table');const header=el('tr');['Etapa','Modelo solicitado','Esforço','Velocidade do Codex','Origem'].forEach(text=>header.append(el('th',text)));table.append(header)
+  const sources={automatic:'Seleção automática',activity:'Escolha da atividade',stage:'Configuração da etapa',custom_step:'Configuração do passo',project:'Padrão do projeto',executor:'Padrão do executor',risk:'Regra de risco',decisions:'Decisions',factory_routing:'Roteamento da Factory',connection:'Modelo efetivo da conexão'}
+  const table=el('table');const header=el('tr');['Etapa','Modelo solicitado','Esforço solicitado','Velocidade do Codex','Origem','Provedor'].forEach(text=>header.append(el('th',text)));table.append(header)
   records.filter(record=>stages.includes(record.stage)).forEach(record=>{
     const row=el('tr')
-    const model=record.model||(record.provider!=='codex'&&record.provider)||'Decidido pelo executor'
-    const source=(sources[record.source]||record.source)+(record.source==='automatic' && record.reason ? ' · '+reasons[record.reason] : '')
-    for(const text of [record.label||stageLabel(record.stage),model,record.reasoning||'—',serviceTierLabel(record),source])row.append(el('td',text))
+    const model=modelCell(record.model,'Decidido pelo executor')
+    const source=tr(sources[record.source]||record.source)+(record.source==='automatic' && reasons[record.reason] ? ' · '+tr(reasons[record.reason]) : '')
+    row.append(el('td',record.label||stageLabel(record.stage)),model,el('td',record.reasoning||'—'),el('td',serviceTierLabel(record)),el('td',source),el('td',record.provider||'codex'))
     table.append(row)
-    if(record.escalation){const note=el('tr');const cell=el('td','Decisions pode selecionar '+record.escalation+' nesta etapa.');cell.colSpan=5;note.append(cell);table.append(note)}
+    if(record.escalation){const note=el('tr');const cell=el('td','Decisions pode selecionar '+record.escalation+' nesta etapa.');cell.colSpan=6;note.append(cell);table.append(note)}
   })
   const scroll=el('div',undefined,'model-table');scroll.append(table);parent.append(scroll,el('p','Prévia da configuração, não confirmação de disponibilidade. OpenAPI, documentação e ajustes só entram quando necessários.','muted'))
 }

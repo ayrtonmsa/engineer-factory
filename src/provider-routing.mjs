@@ -1,18 +1,18 @@
 import { assert, digest, now } from './files.mjs'
-import { modelStages, PROVIDER_TIERS, cheapestModelForProvider, modelProviderHint } from './model-policy.mjs'
-import { factoryRouting, providerName } from './provider-policy.mjs'
-import { readiness, readSavedOpenAiCompatible } from '../factory/pilot.mjs'
+import { modelStages, PROVIDER_TIERS, cheapestModelForProvider, modelProviderHint, stagePolicy, nativeEffort, reasoningEfforts } from './model-policy.mjs'
+import { factoryProvider, factoryRouting, providerName, providerPolicy } from './provider-policy.mjs'
+import { readiness, openaiCompatibleTarget } from '../factory/pilot.mjs'
 
 export { PROVIDER_TIERS, cheapestModelForProvider }
 export const ALL_PROVIDERS = ['codex', 'gemini', 'claude', 'openai-compatible']
 export const SUBSCRIPTION_PROVIDERS = ['codex', 'gemini', 'claude']
-const VALID_REASONING = new Set(['default', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const VALID_REASONING = new Set(['auto', 'default', ...reasoningEfforts])
 
 const STAGE_ROLES = {
   'test-triage': {
     role: 'triage_light',
     tier: 'fast',
-    reason: 'Compact failure extraction from deterministic test logs using the lowest-cost fast model.',
+    reason: 'Compact failure extraction from deterministic test logs using low effort.',
   },
   'documentation-check': {
     role: 'light_delivery',
@@ -114,11 +114,17 @@ function tierSpec(provider, tier, localModel = null) {
   return { model: spec.model, reasoning: spec.reasoning }
 }
 
-export async function probeAvailableProviders({ root, cwd, signal, probe = null } = {}) {
-  const check = probe || ((provider) => readiness(provider, cwd || root, signal, undefined, root))
+export async function probeAvailableProviders({ root, cwd, signal, probe = null, local } = {}) {
+  const check = probe || ((provider, connection) => readiness(provider, cwd || root, signal, undefined, root, connection))
   const results = await Promise.all(ALL_PROVIDERS.map(async provider => {
+    let session
     try {
-      const outcome = await check(provider)
+      let connection
+      if (provider === 'codex' && local) {
+        session = local.prepareCodex()
+        connection = { env: session.env, fileAuth: local.settings().codex.mode === 'local' }
+      }
+      const outcome = await check(provider, connection)
       return {
         provider,
         status: outcome?.status === 'ready' ? 'ready' : 'blocked',
@@ -128,6 +134,8 @@ export async function probeAvailableProviders({ root, cwd, signal, probe = null 
     } catch (error) {
       if (signal?.aborted) throw error
       return { provider, status: 'blocked', reason: 'probe_failed' }
+    } finally {
+      session?.cleanup()
     }
   }))
   return results
@@ -138,17 +146,9 @@ export function recommendFactoryRouting({ availableProviders = [], preferredProv
   const subscriptions = SUBSCRIPTION_PROVIDERS.filter(item => unique.includes(item))
   const hasLocal = unique.includes('openai-compatible')
 
-  const validPreferred = preferredProvider && ALL_PROVIDERS.includes(preferredProvider) ? preferredProvider : null
-  let primary
-  if (validPreferred && subscriptions.includes(validPreferred)) {
-    primary = validPreferred
-  } else if (subscriptions.length) {
-    primary = subscriptions[0]
-  } else if (hasLocal) {
-    primary = 'openai-compatible'
-  } else {
-    primary = validPreferred || 'codex'
-  }
+  const primary = preferredProvider == null
+    ? subscriptions[0] || (hasLocal ? 'openai-compatible' : 'codex')
+    : providerName(preferredProvider)
 
   const otherSubscriptions = subscriptions.filter(item => item !== primary)
   // Order secondary providers to favor cross-family diversity (e.g. Claude for review when primary is Codex/Gemini).
@@ -172,8 +172,8 @@ export function recommendFactoryRouting({ availableProviders = [], preferredProv
     if (stage === 'test-triage') {
       provider = triageWorker
       reason = hasLocal
-        ? 'Local OpenAI-compatible worker handles test failure triage at zero external token cost.'
-        : `Cheapest fast model on ${primary} extracts failing test causes without loading raw logs into heavy stages.`
+        ? 'The configured compatible endpoint handles test failure triage.'
+        : `Low-effort triage on ${primary} extracts failure causes from compact evidence.`
     } else if (stage === 'review') {
       provider = reviewer
       reason = reviewer !== primary
@@ -208,26 +208,38 @@ export function recommendFactoryRouting({ availableProviders = [], preferredProv
   return { ...payload, digest: digest(payload) }
 }
 
+function routingModel(value, provider) {
+  if (value == null || value === '') return null
+  assert(typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,120}$/.test(value.trim()), 'Invalid routing model ID.')
+  const model = value.trim()
+  const hint = modelProviderHint(model)
+  assert(!hint || provider === 'openai-compatible' || hint === provider, 'Model does not belong to provider ' + provider)
+  return model
+}
+
 export function validateFactoryRouting(input) {
   assert(input && typeof input === 'object' && !Array.isArray(input), 'Configuração de roteamento da Factory inválida.')
   const defaultProvider = providerName(input.defaultProvider)
-  const mode = input.mode === 'manual' ? 'manual' : 'auto'
-  assert(input.stages && typeof input.stages === 'object' && !Array.isArray(input.stages), 'Informe o mapa de etapas do roteamento.')
+  const mode = input.mode ?? 'manual'
+  assert(['primary', 'mixed', 'manual', 'auto'].includes(mode), 'Invalid routing mode.')
+  const managed = mode === 'primary' || mode === 'mixed'
+  const defaultModel = routingModel(input.defaultModel, defaultProvider)
+  assert(managed || !defaultModel, 'A primary model requires primary or mixed routing.')
+  const entries = input.stages === undefined && managed ? {} : input.stages
+  assert(entries && typeof entries === 'object' && !Array.isArray(entries), 'Invalid routing stages.')
   const stages = {}
-  for (const [stage, entry] of Object.entries(input.stages)) {
+  for (const [stage, entry] of Object.entries(entries)) {
     assert(modelStages.includes(stage), 'Etapa desconhecida no roteamento da Factory: ' + stage)
     assert(entry && typeof entry === 'object' && !Array.isArray(entry), 'Configuração inválida para a etapa ' + stage)
-    const provider = providerName(entry.provider)
-    const model = entry.model === null || entry.model === undefined || entry.model === '' ? null : String(entry.model).trim()
-    assert(model === null || /^[a-zA-Z0-9._:/-]{1,120}$/.test(model), 'Modelo inválido para a etapa ' + stage)
-    const hint = modelProviderHint(model)
-    assert(!hint || provider === 'openai-compatible' || hint === provider, 'O modelo ' + model + ' não pertence ao provider ' + provider + ' na etapa ' + stage)
-    const reasoning = entry.reasoning ? String(entry.reasoning).trim() : 'default'
+    const provider = providerName(entry.provider ?? (managed ? defaultProvider : undefined))
+    const model = routingModel(entry.model, provider)
+    assert(mode !== 'primary' || (provider === defaultProvider && !model), 'Primary routing only accepts effort overrides.')
+    const reasoning = entry.reasoning ?? (managed ? 'auto' : 'default')
     assert(VALID_REASONING.has(reasoning), 'Effort inválido para a etapa ' + stage)
     stages[stage] = {
       provider,
       model,
-      reasoning,
+      ...(!managed || entry.reasoning != null ? { reasoning } : {}),
       ...(entry.role ? { role: String(entry.role).slice(0, 60) } : {}),
       ...(entry.reason ? { reason: String(entry.reason).slice(0, 300) } : {}),
     }
@@ -238,6 +250,7 @@ export function validateFactoryRouting(input) {
   return {
     mode,
     defaultProvider,
+    ...(managed ? { defaultModel } : {}),
     availableProviders,
     stages,
   }
@@ -254,8 +267,21 @@ export function saveFactoryRouting(store, input) {
     ...validated,
     updatedAt: now(),
   }
-  store.put('settings', { id: 'provider', provider: validated.defaultProvider })
-  return store.put('settings', record)
+  return saveFactoryProvider(store, validated.defaultProvider, record)
+}
+
+export function saveFactoryProvider(store, value, routing = null) {
+  const provider = providerName(value)
+  const previous = factoryProvider(store)
+  const saved = store.put('settings', { id: 'provider', provider })
+  try {
+    if (routing) return store.put('settings', routing)
+    clearFactoryRouting(store)
+    return saved
+  } catch (error) {
+    store.put('settings', { id: 'provider', provider: previous })
+    throw error
+  }
 }
 
 export function clearFactoryRouting(store) {
@@ -264,27 +290,35 @@ export function clearFactoryRouting(store) {
   return null
 }
 
-export async function previewFactoryRouting(store, root, input = {}, { cwd, signal, probe = null } = {}) {
+export async function previewFactoryRouting(store, root, input = {}, { cwd, signal, probe = null, local } = {}) {
   const detected = Array.isArray(input.providers)
     ? ALL_PROVIDERS.map(provider => ({
         provider,
         status: input.providers.includes(provider) ? 'ready' : 'blocked',
         ...(input.providers.includes(provider) ? {} : { reason: 'excluded_in_preview' }),
       }))
-    : await probeAvailableProviders({ root, cwd, signal, probe })
+    : await probeAvailableProviders({ root, cwd, signal, probe, local })
   const ready = detected.filter(item => item.status === 'ready').map(item => item.provider)
-  const savedLocal = readSavedOpenAiCompatible(root)
-  let currentProvider = null
-  try { currentProvider = store.get('settings', 'provider').provider } catch {}
-  const preferredProvider = input.preferredProvider || currentProvider || null
-  const plan = recommendFactoryRouting({
-    availableProviders: ready,
-    preferredProvider,
-    localModel: savedLocal?.model || process.env.ENGINEER_FACTORY_OPENAI_MODEL || null,
+  const current = factoryRouting(store)
+  const defaultProvider = providerName(input.defaultProvider ?? input.preferredProvider ?? current?.defaultProvider ?? factoryProvider(store))
+  const mode = input.mode ?? 'primary'
+  assert(input.defaultProvider == null || input.preferredProvider == null || input.defaultProvider === input.preferredProvider, 'Conflicting primary providers.')
+  assert(mode !== 'auto' || (input.stages === undefined && input.defaultModel === undefined), 'Automatic suggestions do not accept stage overrides.')
+  const suggestion = mode === 'auto' ? recommendFactoryRouting({
+    availableProviders: ready, preferredProvider: defaultProvider, localModel: openaiCompatibleTarget(root)?.model,
+  }) : null
+  const plan = validateFactoryRouting(suggestion || {
+    mode, defaultProvider, defaultModel: input.defaultModel, stages: input.stages, availableProviders: ready,
   })
-  return {
-    detected,
-    ...plan,
-    analyzedAt: now(),
+  const policy = providerPolicy(store, {}, plan)
+  const effectiveStages = Object.fromEntries(modelStages.map(stage => {
+    const { provider, model, reasoning, source } = stagePolicy({ providerPolicy: policy, automaticRouting: true, reasoning: 'auto' }, stage)
+    return [stage, { provider, model, reasoning, source, appliedReasoning: nativeEffort(provider, reasoning), available: ready.includes(provider) }]
+  }))
+  const payload = {
+    ...plan, detected, availableCount: ready.length, effectiveStages,
+    crossModelReview: effectiveStages.review.provider !== defaultProvider,
+    localTestTriage: effectiveStages['test-triage'].provider === 'openai-compatible',
   }
+  return { ...payload, analyzedAt: now(), digest: digest(payload) }
 }

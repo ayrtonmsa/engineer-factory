@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Store } from '../src/store.mjs'
 import { LocalIntegrations } from '../src/local-integrations.mjs'
+import { probeAvailableProviders } from '../src/provider-routing.mjs'
 import { Model, workspaceProposalSchema } from '../src/model.mjs'
 import { activityModelSettings, stagePolicy } from '../src/model-policy.mjs'
 
@@ -57,6 +58,35 @@ test('explicit local selection isolates Codex configuration and switches back wi
   assert.match(readFileSync(sut.auth,'utf8'),/fixture-secret/)
 })
 
+test('routing checks isolate selected Codex credentials and clean up success and failure',async t=>{
+  const sut=makeSut(t)
+  const preview=await sut.local.inspect()
+  await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
+  const observed=[]
+  let failure=false
+  const check=()=>probeAvailableProviders({root:sut.store.root,local:sut.local,probe:async(provider,connection)=>{
+    if(provider!=='codex')return {status:'blocked'}
+    const home=connection.env.CODEX_HOME
+    observed.push({fileAuth:connection.fileAuth,auth:readlinkSync(join(home,'auth.json')),files:readdirSync(home),key:connection.env.CODEX_API_KEY})
+    if(failure)throw new Error('fixture-secret')
+    return {status:'ready'}
+  }})
+  const ready=await check()
+  assert.equal(ready.find(item=>item.provider==='codex').status,'ready')
+  assert.deepEqual(observed[0],{fileAuth:true,auth:sut.auth,files:['auth.json'],key:undefined})
+  assert.deepEqual(readdirSync(sut.local.directory),[])
+  failure=true
+  const failed=await check()
+  assert.equal(failed.find(item=>item.provider==='codex').reason,'probe_failed')
+  assert.equal(observed.length,2)
+  assert.deepEqual(readdirSync(sut.local.directory),[])
+  assert.doesNotMatch(JSON.stringify([ready,failed]),/fixture-secret|auth.json|CODEX_HOME/)
+  writeFileSync(sut.auth,JSON.stringify({tokens:{access_token:'changed',account_id:'other'}}))
+  assert.equal((await check()).find(item=>item.provider==='codex').status,'blocked')
+  assert.equal(observed.length,2)
+  assert.deepEqual(readdirSync(sut.local.directory),[])
+})
+
 test('selection rejects stale previews, changed identities and active work',async t=>{
   const sut=makeSut(t),preview=await sut.local.inspect()
   await assert.rejects(()=>sut.local.select({service:'github',mode:'local',digest:'old'}),/expirou/)
@@ -95,13 +125,14 @@ test('Jira detection distinguishes OAuth from reusable environment references an
 test('local Codex execution retains read-only controls and removes its temporary auth session on success or failure',async t=>{
   const sut=makeSut(t),preview=await sut.local.inspect();await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
   let failure=false
-  const tiers=[]
+  const tiers=[],threads=[]
   const model=new Model(sut.store.root,sut.local,options=>{
     assert.equal(options.config.cli_auth_credentials_store,'file');assert.equal(options.config.project_doc_max_bytes,0)
     assert.equal(options.config.features.memories,false)
     tiers.push(options.config.service_tier)
     assert.deepEqual(readdirSync(options.env.CODEX_HOME),['auth.json'])
     return {startThread(settings){
+      threads.push(settings)
       assert.equal(settings.sandboxMode,'read-only');assert.equal(settings.approvalPolicy,'never');assert.equal(settings.networkAccessEnabled,false)
       assert.equal(settings.workingDirectory,join(sut.store.root,'executor'))
       return {id:'fixture',async runStreamed(){return {events:(async function*(){if(failure)throw new Error('fixture execution failure');yield {type:'item.completed',item:{type:'agent_message',text:'{"summary":"Done"}'}}})()}}}
@@ -109,14 +140,31 @@ test('local Codex execution retains read-only controls and removes its temporary
   })
   const run=project=>model.run({project,cwd:'/fixture',prompt:'Read only'})
   await run({})
-  await run({serviceTier:'default'})
+  await run({serviceTier:'default',model:'fixture-selected',reasoning:'high'})
+  assert.equal(Object.hasOwn(threads[0],'model'),false)
+  assert.equal(Object.hasOwn(threads[0],'modelReasoningEffort'),false)
+  assert.equal(threads[1].model,'fixture-selected')
+  assert.equal(threads[1].modelReasoningEffort,'high')
   const activityModel=activityModelSettings({serviceTier:'fast'})
   await run(stagePolicy({activityModel},'backlog-triage').project)
+  assert.equal(Object.hasOwn(threads[2],'model'),false)
+  assert.equal(threads[2].modelReasoningEffort,'medium')
+  await run({reasoning:'default'})
+  assert.equal(Object.hasOwn(threads[3],'modelReasoningEffort'),false)
+  const extended=['max','ultra','persistent']
+  for(const reasoning of extended){
+    const selected=stagePolicy({activityModel:activityModelSettings({reasoning})},'execute')
+    await run(selected.project)
+    assert.equal(threads.at(-1).modelReasoningEffort,reasoning)
+    assert.equal(Object.hasOwn(threads.at(-1),'model'),false)
+  }
+  await run({reasoning:'none'})
+  assert.equal(Object.hasOwn(threads.at(-1),'modelReasoningEffort'),false)
   assert.deepEqual(readdirSync(sut.local.directory),[])
   failure=true
   await assert.rejects(()=>run(stagePolicy({activityModel},'review','red').project),/execution failure/)
   await assert.rejects(()=>run({serviceTier:'priority'}),/Invalid service tier/)
-  assert.deepEqual(tiers,['default','default','fast','fast'])
+  assert.deepEqual(tiers,['default','default','fast','default',...extended.map(()=>'default'),'default','fast'])
   assert.deepEqual(readdirSync(sut.local.directory),[])
   assert.match(readFileSync(sut.auth,'utf8'),/fixture-secret/)
 })

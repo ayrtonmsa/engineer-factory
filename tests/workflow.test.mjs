@@ -191,6 +191,24 @@ test('first plan approval binds the selected model to one task and checks both r
   assert.deepEqual(actual.plan.approval.runnerChange, runnerChange)
 })
 
+test('a custom non-Codex step skips Codex readiness even with a Codex primary', async t => {
+  const sut = makeSut(t, [result({ answerDetails: {
+    shortAnswer: 'The fixture file contains before.',
+    evidence: ['file.txt'], assumptions: [], unverified: [],
+    recommendation: 'Use file.txt as the fixture baseline.',
+  } })])
+  const task = sut.workflows.create({ projectId: sut.project.id, profile: 'question', goal: 'Read the synthetic fixture' })
+  task.customSteps = [{ stage: 'answer', provider: 'gemini', label: 'Fixture step', mode: 'read' }]
+  task.project.providerPolicy = { provider: 'codex', stages: {} }
+  sut.store.put('tasks', task)
+  sut.workflows.decisions = { assertReady() { assert.fail('Unexpected Codex readiness') }, route() { assert.fail('Unexpected Codex routing') } }
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'completed')
+  assert.equal(done.results[0].requestedRuntime.provider, 'gemini')
+  assert.equal(done.results[0].requestedRuntime.model, null)
+  assert.equal(done.results[0].requestedRuntime.serviceTier, null)
+})
+
 test('feature workflow requires plan and file approvals before both independent reviews', async t => {
   const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [{ title: 'Change', reason: 'Approved goal', changes: [{ path: 'file.txt', content: 'after' }] }] }), result(), result(), result()])
   const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Change the file' })
@@ -1372,7 +1390,9 @@ console.log(JSON.stringify(report))`,{mode:0o755})
   assert.equal(done.results.filter(r=>r.stage==='quality').length,1)
   const repair=done.results.find(r=>r.stage==='remediate')
   assert.equal(repair.requestedRuntime.reasoning,'low')
-  assert.equal(repair.requestedRuntime.model,'gpt-6.2-sol')
+  assert.equal(repair.requestedRuntime.model,null)
+  assert.equal(repair.requestedRuntime.source,'automatic')
+  assert.equal(repair.requestedRuntime.reason,'local-lint-repair')
 })
 
 test('server conduct leaves product questions for the operator', async t => {

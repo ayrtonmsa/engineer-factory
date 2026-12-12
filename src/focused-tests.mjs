@@ -5,8 +5,8 @@ import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { assert, digest, id, now } from './files.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
-import { stagePolicy } from './model-policy.mjs'
-import { providerName } from './provider-policy.mjs'
+import { stagePolicy, reasoningEfforts } from './model-policy.mjs'
+import { providerName, withStageProviders } from './provider-policy.mjs'
 import { usageBreakdown } from './usage.mjs'
 import { resolveValidationExecutable, validationSandbox } from './lint-preflight.mjs'
 
@@ -264,6 +264,10 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
 
   const tool = prepared?.tools[mode]
   assert(!tool || tool.status === 'ready', 'Focused test executable is unavailable. Refresh workspace validation for details.')
+  const triageEnabled = input.runTriage !== false
+  const overrideProvider = triageEnabled && input.triageProvider != null ? providerName(input.triageProvider) : null
+  const overrideReasoning = triageEnabled ? input.triageReasoning ?? null : null
+  assert(overrideReasoning === null || overrideReasoning === 'default' || reasoningEfforts.includes(overrideReasoning), 'Invalid triage effort.')
   const execFn = runner || (mode === 'isolated'
     ? (cwd, cmd, args, timeout, sig) => executeIsolated(cwd, cmd, args, timeout, sig, task.project?.repository, prepared)
     : executeIntegration)
@@ -275,23 +279,10 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
 
   let triage = null
   let triageMeta = null
-  if (!passed && !['not_started','environment'].includes(failure.failureKind) && input.runTriage !== false && model) {
-    const overrideProvider = input.triageProvider ? providerName(input.triageProvider) : null
-    const overrideReasoning = input.triageReasoning || null
+  if (!passed && !['not_started','environment'].includes(failure.failureKind) && triageEnabled && model) {
     const currentPolicy = task.project.providerPolicy || { provider: 'codex', stages: {} }
-    const nextStageDefaults = currentPolicy.stageDefaults ? { ...currentPolicy.stageDefaults } : undefined
-    if (overrideProvider && nextStageDefaults?.['test-triage'] && nextStageDefaults['test-triage'].provider !== overrideProvider) {
-      delete nextStageDefaults['test-triage']
-    }
     const baseProject = overrideProvider
-      ? {
-          ...task.project,
-          providerPolicy: {
-            provider: currentPolicy.provider || 'codex',
-            stages: { ...(currentPolicy.stages || {}), 'test-triage': overrideProvider },
-            ...(nextStageDefaults && Object.keys(nextStageDefaults).length ? { stageDefaults: nextStageDefaults } : {}),
-          },
-        }
+      ? { ...task.project, providerPolicy: withStageProviders(currentPolicy, { 'test-triage': overrideProvider }) }
       : task.project
     const policy = stagePolicy(baseProject, 'test-triage', task.risk || 'green', {}, task)
     const projectForStage = overrideReasoning ? { ...policy.project, reasoning: overrideReasoning } : policy.project
@@ -338,6 +329,8 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
         provider: policy.provider || 'codex',
         requestedRuntime,
         model: response.reportedModel || response.requestedModel || policy.model || 'default',
+        requestedModel: response.requestedModel || policy.model || null,
+        reportedModel: response.reportedModel || null,
         reasoning: projectForStage.reasoning || policy.reasoning,
         usage: response.usage || usage,
       }
