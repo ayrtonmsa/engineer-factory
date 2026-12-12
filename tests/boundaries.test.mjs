@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { Store } from '../src/store.mjs'
 import { Projects, snapshot, diagnose } from '../src/projects.mjs'
-import { prepareProposal, decideProposal, proposalBaseHashes } from '../src/proposals.mjs'
+import { prepareProposal, decideProposal, proposalBaseHashes, bindProposalBaseHashes } from '../src/proposals.mjs'
 import { Workflows } from '../src/workflows.mjs'
 import { safePath, digest, workspaceDigest } from '../src/files.mjs'
 import { stagePrompt, workspaceProposalSchema } from '../src/model.mjs'
@@ -209,11 +209,52 @@ test('compact proposals match the original bytes once, reject overlap and preser
   assert.equal(readFileSync(join(sut.repository,'app.js'),'utf8'),proposal.changes[0].after)
 })
 
+test('anchored workspace edits use the exact path from the prompt and reject later changes', t => {
+  const { repository, project, store } = makeSut(t)
+  const task = { id: 'task', cwd: repository, project, target: 'workspace' }
+  const paths = ['app.js']
+  const path = join(repository, 'app.js')
+  const before = readFileSync(path, 'utf8')
+  const bases = proposalBaseHashes(task, paths)
+  const hash = bases['app.js']
+  const truncated = hash.slice(0, 24) + hash.slice(32)
+  const suggestion = baseSha256 => ({
+    title: 'Update export', reason: 'Approved scope',
+    changes: [{ path: 'app.js', baseSha256, edits: [{ search: 'value = 1', replacement: 'value = 2' }] }],
+  })
+  const prepare = (draft, baseHashes) => {
+    const { proposals: [bound] } = bindProposalBaseHashes({ proposals: [draft] }, baseHashes)
+    return prepareProposal(store, task, project, repository, bound, paths)
+  }
+
+  const draft = suggestion(truncated)
+  const withoutOwnHash = Object.create(bases)
+  assert.throws(() => prepare(draft, withoutOwnHash), /File changed since the edit was prepared/)
+  const proposal = prepare(draft, bases)
+  assert.deepEqual(prepare(suggestion(digest(before)), withoutOwnHash).changes, proposal.changes)
+  assert.equal(draft.changes[0].baseSha256, truncated)
+  assert.deepEqual(proposal.changes, [{ path: 'app.js', before, after: 'export const value = 2\n' }])
+  assert.equal(readFileSync(path, 'utf8'), before)
+  assert.throws(() => decideProposal(store, proposal, 'approve', 'wrong', 'Approve'), /Proposal changed/)
+
+  const later = before + '// Operator change\n'
+  writeFileSync(path, later)
+  assert.throws(() => prepare(suggestion(digest(later)), bases), /File changed since the edit was prepared/)
+  assert.throws(() => decideProposal(store, proposal, 'approve', proposal.digest, 'Approve'), /File changed since proposal/)
+  assert.equal(readFileSync(path, 'utf8'), later)
+  assert.equal(store.get('proposals', proposal.id).status, 'pending')
+})
+
 test('an explicit whole-file deletion checks the original digest and waits for a human decision', t => {
   const sut = makeSut(t)
   const original = readFileSync(join(sut.repository,'app.js'),'utf8')
-  const prepare = baseSha256 => prepareProposal(sut.store,{ id:'task',target:'workspace' },sut.project,sut.repository,
-    { title:'Remove obsolete file',reason:'Approved scope',changes:[{path:'app.js',deleteFile:true,baseSha256}] },['app.js'])
+  const prepare = baseSha256 => {
+    const result = { proposals: [
+      { title:'Remove obsolete file',reason:'Approved scope',changes:[{path:'app.js',deleteFile:true,baseSha256}] },
+    ] }
+    const { proposals: [bound] } = bindProposalBaseHashes(result, { 'app.js': digest(original) })
+    return prepareProposal(sut.store,{ id:'task',target:'workspace' },sut.project,sut.repository,bound,['app.js'])
+  }
   assert.throws(() => prepare(digest('stale')),/File changed/)
   const proposal = prepare(digest(original))
   assert.equal(proposal.changes[0].after,null)

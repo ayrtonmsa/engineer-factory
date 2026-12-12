@@ -18,6 +18,7 @@ import { ScopeDecisions } from '../src/scope-decisions.mjs'
 import { TaskRecovery } from '../src/task-recovery.mjs'
 import { handoffSummary, reviewReport } from '../src/review-report.mjs'
 import { profiles } from '../src/profiles.mjs'
+import { digest } from '../src/files.mjs'
 
 function makeSut(t, results, withSkill = true, stageResults = {}) {
   const root = mkdtempSync(join(tmpdir(), 'engineer-factory-flow-'))
@@ -192,7 +193,8 @@ test('first plan approval binds the selected model to one task and checks both r
 })
 
 test('feature workflow requires plan and file approvals before both independent reviews', async t => {
-  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [{ title: 'Change', reason: 'Approved goal', changes: [{ path: 'file.txt', content: 'after' }] }] }), result(), result(), result()])
+  const sut = makeSut(t, [result({ paths: ['file.txt'] }), result({ proposals: [{ title: 'Change', reason: 'Approved goal', changes: [{ path: 'file.txt', content: 'after' }] }] }), result(), result(), result()],
+    true, { simplify: [result({ proposals: [anchoredChange('file.txt', 'after', 'simplified')] })] })
   const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Change the file' })
   sut.workflows.enqueue(task.id)
   const planned = await settled(sut, task.id, 'awaiting_plan_approval')
@@ -202,9 +204,11 @@ test('feature workflow requires plan and file approvals before both independent 
   const proposal = sut.store.get('proposals', implemented.proposalIds[0])
   assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'before')
   sut.workflows.decide(proposal.id, { decision: 'approve', digest: proposal.digest, note: 'Approve exact change' })
+  const simplifying = await approveNext(sut, task.id)
+  assert.equal(simplifying.stage, 'simplify')
   const completed = await settled(sut, task.id, 'ready_for_manual_review')
   assert.deepEqual(completed.results.map(item => item.stage), ['plan', 'execute', 'simplify', 'documentation-check', 'quality', 'review', 'understanding'])
-  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'after')
+  assert.equal(readFileSync(join(sut.workspace.path, 'file.txt'), 'utf8'), 'simplified')
   assert.equal(readFileSync(join(sut.repository, 'file.txt'), 'utf8'), 'before')
 })
 
@@ -265,6 +269,11 @@ async function startPlanned(sut, profile = 'feature') {
   return task
 }
 const change = (path, content) => ({ title: 'Reconcile', reason: 'Approved contract', changes: [{ path, content }] })
+const truncatedHash = hash => hash.slice(0, 24) + hash.slice(32)
+const anchoredChange = (path, before, replacement) => ({
+  title: 'Edit ' + path, reason: 'Fixture scope',
+  changes: [{ path, baseSha256: truncatedHash(digest(before)), edits: [{ search: before, replacement, startLine: null }] }],
+})
 
 test('OpenAPI uses frozen skill after implementation and requires a separate exact diff approval', async t => {
   const impact = { openApi: required('api.yaml'), other: none() }
@@ -283,12 +292,14 @@ test('OpenAPI uses frozen skill after implementation and requires a separate exa
 
 test('documentation-only profile routes non-HTTP docs without requiring an OpenAPI skill', async t => {
   const impact = { openApi: none(), other: required('README.md', 'Operation') }
-  const sut = makeSut(t, [result({ paths: ['README.md'], documentation: impact }), result({ paths: ['README.md'], documentation: impact }), result({ proposals: [change('README.md', 'Operational behavior')] }), result(), result()], false)
+  const sut = makeSut(t, [result({ paths: ['README.md'], documentation: impact }), result({ paths: ['README.md'], documentation: impact }), result({ proposals: [anchoredChange('README.md', 'Old guidance', 'Operational behavior')] }), result(), result()], false)
+  writeFileSync(join(sut.workspace.path, 'README.md'), 'Old guidance')
   const task = await startPlanned(sut, 'documentation')
   const pending = await approveNext(sut, task.id)
   assert.equal(pending.stage, 'documentation')
   const done = await settled(sut, task.id, 'ready_for_manual_review')
   assert.equal(done.results.some(item => item.stage === 'openapi'), false)
+  assert.equal(readFileSync(join(task.cwd, 'README.md'), 'utf8'), 'Operational behavior')
 })
 
 test('documentation assessment that restates its required edit as remaining work still schedules the writer', async t => {
@@ -889,10 +900,12 @@ test('inconsistent transport output records missing paths and empty remaining wo
 
 test('a transport-only interruption retains completed proposals and resumes only missing files under the same approval', async t => {
   const paths = ['file.txt','next.txt']
-  const proposal = path => ({ title:'Edit '+path,reason:'Fixture scope',changes:[{ path, content:'after' }] })
+  const first = anchoredChange('file.txt', 'before', 'after')
+  const second = anchoredChange('next.txt', 'second file', 'second replacement')
   const incomplete = { completedItems:['Prepared first file'],deviations:[],remainingWork:['Transmit next.txt'],missingOutputPaths:['next.txt'] }
-  const sut = makeSut(t,[result({paths}),result({deliveryDetails:incomplete,proposals:[proposal(paths[0])]}),
-    result({deliveryDetails:incomplete}),result({proposals:[proposal(paths[1])]})])
+  const sut = makeSut(t,[result({paths}),result({deliveryDetails:incomplete,proposals:[first]}),
+    result({deliveryDetails:incomplete}),result({proposals:[second]})])
+  writeFileSync(join(sut.workspace.path, 'next.txt'), 'second file')
   const task = sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'hotfix',goal:'Fixture'})
   sut.workflows.enqueue(task.id)
   const planned = await settled(sut,task.id,'awaiting_plan_approval')
@@ -900,6 +913,9 @@ test('a transport-only interruption retains completed proposals and resumes only
   sut.workflows.approvePlan(task.id,planned.plan.digest,'Approved')
   const paused = await settled(sut,task.id,'revision_required')
   assert.deepEqual(paused.pendingOutput.missing,['next.txt'])
+  const [retained] = paused.pendingOutput.records.map(index => paused.results[index])
+  assert.equal(retained.result.proposals[0].changes[0].baseSha256, digest('before'))
+  assert.equal(retained.originalResult.proposals[0].changes[0].baseSha256, first.changes[0].baseSha256)
   assert.equal(sut.store.list('proposals').length,0)
   assert.throws(()=>sut.workflows.resumeOutput(task.id,'stale'),/current incomplete/)
   writeFileSync(join(sut.workspace.path,'file.txt'),'drift')
@@ -911,7 +927,14 @@ test('a transport-only interruption retains completed proposals and resumes only
   assert.equal(done.proposalIds.length,2)
   assert.equal(done.plan.approval.digest,planned.plan.digest)
   assert.match(sut.prompts.at(-1),/Resume only the missing output files/)
+  const resumed = JSON.parse(sut.prompts.at(-1).split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+  assert.deepEqual(resumed.proposalBaseHashes, { 'next.txt': digest('second file') })
+  assert.deepEqual(done.proposalIds.flatMap(id => sut.store.get('proposals', id).changes), [
+    { path: 'file.txt', before: 'before', after: 'after' },
+    { path: 'next.txt', before: 'second file', after: 'second replacement' },
+  ])
   assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),'before')
+  assert.equal(readFileSync(join(sut.workspace.path,'next.txt'),'utf8'),'second file')
 })
 
 for (const scenario of ['only tests planned','mixed plan only tests changed','production changed']) {
@@ -1029,28 +1052,40 @@ test('changing speed while running preserves the in-flight attempt and affects t
 
 test('approved file hashes and anchored edits produce the intended diff in one execution', async t => {
   const before = '  limit = 11\r\n  limit = 11\r\n'
-  const sut = makeSut(t,[result({paths:['file.txt','api.yaml'],documentation:{openApi:required('api.yaml'),other:none()}})])
+  const after = '  limit = 11\r\n  limit = 50\r\n'
+  const sut = makeSut(t,[result({paths:['file.txt','api.yaml'],documentation:{openApi:required('api.yaml'),other:none()}}),result(),result(),result()])
   writeFileSync(join(sut.workspace.path,'file.txt'),before)
   writeFileSync(join(sut.workspace.path,'api.yaml'),'reserved for documentation')
   const model = sut.workflows.model
   const original = model.run.bind(model)
   model.run = async input => {
     const task = JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+    if (task.stage === 'simplify') {
+      assert.deepEqual(task.proposalBaseHashes, { 'file.txt': digest(after) })
+      return original(input)
+    }
     if (task.stage !== 'execute') {
       assert.equal(task.proposalBaseHashes,undefined)
       return original(input)
     }
     assert.deepEqual(Object.keys(task.proposalBaseHashes),['file.txt'])
     return {result:withContract(input,result({proposals:[{title:'Update second limit',reason:'Fixture',changes:[
-      {path:'file.txt',baseSha256:task.proposalBaseHashes['file.txt'],edits:[{startLine:2,search:'  limit = 11',replacement:'  limit = 50'}]}
+      {path:'file.txt',baseSha256:truncatedHash(task.proposalBaseHashes['file.txt']),edits:[{startLine:2,search:'  limit = 11',replacement:'  limit = 50'}]}
     ]}]}))}
   }
   const task = await startPlanned(sut,'hotfix')
   const pending = await settled(sut,task.id,'awaiting_changes_approval')
   const proposal = sut.store.get('proposals',pending.proposalIds[0])
   assert.equal(pending.attempts,2)
-  assert.equal(proposal.changes[0].after,'  limit = 11\r\n  limit = 50\r\n')
+  const execution = pending.results.at(-1)
+  assert.equal(execution.originalResult.proposals[0].changes[0].baseSha256, truncatedHash(digest(before)))
+  assert.equal(execution.result.proposals[0].changes[0].baseSha256, digest(before))
+  assert.deepEqual(proposal.changes, [{ path: 'file.txt', before, after }])
   assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),before)
+  sut.workflows.decide(proposal.id, { decision: 'approve', digest: proposal.digest, note: 'Approve exact CRLF edit' })
+  const ready = await settled(sut,task.id,'ready_for_manual_review')
+  assert.ok(ready.results.some(record => record.stage === 'simplify'))
+  assert.equal(readFileSync(join(sut.workspace.path,'file.txt'),'utf8'),after)
 })
 
 test('a rejected execution can present the same plan in a fresh activity without reusing approval', async t => {
@@ -1089,11 +1124,13 @@ test('mixed fixes limited to tests and documentation return to independent revie
   const sut = makeSut(t,[
     result({paths:['file.test.ts','api.yaml'],documentation:impact}),
     result({proposals:[change('file.test.ts','initial test')]}),
-    result({paths:['api.yaml'],documentation:impact}), result({proposals:[change('api.yaml','initial docs')]}),
+    result({paths:['api.yaml'],documentation:impact}), result({proposals:[anchoredChange('api.yaml','old docs','initial docs')]}),
     result({findings:[finding('repo-execute'),finding('repo-openapi-docs')]}),
-    result({proposals:[change('file.test.ts','corrected test')]}),result({proposals:[change('api.yaml','corrected docs')]}),
+    result({proposals:[anchoredChange('file.test.ts','initial test','corrected test')]}),
+    result({proposals:[anchoredChange('api.yaml','initial docs','corrected docs')]}),
     result(),result(),
   ])
+  writeFileSync(join(sut.workspace.path, 'api.yaml'), 'old docs')
   const task = await startPlanned(sut)
   await approveNext(sut,task.id)
   await approveNext(sut,task.id)

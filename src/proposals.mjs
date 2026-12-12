@@ -48,6 +48,21 @@ export function proposalBaseHashes(task, paths) {
   return Object.fromEntries(entries)
 }
 
+// Bind only anchored workspace edits to the bytes from their own prompt.
+export function bindProposalBaseHashes(result, baseHashes) {
+  const proposals = result.proposals.map(proposal => {
+    const changes = proposal.changes.map(change => {
+      if (!Object.hasOwn(change, 'edits') || Object.hasOwn(change, 'deleteFile') ||
+          Object.hasOwn(change, 'content') || !Object.hasOwn(baseHashes, change.path)) return change
+      const baseSha256 = baseHashes[change.path]
+      if (change.baseSha256 === baseSha256) return change
+      return { ...change, baseSha256 }
+    })
+    return changes.some((change, index) => change !== proposal.changes[index]) ? { ...proposal, changes } : proposal
+  })
+  return proposals.some((proposal, index) => proposal !== result.proposals[index]) ? { ...result, proposals } : result
+}
+
 // Match every span against the same immutable input; one edit cannot create a match for another.
 function applyExactEdits(before, change) {
   assert(Array.isArray(change.edits) && change.edits.length > 0 && change.edits.length <= 256, 'Expected 1 to 256 exact edits.')
