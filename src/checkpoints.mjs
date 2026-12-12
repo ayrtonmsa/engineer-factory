@@ -151,11 +151,29 @@ export class Checkpoints {
       const frozen = this.store.get('snapshots', task.snapshotId)
       const query = { ...task, locale: factoryLocale(this.store), profile: 'question', stage: 'answer', goal: `${question.text}\nFollow-up: ${input.followup || ''}\nPrevious evidence: ${JSON.stringify(question.research)}. Answer only source-verifiable facts; identify human/product decisions separately. Return concrete source paths in paths. Never propose changes.` }
       const evidence = { snapshotQuestion: true, questionGoal: query.goal, paths: task.plan?.paths || [], baseSha: task.reviewProvenance?.baseSha || task.baseSha }
-      const outcome = await this.model.run({ evidence, agentHooks:frozen.agentHooks,onEvent:event=>{if(event.type==='project_hooks')this.store.event(task,'model',event)},project: executorProject, cwd: task.cwd, images: imagePaths(task), signal: controller.signal, prompt: stagePrompt(query, task.project, frozen, 'answer', diagnose({ ...task.project, repository: task.cwd }), [], this.store.path('snapshots', frozen.id)) })
-      assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Question evidence changed or research interrupted.')
-      assert(outcome.result.proposals.length === 0, 'Question research cannot propose writes.')
-      task.tokens += (outcome.usage?.input_tokens || 0) + (outcome.usage?.output_tokens || 0)
-      question.research.push({ requestedRuntime, id: id(), usage: outcome.usage || null, summary: outcome.result.summary, questions: outcome.result.questions || [], evidence: sourceEvidence(task.cwd, outcome.result.paths), baseline: task.baseline, instructionDigest: frozen.digest, at: now() })
+      const receipt = { requestedRuntime, id: id(), usage: null, baseline: task.baseline, instructionDigest: frozen.digest }
+      let research
+      try {
+        const outcome = await this.model.run({ evidence, agentHooks: frozen.agentHooks,
+          project: executorProject, cwd: task.cwd, images: imagePaths(task), signal: controller.signal,
+          prompt: stagePrompt(query, task.project, frozen, 'answer', diagnose({ ...task.project, repository: task.cwd }), [], this.store.path('snapshots', frozen.id)),
+          onEvent: event => {
+            if (event.type === 'project_hooks') this.store.event(task, 'model', event)
+            if (event.type === 'usage' && usageBreakdown(event.usage)) receipt.usage = event.usage
+          } })
+        if (usageBreakdown(outcome.usage)) receipt.usage = outcome.usage
+        assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Question evidence changed or research interrupted.')
+        assert(outcome.result.proposals.length === 0, 'Question research cannot propose writes.')
+        research = { ...receipt, summary: outcome.result.summary, questions: outcome.result.questions || [],
+          evidence: sourceEvidence(task.cwd, outcome.result.paths), at: now() }
+      } finally {
+        task.tokens += usageBreakdown(receipt.usage)?.total ?? 0
+        if (research) question.research.push(research)
+        else if (receipt.usage) {
+          question.researchFailures ||= []
+          question.researchFailures.push({ ...receipt, at: now(), reason: 'question_research_rejected' })
+        }
+      }
       this.workflows.save(task, 'question_researched', { questionId: question.id }); return question
     } finally { clearTimeout(timer); task.currentResearch = null; this.workflows.save(task, 'question_research_stopped'); this.active.delete(task.id); release() }
   }

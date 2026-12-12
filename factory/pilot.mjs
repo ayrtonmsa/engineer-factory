@@ -274,10 +274,10 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         const res=await fetch(`${cfg.baseUrl}/chat/completions`,{method:'POST',headers,body:JSON.stringify(body),signal:combined})
         if(!res.ok)throw Error(`OpenAI-compatible provider returned HTTP ${res.status}`)
         const out=await res.json()
+        if(out?.usage)record.usage=out.usage
         const text=out?.choices?.[0]?.message?.content
         if(typeof text!=='string' || !text.trim())throw Error('Incomplete OpenAI-compatible result.')
         record.model=out.model||cfg.model
-        if(out.usage)record.usage=out.usage
         answer=parseFinalAnswer(text)
       }else{
         let input=prompt

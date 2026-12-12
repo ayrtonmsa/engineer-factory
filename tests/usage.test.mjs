@@ -179,6 +179,47 @@ test('a restart before retransmission preserves usage for the partial output att
   assert.equal(report.unattributed, 0)
 })
 
+test('expanding a focused review closes its usage attempt before a restart', () => {
+  const at = '2026-01-01T00:00:00Z'
+  const usage = { input_tokens: 10, cached_input_tokens: 7, output_tokens: 3 }
+  const runtime = { provider: 'codex', serviceTier: 'fast', requestedServiceTier: 'fast', serviceTierApplied: true }
+  const task = makeSut({ tokens: 13, results: [], limits: { tokenBasis: 'uncached_output' } })
+  const restart = { type: 'interrupted_on_restart', at }
+  const events = [
+    { type: 'stage_started', at, data: { stage: 'review' } },
+    { type: 'runtime_selected', at, data: { ...runtime, stage: 'review', attemptId: 'focused' } },
+    { type: 'model', at, data: { type: 'usage', usage } },
+    { type: 'continuation_review_expanded', at, data: { reason: 'Full review required' } },
+    restart,
+  ]
+  const report = taskUsage(task, events)
+  assert.deepEqual(report, taskUsage(task, events.filter(isStageUsageEvent)))
+  assert.equal(report.stages.length, 1)
+  const [focused] = report.stages
+  assert.equal(focused.attemptId, 'focused')
+  assert.equal(focused.reason, undefined)
+  assert.equal(focused.provider, 'codex')
+  assert.equal(focused.serviceTier, 'fast')
+  assert.equal(focused.serviceTierApplied, true)
+  assert.deepEqual(focused.usage, { input: 10, cached: 7, uncached: 3, output: 3, total: 13 })
+  assert.equal(report.total, 13)
+  assert.equal(report.budgetTokens, 6)
+  assert.equal(report.unattributed, 0)
+
+  const resumedEvents = [...events,
+    { type: 'stage_started', at, data: { stage: 'quality' } },
+    { type: 'runtime_selected', at, data: { ...runtime, stage: 'quality', attemptId: 'full' } },
+    { type: 'model', at, data: { type: 'usage', usage } },
+    restart,
+  ]
+  const resumed = taskUsage(task, resumedEvents)
+  assert.deepEqual(resumed, taskUsage(task, resumedEvents.filter(isStageUsageEvent)))
+  assert.deepEqual(resumed.stages.map(({ attemptId, reason }) => [attemptId, reason]),
+    [['focused', undefined], ['full', 'interrupted_on_restart']])
+  assert.equal(resumed.total, 26)
+  assert.equal(resumed.cached, 14)
+})
+
 test('clarity and fixture checks reach simplify execution and independent design reviews', () => {
   const frozen = {files:[{path:'.codex/skills/repo-simplify/SKILL.md',content:'Project conventions'}]}
   const prompt = (profile,stage) => stagePrompt({profile,results:[]},{skills:{}},frozen,stage,{},[])

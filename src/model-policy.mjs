@@ -8,7 +8,7 @@ export function validateServiceTier(value) {
 
 export function activityModelSettings(value) {
   assert(value && typeof value === 'object' && !Array.isArray(value) &&
-    Object.keys(value).every(key => ['model','reasoning','serviceTier'].includes(key)), 'Invalid activity model settings.')
+    Object.keys(value).every(key => ['model','reasoning','serviceTier','serviceTierConfigured'].includes(key)), 'Invalid activity model settings.')
   const { model, reasoning, serviceTier } = value
   assert(model === undefined || typeof model === 'string' && /^[a-zA-Z0-9._-]{1,100}$/.test(model), 'Invalid activity model.')
   assert(reasoning === undefined || ['minimal','low','medium','high','xhigh','max','ultra','persistent'].includes(reasoning), 'Invalid activity reasoning effort.')

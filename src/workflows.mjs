@@ -35,6 +35,12 @@ import { runtimeIdentity } from './runtime.mjs'
 import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, separateQualityCorroboration } from './stage-contract.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { isReadOnlyReview, reviewReport } from './review-report.mjs'
+import { recordDeliveryUsage } from './usage.mjs'
+
+function reconcileDeliveryUsage(task, current) {
+  // Early commit planning can finish while review still holds an older task record.
+  for (const receipt of current.deliveryUsage || []) recordDeliveryUsage(task, receipt)
+}
 
 function assertWorkspaceBranch(input, profileId) {
   const { workspaceBranch, workspaceId } = input
@@ -743,6 +749,7 @@ export class Workflows {
             task.tokens += total - countedUsage
             countedUsage = total
             const persisted = this.store.get('tasks', task.id)
+            reconcileDeliveryUsage(task, persisted)
             this.store.put('tasks', { ...persisted, tokens: task.tokens })
           } })
         if (attemptId) outcome = { ...outcome, attemptId, requestedRuntime }
@@ -1529,6 +1536,7 @@ export class Workflows {
     if (this.active.has(task.id)) {
       // The operator can append evidence while a stage awaits the provider.
       const current = this.store.get('tasks',task.id)
+      reconcileDeliveryUsage(task, current)
       task.validationEvidence = current.validationEvidence
       if (current.workspaceValidation) task.workspaceValidation = current.workspaceValidation
       if (current.workspaceInstall) task.workspaceInstall = current.workspaceInstall
