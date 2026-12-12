@@ -1,4 +1,5 @@
 import { proseLanguage } from './locale.mjs'
+import { providerRuntimes } from './provider-runtimes.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { currentCustomStep, isCustomWriteStage, isSkillStage, resolveCatalogSkill, skillStageName } from './custom-activities.mjs'
 import {verifyHookEvidence} from './agent-hooks.mjs'
@@ -181,7 +182,7 @@ export class Model {
     if (agentHooks) hooks = await prepareAgentHooks(agentHooks,cwd,this.directory,session.env)
     const env = hooks?.env || session.env
     const create = this.createCodex || (async options => {
-      const { Codex } = await import('@openai/codex-sdk')
+      const { Codex } = await providerRuntimes.loadSdk()
       return new Codex(options)
     })
     const codex = await create({ env, config: { service_tier: serviceTier, ...(this.local.settings().codex.mode==='local'?{cli_auth_credentials_store:'file'}:{}), features: { memories: false, shell_tool: schema !== intentSchema }, project_doc_max_bytes: 0 } })

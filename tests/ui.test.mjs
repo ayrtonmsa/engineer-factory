@@ -54,6 +54,106 @@ async function makeSut(t, overrides = {}) {
   return { dom, document: dom.window.document, state, task, proposal, calls, click, navigate, timers }
 }
 
+for (const locale of ['pt-BR','en']) {
+  test('runtime diagnostics are explicit, copyable and refreshable in '+locale,async t=>{
+    const en=locale==='en'
+    let count=0
+    const report=()=>({
+      codexSdk:{status:'installed',version:count===1?'0.173.0':'0.177.1',pin:'0.177.1',loadedVersion:count>=3?null:'0.173.0',installRequired:count===1,restartRequired:count<4,
+        installCommand:'pnpm install --frozen-lockfile',updateCommands:['pnpm add --save-optional --save-exact @openai/codex-sdk@X.Y.Z','npm install --package-lock-only --ignore-scripts --include=optional']},
+      codexCli:count===1?{status:'missing',version:null}:{status:'installed',version:'0.177.1'},
+      agy:{status:'installed',version:'1.2.3',installation:'native',updateCommand:'agy update'},
+      claude:{status:count===1?'unavailable':'installed',version:count===1?null:'2.1.3',installation:count===1?'unknown':'managed',
+        updateCommand:null,officialUrl:'https://code.claude.com/docs/en/setup'},
+      guidance:{sdk:'Review both lockfiles.',restart:'If the pinned version changed since startup or the loaded SDK differs from the installed or pinned version, finish installing dependencies and restart the Factory when idle before starting new activities. Check versions again after restarting.',native:'Use the original package manager.',models:'Choose the model separately.',endpoint:'OpenAI-compatible uses an operator-supplied endpoint.'},
+    })
+    const sut=await makeSut(t,{state:{projects:[],settings:{concurrency:2,...(en?{locale}:{})}},commands:{
+      'factory.runtimes':input=>{assert.deepEqual(input,{});count++;return report()},
+    }})
+    await sut.navigate('connections')
+    const panel=sut.document.querySelector('[data-provider-runtimes]')
+    assert.ok(panel)
+    assert.equal(count,0)
+    const before=sut.calls.length
+    const endpoint=sut.document.querySelector('[name=openaiBaseUrl]')
+    endpoint.value='http://127.0.0.1:1234/v1'
+    await sut.click(en?'Check versions':'Consultar versões')
+    assert.equal(count,1)
+    assert.match(panel.textContent,en?/Pinned version · 0.177.1/:/Versão fixada · 0.177.1/)
+    assert.match(panel.textContent,en?/On disk · 0.173.0/:/Em disco · 0.173.0/)
+    assert.match(panel.textContent,en?/Loaded in process · 0.173.0/:/Carregada no processo · 0.173.0/)
+    const installNotice=en?/Install dependencies to use the pinned version/:/Instale as dependências para usar a versão fixada/
+    const restartNotice=en?/Restart the Factory when idle/:/Reinicie a Factory quando estiver ociosa/
+    assert.match(panel.textContent,installNotice)
+    assert.match(panel.textContent,restartNotice)
+    assert.match(panel.textContent,en?/Codex SDK CLI · Missing/:/CLI do SDK Codex · Ausente/)
+    assert.match(panel.textContent,en?/Unavailable/:/Indisponível/)
+    assert.match(panel.textContent,en?/Choose the model separately/:/Escolha o modelo separadamente/)
+    assert.match(panel.textContent,/OpenAI-compatible/)
+    const values=[...panel.querySelectorAll('input')].map(input=>input.value)
+    assert.ok(values.includes('pnpm install --frozen-lockfile'))
+    assert.ok(values.includes('agy update'))
+    assert.ok(!values.includes('claude update'))
+    assert.ok(values.includes('https://code.claude.com/docs/en/setup'))
+    const agy=[...panel.querySelectorAll('input')].find(input=>input.value==='agy update')
+    assert.ok(agy.readOnly)
+    await sut.click(en?'Copy Antigravity agy':'Copiar Antigravity agy')
+    assert.equal(sut.document.activeElement,agy)
+    assert.equal(agy.selectionEnd,agy.value.length)
+    let copied
+    Object.defineProperty(sut.dom.window.navigator,'clipboard',{value:{writeText:async value=>{copied=value}}})
+    await sut.click(en?'Copy Antigravity agy':'Copiar Antigravity agy')
+    assert.equal(copied,'agy update')
+    const {updateCommands}=report().codexSdk
+    assert.equal(updateCommands.length,2)
+    assert.deepEqual(values.filter(value=>updateCommands.includes(value)),updateCommands)
+    for(const [index,command] of updateCommands.entries()){
+      await sut.click((en?'Copy SDK update ':'Copiar atualização do SDK ')+(index+1))
+      assert.equal(copied,command)
+    }
+    await sut.click(en?'Check again':'Consultar novamente')
+    assert.equal(count,2)
+    assert.match(panel.textContent,en?/On disk · 0\.177\.1/:/Em disco · 0\.177\.1/)
+    assert.match(panel.textContent,en?/Codex SDK CLI · Installed · 0\.177\.1/:/CLI do SDK Codex · Instalado · 0\.177\.1/)
+    assert.match(panel.textContent,en?/Claude Code · Installed · 2\.1\.3/:/Claude Code · Instalado · 2\.1\.3/)
+    assert.match(panel.textContent,en?/Managed installation/:/Instalação gerenciada/)
+    assert.ok(![...panel.querySelectorAll('input')].some(input=>input.value==='claude update'))
+    await sut.click(en?'Copy official guide for Claude Code':'Copiar guia oficial de Claude Code')
+    assert.equal(copied,'https://code.claude.com/docs/en/setup')
+    assert.doesNotMatch(panel.textContent,installNotice)
+    assert.match(panel.textContent,restartNotice)
+    await sut.click(en?'Check again':'Consultar novamente')
+    assert.equal(count,3)
+    assert.match(panel.textContent,en?/Pinned version · 0\.177\.1 · On disk · 0\.177\.1 · Loaded in process · Not loaded yet/:/Versão fixada · 0\.177\.1 · Em disco · 0\.177\.1 · Carregada no processo · Ainda não carregada/)
+    assert.doesNotMatch(panel.textContent,installNotice)
+    assert.match(panel.querySelector('.callout').textContent,en?/Restart the Factory when idle before starting new activities/:/Reinicie a Factory quando estiver ociosa, antes de iniciar novas atividades/)
+    assert.match(panel.textContent,en?/pinned version changed since startup/:/versão fixada mudou desde a inicialização/)
+    assert.match(panel.textContent,en?/Check versions again after restarting/:/Consulte as versões novamente após reiniciar/)
+    await sut.click(en?'Check again':'Consultar novamente')
+    assert.equal(count,4)
+    assert.match(panel.textContent,en?/Pinned version · 0\.177\.1 · On disk · 0\.177\.1 · Loaded in process · Not loaded yet/:/Versão fixada · 0\.177\.1 · Em disco · 0\.177\.1 · Carregada no processo · Ainda não carregada/)
+    assert.equal(panel.querySelector('.callout'),null)
+    assert.match(panel.textContent,en?/Check versions again after restarting/:/Consulte as versões novamente após reiniciar/)
+    assert.equal(endpoint.value,'http://127.0.0.1:1234/v1')
+    assert.deepEqual(sut.calls.slice(before).map(call=>call.command),['factory.runtimes','factory.runtimes','factory.runtimes','factory.runtimes'])
+  })
+}
+
+test('runtime failures leave a retry without exposing raw errors or changing settings',async t=>{
+  let reject
+  const sut=await makeSut(t,{commands:{'factory.runtimes':()=>new Promise((resolve,fail)=>{reject=fail})}})
+  await sut.navigate('connections')
+  const pending=sut.click('Consultar versões')
+  const panel=sut.document.querySelector('[data-provider-runtimes]')
+  assert.match(panel.textContent,/Consultando versões/)
+  reject(Error('private-token /private/path'))
+  await pending
+  assert.match(panel.textContent,/Não foi possível consultar/)
+  assert.match(panel.textContent,/Consultar novamente/)
+  assert.doesNotMatch(panel.textContent,/private-token|private\/path/)
+  assert.ok(!sut.calls.some(call=>['factory.provider','factory.routing.preview','auth.start','auth.verify'].includes(call.command)))
+})
+
 function displayedBaseDigest(panel) {
   const prefix = 'Digest · '
   const lines = [...panel.querySelectorAll('p.path')].filter(node => node.textContent.startsWith(prefix))

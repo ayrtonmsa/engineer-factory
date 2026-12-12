@@ -21,6 +21,6 @@
     "jsdom": "31.0.1"
   },
   "optionalDependencies": {
-    "@openai/codex-sdk": "0.173.0"
+    "@openai/codex-sdk": "0.177.1"
   }
 }

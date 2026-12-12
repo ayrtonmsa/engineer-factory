@@ -24,7 +24,17 @@ Open **http://127.0.0.1:4328**.
 
 ## 2. Configure Connections (`Conexões` / `Connections`)
 
-Open **Connections** in the left sidebar. Connections are split into **execution workers** (required: choose at least one default) and **context/delivery connectors** (optional: enable only what your workflow uses).
+Open **Connections** in the left sidebar. You can check client versions before choosing a worker or signing in. Choose a default execution worker for activities and enable only the context and delivery connectors your workflow uses.
+
+### Check client versions
+
+1. In **Client versions** (`Versões dos clientes`), choose **Check versions** (`Consultar versões`). The check runs only when requested. With the server running, you can also run `node factory/cli.mjs factory.runtimes` from the Factory checkout to get the same information as JSON.
+2. Read the Codex SDK, Codex SDK CLI, Antigravity `agy` and Claude Code results separately. **Installed** (`Instalado`) includes the detected version. **Missing** (`Ausente`) means the lookup found no installation. **Unavailable** (`Indisponível`) means the Factory could not safely verify the installation or version. Other results remain usable.
+3. For Codex, compare **Pinned version**, **On disk** and **Loaded in process**. **Not loaded yet** is normal before the first successful SDK import. If you want Codex and see an installation notice, restore the pinned dependencies. You can leave the optional SDK absent when using other workers.
+4. Use **Copy** (`Copiar`) beside a command or official guide. If clipboard access fails, press `Ctrl+C` to copy the selected text. Review commands before running them yourself. Use `agy update` or `claude update` only when offered for a confirmed native installation. Otherwise follow the official guide or use the original package manager. For an SDK version change, follow [Manual client updates](OPERATIONS.md#manual-client-updates) to keep both lockfiles consistent.
+5. Choose **Check again** (`Consultar novamente`) after an update or a failed check. If the pinned version changed since startup, restart the Factory even if the SDK has not loaded yet. A restart is also required if the loaded SDK differs from the installed or pinned version. In either case, finish installing dependencies and restart the Factory when idle before starting new activities. Check versions again after restarting.
+
+The panel never installs clients, changes credentials or selects a provider or model. Choose models separately. OpenAI-compatible uses the endpoint you supply below. The version check does not contact it.
 
 ### A. Execution workers (default + per-stage overrides)
 

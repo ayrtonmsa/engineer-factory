@@ -6,7 +6,7 @@ import {mkdtempSync,rmSync,mkdirSync,writeFileSync,symlinkSync,existsSync,readFi
 import {homedir,tmpdir} from 'node:os'
 import {extname,join} from 'node:path'
 import {randomUUID} from 'node:crypto'
-import {createRequire} from 'node:module'
+import {providerRuntimes} from '../src/provider-runtimes.mjs'
 import {digest} from '../src/files.mjs'
 import {cases,inputFor,assess,schema} from './fixtures.mjs'
 
@@ -47,10 +47,12 @@ function openaiCompatibleConfig(root){
 }
 const claudeSettings=hooks=>['--setting-sources','','--settings',JSON.stringify({disableAllHooks:!hooks,forceLoginMethod:'claudeai',disableClaudeAiConnectors:true,...(hooks && {hooks})})]
 const personalEnv=()=>Object.fromEntries(['HOME','PATH','LANG','LC_ALL','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','DISPLAY'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))
-function executable(provider){
-  if(provider==='gemini')return 'agy'
-  if(provider==='codex')return createRequire(import.meta.url).resolve('@openai/codex/bin/codex.js')
-  return 'claude'
+function nativeExecutable(provider){
+  return provider==='gemini'?'agy':'claude'
+}
+function runCli(provider,args,options){
+  if(provider==='codex')return exec(process.execPath,[providerRuntimes.codexCli(),...args],options)
+  return exec(nativeExecutable(provider),args,options)
 }
 // Claude Code exits non-zero with a JSON result carrying the API status when the plan limit is hit.
 export function claudeLimitReached(stdout) {
@@ -59,7 +61,7 @@ export function claudeLimitReached(stdout) {
 }
 async function invoke(provider,args,env,cwd,signal,input,timeoutMs){
   const opts={env,cwd,signal,timeout:timeoutMs ?? (provider==='gemini'?510000:120000),maxBuffer:8_000_000,killSignal:'SIGKILL'}
-  const proc=exec(executable(provider),args,opts)
+  const proc=runCli(provider,args,opts)
   proc.child.stdin.on('error', () => {})
   proc.child.stdin.end(input)
   try { return (await proc).stdout.trim() }
@@ -75,7 +77,7 @@ const geminiLimitReached=/\b(?:(?<!\bdisk\s+)quota(?: limit)?|usage limit)\s*:?\
 
 // Stream NDJSON events line by line so multi-turn MCP tool reads never hit execFile maxBuffer.
 async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
-  const child=spawn(executable('gemini'),args,{env,cwd,signal,stdio:['pipe','pipe','pipe']})
+  const child=spawn(nativeExecutable('gemini'),args,{env,cwd,signal,stdio:['pipe','pipe','pipe']})
   let stderrTail=Buffer.alloc(0)
   child.stderr.on('data',chunk=>{
     const tail=chunk.subarray(-geminiStderrTailBytes)
@@ -124,7 +126,7 @@ async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
 // Verbose streaming can echo image blocks far larger than the result limit.
 // Consume each event as it arrives and retain only the final structured result.
 async function invokeClaudeImages(args,env,cwd,signal,input,timeoutMs=120000) {
-  const child=spawn(executable('claude'),args,{env,cwd,signal,timeout:timeoutMs,killSignal:'SIGKILL',stdio:['pipe','pipe','ignore']})
+  const child=spawn(nativeExecutable('claude'),args,{env,cwd,signal,timeout:timeoutMs,killSignal:'SIGKILL',stdio:['pipe','pipe','ignore']})
   const closed=new Promise(resolve=>{
     child.once('error',()=>resolve(false))
     child.once('close',code=>resolve(code===0))
@@ -204,7 +206,7 @@ export async function readiness(provider,cwd,signal,home,root){
   try{
     const version=await invoke(provider,['--version'],env,cwd,signal)
     if(provider==='codex'){
-      const {stdout,stderr}=await exec(executable(provider),['login','status'],{env,cwd,signal,timeout:10000})
+      const {stdout,stderr}=await runCli(provider,['login','status'],{env,cwd,signal,timeout:10000})
       if(!/logged in using chatgpt/i.test(stdout+stderr))throw Error('authentication')
     }else if(provider==='claude'){
       const status=JSON.parse(await invoke(provider,[...claudeSettings(),'auth','status','--json'],env,cwd,signal))
@@ -226,14 +228,14 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
   if(home)env.HOME=home
   let answer
       if(provider==='codex'){
-        const {Codex}=await import('@openai/codex-sdk')
+        const {Codex}=await providerRuntimes.loadSdk()
         const sessionHome=mkdtempSync(join(tmpdir(),'factory-codex-login-'))
         try {
         const auth=join(homedir(),'.codex','auth.json')
         if(!existsSync(auth))throw Error('Isolated login unavailable')
         symlinkSync(auth,join(sessionHome,'auth.json'))
         const env={...personalEnv(),CODEX_HOME:sessionHome}
-        const login=await exec(executable('codex'),['login','status'],{env,cwd,signal,timeout:10000})
+        const login=await runCli('codex',['login','status'],{env,cwd,signal,timeout:10000})
         if(!/logged in using chatgpt/i.test(login.stdout+login.stderr))throw Error('Personal login unavailable')
         const sdk=new Codex({env,config:{cli_auth_credentials_store:'file',project_doc_max_bytes:0,features:{shell_tool:false,memories:false}}})
         const thread=sdk.startThread({workingDirectory:cwd,sandboxMode:'read-only',approvalPolicy:'never',skipGitRepoCheck:true,networkAccessEnabled:false,webSearchMode:'disabled'})

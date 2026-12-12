@@ -26,6 +26,45 @@ Never delete locks merely because a browser disconnected. Automatic recovery rec
 
 Runtime updates preserve activity snapshots and previous decisions. Use the displayed recovery/adoption action when available; otherwise create a continuation. Old approvals cannot authorize new content or a different executor silently.
 
+## Manual client updates
+
+With the local server running, use **Connections → Client versions → Check versions** or run `node factory/cli.mjs factory.runtimes` from the Factory checkout. The command returns the same [local version report](API_CONTRACT.md#local-client-versions) without requiring a provider login. Use `factory.providers` separately for personal-account readiness. The version check never queries a package registry or runs an update.
+
+### Diagnose an installation
+
+- `installed` means a version was identified. Check `codexSdk` and `codexCli` separately. Device login, session checks, Codex integration discovery and native hook inspection resolve the CLI from the optional SDK, even when its dependencies are nested. Installing a global `codex` does not repair that dependency.
+- `missing` means the lookup found no component. If Codex was intentionally omitted, other workers remain available. For `agy` and `claude`, check the `PATH` inherited by the server.
+- `unavailable` can occur even when a client works in an interactive shell. Check the first matching executable, its resolved location, ownership, permissions and Bubblewrap support. For a recognized native symlink, the Factory verifies the directories containing the original `PATH` entry independently of the physical target and its parent directories. The link must point directly to the physical target using a recognized absolute or relative path. The Factory rejects intermediate symlinks even when both endpoints have safe permissions. If the link is indirect or either permission check is unsafe or inconclusive, the Factory skips the version probe and offers the official guide without an update command. For `agy` and `claude`, a relative `PATH` entry or an absolute entry containing a `..` segment stops the search before path normalization. The Factory reports `unavailable` without probing the client, even if a later entry contains a valid installation. An unrecognized wrapper or link target, an unsafe permission chain, a failed or timed-out probe, or unexpected version output can also prevent verification. The check does not skip a shadowing executable to run a later match.
+
+For user installations, group-writable entries can qualify under an owner-only ancestor or a verified private primary group. A group-writable file with multiple hard links cannot rely on the private ancestor alone. Shared or uncertain group membership does not establish private ownership. World-writable entries and unexpected owners fail verification. Review the installation with its original manager and keep the sandbox and permission checks enabled.
+
+When a group-writable file or directory relies on a private primary group for verification, the Factory requires `/usr/bin/getfacl` to confirm a complete basic access ACL with only owner, owning group and other entries. If the tool is missing, the check is inconclusive or the access ACL is extended, the Factory skips the version probe. Even an additional read-only ACL entry prevents verification.
+
+In these cases, a CLI that the Factory has already located reports `unavailable`. If the installed Codex SDK matches its pin, `codexSdk.installRequired` remains `false`. Check the availability of `/usr/bin/getfacl` and review the access permissions before checking versions again.
+
+### Restore or change the Codex SDK
+
+Compare `codexSdk.pin`, `version` and `loadedVersion`. The current optional pin is `0.177.1`. A null `loadedVersion` means this server has not successfully imported the SDK yet. The report compares local versions and makes no claim about the latest published release.
+
+To restore the approved pin when `installRequired` is true and you want Codex, run `pnpm install --frozen-lockfile` in the Factory checkout. For an npm installation, use `npm ci` with optional dependencies enabled. Check the SDK and its CLI again.
+
+To change the pin deliberately, replace `X.Y.Z` with the approved exact version and run both commands in order from the Factory checkout using the repository's declared pnpm version and npm.
+
+```sh
+pnpm add --save-optional --save-exact @openai/codex-sdk@X.Y.Z
+npm install --package-lock-only --ignore-scripts --include=optional
+```
+
+Review `package.json`, `pnpm-lock.yaml` and `package-lock.json` together. Confirm that the SDK remains optional and that the exact SDK, CLI and platform packages agree across both lockfiles. Investigate unrelated dependency changes before accepting the update.
+
+### Update Antigravity or Claude Code
+
+For a confirmed native installation with an identified version, copy and run only the command offered for that client, `agy update` or `claude update`. For a managed installation, use the original package manager. If the source or version cannot be confirmed, consult the [Antigravity guide](https://antigravity.google/) or [Claude Code setup guide](https://code.claude.com/docs/en/setup). The Factory displays these instructions for the operator and never performs a global update.
+
+### Recheck and restart
+
+Choose **Check again** or repeat `node factory/cli.mjs factory.runtimes`. A pin change since startup sets `restartRequired` to true even when the installed SDK matches the new pin and `loadedVersion` is null. The runner identity includes optional dependencies and is captured at startup. A loaded SDK that differs from the installed or pinned version also requires a restart. If `restartRequired` is true, finish installing the intended dependencies, wait until the Factory is idle and follow [Restart and locks](#restart-and-locks) before starting new activities. Check versions again after restarting the server. Updating a client leaves provider routing and model selection unchanged. OpenAI-compatible uses the endpoint supplied by the operator, which this diagnostic does not contact.
+
 ## Interrupted file application
 
 File proposals record their before/after contents and progress before applying writes. A failed or interrupted application remains `recovery_required`.
@@ -125,7 +164,7 @@ When creating an activity or editing an unfinished one under **Modelo e velocida
 
 To turn Fast off for an existing activity, choose **Codex default**. Choose **Inherit speed** to restore the frozen project setting, which may still request Fast. A change saved while an activity is queued or running takes effect at the next stage start. If that stage runs automatic test triage, the Factory applies the pending activity setting before triage. A change made during triage waits for the following stage. In `task.inspect`, compare `modelPreview` for the current settings, `scheduledModel` for any pending change and the recorded runtime for earlier attempts.
 
-Static verification used the installed `@openai/codex-sdk` and `@openai/codex`, both version `0.173.0`. The SDK declares `CodexOptions.config` in `dist/index.d.ts` and serializes it through `serializeConfigOverrides` and `toTomlValue` in `dist/index.js`, passing `--config service_tier="default"` or `--config service_tier="fast"` to the CLI. In the installed Linux x64 CLI, `vendor/x86_64-unknown-linux-musl/bin/codex` (SHA-256 `fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63`), static inspection confirmed that the CLI recognizes `default` and `fast`. The embedded catalog lists `fast` under `additional_speed_tiers` and labels the tier with ID `priority` as Fast. The Factory accepts `default` and `fast` as command inputs.
+**Historical verification for version `0.173.0`.** The following static inspection covered the installed `@openai/codex-sdk` and `@openai/codex` at `0.173.0`. It does not establish compatibility or live validation for `0.177.1`. The SDK declares `CodexOptions.config` in `dist/index.d.ts` and serializes it through `serializeConfigOverrides` and `toTomlValue` in `dist/index.js`, passing `--config service_tier="default"` or `--config service_tier="fast"` to the CLI. In the installed Linux x64 CLI, `vendor/x86_64-unknown-linux-musl/bin/codex` (SHA-256 `fd23df981d9e8453e0ce40dd40017ea0d171bc46d78e47dde3ce793ee31d9d63`), static inspection confirmed that the CLI recognizes `default` and `fast`. The embedded catalog lists `fast` under `additional_speed_tiers` and labels the tier with ID `priority` as Fast. The Factory accepts `default` and `fast` as command inputs.
 
 ## Workspaces, validation and delivery
 

@@ -8,7 +8,7 @@ import { LocalIntegrations } from '../src/local-integrations.mjs'
 import { Model, workspaceProposalSchema } from '../src/model.mjs'
 import { activityModelSettings, stagePolicy } from '../src/model-policy.mjs'
 
-function makeSut(t) {
+function makeSut(t, { codexCli = () => '/fixture/sdk/node_modules/@openai/codex/bin/codex.js' } = {}) {
   const root=mkdtempSync(join(tmpdir(),'engineer-local-'));t.after(()=>rmSync(root,{recursive:true,force:true}))
   const home=join(root,'personal');mkdirSync(join(home,'.codex'),{recursive:true});mkdirSync(join(home,'.config','gh'),{recursive:true})
   const auth=join(home,'.codex','auth.json')
@@ -19,7 +19,7 @@ function makeSut(t) {
   let busy=false,account='fixture-user',fail=false
   let servers=[{name:'jira',enabled:true,transport:{url:'https://mcp.atlassian.com/v2/mcp',bearer_token_env_var:'JIRA_TOKEN',http_headers:{Authorization:'fixture-secret'}}}]
   const environment={HOME:home,PATH:process.env.PATH,JIRA_TOKEN:'jira-secret',GH_TOKEN:'gh-secret',OPENAI_DECISIONS_API_KEY:'decision-secret',CODEX_API_KEY:'separate-key'}
-  const local=new LocalIntegrations(store,{environment,idle:()=>!busy,run:async(command,args,options)=>{
+  const local=new LocalIntegrations(store,{environment,codexCli,idle:()=>!busy,run:async(command,args,options)=>{
     calls.push({command,args,options})
     if(fail)throw new Error('Never expose fixture-secret '+environment.JIRA_TOKEN)
     if(command==='gh')return {stdout:account+'\n'}
@@ -39,8 +39,27 @@ test('inspection exposes only sanitized accounts and capabilities without select
   assert.equal(sut.local.status().codex.mode,'isolated');assert.equal(sut.store.list('settings').length,0)
   assert.equal(readFileSync(sut.auth,'utf8'),before);assert.deepEqual(readdirSync(sut.local.directory),[])
   const probe=sut.calls.find(call=>call.args.includes('status'))
+  for(const call of sut.calls.filter(call=>call.command!=='gh')){
+    assert.equal(call.command,process.execPath)
+    assert.equal(call.args[0],'/fixture/sdk/node_modules/@openai/codex/bin/codex.js')
+  }
+  assert.ok(sut.calls.some(call=>call.args.slice(1).join(' ')==='mcp list --json'))
   assert.notEqual(probe.options.env.CODEX_HOME,join(sut.home,'.codex'))
   assert.equal(probe.options.env.CODEX_API_KEY,undefined)
+})
+
+test('missing SDK does not fall back to a global CLI or disturb other integrations',async t=>{
+  const sut=makeSut(t,{codexCli:()=>{throw new Error('private resolver failure')}})
+  const before=readFileSync(sut.auth,'utf8')
+  const result=await sut.local.inspect()
+  assert.equal(result.codex.ready,false)
+  assert.equal(result.github.ready,true)
+  assert.deepEqual(result.jira.candidates,[])
+  assert.equal((await sut.local.verify('codex')).status,'unavailable')
+  assert.ok(sut.calls.every(call=>call.command==='gh'))
+  assert.doesNotMatch(JSON.stringify(result),/private resolver failure|fixture-secret/)
+  assert.equal(readFileSync(sut.auth,'utf8'),before)
+  assert.deepEqual(readdirSync(sut.local.directory),[])
 })
 
 test('explicit local selection isolates Codex configuration and switches back without deleting the local login',async t=>{
@@ -128,6 +147,9 @@ test('selected connection checks distinguish authentication from remote access a
   writeFileSync(join(sut.store.root,'codex','auth.json'),JSON.stringify({tokens:{access_token:'synthetic'}}))
   assert.equal(sut.local.connectionStatus().codex.status,'credentials_present_not_verified')
   assert.equal((await sut.local.verify('codex')).status,'authenticated')
+  assert.equal(sut.calls.at(-1).command,process.execPath)
+  assert.deepEqual(sut.calls.at(-1).args,['/fixture/sdk/node_modules/@openai/codex/bin/codex.js','login','status'])
+  assert.equal(sut.calls.at(-1).options.env.CODEX_HOME,join(sut.store.root,'codex'))
   assert.equal((await sut.local.verify('github')).status,'connected')
   assert.equal(sut.calls.at(-1).options.env.GH_CONFIG_DIR,join(sut.store.root,'github'))
   sut.setFail(true)

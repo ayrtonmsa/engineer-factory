@@ -1,10 +1,13 @@
 import { withContract } from './contract-fixture.mjs'
 import { makeSut, paused } from './parity-fixture.mjs'
+import { factoryApplication } from '../factory/application.mjs'
+import { createProviderRuntimes } from '../src/provider-runtimes.mjs'
 import { acquireProcessLock } from '../src/process-lock.mjs'
 import { PullRequests } from '../src/pull-requests.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -51,6 +54,34 @@ async function fixtureCli(t, { root, app }) {
     return JSON.parse(stdout)
   }
 }
+
+function makeRuntimeSut(t) {
+  const root=mkdtempSync(join(tmpdir(),'factory-runtime-parity-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const product=join(root,'runtime-fixture')
+  mkdirSync(product)
+  writeFileSync(join(product,'package.json'),JSON.stringify({optionalDependencies:{'@openai/codex-sdk':'0.177.1'}}))
+  const probes=[]
+  const runtimes=createProviderRuntimes({root:product,home:product,searchPath:product,
+    resolveSdk:()=>{throw Error('No optional SDK')},probe:async command=>{probes.push(command);return {stdout:''}}})
+  const app=factoryApplication({root:join(root,'runtime-state'),origin:'http://localhost',runtimes})
+  t.after(()=>app.close())
+  return {root,app,probes}
+}
+
+test('the authenticated CLI returns the same on-demand runtime report as the application',async t=>{
+  const {root,app,probes}=makeRuntimeSut(t)
+  const cli=await fixtureCli(t,{root,app})
+  const direct=await app.command('factory.runtimes',{})
+  assert.equal(direct.codexSdk.pin,'0.177.1')
+  assert.equal(direct.codexSdk.status,'missing')
+  assert.equal(direct.agy.status,'missing')
+  assert.equal(direct.claude.status,'missing')
+  assert.deepEqual(await cli('factory.runtimes',{}),direct)
+  await assert.rejects(cli('factory.runtimes',{command:'agy update'}),/empty object/)
+  assert.deepEqual(probes,[])
+  assert.deepEqual(app.store.list('settings'),[])
+})
 
 const result = overrides => ({summary:'Source answer',paths:['file.txt'],questions:[],proposals:[],findings:[],validationGaps:[],...overrides})
 const reviewWithPendingSuite = baseline => ({stage:'review',baseline,result:result({

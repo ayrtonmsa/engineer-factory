@@ -52,7 +52,7 @@ You do not need to modify a target repository to try Engineer Factory:
 
 ## Start the dashboard yourself
 
-Use Linux, Git, Node.js 24+ and pnpm 12.21.0. Install the official CLI for your selected worker. Linux features such as isolated lint, project hooks and script calculators also use Bubblewrap (`bwrap`).
+Use Linux, Git, Node.js 24+ and pnpm 12.21.0. Install `agy` or `claude` if you use those workers. Codex uses the CLI supplied through its optional SDK. OpenAI-compatible uses an endpoint you provide. Local client version checks, isolated lint, project hooks and script calculators use Bubblewrap (`bwrap`).
 
 ```sh
 pnpm install --frozen-lockfile
@@ -116,14 +116,15 @@ Engineer Factory shines most when you treat it as a **parallel engineering contr
 
 | Worker | CLI / SDK / Endpoint | Validation status | Notes |
 | --- | --- | --- | --- |
-| **Codex** | OpenAI Codex SDK | **Validated (primary)** | Default worker; installed with `npm ci` / `pnpm install`; supports native hooks. |
+| **Codex** | Optional OpenAI Codex SDK and its CLI | **Validated (primary worker)** | Default worker. Login, session checks and native hook inspection use the CLI resolved from the SDK. See [historical version evidence](docs/OPERATIONS.md#codex-speed-settings) for the distinction between the current pin and prior verification. |
 | **Gemini (Antigravity)** | `agy` CLI | **Validated** | Sign in interactively with `agy`. Runs headless with a pinned Gemini model (`useG1Credits: false`), text-only streaming input (attached images are omitted with an explicit notice and validation gap rather than blocking the flow), and workspace hooks. |
 | **Claude Code** | `claude` CLI | **Validated** | Validated live across all activity profiles, delivery planning, test triage and Factory Reviews. Requires `claude auth login` with extra usage disabled on Linux file-backed OAuth sessions, supports approved PNG/JPEG/WebP attachments, and uses native hook settings. |
 | **OpenAI-compatible** | Ollama / vLLM / HTTP | **Partially validated (Ollama)** | Live-validated on local Ollama (`qwen2.5-coder:7b`) for `readiness`, structured `test-triage`, and read-only `question`; full multi-stage `plan`/`execute`/`code-review` flows require larger context windows than Ollama's 4096-token default and stronger models than 7B (recommended for lightweight stages while keeping Codex/Gemini as primary). Configure in **Connections → Local / OpenAI-compatible endpoint** (or via `ENGINEER_FACTORY_OPENAI_BASE_URL`, `ENGINEER_FACTORY_OPENAI_MODEL`, and optional `ENGINEER_FACTORY_OPENAI_API_KEY`). Requires HTTPS or loopback HTTP, runs read-only with tools disabled. |
 
 ### Installation and routing
 
-- **Optional dependencies:** Install with `npm ci --omit=optional` for a Gemini-only or Claude-only setup; a normal `npm ci` also installs the Codex SDK.
+- **Optional dependencies.** The Factory pins `@openai/codex-sdk` to `0.177.1`. A normal `pnpm install --frozen-lockfile` or `npm ci` includes the optional SDK and its CLI. Use `npm ci --omit=optional` if you do not need Codex.
+- **Client versions.** With the server running, open [Connections → Client versions](docs/HOW_TO_USE.md#check-client-versions) or run `node factory/cli.mjs factory.runtimes`. Review detected versions, installation and restart notices, and [manual update instructions](docs/OPERATIONS.md#manual-client-updates). The check never runs updates or changes your provider or model.
 - **Default and per-stage overrides:** Set the Factory default worker under **Conexões** before preparing your first project. New activities freeze their worker selections at creation: stage overrides take precedence over the flow selection, which inherits the Factory default. Saved flow templates can store both.
 - **CLI commands:** Use `factory.provider` (for example `{"provider":"gemini"}`) and `task.create` with optional `provider` and `stageProviders` (for example `{"provider":"gemini","stageProviders":{"review":"codex"}}`). Existing activities keep their saved routing.
 - **Folder-based preparation:** **Adicionar projeto → Usar arquivos de uma pasta local** accepts separate absolute paths for the Git checkout and its project-owned instruction directory (which can start empty). Run **Preparar projeto**, review the proposed files, and approve their displayed digest.
