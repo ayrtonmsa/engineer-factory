@@ -162,6 +162,561 @@ function displayedBaseDigest(panel) {
   return lines[0].textContent.slice(prefix.length)
 }
 
+function searchClock(sut) {
+  const { window } = sut.dom
+  const pending = new Map()
+  let next = 0
+  const schedule = window.setTimeout.bind(window), cancel = window.clearTimeout.bind(window)
+  window.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 250) return schedule(callback, delay, ...args)
+    const id = --next
+    pending.set(id, callback)
+    return id
+  }
+  window.clearTimeout = id => { if (!pending.delete(id)) cancel(id) }
+  return {
+    type(value) {
+      const input = sut.document.querySelector('#activity-search')
+      input.value = value
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      return input
+    },
+    run() {
+      assert.equal(pending.size, 1)
+      const [[id, callback]] = pending
+      pending.delete(id)
+      return callback()
+    },
+    size: () => pending.size,
+  }
+}
+
+function displayedActivities(sut) {
+  return [...sut.document.querySelectorAll('#activity-list [data-activity-id]')].map(node => node.dataset.activityId).sort()
+}
+
+for (const locale of ['pt-BR','en']) test('empty production floor keeps registration and accessible navigation in '+locale, async t => {
+  const sut = await makeSut(t, { state: { projects: [], settings: { concurrency: 2, locale } } })
+  const en = locale === 'en'
+  const stations = [...sut.document.querySelectorAll('#production-floor .floor-station')]
+  assert.deepEqual(stations.map(node => node.dataset.station), ['planning','implementation','review'])
+  assert.ok(stations.every(node => node.disabled && node.querySelector('.bay-count').textContent === '0'))
+  assert.ok(stations.every(node => node.querySelector('.bay-art svg') && node.querySelector('.bay-screen')))
+  assert.match(stations[0].getAttribute('aria-label'), en ? /Planning.*No active project/ : /Planejamento.*Sem projeto ativo/)
+  assert.equal(sut.document.querySelector('#view .primary-action').textContent, en ? 'Add project' : 'Adicionar projeto')
+  assert.equal(sut.document.querySelectorAll('nav a svg').length, 5)
+  assert.equal(sut.document.querySelector('nav [aria-current=page]').hash, '#projects')
+  await sut.click(en ? 'PT-BR' : 'EN')
+  assert.equal(sut.document.querySelectorAll('nav a svg').length, 5)
+  assert.equal(sut.document.querySelector('nav a').textContent, en ? 'Projetos' : 'Projects')
+  await sut.click(en ? 'Adicionar projeto' : 'Add project')
+  assert.ok(sut.document.querySelector('dialog [name=repository]'))
+  assert.equal(sut.calls.some(call => call.command.startsWith('task.')), false)
+})
+
+test('floor counts and destinations use the same open work, including custom stages and final review', async t => {
+  const sut = await makeSut(t)
+  const item = (id,stage,status,extra={}) => ({ ...sut.task,id,objectiveId:id,title:id,stage,status,progress:null,...extra })
+  sut.state.projects.push({ ...sut.state.projects[0], id:'other', name:'Other' })
+  sut.state.tasks = [
+    item('plan','plan','awaiting_plan_approval'),
+    item('discovery','skill:discover','queued',{stages:['skill:discover','plan'],customSteps:[{stage:'skill:discover',mode:'read'}]}),
+    item('write','skill:write','running',{customSteps:[{stage:'skill:write',mode:'write'}]}),
+    item('human','done','ready_for_manual_review'),item('quality','quality','awaiting_findings_decision'),
+    item('closed','execute','running',{organization:{state:'closed'}}),
+    item('archived','review','failed',{organization:{state:'archived'}}),
+    item('finished','plan','completed'),item('unknown','future','draft'),item('foreign','execute','queued',{projectId:'other'}),
+  ]
+  for (const [station,ids] of [['planning',['discovery','plan']],['implementation',['write']],['review',['human','quality']]]) {
+    await sut.navigate('projects')
+    const control=sut.document.querySelector('#production-floor [data-station='+station+']')
+    assert.equal(control.querySelector('.bay-count').textContent, String(ids.length))
+    assert.match(control.getAttribute('aria-label'), /Fixture project.*Abrir atividades/)
+    await control.onclick()
+    assert.equal(sut.dom.window.location.hash,'#tasks')
+    assert.equal(sut.document.activeElement.id,'activity-search')
+    assert.deepEqual(displayedActivities(sut),ids)
+    await sut.click('Limpar filtros')
+    assert.ok(displayedActivities(sut).includes('unknown'))
+    assert.ok(!displayedActivities(sut).includes('archived'))
+  }
+  await sut.navigate('projects')
+  const picker=sut.document.querySelector('#project');picker.value='other';picker.onchange()
+  assert.equal(sut.document.querySelector('[data-station=implementation] .bay-count').textContent,'1')
+  assert.equal(sut.document.querySelector('[data-station=review] .bay-count').textContent,'0')
+  assert.equal(sut.document.querySelector('.project-card.selected').dataset.projectId,'other')
+  assert.ok(sut.calls.every(call=>call.command==='overview'))
+})
+
+function assertOtherProjectSelected(sut,station,select){
+  assert.equal(sut.document.querySelector('#project').value,'other')
+  assert.equal(sut.dom.window.localStorage.getItem('engineer-project'),'other')
+  assert.equal(sut.document.querySelector('.floor-heading p').textContent,'Other')
+  assert.equal(sut.document.querySelector('.project-card.selected').dataset.projectId,'other')
+  assert.equal(sut.document.querySelector('[data-project-id=project] [data-select-project]').disabled,false)
+  assert.equal(select.disabled,true)
+  assert.equal(station.isConnected,true)
+  assert.equal(station.disabled,false)
+  assert.equal(station.querySelector('.bay-count').textContent,'2')
+  assert.match(station.getAttribute('aria-label'),/Other.*Atividades abertas 2/)
+}
+
+for (const outcome of ['delayed','failed']) test('project card selection synchronizes stations with a '+outcome+' overview', async t => {
+  let overview={projects:[],workspaces:[],tasks:[]}
+  const sut=await makeSut(t,{commands:{overview:()=>overview}})
+  sut.state.projects.push({...sut.state.projects[0],id:'other',name:'Other'})
+  const item=(id,projectId)=>({...sut.task,id,objectiveId:id,projectId,status:'draft',progress:null})
+  sut.state.tasks=[item('first','project'),item('second','other'),item('third','other')]
+  overview=sut.state
+  await sut.navigate('projects')
+  const station=sut.document.querySelector('#production-floor [data-station=implementation]')
+  const select=sut.document.querySelector('[data-project-id=other] [data-select-project]')
+  assert.equal(station.querySelector('.bay-count').textContent,'1')
+  assert.match(station.getAttribute('aria-label'),/Fixture project/)
+  const pending=Promise.withResolvers()
+  overview=pending.promise
+  const previousCalls=sut.calls.length
+  const selection=select.onclick()
+  assert.equal(sut.calls.length,previousCalls+1)
+  assert.equal(sut.calls.at(-1).command,'overview')
+  assertOtherProjectSelected(sut,station,select)
+  if(outcome==='failed'){
+    pending.reject(new Error('Overview unavailable'))
+    await selection
+    assert.equal(sut.document.querySelector('#notice').hidden,false)
+    assertOtherProjectSelected(sut,station,select)
+  }
+  await station.onclick()
+  assert.equal(sut.dom.window.location.hash,'#tasks')
+  assert.deepEqual(displayedActivities(sut),['second','third'])
+  if(outcome==='delayed'){
+    pending.resolve({...sut.state,tasks:[]})
+    await selection
+    assert.deepEqual(displayedActivities(sut),['second','third'])
+    assert.equal(sut.document.activeElement.id,'activity-search')
+    assert.equal(sut.document.querySelector('#notice').hidden,true)
+  }
+  assert.ok(sut.calls.every(call=>call.command==='overview'))
+})
+
+test('floor polling updates the final running activity without closing project options or moving focus', async t => {
+  const sut=await makeSut(t)
+  Object.assign(sut.task,{status:'running',progress:null});sut.state.tasks=[sut.task]
+  await sut.navigate('projects')
+  const options=sut.document.querySelector('.project-card details');assert.equal(options.open,false)
+  options.open=true
+  const action=options.querySelector('button');action.focus()
+  const build=sut.document.querySelector('[data-station=implementation]')
+  assert.equal(build.dataset.state,'running')
+  Object.assign(sut.task,{status:'ready_for_manual_review',stage:'done'})
+  await sut.timers[0]()
+  assert.equal(build.dataset.state,'idle')
+  assert.equal(sut.document.querySelector('[data-station=review] .bay-count').textContent,'1')
+  assert.equal(sut.document.activeElement,action);assert.equal(options.open,true)
+  assert.equal(sut.document.querySelector('#attention-status').classList.contains('visually-hidden'),true)
+  assert.equal(sut.document.querySelector('#attention-summary').textContent,'1 atividade precisa de atenção')
+  sut.task.status='completed';await sut.timers[0]()
+  assert.equal(sut.document.querySelector('[data-station=review] .bay-count').textContent,'0')
+  assert.equal(sut.document.querySelector('#attention').hidden,true)
+})
+
+test('preserved project cards open current settings and retain the recipe digest displayed at opening', async t => {
+  const sut=await makeSut(t,{commands:{'project.test-recipes':input=>{
+    if(input.expectedDigest!==sut.state.projects[1].testRecipesDigest)throw new Error('Recipe digest changed')
+    return input
+  }}})
+  const other={...sut.state.projects[0],id:'other',name:'Other',baseBranch:'old',autoConduct:false,testRecipesDigest:'old-digest'}
+  sut.state.projects.push(other)
+  sut.state.tasks=[{...sut.task,status:'running',progress:null}]
+  await sut.navigate('projects')
+  const options=sut.document.querySelector('[data-project-id=other] details')
+  options.open=true
+  const action=label=>[...options.querySelectorAll('button')].find(node=>node.textContent===label)
+  const field=name=>sut.document.querySelector('#dialog [name='+name+']')
+  const configure=action('Configurar')
+  configure.focus()
+  sut.state.projects[1]={...other,baseBranch:'current',autoConduct:true,model:'current-model',skills:{plan:'current-plan'},
+    testRecipes:{typecheck:{command:'node',args:['current.mjs']}},testRecipesDigest:'displayed-digest'}
+  await sut.timers[0]()
+  assert.equal(sut.document.activeElement,configure)
+  assert.equal(options.open,true)
+  await configure.onclick()
+  assert.equal(field('baseBranch').value,'current')
+  assert.equal(field('autoConduct').checked,true)
+  assert.equal(field('model').value,'current-model')
+  assert.deepEqual(JSON.parse(field('skills').value),{plan:'current-plan'})
+  sut.document.querySelector('#dialog').close()
+  await action('Receitas de validação').onclick()
+  assert.equal(field('typecheckEnabled').checked,true)
+  assert.equal(field('typecheckCommand').value,'node')
+  assert.deepEqual(JSON.parse(field('typecheckArgs').value),['current.mjs'])
+  sut.state.projects[1]={...sut.state.projects[1],testRecipesDigest:'newer-digest'}
+  await sut.timers[0]()
+  await sut.click('Salvar receitas')
+  const saved=sut.calls.find(call=>call.command==='project.test-recipes').input
+  assert.equal(saved.id,'other')
+  assert.equal(saved.expectedDigest,'displayed-digest')
+  assert.equal(sut.document.querySelector('#dialog').open,true)
+  assert.ok(sut.document.querySelector('[data-action-error]'))
+  assert.equal(sut.document.querySelector('#project').value,'project')
+  assert.equal(sut.calls.some(call=>call.command==='project.save'),false)
+})
+
+test('starting and cancelling a custom flow synchronizes the floor with its owning project', async t => {
+  const activity={id:'inspect',label:'Inspect',target:'read',steps:[{stage:'review',label:'Review',mode:'read'}]}
+  const sut=await makeSut(t,{commands:{'project.custom-activities':input=>({
+    projectId:input.id,skills:[],stageBindings:{},customActivities:[activity],builtInStages:[{id:'review',label:'Review',mode:'read'}],
+  })}})
+  sut.state.projects.push({...sut.state.projects[0],id:'other',name:'Other',customActivities:[activity]})
+  const item=(id,projectId)=>({...sut.task,id,objectiveId:id,projectId,status:'draft',progress:null})
+  sut.state.tasks=[item('first','project'),item('second','other'),item('third','other')]
+  await sut.navigate('projects')
+  const station=sut.document.querySelector('#production-floor [data-station=implementation]')
+  assert.equal(station.querySelector('.bay-count').textContent,'1')
+  const options=sut.document.querySelector('[data-project-id=other] details')
+  options.open=true
+  await [...options.querySelectorAll('button')].find(node=>node.textContent==='Skills e fluxos').onclick()
+  await sut.click('Iniciar')
+  const dialog=sut.document.querySelector('#dialog')
+  assert.equal(dialog.open,true)
+  assert.equal(dialog.querySelector('[name=profile]').value,'custom:inspect')
+  const select=sut.document.querySelector('[data-project-id=other] [data-select-project]')
+  assertOtherProjectSelected(sut,station,select)
+  const goal=dialog.querySelector('[name=goal]')
+  goal.value='Keep this draft'
+  goal.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  await sut.timers[0]()
+  assert.equal(dialog.querySelector('[name=goal]'),goal)
+  assert.equal(goal.value,'Keep this draft')
+  assert.match(station.getAttribute('aria-label'),/Other/)
+  dialog.close()
+  assert.equal(options.open,true)
+  assert.equal(station.isConnected,true)
+  await station.onclick()
+  assert.deepEqual(displayedActivities(sut),['second','third'])
+  assert.ok(sut.calls.every(call=>['overview','project.custom-activities'].includes(call.command)))
+})
+
+test('search combines immediate literal titles and debounced goal IDs with status and station filters', async t => {
+  const sut=await makeSut(t,{commands:{'task.search-goals':()=>({ids:['title','goal','archive','foreign','review']})}})
+  const item=(id,title,extra={})=>({...sut.task,id,title,objectiveId:id,status:'draft',progress:null,...extra})
+  sut.state.tasks=[item('title','<img src=x> Needle'),item('goal','Goal only',{status:'queued'}),
+    item('archive','Past',{organization:{state:'archived'}}),item('review','Review',{stage:'review'}),item('foreign','Needle',{projectId:'other'})]
+  await sut.navigate('projects')
+  await sut.document.querySelector('[data-station=implementation]').onclick()
+  const clock=searchClock(sut)
+  const reset=sut.document.querySelector('#reset-activity-filters')
+  reset.focus()
+  assert.equal(sut.document.activeElement,reset)
+  reset.dispatchEvent(new sut.dom.window.KeyboardEvent('keydown',{key:'/',bubbles:true,cancelable:true}))
+  assert.equal(sut.document.activeElement.id,'activity-search')
+  clock.type('n');clock.type('ne');const field=clock.type(' Needle ')
+  field.setSelectionRange(2,4)
+  assert.equal(field.maxLength,200)
+  assert.deepEqual(displayedActivities(sut),['title'])
+  assert.equal(sut.document.querySelector('#activity-list img'),null)
+  assert.equal(sut.document.querySelector('#activity-list [data-activity-id="title"] h3').textContent,'<img src=x> Needle')
+  assert.match(sut.document.querySelector('#search-status').textContent,/Buscando/)
+  assert.equal(sut.calls.some(call=>call.command==='task.search-goals'),false)
+  await clock.run()
+  assert.deepEqual(displayedActivities(sut),['goal','title'])
+  assert.equal(sut.document.querySelector('[data-filter=all]').textContent,'Todas (2)')
+  assert.equal(sut.document.querySelector('[data-filter=running]').textContent,'Em andamento (1)')
+  assert.deepEqual(sut.calls.filter(call=>call.command==='task.search-goals').map(call=>call.input),[{projectId:'project',query:'Needle'}])
+  assert.equal(sut.document.activeElement,field);assert.equal(field.selectionStart,2);assert.equal(field.selectionEnd,4)
+  await sut.document.querySelector('[data-filter=running]').onclick()
+  assert.deepEqual(displayedActivities(sut),['goal'])
+  await sut.timers[0]();assert.equal(clock.size(),0)
+  await sut.document.querySelector('#station-filter').onclick()
+  await sut.document.querySelector('[data-filter=archived]').onclick()
+  assert.deepEqual(displayedActivities(sut),['archive'])
+  field.dispatchEvent(new sut.dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+  assert.equal(field.value,'');assert.equal(sut.document.activeElement,field)
+  assert.deepEqual(displayedActivities(sut),['goal','review','title'])
+  assert.ok(sut.calls.every(call=>['overview','task.search-goals'].includes(call.command)))
+})
+
+test('activity search scans groups once and preserves their order, focus and earlier attempts', async t => {
+  const sut=await makeSut(t,{commands:{'task.search-goals':()=>({ids:[]})}})
+  const item=(id,title,extra={})=>({...sut.task,id,title,objectiveId:id,status:'draft',progress:null,...extra})
+  sut.state.tasks=[
+    item('current','Build continuation',{objectiveId:'previous',parentTaskId:'previous'}),
+    item('independent','Build independently'),
+    item('previous','Build earlier attempt'),
+    item('unrelated','Other work'),
+    item('archived','Build archived',{organization:{state:'archived'}}),
+  ]
+  await sut.navigate('tasks')
+  const clock=searchClock(sut)
+  const list=sut.document.querySelector('#activity-list')
+  const [shared,independent,unrelated]=list.children
+  const past=shared.querySelector('.previous-attempts')
+  past.open=true
+  const scans=t.mock.method(list.children,Symbol.iterator)
+  const assertFilteredGroups=()=>{
+    assert.ok(scans.mock.callCount()<=1,'Search should enumerate existing groups at most once per update')
+    assert.equal(list.children.length,2)
+    assert.equal(list.children[0],shared)
+    assert.equal(list.children[1],independent)
+    assert.equal(unrelated.isConnected,false)
+    assert.deepEqual(displayedActivities(sut),['current','independent','previous'])
+  }
+  clock.type('Build')
+  assertFilteredGroups()
+  assert.equal(past.querySelector('[data-activity-id]').dataset.activityId,'previous')
+  const open=shared.querySelector('[data-activity-id=current] [data-card-action=open]')
+  open.focus()
+  scans.mock.resetCalls()
+  await clock.run()
+  assertFilteredGroups()
+  assert.equal(sut.document.activeElement,open)
+  assert.equal(shared.querySelector('.previous-attempts'),past)
+  assert.equal(past.open,true)
+  await sut.document.querySelector('[data-filter=archived]').onclick()
+  assert.deepEqual(displayedActivities(sut),['archived'])
+})
+
+test('goal-only matches retain keyboard focus during refresh and return it to search when removed', async t => {
+  let ids=['first']
+  const sut=await makeSut(t,{commands:{'task.search-goals':()=>({ids})}})
+  const item=id=>({...sut.task,id,title:id,objectiveId:id,status:'draft',progress:null})
+  sut.state.tasks=[item('first')]
+  await sut.navigate('projects')
+  await sut.document.querySelector('[data-station=implementation]').onclick()
+  const clock=searchClock(sut)
+  const input=clock.type('goal-only')
+  await clock.run()
+  const open=id=>sut.document.querySelector('[data-activity-id='+id+'] [data-card-action=open]')
+  const first=open('first')
+  first.focus()
+  assert.equal(sut.document.activeElement,first)
+  sut.state.tasks.push(item('second'))
+  ids=['first','second']
+  await sut.timers[0]()
+  assert.equal(clock.size(),1)
+  assert.equal(sut.document.querySelector('#activity-list').getAttribute('aria-busy'),'true')
+  assert.deepEqual(displayedActivities(sut),['first'])
+  assert.equal(sut.document.activeElement,first)
+  await clock.run()
+  assert.deepEqual(displayedActivities(sut),['first','second'])
+  assert.equal(sut.document.activeElement,open('first'))
+  sut.state.tasks[0].stage='review'
+  await sut.timers[0]()
+  assert.equal(clock.size(),0)
+  assert.deepEqual(displayedActivities(sut),['second'])
+  assert.equal(sut.document.activeElement,input)
+  open('second').focus()
+  sut.state.tasks.pop()
+  ids=['first']
+  await sut.timers[0]()
+  assert.equal(clock.size(),1)
+  assert.deepEqual(displayedActivities(sut),[])
+  assert.equal(sut.document.activeElement,input)
+  await clock.run()
+  assert.equal(sut.document.activeElement,input)
+  assert.equal(input.value,'goal-only')
+  assert.ok(sut.calls.every(call=>['overview','task.search-goals'].includes(call.command)))
+})
+
+test('failed goal refresh removes previous goal matches and preserves local title results', async t => {
+  let available=true
+  const sut=await makeSut(t,{commands:{'task.search-goals':()=>{
+    if(!available)throw new Error('Search unavailable')
+    return {ids:['goal']}
+  }}})
+  const item=(id,title)=>({...sut.task,id,title,objectiveId:id,status:'draft',progress:null})
+  sut.state.tasks=[item('goal','First'),item('title','Needle')]
+  await sut.navigate('tasks')
+  const clock=searchClock(sut)
+  const input=clock.type('needle')
+  await clock.run()
+  sut.document.querySelector('[data-activity-id=goal] [data-card-action=open]').focus()
+  available=false
+  sut.state.tasks.push(item('new','New'))
+  await sut.timers[0]()
+  assert.deepEqual(displayedActivities(sut),['goal','title'])
+  await clock.run()
+  assert.deepEqual(displayedActivities(sut),['title'])
+  assert.equal(sut.document.activeElement,input)
+  assert.match(sut.document.querySelector('#search-status').textContent,/Busca por objetivo indisponível/)
+  clock.type('different')
+  assert.deepEqual(displayedActivities(sut),[])
+})
+
+test('goal search ignores older requests after edits, resets, navigation and project switches', async t => {
+  const waiting=[]
+  const sut=await makeSut(t,{commands:{'task.search-goals':()=>new Promise(resolve=>waiting.push(resolve))}})
+  sut.state.projects.push({...sut.state.projects[0],id:'other',name:'Other'})
+  sut.state.tasks=['first','second','third'].map(id=>({...sut.task,id,objectiveId:id,title:id,status:'draft',progress:null}))
+  sut.state.tasks.push({...sut.state.tasks[0],id:'other-task',projectId:'other'})
+  await sut.navigate('tasks');const clock=searchClock(sut)
+  clock.type('old');const old=clock.run()
+  clock.type('new');const current=clock.run()
+  waiting[1]({ids:['second']});await current
+  waiting[0]({ids:['first']});await old
+  assert.deepEqual(displayedActivities(sut),['second'])
+  clock.type('clear');const cleared=clock.run();await sut.click('Limpar filtros')
+  waiting[2]({ids:['first']});await cleared
+  assert.equal(displayedActivities(sut).length,3)
+  clock.type('leave');const left=clock.run();await sut.navigate('projects')
+  waiting[3]({ids:['first']});await left
+  assert.equal(sut.document.querySelector('#activity-list'),null)
+  await sut.navigate('tasks');clock.type('switch');const switched=clock.run()
+  const picker=sut.document.querySelector('#project');picker.value='other';picker.onchange()
+  waiting[4]({ids:['first']});await switched
+  assert.deepEqual(displayedActivities(sut),['other-task'])
+  assert.equal(sut.document.querySelector('#activity-search').value,'')
+  assert.equal(clock.size(),0)
+})
+
+test('search discards older server progress when only the activity attempt changes',async t=>{
+  const sut=await makeSut(t,{commands:{
+    'task.inspect':()=>({task:sut.task,proposals:[],events:[
+      {type:'stage_started',at:'2026-12-10T00:00:00Z',data:{stage:'execute'}},
+      {type:'model',at:'2026-12-10T00:00:01Z',data:{type:'activity',itemType:'command_execution'}},
+    ]}),
+    'task.search-goals':()=>{throw new Error('Unknown application command.')},
+  }})
+  Object.assign(sut.task,{status:'running',updatedAt:'2026-12-10T00:00:01Z'})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await new Promise(resolve=>setImmediate(resolve))
+  const detail=()=>sut.document.querySelector('#activity-list [data-activity-id="task"] .activity-next').textContent
+  assert.match(detail(),/Comando · início registrado/)
+  const beforeSearch=sut.calls.length
+  const clock=searchClock(sut)
+  clock.type('fixture');await clock.run()
+  assert.match(detail(),/Comando · início registrado/)
+  sut.task.attempts++
+  await sut.timers[0]()
+  assert.deepEqual(displayedActivities(sut),['task'])
+  assert.match(detail(),/Trabalho em andamento · nenhuma ação necessária/)
+  assert.doesNotMatch(detail(),/Comando · início registrado/)
+  assert.equal(sut.calls.slice(beforeSearch).some(call=>['task.inspect','task.progress'].includes(call.command)),false)
+})
+
+for (const locale of ['pt-BR','en']) test('search keeps title matches on an older server and refreshes only changed activity sets in '+locale, async t => {
+  const sut=await makeSut(t,{state:{settings:{concurrency:2,locale}},commands:{'task.search-goals':()=>{throw new Error('Unknown application command.')}}})
+  sut.state.tasks=[{...sut.task,status:'draft',progress:null}]
+  await sut.navigate('tasks');const clock=searchClock(sut)
+  const input=clock.type('fixture');await clock.run()
+  assert.equal(input.labels[0].firstChild.textContent,locale==='en'?'Search by title or goal':'Buscar por título ou objetivo')
+  assert.deepEqual(displayedActivities(sut),['task'])
+  assert.match(sut.document.querySelector('#search-status').textContent,locale==='en'?/Goal search unavailable/:/Busca por objetivo indisponível/)
+  await sut.timers[0]();assert.equal(clock.size(),0)
+  sut.state.tasks[0].updatedAt='2026-12-10T00:00:00Z';await sut.timers[0]();assert.equal(clock.size(),0)
+  sut.state.tasks.push({...sut.task,id:'new',title:'New',status:'running'})
+  await sut.timers[0]();assert.equal(clock.size(),1);await clock.run()
+  clock.type('nothing');await clock.run()
+  assert.match(sut.document.querySelector('#activity-list').textContent,locale==='en'?/No results/:/Nenhum resultado/)
+  clock.type('   ');assert.equal(clock.size(),0);assert.equal(displayedActivities(sut).length,2)
+  assert.equal(sut.calls.some(call=>['task.inspect','task.progress'].includes(call.command)),false)
+})
+
+for(const locale of ['pt-BR','en']){
+  const en=locale==='en'
+  test('plan approval preserves distinct literal paths and the displayed digest in '+locale,async t=>{
+    const paths=['Configurar','Configure']
+    const sut=await makeSut(t,{state:{settings:{concurrency:2,locale}},commands:{
+      'task.approve-plan':()=>({}),
+    }})
+    Object.assign(sut.task,{status:'awaiting_plan_approval',stage:'plan',plan:{digest:'shown-plan',paths},proposalIds:[],progress:null})
+    sut.proposal.status='applied'
+    sut.state.tasks=[sut.task]
+    await sut.navigate('tasks')
+    await sut.click(en?'Open activity':'Abrir atividade')
+    assert.equal(sut.document.documentElement.lang,locale)
+    const panel=sut.document.querySelector('#dialog [data-next-action]')
+    assert.deepEqual([...panel.querySelectorAll(':scope > h4 + ul > li')].map(node=>node.textContent),paths)
+    assert.equal(sut.calls.some(call=>call.command==='task.approve-plan'),false)
+    sut.task.plan.digest='new-server-plan'
+    const note=panel.querySelector('[name=planApprovalNote]')
+    note.value='Approve the two displayed paths'
+    await sut.click('Aprovar este plano')
+    assert.deepEqual(sut.calls.filter(call=>call.command==='task.approve-plan').map(call=>call.input),[{
+      id:sut.task.id,digest:'shown-plan',note:'Approve the two displayed paths',
+    }])
+  })
+
+  test('commit approval preserves distinct literal paths and the displayed digest in '+locale,async t=>{
+    const paths=['Configurar','Configure']
+    const delivery={id:'delivery',status:'pending',digest:'shown-commits',groups:[{message:'fix: preserve paths',paths}],excluded:[]}
+    const sut=await makeSut(t,{state:{settings:{concurrency:2,locale}},commands:{
+      'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'/instructions'},deliveries:[delivery]}),
+      'git.commit':()=>({}),
+    }})
+    Object.assign(sut.task,{status:'ready_for_manual_review',stage:'done',target:'workspace',progress:null})
+    sut.state.tasks=[sut.task]
+    await sut.navigate('tasks')
+    await sut.click(en?'Open activity':'Abrir atividade')
+    assert.equal(sut.document.documentElement.lang,locale)
+    const panel=sut.document.querySelector('#dialog [data-commit-plan]')
+    panel.querySelector('ol > li > details').open=true
+    assert.deepEqual([...panel.querySelectorAll('ul > li.path')].map(node=>node.textContent),paths)
+    assert.equal(sut.calls.some(call=>call.command==='git.commit'),false)
+    delivery.digest='new-server-commits'
+    panel.querySelector('[name=commitApprovalNote]').value='Approve the displayed commit group'
+    await sut.click(en?'Approve commits & hooks':'Aprovar commits e hooks')
+    assert.deepEqual(sut.calls.filter(call=>call.command==='git.commit').map(call=>call.input),[{
+      id:'delivery',digest:'shown-commits',hooksAuthorized:true,note:'Approve the displayed commit group',
+    }])
+  })
+}
+
+for(const locale of ['pt-BR','en'])test('proposal paths and file contents remain literal in '+locale,async t=>{
+  const en=locale==='en'
+  const sut=await makeSut(t,{state:{settings:{concurrency:2,locale}},commands:{
+    'proposal.hunks':()=>[{path:'Configurar',hunks:[{beforeStart:0,removed:1,afterStart:0,added:1}]},
+      {path:'markup.txt',wholeFile:true},{path:'empty.txt',wholeFile:true}],
+  }})
+  sut.proposal.changes=[
+    {path:'Configurar',before:'Configure',after:'Configurar'},
+    {path:'markup.txt',before:null,after:'<img src=x>\r\nDiff pronto para aprovação\n'},
+    {path:'empty.txt',before:'',after:null},
+  ]
+  sut.task.progress={pendingFiles:3}
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.click(en?'Review changes':'Revisar alterações')
+  const card=sut.document.querySelector('#dialog .proposal')
+  const files=[...card.querySelectorAll('details')].filter(node=>node.querySelector('.split'))
+  assert.equal(files.length,3)
+  files[0].open=true
+  assert.equal(files[0].querySelector('summary').textContent,'Configurar')
+  assert.equal(files[0].querySelector('.before').textContent,'Configure')
+  assert.equal(files[0].querySelector('.after').textContent,'Configurar')
+  assert.equal(files[1].querySelector('.before').textContent,en?'(new file)':'(arquivo novo)')
+  assert.equal(files[1].querySelector('.after').textContent,sut.proposal.changes[1].after)
+  assert.equal(files[1].querySelector('img'),null)
+  assert.equal(files[2].querySelector('.before').textContent,'')
+  assert.equal(files[2].querySelector('.after').textContent,en?'(delete file)':'(excluir arquivo)')
+  await sut.click(en?'Edit diff':'Editar diff')
+  const editor=sut.document.querySelector('#dialog [name=content]')
+  assert.equal(editor.parentElement.firstChild.textContent,'Configurar')
+  assert.equal(editor.value,'Configurar')
+  sut.document.querySelector('#dialog').close()
+  await sut.click(en?'Review changes':'Revisar alterações')
+  await sut.click(en?'Review hunks':'Revisar por trecho')
+  assert.equal(sut.document.querySelector('#dialog h3.path').textContent,'Configurar')
+  assert.equal(sut.document.querySelector('#dialog .diff-removed').textContent,'− Configure')
+  assert.equal(sut.document.querySelector('#dialog .diff-added').textContent,'+ Configurar')
+  assert.match(sut.document.querySelector('#dialog .proposal-lines').parentElement.parentElement.textContent,/Diff pronto para aprovação/)
+  assert.equal(sut.calls.find(call=>call.command==='proposal.hunks').input.digest,'reviewed-digest')
+  assert.equal(sut.calls.some(call=>['proposal.decide','proposal.revise'].includes(call.command)),false)
+})
+
+test('a station opens the reviewed proposal without approving it or refreshing its displayed digest',async t=>{
+  const sut=await makeSut(t)
+  sut.task.progress={pendingFiles:1};sut.state.tasks=[sut.task]
+  await sut.navigate('projects');await sut.document.querySelector('[data-station=implementation]').onclick()
+  await sut.click('Revisar alterações')
+  assert.equal(sut.calls.some(call=>call.command==='proposal.decide'),false)
+  sut.proposal.digest='new-server-digest'
+  sut.document.querySelector('[name=proposalNote]').value='Review the displayed version'
+  await sut.click('Aprovar e aplicar')
+  assert.deepEqual(sut.calls.find(call=>call.command==='proposal.decide').input,{id:'proposal',decision:'approve',digest:'reviewed-digest',note:'Review the displayed version'})
+})
+
 test('project screen displays the selected instruction source without running any task', async t => {
   const sut = await makeSut(t)
   assert.match(sut.document.querySelector('#view').textContent, /current-instructions/)
@@ -1413,6 +1968,40 @@ test('global attention includes actionable states across projects and excludes i
   assert.equal(panel.hidden,true);assert.equal(sut.document.title,'Engineer Factory')
 })
 
+for(const locale of ['pt-BR','en'])test('attention, search, groups and inspection preserve literal activity identities in '+locale,async t=>{
+  const sut=await makeSut(t,{state:{settings:{concurrency:2,locale}}})
+  const en=locale==='en'
+  sut.state.projects[0].name='Projetos'
+  Object.assign(sut.task,{title:'Configurar',status:'draft',progress:null,proposalIds:[]})
+  sut.state.tasks=[sut.task,{...sut.task,id:'second',objectiveId:'second',title:'Configure',organization:{state:'active',group:'Selecionar'}}]
+  await sut.navigate('tasks')
+  const rows=[...sut.document.querySelectorAll('#attention-list .attention-item')]
+  assert.deepEqual(rows.map(row=>row.querySelector('small').textContent),['Projetos','Projetos'])
+  assert.deepEqual(rows.map(row=>row.querySelector('strong').textContent),['Configurar','Configure'])
+  for(const [index,task] of sut.state.tasks.entries()){
+    const open=rows[index].querySelector('[data-attention-task]')
+    assert.equal(open.dataset.attentionTask,task.id)
+    assert.equal(open.textContent,en?'Open':'Ver pendência')
+    assert.equal(open.getAttribute('aria-label'),(en?'Open activity':'Abrir atividade')+': '+task.title+' · Projetos')
+    const card=sut.document.querySelector('[data-activity-id="'+task.id+'"]')
+    assert.equal(card.querySelector('h3').textContent,task.title)
+    assert.equal(card.closest('[data-activity-group]').firstChild.textContent,index?'Selecionar':'Configurar')
+  }
+  const clock=searchClock(sut)
+  clock.type('Configurar')
+  assert.deepEqual(displayedActivities(sut),['task'])
+  assert.equal(sut.document.querySelector('#activity-list .activity-card h3').textContent,'Configurar')
+  sut.document.querySelector('#attention-details').open=true
+  await rows[0].querySelector('[data-attention-task]').onclick()
+  assert.equal(clock.size(),0)
+  const dialog=sut.document.querySelector('#dialog')
+  assert.equal(dialog.open,true)
+  assert.equal(dialog.dataset.taskId,'task')
+  assert.equal(dialog.querySelector('h2').textContent,'Configurar')
+  assert.deepEqual(sut.calls.filter(call=>call.command==='task.inspect').map(call=>call.input.id),['task'])
+  assert.ok(sut.calls.every(call=>['overview','task.inspect'].includes(call.command)))
+})
+
 test('global attention opens the correct project and task without starting or approving anything',async t=>{
   const sut=await makeSut(t)
   sut.state.projects.push({...sut.state.projects[0],id:'other',name:'Other project'})
@@ -2280,6 +2869,69 @@ test('generated artifact approval shows the actual bytes and keeps its generated
   await sut.click('Aprovar e registrar geração')
   const approved=sut.calls.find(call=>call.command==='artifact.path-approve').input
   assert.equal(approved.path,'actual.sql');assert.equal(approved.reservedPath,'reserved.sql');assert.equal(approved.digest,'artifact-digest')
+})
+
+for(const outcome of ['registered','new','failed','closed','missing'])test('repository preparation waits for a current overview before switching projects: '+outcome,async t=>{
+  let readOverview=()=>({projects:[],workspaces:[],tasks:[]})
+  const sut=await makeSut(t,{commands:{overview:()=>readOverview(),'project.prepare':()=>({id:'other'})}})
+  const other={...sut.state.projects[0],id:'other',name:'Other',repository:'/fixture/other'}
+  const item=(id,projectId)=>({...sut.task,id,objectiveId:id,projectId,status:'draft',progress:null})
+  sut.state.tasks=[item('first','project')]
+  const registerOther=()=>{
+    sut.state.projects.push(other)
+    sut.state.tasks.push(item('second','other'),item('third','other'))
+  }
+  if(['registered','failed','closed'].includes(outcome))registerOther()
+  readOverview=()=>sut.state
+  await sut.navigate('projects')
+  const picker=sut.document.querySelector('#project')
+  picker.value='project'
+  picker.onchange()
+  const station=()=>sut.document.querySelector('#production-floor [data-station=implementation]')
+  const assertOriginal=()=>{
+    assert.equal(picker.value,'project')
+    assert.equal(sut.dom.window.localStorage.getItem('engineer-project'),'project')
+    assert.equal(sut.document.querySelector('.floor-heading p').textContent,'Fixture project')
+    assert.equal(sut.document.querySelector('.project-card.selected').dataset.projectId,'project')
+    assert.equal(station().querySelector('.bay-count').textContent,'1')
+    assert.match(station().getAttribute('aria-label'),/Fixture project/)
+  }
+  await sut.click('Adicionar projeto')
+  const dialog=sut.document.querySelector('#dialog')
+  const repository=dialog.querySelector('[name=repository]')
+  repository.value=other.repository
+  const requested=Promise.withResolvers(),pending=Promise.withResolvers()
+  readOverview=()=>{requested.resolve();return pending.promise}
+  const preparation=sut.click('Preparar este repositório para a Factory')
+  await requested.promise
+  assertOriginal()
+  assert.equal(dialog.querySelector('[name=repository]'),repository)
+  assert.equal(dialog.querySelector('[name=profile]'),null)
+  if(outcome==='closed')dialog.close()
+  if(outcome==='new')registerOther()
+  if(outcome==='failed')pending.reject(new Error('Overview unavailable'))
+  else pending.resolve(sut.state)
+  await preparation
+  const success=['registered','new'].includes(outcome)
+  if(success){
+    assertOtherProjectSelected(sut,station(),sut.document.querySelector('[data-project-id=other] [data-select-project]'))
+    assert.equal(dialog.open,true)
+    assert.match(dialog.querySelector('h2').textContent,/Other/)
+    assert.equal(dialog.querySelector('[name=profile]').value,'onboarding')
+  }else{
+    assertOriginal()
+    assert.equal(dialog.open,outcome!=='closed')
+    assert.equal(dialog.querySelector('[name=profile]'),null)
+    if(dialog.open){
+      assert.ok(dialog.querySelector('[data-action-error]'))
+      assert.equal(repository.value,other.repository)
+      if(outcome==='missing')assert.equal(sut.document.activeElement,repository)
+    }else assert.equal(sut.document.querySelector('#notice').hidden,true)
+  }
+  if(dialog.open)dialog.close()
+  await station().onclick()
+  assert.deepEqual(displayedActivities(sut),success?['second','third']:['first'])
+  assert.ok(sut.calls.every(call=>['overview','project.prepare'].includes(call.command)))
 })
 
 test('first-use button opens an onboarding request for the registered checkout', async t => {

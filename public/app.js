@@ -1,4 +1,6 @@
-let activityFilter = 'all'
+let activityFilter = 'all', stationFilter = '', activityQuery = ''
+let goalSearch = null
+const productionStations = [['planning','Planejamento'],['implementation','Implementação'],['review','Revisão']]
 let connectionModeChoice = null
 let token, data, selected = localStorage.getItem('engineer-project') || '', currentTask = null
 const view = document.querySelector('#view'), dialog = document.querySelector('#dialog'), content = document.querySelector('#dialog-content')
@@ -10,6 +12,37 @@ let locale = localStorage.getItem(LOCALE_KEY) === 'en' ? 'en' : 'pt-BR'
 const reasoningOptions = ['none','minimal','low','medium','high','xhigh','max','ultra','persistent'].map(id=>({id,label:id}))
 const effortHelp = 'Codex, Gemini e Claude aceitam low, medium, high, xhigh e max. Só o Codex aceita minimal, ultra e persistent. Só o Gemini aceita none. A Factory omite o esforço para o padrão do executor, valores sem suporte e o endpoint compatível.'
 const EN_MAP = {
+  'Linha de produção':'Production floor','Projetos cadastrados':'Registered projects',
+  'Conecte seu primeiro projeto':'Connect your first project','Sem projeto ativo':'No active project',
+  'Aguardando trabalho':'Idle','Em espera':'Waiting','Em execução':'Running','Na fila de execução':'Queued',
+  'Atividades abertas':'Open activities','Opções do projeto':'Project options',
+  'Selecionado':'Selected','Selecionar':'Select','Configurar':'Configure','Verificar configuração':'Check setup',
+  'REPOSITÓRIO':'REPOSITORY','FONTE DE INSTRUÇÕES':'INSTRUCTION SOURCE',
+  'Novos ambientes: .worktrees/ neste projeto':'New workspaces: .worktrees/ in this project',
+  'Novos ambientes: clones privados do Engineer Factory':'New workspaces: private Engineer Factory clones',
+  'Projeto indisponível':'Unavailable project','Worktree precisa de atenção':'Worktree needs attention',
+  'Confirmar preparação manual':'Confirm manual setup',
+  'O ambiente foi preservado após uma preparação incompleta. Confira o Git e conclua o bootstrap no editor ou terminal.':'The workspace was preserved after incomplete setup. Check Git and finish setup in your editor or terminal.',
+  'Buscar por título ou objetivo':'Search by title or goal','Limpar filtros':'Reset filters',
+  'Filtrar atividades':'Filter activities','Atividades do projeto':'Project activities',
+  'Buscando nos objetivos…':'Searching goals…','Busca por objetivo indisponível. Exibindo títulos.':'Goal search unavailable. Showing title matches.',
+  'Nenhum resultado':'No results','Tente outro termo ou limpe os filtros.':'Try a different term or reset the filters.',
+  'Nenhuma atividade aberta nesta estação':'No open activities at this station',
+  'Limpe os filtros para ver as outras estações e o histórico.':'Reset filters to see other stations and history.',
+  'Remover estação':'Remove station','Abrir atividades':'Open activities','Resultados':'Results',
+  'Atividade encerrada · consulte o histórico':'Closed activity · see history',
+  'Decida sobre a documentação para continuar':'Decide on documentation to continue',
+  'Confira a divisão sugerida e decida':'Review the suggested split and decide',
+  'Continue pelas partes abaixo':'Continue with the parts below','Tudo pronto para começar':'Ready to start',
+  'Trabalho em andamento · nenhuma ação necessária':'Work in progress · no action needed',
+  'Na fila · a execução continuará automaticamente':'Queued · execution will continue automatically',
+  'Responda para continuar':'Answer to continue',
+  'Decida como tratar os apontamentos':'Decide how to handle findings','Importe o arquivo gerado para continuar':'Import the generated file to continue',
+  'Confira e aprove a importação':'Review and approve the import','Resolva a pendência para continuar':'Resolve the pending item to continue',
+  'A execução falhou · confira o motivo e tente novamente':'Run failed · check the cause and retry',
+  'Resolva o bloqueio para retomar':'Resolve the blocker to resume','Retome de onde a atividade parou':'Resume where the activity stopped',
+  'Confira os arquivos e recupere a aplicação':'Check the files and recover the application',
+  'Atividade concluída':'Activity completed','Confira o que faltou na inspeção':'Review the incomplete inspection',
   'Copiado.':'Copied.',
   'Use Ctrl+C para copiar o texto selecionado.':'Use Ctrl+C to copy the selected text.',
   'Versões dos clientes':'Client versions',
@@ -238,9 +271,11 @@ function syncChromeLocale() {
   const navMap = en
     ? { '#projects':'Projects','#tasks':'Activities','#factory':'Factory Reviews','#improvements':'Factory Improvements','#connections':'Connections' }
     : { '#projects':'Projetos','#tasks':'Atividades','#factory':'Reviews da Factory','#improvements':'Melhorias do Engineer Factory','#connections':'Conexões' }
-  document.querySelectorAll('aside nav a').forEach(a => { const h = a.getAttribute('href'); if (navMap[h]) a.textContent = navMap[h] })
+  document.querySelector('aside nav').setAttribute('aria-label',en?'Main navigation':'Navegação principal')
+  document.querySelectorAll('aside nav a').forEach(a => { const h = a.getAttribute('href'); if (navMap[h]) a.querySelector('span').textContent = navMap[h] })
+  $('#attention').setAttribute('aria-label',en?'Attention across all projects':'Atenção em todos os projetos')
   const note = document.querySelector('.aside-note')
-  if (note) note.innerHTML = en ? 'Local execution<br>Project-owned rules<br>Human-gated decisions' : 'Execução local<br>Instruções por projeto<br>Decisões sob seu controle'
+  if (note) note.textContent = en ? 'Local execution\nProject-owned rules\nHuman decisions' : 'Execução local\nInstruções por projeto\nDecisões sob seu controle'
   const eyebrow = document.querySelector('header .eyebrow')
   if (eyebrow) eyebrow.textContent = en ? 'ENGINEERING CONTROL PLANE' : 'ESPAÇO DE ENGENHARIA'
   const pickerLabel = document.querySelector('label[for=project]')
@@ -289,8 +324,17 @@ function stageLabel(stage, taskOrSteps) {
   return stage || ''
 }
 function el(tag, text, className) { const node = document.createElement(tag); if (text !== undefined) node.textContent = tr(text); if (className) node.className = className; return node }
+function literal(tag, text, className) { return Object.assign(el(tag, undefined, className), {textContent:text}) }
 function append(parent, ...children) { children.filter(Boolean).forEach(child => parent.append(child)); return parent }
-function button(text, action, cls='') { const node=el('button',text,cls); node.type='button'; node.onclick=async()=>{if(node.disabled)return;node.disabled=true;pendingActions++;try{await guard(action)}finally{node.disabled=false;pendingActions--}}; return node }
+function button(text, action, cls='', disabledWhenIdle) {
+  const node=el('button',text,cls);node.type='button'
+  node.onclick=async()=>{
+    if(node.disabled)return
+    node.disabled=true;pendingActions++
+    try{await guard(action)}finally{pendingActions--;node.disabled=disabledWhenIdle?.()??false}
+  }
+  return node
+}
 function clearNotice() { const node=$('#notice');node.hidden=true;node.textContent='';content.querySelector('[data-action-error]')?.remove();content.querySelectorAll('[aria-invalid]').forEach(node=>{node.removeAttribute('aria-invalid');node.removeAttribute('aria-describedby')}) }
 function notice(message, error=false) { const node=$('#notice'); node.hidden=false; node.textContent=tr(message); node.className=error?'error':'' }
 function invalid(message, field) { const error=new Error(message);error.userMessage=message;error.field=field;throw error }
@@ -310,12 +354,35 @@ function choices(parent,label,items,values=[]) { const box=el('fieldset');box.ap
 async function api(command,input={}) { const page=viewGeneration,generation=modalGeneration;const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-Engineer-Token':token},body:JSON.stringify({command,input})}); const value=await response.json(); if(page!==viewGeneration||generation!==modalGeneration)throw new ObsoleteResponse(); if(!response.ok)throw new Error(value.error); return value }
 function field(parent,label,name,value='',type='text') { const node=el(type==='textarea'?'textarea':'input'); node.name=name; node.value=value; if(type!=='textarea')node.type=type; const wrapper=el('label',label); append(wrapper,node); parent.append(wrapper); return node }
 function select(parent,label,options,value='') { const wrapper=el('label',label),node=el('select'); options.forEach(item=>{const option=el('option',item.label);option.value=item.id;node.append(option)});node.value=value||options[0]?.id||'';append(wrapper,node);parent.append(wrapper);return node }
-function modal(title) { clearNotice();content.onpaste=null;modalGeneration++; delete dialog.dataset.taskId;delete dialog.dataset.dirty; content.replaceChildren(el('h2',title)); if(!dialog.open)dialog.showModal();return content }
+function modal(title,renderTitle=el) { clearNotice();content.onpaste=null;modalGeneration++; delete dialog.dataset.taskId;delete dialog.dataset.dirty; content.replaceChildren(renderTitle('h2',title)); if(!dialog.open)dialog.showModal();return content }
 function badge(status) { return el('span',labels[status]||status,'badge '+(['completed','ready_for_manual_review','applied'].includes(status)?'good':status?.startsWith('awaiting')?'hold':'')) }
 function artifactGuidance(status){return {awaiting_artifacts:'Gere o artefato pelo procedimento do projeto e use Importar artefato externo para preparar o diff.',awaiting_artifact_approval:'Revise a origem e o diff da importação pendente. A aplicação exige sua aprovação explícita.'}[status]}
-function project() { const value=data.projects.find(item=>item.id===selected);if(!value)throw new Error('Selecione ou cadastre um projeto.');return value }
-function code(parent,title,value) { const details=el('details');append(details,el('summary',title),el('pre',typeof value==='string'?value:JSON.stringify(value,null,2)));parent.append(details) }
-async function refresh(render=true,fresh=false) {const generation=++overviewGeneration;const latest=await api('overview',{view:'dashboard',fresh});if(generation!==overviewGeneration)return;data=latest;if(!localStorage.getItem(LOCALE_KEY)&&data.settings?.locale){locale=data.settings.locale==='en'?'en':'pt-BR';syncChromeLocale()}const picker=$('#project');picker.replaceChildren();append(picker,Object.assign(el('option','Selecione um projeto'),{value:''}));data.projects.forEach(item=>append(picker,Object.assign(el('option',item.name),{value:item.id})));if(!selected&&data.projects.length)selected=data.projects[0].id;picker.value=selected;renderAttention();if(render)renderPage()}
+function project(id=selected) { const value=data.projects.find(item=>item.id===id);if(!value)throw new Error('Selecione ou cadastre um projeto.');return value }
+function code(parent,title,value,render=el) { const details=el('details');append(details,render('summary',title),render('pre',typeof value==='string'?value:JSON.stringify(value,null,2)));parent.append(details) }
+async function refresh(render=true,fresh=false) {
+  const generation=++overviewGeneration
+  const latest=await api('overview',{view:'dashboard',fresh})
+  if(generation!==overviewGeneration)return
+  data=latest
+  if(!localStorage.getItem(LOCALE_KEY)&&data.settings?.locale){locale=data.settings.locale==='en'?'en':'pt-BR';syncChromeLocale()}
+  const picker=$('#project')
+  const options=JSON.stringify([locale,data.projects.map(item=>[item.id,item.name])])
+  if(picker.dataset.options!==options){
+    picker.dataset.options=options
+    picker.replaceChildren(Object.assign(el('option','Selecione um projeto'),{value:''}))
+    for(const item of data.projects)picker.append(Object.assign(el('option'),{value:item.id,textContent:item.name}))
+  }
+  if(!data.projects.some(item=>item.id===selected)&&!dialog.open){
+    const next=data.projects[0]?.id||''
+    if(next!==selected){resetActivityFilters();selected=next}
+  }
+  if(picker.value!==selected)picker.value=selected
+  renderAttention()
+  if(fresh)cancelGoalSearch()
+  if(render)renderPage()
+  else updateProductionFloor()
+  return true
+}
 function warningMilestone(task){return task.usage?.warningMilestone||0}
 const attentionActions = {
   awaiting_split_decision:'Decidir divisão',awaiting_parts:'Acompanhar partes e integração',
@@ -326,7 +393,7 @@ const attentionActions = {
   recovery_required:'Conferir recuperação pendente', draft:'Iniciar a atividade preparada',
 }
 async function openTask(task){
-  selected=task.projectId;localStorage.setItem('engineer-project',selected);$('#project').value=selected;activityFilter='all'
+  selectProject(task.projectId)
   window.history.replaceState(null,'',location.pathname+'#tasks');renderPage();await inspect(task.id)
 }
 function minutes(seconds) { return Math.round(seconds / 60) + ' min' }
@@ -338,23 +405,25 @@ function renderAttention(){
   const panel=$('#attention'),list=$('#attention-list'),summary=$('#attention-summary')
   panel.hidden=!tasks.length
   const title=tr(tasks.length===1?'1 atividade precisa de atenção':tasks.length+' atividades precisam de atenção')
-  if(summary.textContent!==title){summary.textContent=title;$('#attention-status').textContent=title}
+  if(summary.textContent!==title)summary.textContent=title
   document.title=tasks.length?'('+tasks.length+') '+(locale==='en'?'Attention':'Atenção')+' · Engineer Factory':'Engineer Factory'
-  const signature=JSON.stringify(tasks.map(task=>[task.id,task.projectId,task.title,task.status,task.stage,waitingTime(task),warningMilestone(task),data.projects.find(project=>project.id===task.projectId)?.name]))
+  const signature=JSON.stringify([locale,tasks.map(task=>[task.id,task.projectId,task.title,task.status,task.stage,waitingTime(task),warningMilestone(task),data.projects.find(project=>project.id===task.projectId)?.name])])
   if(list.dataset.signature===signature)return
   list.dataset.signature=signature
-  $('#attention-status').textContent=title+tasks.filter(task=>warningMilestone(task)>0).map(task=>' · '+task.title+': aviso de '+warningMilestone(task)+' milhão(ões) de tokens, sem bloqueio').join('')
+  const announcement=title+tasks.filter(task=>warningMilestone(task)>0).map(task=>' · '+task.title+validationCopy(': aviso de ',': warning at ')+warningMilestone(task)+validationCopy(' milhão(ões) de tokens, sem bloqueio',' million tokens, no block')).join('')
+  const status=$('#attention-status')
+  if(status.textContent!==announcement)status.textContent=announcement
   const focused=document.activeElement?.closest('[data-attention-task]')?.dataset.attentionTask
   list.replaceChildren()
   for(const task of tasks){
-    const projectName=data.projects.find(project=>project.id===task.projectId)?.name||'Projeto indisponível'
+    const projectName=data.projects.find(project=>project.id===task.projectId)?.name||tr('Projeto indisponível')
     const row=el('article',undefined,'attention-item')
-    const open=button('Ver pendência',()=>openTask(task),'quiet');open.dataset.attentionTask=task.id;open.setAttribute('aria-label','Abrir atividade: '+task.title+' · '+projectName)
-    append(row,append(el('div'),el('small',projectName),el('strong',task.title),el('p',nextActionText(task)+waitingTime(task)),warningMilestone(task)>0?el('p','Aviso: '+(warningMilestone(task)*1000000).toLocaleString(fmtLocale())+' tokens atingidos · sem bloqueio','muted'):null),open);list.append(row)
+    const open=button('Ver pendência',()=>openTask(task),'quiet');open.dataset.attentionTask=task.id;open.setAttribute('aria-label',tr('Abrir atividade')+': '+task.title+' · '+projectName)
+    append(row,append(el('div'),literal('small',projectName),literal('strong',task.title),el('p',tr(nextActionText(task))+tr(waitingTime(task))),warningMilestone(task)>0?el('p',validationCopy('Aviso: ','Warning: ')+(warningMilestone(task)*1000000).toLocaleString(fmtLocale())+validationCopy(' tokens atingidos · sem bloqueio',' tokens reached · no block'),'muted'):null),open);list.append(row)
   }
   if(focused){const target=[...list.querySelectorAll('[data-attention-task]')].find(node=>node.dataset.attentionTask===focused);if(target)target.focus({preventScroll:true});else if(tasks.length)summary.focus()}
 }
-function renderPage({preserveDialog=false}={}) { if(!preserveDialog){clearNotice();if(dialog.open)dialog.close();viewGeneration++;modalGeneration++;}const requested=location.hash.slice(1)||'projects',page=requested==='agent'?'tasks':requested;if(requested==='agent')window.history.replaceState(null,'','#tasks');document.querySelectorAll('nav a').forEach(node=>node.classList.toggle('active',node.hash==='#'+page));$('#heading').textContent=tr({projects:'Projetos',tasks:'Atividades',factory:'Reviews da Factory',improvements:'Melhorias do Engineer Factory',connections:'Conexões'}[page]||'Projetos');$('#project').hidden=page==='improvements';document.querySelector('label[for=project]').hidden=page==='improvements';view.replaceChildren();({projects:projectsPage,tasks:tasksPage,factory:factoryPage,improvements:improvementsPage,connections:connectionsPage}[page]||projectsPage)() }
+function renderPage({preserveDialog=false}={}) { if(!preserveDialog){clearNotice();if(dialog.open)dialog.close();viewGeneration++;modalGeneration++;}const requested=location.hash.slice(1)||'projects',page=requested==='agent'?'tasks':requested;if(requested==='agent')window.history.replaceState(null,'','#tasks');document.querySelectorAll('nav a').forEach(node=>{const active=node.hash==='#'+page;node.classList.toggle('active',active);if(active)node.setAttribute('aria-current','page');else node.removeAttribute('aria-current')});if(page!=='tasks')resetActivityFilters();$('#heading').textContent=tr({projects:'Projetos',tasks:'Atividades',factory:'Reviews da Factory',improvements:'Melhorias do Engineer Factory',connections:'Conexões'}[page]||'Projetos');$('#project').hidden=page==='improvements';document.querySelector('label[for=project]').hidden=page==='improvements';view.replaceChildren();({projects:projectsPage,tasks:tasksPage,factory:factoryPage,improvements:improvementsPage,connections:connectionsPage}[page]||projectsPage)() }
 function factoryPage(){void guard(async()=>{
   const state=await api('factory.overview')
   const names=[{id:'codex',label:'Codex'},{id:'gemini',label:'Gemini · Antigravity'},{id:'claude',label:'Claude'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'}]
@@ -393,11 +462,115 @@ function factoryPage(){void guard(async()=>{
   }
 })}
 function empty(title,text) {append(view,append(el('div',undefined,'empty'),el('strong',title),el('p',text)))}
+function productionStation(task){
+  if(['closed','archived'].includes(activityBucket(task)))return ''
+  return task.status==='ready_for_manual_review'?'review':activityStation(task.stage,task)
+}
+function selectProject(id){
+  resetActivityFilters()
+  selected=id
+  localStorage.setItem('engineer-project',id)
+  $('#project').value=id
+}
+function selectProjectOnFloor(id){
+  selectProject(id)
+  updateProductionFloor()
+}
+function openStation(id){
+  resetActivityFilters()
+  stationFilter=id
+  window.history.pushState(null,'',location.pathname+'#tasks')
+  renderPage()
+  $('#activity-search')?.focus()
+}
+function projectLayoutKey(){
+  return JSON.stringify([locale,Boolean(selected),data.projects.map(p=>[p.id,p.name,p.repository,p.instructionsRef,p.instructionsRoot,Boolean(p.worktree),p.customActivities?.length]),data.workspaces.filter(w=>w.readiness==='needs_attention').map(w=>[w.id,w.path,w.branch])])
+}
+let renderedProjectLayout=''
+function updateProductionFloor(){
+  const floor=$('#production-floor')
+  if(!floor)return
+  if(renderedProjectLayout!==projectLayoutKey()&&!dialog.open&&!view.contains(document.activeElement)){
+    const expanded=new Set([...view.querySelectorAll('[data-project-id] details[open]')].map(node=>node.closest('[data-project-id]').dataset.projectId))
+    view.replaceChildren();projectsPage()
+    for(const card of view.querySelectorAll('[data-project-id]'))if(expanded.has(card.dataset.projectId))card.querySelector('details').open=true
+    return
+  }
+  const active=data.projects.find(item=>item.id===selected)
+  const heading=view.querySelector('.floor-heading p')
+  if(active&&heading&&heading.textContent!==active.name)heading.textContent=active.name
+  const counts=new Map(),stations=new Map(productionStations.map(([id])=>[id,{total:0,running:0,queued:0}]))
+  for(const task of data.tasks){
+    if(['closed','archived'].includes(activityBucket(task)))continue
+    counts.set(task.projectId,(counts.get(task.projectId)||0)+1)
+    if(task.projectId!==selected)continue
+    const count=stations.get(productionStation(task))
+    if(!count)continue
+    count.total++
+    if(task.status==='running')count.running++
+    if(task.status==='queued')count.queued++
+  }
+  for(const [id,label] of productionStations){
+    const control=floor.querySelector('[data-station="'+id+'"]')
+    const {total,running,queued}=stations.get(id)
+    const waiting=total-running-queued
+    const state=running?'running':queued?'queued':waiting?'waiting':'idle'
+    const description=total?[running&&running+' '+validationCopy('em execução','running'),queued&&queued+' '+validationCopy('na fila','queued'),waiting&&waiting+' '+validationCopy('em espera','waiting')].filter(Boolean).join(' · '):tr('Aguardando trabalho')
+    control.disabled=!active
+    control.dataset.state=state
+    const totalNode=control.querySelector('.bay-count'),status=control.querySelector('.bay-state')
+    if(totalNode.textContent!==String(total))totalNode.textContent=String(total)
+    if(status.textContent!==description)status.textContent=description
+    control.setAttribute('aria-label',[tr(label),active?.name||tr('Sem projeto ativo'),tr('Atividades abertas')+' '+total,description,active&&tr('Abrir atividades')].filter(Boolean).join(' · '))
+  }
+  for(const card of view.querySelectorAll('[data-project-id]')){
+    const current=card.dataset.projectId===selected
+    card.classList.toggle('selected',current)
+    const selectButton=card.querySelector('[data-select-project]')
+    const label=tr(current?'Selecionado':'Selecionar')
+    if(selectButton.textContent!==label)selectButton.textContent=label
+    selectButton.disabled=current
+    const node=card.querySelector('.project-total'),text=tr('Atividades abertas')+' · '+(counts.get(card.dataset.projectId)||0)
+    if(node.textContent!==text)node.textContent=text
+  }
+}
 function projectsPage(){
-  append(view,append(el('div',undefined,'row between'),el('p','Cada projeto mantém suas próprias instruções.','muted'),button('Preparar base / revisão Git',()=>gitPrepareForm(),'quiet'),button('Adicionar projeto',()=>projectForm())))
-  if(!data.projects.length){empty('Comece pelo contexto','Cadastre o repositório e a pasta que contém as instruções atualizadas.');return}
-  const grid=el('div',undefined,'grid');view.append(grid)
-  data.projects.forEach(item=>{const card=el('article',undefined,'card '+(item.id===selected?'selected':''));append(card,el('h2',item.name),el('small','REPOSITÓRIO'),el('p',item.repository,'path'),el('small','FONTE DE INSTRUÇÕES'),el('p',item.instructionsRef?item.instructionsRef+' · '+item.instructionsRoot:item.instructionsRoot,'path'),el('p',item.worktree?'Novos ambientes: .worktrees/ neste projeto':'Novos ambientes: clones privados do Engineer Factory','muted'),(item.customActivities?.length?el('p',item.customActivities.length+' atividade(s) customizada(s)','muted'):null),append(el('div',undefined,'actions'),Object.assign(button(item.id===selected?'Selecionado':'Selecionar',async()=>{selected=item.id;localStorage.setItem('engineer-project',selected);await refresh()}),{disabled:item.id===selected}),button('Iniciar atividade',()=>{selected=item.id;localStorage.setItem('engineer-project',selected);$('#project').value=selected;taskForm()},'quiet'),button('Skills e fluxos',()=>projectSkillsAndFlowsForm(item),'quiet'),button('Configurar',()=>projectForm(item),'quiet'),button(validationCopy('Receitas de validação','Validation recipes'),()=>projectRecipeForm(item),'quiet'),button('Verificar configuração',()=>readinessForm(item.id),'quiet')));grid.append(card)})
+  renderedProjectLayout=projectLayoutKey()
+  const active=data.projects.find(item=>item.id===selected)
+  const intro=el('div',undefined,'floor-heading')
+  const copy=el('div')
+  append(copy,el('h2',active?'Linha de produção':'Conecte seu primeiro projeto'),active?el('p',undefined,'muted'):el('p','Cadastre o repositório e a pasta que contém as instruções atualizadas.','muted'))
+  append(intro,copy,active?button('Nova atividade',()=>taskForm(),'primary-action'):button('Adicionar projeto',()=>projectForm(),'primary-action'))
+  const floor=el('section',undefined,'production-floor');floor.id='production-floor';floor.setAttribute('aria-label',tr('Linha de produção'))
+  for(const [index,[id,label]] of productionStations.entries()){
+    const control=button('',()=>openStation(id),'floor-station');control.dataset.station=id
+    const title=append(el('span',undefined,'bay-title'),el('small',String(index+1).padStart(2,'0')),el('strong',label),el('span',undefined,'bay-arrow'))
+    const indicators=append(el('span',undefined,'bay-indicators'),el('strong','0','bay-count'),el('span',undefined,'bay-lamp'),el('span',undefined,'bay-state'))
+    append(control,title,$('#station-art').content.cloneNode(true),indicators);floor.append(control)
+  }
+  append(view,intro,floor)
+  if(data.projects.length){
+    const heading=append(el('div',undefined,'row between project-heading'),el('h2','Projetos cadastrados'),button('Adicionar projeto',()=>projectForm(),'quiet'))
+    const grid=el('div',undefined,'grid project-grid');append(view,heading,grid)
+    for(const item of data.projects){
+      const card=el('article',undefined,'card project-card');card.dataset.projectId=item.id
+      const name=literal('h3',item.name)
+      const selectButton=button('',async()=>{
+        selectProjectOnFloor(item.id)
+        await refresh()
+      },'quiet',()=>selected===item.id)
+      selectButton.dataset.selectProject=''
+      const start=button('Iniciar atividade',()=>{selectProject(item.id);renderPage();return taskForm()},'quiet')
+      start.setAttribute('aria-label',tr('Iniciar atividade')+' · '+item.name)
+      append(card,append(el('div',undefined,'row between'),name,el('small',undefined,'project-total')),el('small','REPOSITÓRIO'),literal('p',item.repository||'','path'),el('small','FONTE DE INSTRUÇÕES'),literal('p',[item.instructionsRef,item.instructionsRoot].filter(Boolean).join(' · '),'path'),append(el('div',undefined,'actions'),selectButton,start))
+      const options=advanced(card,'Opções do projeto')
+      options.append(el('p',item.worktree?'Novos ambientes: .worktrees/ neste projeto':'Novos ambientes: clones privados do Engineer Factory','muted'))
+      if(item.customActivities?.length)options.append(el('p',item.customActivities.length+validationCopy(' atividade(s) customizada(s)',' custom activities'),'muted'))
+      const actions=append(el('div',undefined,'actions'),button('Skills e fluxos',()=>projectSkillsAndFlowsForm(project(item.id)),'quiet'),button('Configurar',()=>projectForm(project(item.id)),'quiet'),button(validationCopy('Receitas de validação','Validation recipes'),()=>projectRecipeForm(project(item.id)),'quiet'),button('Verificar configuração',()=>readinessForm(item.id),'quiet'),button('Preparar base / revisão Git',()=>{selectProject(item.id);renderPage();gitPrepareForm()},'quiet'))
+      options.append(actions);grid.append(card)
+    }
+  }
+  updateProductionFloor()
   for(const workspace of data.workspaces.filter(item=>item.readiness==='needs_attention')){
     const card=el('article',undefined,'card section');append(card,el('h3','Worktree precisa de atenção'),el('p',workspace.path,'path'),el('p','Branch: '+workspace.branch),el('p','O ambiente foi preservado após uma preparação incompleta. Confira o Git e conclua o bootstrap no editor ou terminal.'))
     card.append(button('Confirmar preparação manual',async()=>{const note=window.prompt('Descreva a preparação conferida neste ambiente:');if(note?.trim()){await api('workspace.recover',{id:workspace.id,note});await refresh()}},'quiet'));view.append(card)
@@ -478,10 +651,15 @@ function branchProjectForm(item={}){
     const preparationRoot=field(body,'Pasta externa das instruções e skills (opcional)','preparationRoot','')
     body.append(button('Preparar este repositório para a Factory',async()=>{
       const prepared=await api('project.prepare',{repository:repository.value,name:name.value,...(preparationRoot.value.trim()&&{instructionsRoot:preparationRoot.value.trim()})})
-      selected=prepared.id
-      localStorage.setItem('engineer-project',selected)
-      await refresh()
-      taskForm({profile:'onboarding',goal:'Preparar as instruções e skills necessárias para usar a Factory neste projeto.'})
+      if(!dialog.open)return
+      const updated=await refresh(false)
+      if(!updated||!dialog.open)return
+      if(!data.projects.some(item=>item.id===prepared.id)){
+        invalid(validationCopy('O projeto preparado ainda não está disponível. Atualize e tente novamente.','The prepared project is not available yet. Refresh and try again.'),repository)
+      }
+      selectProject(prepared.id)
+      renderPage({preserveDialog:true})
+      await taskForm({profile:'onboarding',goal:'Preparar as instruções e skills necessárias para usar a Factory neste projeto.'})
     },'quiet'))
   }
   body.append(result)
@@ -577,7 +755,7 @@ async function projectSkillsAndFlowsForm(item){
       append(card,el('strong',act.label),el('span',act.target==='workspace'?'Com alterações em workspace':'Somente leitura','badge'),act.description?el('p',act.description,'muted'):null,el('p',flowText,'path'))
       const row=el('div',undefined,'actions')
       row.append(
-        button('Iniciar',()=>{selected=item.id;localStorage.setItem('engineer-project',selected);$('#project').value=selected;taskForm({profile:'custom:'+act.id})}),
+        button('Iniciar',()=>{selectProjectOnFloor(item.id);return taskForm({profile:'custom:'+act.id})}),
         button('Editar',()=>{
           editingId=act.id
           builderName.value=act.label
@@ -642,14 +820,73 @@ async function projectSkillsAndFlowsForm(item){
   builderSection.append(saveRow)
   body.append(builderSection)
 }
+function cancelGoalSearch(){
+  if(goalSearch)window.clearTimeout(goalSearch.timer)
+  goalSearch=null
+}
+function resetActivityFilters(){
+  cancelGoalSearch()
+  activityQuery='';stationFilter='';activityFilter='all'
+}
+function scheduleGoalSearch(all){
+  const query=activityQuery.trim(),projectId=selected
+  if(!query||!all.length){cancelGoalSearch();return}
+  // Goals belong to the activity identity. Status and timing changes do not change the search set.
+  const key=JSON.stringify([projectId,query,all.map(task=>task.id).sort()])
+  if(goalSearch?.key===key)return
+  // Keep matches for unchanged activity identities while the same search refreshes.
+  const ids=goalSearch?.projectId===projectId&&goalSearch.query===query?goalSearch.ids:new Set()
+  cancelGoalSearch()
+  const request={key,projectId,query,ids,state:'loading'}
+  goalSearch=request
+  const current=()=>goalSearch===request&&selected===projectId&&$('#activity-list')!==null
+  request.timer=window.setTimeout(async()=>{
+    if(!current())return
+    try{
+      const result=await api('task.search-goals',{projectId,query})
+      if(!current())return
+      if(!Array.isArray(result?.ids)||!result.ids.every(id=>typeof id==='string'))throw new Error('Invalid search response.')
+      request.ids=new Set(result.ids);request.state='ready'
+    }catch(error){
+      if(!current())return
+      if(error instanceof ObsoleteResponse){cancelGoalSearch();updateActivityCards();return}
+      request.ids=new Set()
+      request.state='unavailable'
+    }
+    updateActivityCards()
+  },250)
+}
+function activitySearchControls(rooms){
+  const bar=el('div',undefined,'activity-tools')
+  const label=el('label','Buscar por título ou objetivo','activity-search-label')
+  const input=el('input');input.type='search';input.id='activity-search';input.maxLength=200;input.autocomplete='off'
+  input.placeholder=tr('Buscar por título ou objetivo');input.value=activityQuery
+  input.setAttribute('aria-keyshortcuts','/');input.setAttribute('aria-describedby','search-status')
+  label.append(input)
+  const clear=()=>{resetActivityFilters();input.value='';updateActivityCards();input.focus()}
+  input.oninput=()=>{activityQuery=input.value;updateActivityCards()}
+  input.onkeydown=event=>{if(event.key==='Escape'&&!event.isComposing){event.preventDefault();clear()}}
+  const reset=button('Limpar filtros',clear,'quiet');reset.id='reset-activity-filters'
+  const station=button('',()=>{stationFilter='';updateActivityCards();input.focus()},'quiet station-filter');station.id='station-filter'
+  const status=el('p',undefined,'search-status muted');status.id='search-status';status.setAttribute('role','status');status.setAttribute('aria-atomic','true')
+  append(bar,label,station,reset,rooms);append(view,bar,status)
+}
+document.addEventListener('keydown',event=>{
+  if(event.key!=='/'||event.defaultPrevented||event.isComposing||event.altKey||event.ctrlKey||event.metaKey||dialog.open)return
+  if(event.target.closest?.('input,textarea,select,[contenteditable]'))return
+  const input=$('#activity-search')
+  if(input){event.preventDefault();input.focus();input.select()}
+})
 function tasksPage(){
   if(!selected){empty('Escolha um projeto para começar','Selecione um projeto no topo da página ou cadastre um em Projetos.');return}
   const chooser=el('section',undefined,'activity-chooser');chooser.setAttribute('aria-labelledby','activity-choice-heading')
-  const heading=el('h2','Escolha o que você quer fazer');heading.id='activity-choice-heading';chooser.append(heading);chooser.append(button('Nova atividade',()=>taskForm()));chooser.append(button('Ver o que falta configurar',()=>readinessForm(selected),'quiet'))
+  const heading=el('h2','Escolha o que você quer fazer','visually-hidden');heading.id='activity-choice-heading'
+  append(chooser,heading,button('Nova atividade',()=>taskForm(),'primary-action'))
+  const readinessButton=button('Ver o que falta configurar',()=>readinessForm(selected),'quiet')
   const priority=['feature','hotfix','code-review','fix-code-review','review-fix','simplify','understanding','question','pr-draft','documentation','audit','feature-decompose','feature-split-prs','onboarding','improvement','workspace']
   const addChoices=(parent,items)=>{const grid=el('div',undefined,'activity-options');for(const item of items){const action=button('',()=>taskForm({profile:item.id}),'activity-option');action.setAttribute('aria-label',tr(item.label));action.dataset.profile=item.id;const readiness=project().readiness?.activities.find(value=>value.id===item.id);if(readiness&&!readiness.available){action.disabled=true;action.title=[...readiness.configuration,...readiness.missing.map(value=>value.message)].join(' ')}append(action,el('strong',item.label),el('span',item.description));grid.append(action)}parent.append(grid)}
   addChoices(advanced(chooser,'Ver todos os tipos de atividade'),[...priority.map(id=>data.profiles.find(item=>item.id===id)).filter(Boolean),...data.profiles.filter(item=>!priority.includes(item.id))])
-  chooser.append(button('Modelos de fluxo',async()=>{
+  const templatesButton=button('Modelos de fluxo',async()=>{
     const body=modal('Modelos de fluxo'),templates=await api('factory.templates')
     const editor=(preset={})=>{
       const box=append(el('section',undefined,'card'),el('h3',preset.name?'Duplicar modelo':'Novo modelo'))
@@ -672,16 +909,15 @@ function tasksPage(){
     }
     body.append(button('Novo modelo',()=>editor()))
     for(const t of templates)body.append(append(el('section',undefined,'card'),el('strong',t.value.name),el('p',t.value.stages.join(' → ')),button('Usar modelo',()=>taskForm({profile:t.value.profile,factoryTemplate:t})),button('Duplicar modelo',()=>editor(t.value),'quiet')))
-  },'quiet'))
+  },'quiet')
   view.append(chooser)
-  const settings=el('div',undefined,'row');append(settings,el('span',data.settings.concurrency===null?'Etapas simultâneas: sem limite':`Até ${data.settings.concurrency} etapas simultâneas`,'muted'),button('Configurar paralelismo',()=>concurrencyForm(),'quiet'));advanced(view,'Configurações de execução').append(settings)
+  const settings=el('div',undefined,'row');append(settings,el('span',data.settings.concurrency===null?'Etapas simultâneas: sem limite':`Até ${data.settings.concurrency} etapas simultâneas`,'muted'),button('Configurar paralelismo',()=>concurrencyForm(),'quiet'));const execution=advanced(chooser,'Configurações de execução');append(execution,settings,append(el('div',undefined,'actions'),readinessButton,templatesButton))
   const notifications = data.settings.desktopNotifications === true
-  chooser.append(button(notifications?'Desativar notificações do desktop':'Ativar notificações do desktop',async()=>{
+  execution.querySelector('.actions').append(button(notifications?'Desativar notificações do desktop':'Ativar notificações do desktop',async()=>{
     try { await api('settings.notifications',{enabled:!notifications}) }
     catch(error){if(error instanceof ObsoleteResponse)throw error;error.userMessage=error.message;throw error}
     await refresh()
   },'quiet'))
-  append(view,append(el('div',undefined,'row between'),el('p','Acompanhe o trabalho e as decisões pendentes.','muted')))
   const rooms=button('Sala em pixel art',()=>{
     localStorage.setItem(ROOM_MODE_KEY,String(!roomModeEnabled()))
     updateRoomMode()
@@ -692,10 +928,10 @@ function tasksPage(){
     view.querySelector('#activity-list')?.classList.toggle('pixel-rooms',active)
   }
   rooms.setAttribute('aria-controls','activity-list')
-  view.append(rooms)
-  const filters=el('div',undefined,'row activity-filters');filters.id='activity-filters';filters.setAttribute('aria-label','Filtrar atividades');view.append(filters)
+  activitySearchControls(rooms)
+  const filters=el('div',undefined,'row activity-filters');filters.id='activity-filters';filters.setAttribute('role','group');filters.setAttribute('aria-label',tr('Filtrar atividades'));view.append(filters)
   const history=el('details');history.id='review-times';view.append(history)
-  const list=el('section');list.id='activity-list';list.setAttribute('aria-label','Atividades do projeto');view.append(list)
+  const list=el('section');list.id='activity-list';list.setAttribute('aria-label',tr('Atividades do projeto'));view.append(list)
   updateRoomMode()
   updateActivityCards()
   void guard(async()=>{await loadPreviousServerProgress();updateActivityCards()})
@@ -748,10 +984,15 @@ function since(at){
 function progressText(task,progress){
   if(!progress)return ''
   if(task.status==='awaiting_changes_approval'&&Number.isInteger(progress.pendingFiles))return 'Diff pronto para aprovação · '+progress.pendingFiles+(progress.pendingFiles===1?' arquivo':' arquivos')
-  const notices={capacity:'Provedor informou falta de capacidade',retry:'Provedor informou nova tentativa',timeout:'Tempo de resposta esgotado',error:'Falha registrada'}
+  const notices=locale==='en'?{capacity:'Provider reported insufficient capacity',retry:'Provider reported a retry',timeout:'Response timed out',error:'Failure recorded'}:{capacity:'Provedor informou falta de capacidade',retry:'Provedor informou nova tentativa',timeout:'Tempo de resposta esgotado',error:'Falha registrada'}
   if(task.status==='failed')return notices[progress.providerNotice]||''
   if(task.status!=='running'||!progress.startedAt||!progress.lastAction)return ''
   const action=progress.lastAction
+  if(locale==='en'){
+    const operation={command_execution:'Command',mcp_tool_call:'Tool call',web_search:'Search'}[action.kind]
+    const actionText=operation?(action.file?'Read '+action.file:operation+({started:' · started',completed:' · completed',failed:' · failed'}[action.phase]||'')):'Stage started'
+    return (notices[progress.providerNotice]||'Waiting for the worker')+'. '+actionText+' '+since(action.at)+' ago. Stage time: '+since(progress.startedAt)+(progress.limitMinutes?' of '+progress.limitMinutes+' min':'')+'.'
+  }
   const operation={command_execution:'Comando',mcp_tool_call:'Consulta a ferramenta',web_search:'Busca'}[action.kind]
   const actionText=operation?(action.file?'Consultou '+action.file:operation+({started:' · início registrado',completed:' · conclusão registrada',failed:' · falha registrada'}[action.phase]||'')):'Etapa iniciada'
   const wait=notices[progress.providerNotice]||'Aguardando retorno do executor'
@@ -760,6 +1001,9 @@ function progressText(task,progress){
 
 // A running server can keep its pinned runner while serving the updated UI.
 const previousServerProgress=new Map()
+function previousServerProgressKey(task){
+  return [task.status,task.stage,task.attempts,task.updatedAt].join('/')
+}
 function progressFromInspection(result){
   if(result.task.progress!==undefined)return result.task.progress
   if(result.task.status==='awaiting_changes_approval')return {pendingFiles:new Set(result.proposals.filter(p=>['pending','deferred'].includes(p.status)).flatMap(p=>p.changes.map(c=>c.path))).size}
@@ -770,9 +1014,11 @@ function progressFromInspection(result){
   return {startedAt:result.events[start].at,limitMinutes:result.task.limits?.minutes,lastAction:event?{at:event.at,kind:event.data.itemType,phase:'started'}:{at:result.events[start].at,kind:'stage_started'}}
 }
 async function loadPreviousServerProgress(){
+  if(activityQuery.trim()||stationFilter)return
   const tasks=data.tasks.filter(t=>t.projectId===selected&&t.progress===undefined&&['running','awaiting_changes_approval'].includes(t.status)&&!['closed','archived'].includes(t.organization?.state))
   for(const task of tasks){
-    const key=[task.status,task.stage,task.attempts,task.updatedAt].join('/')
+    if(activityQuery.trim()||stationFilter)return
+    const key=previousServerProgressKey(task)
     let cached=previousServerProgress.get(task.id)
     if(!cached||cached.key!==key){
       const result=await api('task.inspect',{id:task.id})
@@ -1024,7 +1270,7 @@ function revealActivityEvidence(node) {
 
 function activityDetailHeader(body, task, next, history) {
   const header=el('div',undefined,'activity-detail-header')
-  const station=activityStation(task.stage,task)
+  const station=productionStation(task)||activityStation(task.stage,task)
   header.dataset.station=station
   header.dataset.roomState=task.status
   const archived=['closed','archived'].includes(task.organization?.state)
@@ -1037,7 +1283,7 @@ function activityDetailHeader(body, task, next, history) {
   const status=append(el('div',undefined,'activity-detail-status'),badge(task.status),el('strong',stageLabels[task.stage]||task.stage))
   header.append(status)
   const stations=el('div',undefined,'station-selector')
-  for(const [id,label] of [['planning','Planejamento'],['implementation','Implementação'],['review','Revisão']]){
+  for(const [id,label] of productionStations){
     const records=[...body.querySelectorAll('[data-result-stage]')].filter(node=>activityStation(node.dataset.resultStage,task)===id)
     const evidence=records.findLast(node=>node.dataset.resultStage===task.stage)||records.at(-1)
     const target=evidence || (id==='planning' && task.plan ? [...history.querySelectorAll('details')].find(node=>node.firstChild?.textContent==='Plano e arquivos autorizados') : null) || (id===station ? next.querySelector('h3') : null)
@@ -1217,6 +1463,15 @@ function activityListPriority(task){
 function updateActivityCards(){
   const list=$('#activity-list');if(!list)return
   const all=data.tasks.filter(item=>item.projectId===selected).sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt)||0)-(Date.parse(a.updatedAt||a.createdAt)||0)||a.id.localeCompare(b.id))
+  scheduleGoalSearch(all)
+  const query=activityQuery.trim().toLowerCase()
+  const matches=all.filter(task=>(!stationFilter||productionStation(task)===stationFilter)&&(!query||String(task.title||'').toLowerCase().includes(query)||goalSearch?.ids.has(task.id)))
+  const station=$('#station-filter')
+  station.hidden=!stationFilter
+  if(stationFilter){
+    const label=tr(productionStations.find(([id])=>id===stationFilter)[1])
+    station.textContent=label+' ×';station.setAttribute('aria-label',tr('Remover estação')+' · '+label)
+  }
   const history=$('#review-times')
   if(history){
     const samples=new Map()
@@ -1236,28 +1491,63 @@ function updateActivityCards(){
   }
   const filters=$('#activity-filters')
   if(filters&&!filters.children.length)for(const [id,label] of [['all','Todas'],['running','Em andamento'],['pending','Pendentes / incompletas'],['closed','Concluídas / encerradas'],['archived','Arquivadas']]){const node=button(label,()=>{activityFilter=id;updateActivityCards()},'quiet');node.dataset.filter=id;node.dataset.label=label;filters.append(node)}
-  for(const node of filters?.children||[]){const count=all.filter(task=>node.dataset.filter==='all'?activityBucket(task)!=='archived':activityBucket(task)===node.dataset.filter).length;node.textContent=tr(node.dataset.label)+' ('+count+')';node.setAttribute('aria-pressed',String(node.dataset.filter===activityFilter))}
-  const tasks=all.filter(task=>activityFilter==='all'?activityBucket(task)!=='archived':activityBucket(task)===activityFilter)
+  const tasksForFilter=filter=>matches.filter(task=>{
+    const bucket=activityBucket(task)
+    return filter==='all'?bucket!=='archived':bucket===filter
+  })
+  for(const node of filters?.children||[]){
+    const count=tasksForFilter(node.dataset.filter).length
+    node.textContent=tr(node.dataset.label)+' ('+count+')'
+    node.setAttribute('aria-pressed',String(node.dataset.filter===activityFilter))
+  }
+  const tasks=tasksForFilter(activityFilter)
+  const searchStatus=$('#search-status')
+  const message=goalSearch?.state==='loading'?tr('Buscando nos objetivos…'):goalSearch?.state==='unavailable'?tr('Busca por objetivo indisponível. Exibindo títulos.'):query||stationFilter?tr('Resultados')+' · '+tasks.length:''
+  if(searchStatus.textContent!==message)searchStatus.textContent=message
+  searchStatus.hidden=!message
+  list.setAttribute('aria-busy',String(goalSearch?.state==='loading'))
   if(activityFilter==='all')tasks.sort((a,b)=>activityListPriority(a)-activityListPriority(b))
   const focused=document.activeElement,focusId=focused?.closest('[data-activity-id]')?.dataset.activityId,focusAction=focused?.dataset.cardAction
   const existing=new Map([...list.querySelectorAll('[data-activity-id]')].map(node=>[node.dataset.activityId,node]))
   list.querySelector('.empty')?.remove()
-  if(!tasks.length){list.replaceChildren(append(el('div',undefined,'empty'),el('strong',all.length?'Nenhuma atividade neste grupo':'Nenhuma atividade neste projeto'),el('p',all.length?'Escolha outro filtro para consultar o histórico.':'Escolha uma das opções acima para criar sua primeira atividade.')));return}
+  if(!tasks.length){
+    if(focusId)$('#activity-search').focus()
+    if(goalSearch?.state==='loading'){list.replaceChildren();return}
+    const title=query?'Nenhum resultado':stationFilter&&activityFilter==='all'?'Nenhuma atividade aberta nesta estação':all.length?'Nenhuma atividade neste grupo':'Nenhuma atividade neste projeto'
+    const hint=query?'Tente outro termo ou limpe os filtros.':stationFilter?'Limpe os filtros para ver as outras estações e o histórico.':all.length?'Escolha outro filtro para consultar o histórico.':'Escolha uma das opções acima para criar sua primeira atividade.'
+    list.replaceChildren(append(el('div',undefined,'empty'),el('strong',title),el('p',hint)))
+
+    return
+  }
+  const groupsByKey=new Map()
+  for(const group of list.children)if(group.dataset.activityGroup)groupsByKey.set(group.dataset.activityGroup,group)
   const orderedGroups=new Set()
+  const byId=new Map(all.map(task=>[task.id,task]))
+  const visible=new Set(tasks.map(task=>task.id))
+  const childrenByParent=new Map()
+  for(const child of all){
+    if(!child.parentTaskId)continue
+    if(!childrenByParent.has(child.parentTaskId))childrenByParent.set(child.parentTaskId,[])
+    childrenByParent.get(child.parentTaskId).push(child)
+  }
   const predecessors=new Set(tasks.filter(item=>{
-    const parent=tasks.find(candidate=>candidate.id===item.parentTaskId)
+    const parent=visible.has(item.parentTaskId)&&byId.get(item.parentTaskId)
     return parent && !item.splitParentId && (item.objectiveId||parent.id)===(parent.objectiveId||parent.id)
   }).map(item=>item.parentTaskId))
   for(const task of tasks){
-    const root=all.find(item=>item.id===(task.objectiveId||task.parentTaskId))||task
+    const root=byId.get(task.objectiveId||task.parentTaskId)||task
     const groupName=task.organization?.group||root.organization?.group
     const groupKey=groupName?'feature:'+groupName:'objective:'+(task.objectiveId||task.parentTaskId||task.id)
-    let group=[...list.children].find(node=>node.dataset.activityGroup===groupKey)
-    if(!group){group=el('section',undefined,'activity-group');group.dataset.activityGroup=groupKey;group.append(el('h3',groupName||root.title));list.append(group)}
+    let group=groupsByKey.get(groupKey)
+    if(!group){group=el('section',undefined,'activity-group');group.dataset.activityGroup=groupKey;group.append(literal('h3',groupName||root.title));groupsByKey.set(groupKey,group)}
     if(!orderedGroups.has(group)){list.append(group);orderedGroups.add(group)}
-    const progress=task.progress===undefined?previousServerProgress.get(task.id)?.progress:task.progress
-    const detail=(progressText(task,progress)||nextActionText(task))+waitingTime(task)
-    const children = all.filter(item => item.parentTaskId === task.id)
+    let progress=task.progress
+    if(progress===undefined){
+      const cached=previousServerProgress.get(task.id)
+      if(cached&&cached.key===previousServerProgressKey(task))progress=cached.progress
+    }
+    const detail=tr(progressText(task,progress)||nextActionText(task))+tr(waitingTime(task))
+    const children=childrenByParent.get(task.id)||[]
     const version=JSON.stringify([task,detail,children.map(item => [item.id,item.title])]);let card=existing.get(task.id);existing.delete(task.id)
     let container=group
     if(predecessors.has(task.id) && !['running','queued','awaiting_parts'].includes(task.status)){
@@ -1265,33 +1555,40 @@ function updateActivityCards(){
       container.className='previous-attempts'
     }
     if(card?.dataset.version===version){container.append(card);continue}
-    const next=el('article',undefined,'card activity-card');next.dataset.activityId=task.id;next.dataset.version=version;next.dataset.roomState=task.status;next.dataset.station=activityStation(task.stage,task)
+    const next=el('article',undefined,'card activity-card');next.dataset.activityId=task.id;next.dataset.version=version;next.dataset.roomState=task.status;next.dataset.station=productionStation(task)||activityStation(task.stage,task)
     const reviewChanges=task.status==='awaiting_changes_approval'&&!['closed','archived'].includes(task.organization?.state)
     const open=button(reviewChanges?'Revisar alterações':'Abrir atividade',()=>inspect(task.id),reviewChanges?'':'quiet');open.dataset.cardAction='open'
     const organize=button('Organizar',()=>organizationForm(task),'quiet');organize.dataset.cardAction='organize';organize.disabled=['running','queued'].includes(task.status)
     const main=el('div',undefined,'activity-card-copy')
-    append(main,el('h3',task.title),el('p',(stageLabels[task.stage]||task.stage)+' · '+detail,'activity-next'))
+    const title=literal('h3',task.title||task.id)
+    const nextStep=el('p',undefined,'activity-next')
+    append(nextStep,el('strong',stageLabel(task.stage,task)),document.createTextNode(' · '+detail))
+    append(main,title,nextStep)
     if(task.organization?.state==='closed'||task.organization?.state==='archived')main.append(el('small',nextActionText(task)))
     renderHandoff(main,task,true)
     const bench=el('div',undefined,'activity-bench');bench.setAttribute('aria-hidden','true')
     append(next,bench,main,badge(task.status),append(el('div',undefined,'actions'),open,organize))
     card?.remove()
     container.append(next)
-    if(focusId===task.id)next.querySelector(focusAction==='organize'?'[data-card-action=organize]':'[data-card-action=open]').focus({preventScroll:true})
   }
   existing.forEach(node=>node.remove())
   for(const group of orderedGroups){
     const past=group.querySelector('.previous-attempts')
     if(past){
       const count=past.querySelectorAll('[data-activity-id]').length
-      if(count){past.firstChild.textContent='Tentativas anteriores ('+count+')';group.append(past)}
+      if(count){past.firstChild.textContent=tr('Tentativas anteriores ('+count+')');group.append(past)}
       else past.remove()
     }
     const current=group.querySelector(':scope > .activity-card h3')
     group.firstChild.hidden=!!current && group.firstChild.textContent===current.textContent
   }
-  for(const group of [...list.children])if(group.dataset.activityGroup&&!group.querySelector('[data-activity-id]'))group.remove()
-  if(focusId)[...list.querySelectorAll('[data-activity-id]')].find(node=>node.dataset.activityId===focusId)?.querySelector(focusAction==='organize'?'[data-card-action=organize]':'[data-card-action=open]')?.focus({preventScroll:true})
+  for(const group of groupsByKey.values())if(!orderedGroups.has(group))group.remove()
+  if(focusId){
+    const card=[...list.querySelectorAll('[data-activity-id]')].find(node=>node.dataset.activityId===focusId)
+    const target=card?.querySelector(focusAction==='organize'?'[data-card-action=organize]':'[data-card-action=open]')
+    if(target&&!target.disabled&&!target.closest('details:not([open])'))target.focus({preventScroll:true})
+    else $('#activity-search').focus()
+  }
 }
 
 function concurrencyForm(){
@@ -1999,7 +2296,7 @@ async function recoveryForm(task){
   if(packet.runtimeChanged)body.append(el('p','O executor mudou desde esta atividade. A recuperação exige aceitar a versão atual e reconfirmar o mesmo plano; as instruções congeladas e a aprovação anterior ficam preservadas no histórico.','callout'))
   if(packet.runtimeChanged)code(body,'Versões do executor: anterior e atual',{anterior:packet.previousRuntime,atual:packet.currentRuntime})
   const classifications=packet.remainingWork.map((text,index)=>{const node=select(body,text,[{id:'',label:'Classifique esta pendência'},{id:'unfinished',label:'Ainda falta implementar — manter bloqueada'},{id:'host_approval',label:'Aprovação e aplicação pelo fluxo'},{id:'later_stage',label:'Trabalho reservado para uma etapa posterior'},{id:'external_validation',label:'Validação externa / operador / CI'}]);node.name='remaining-'+index;return node})
-  for(const proposal of packet.proposals){const section=el('section',undefined,'section');append(section,el('h3',proposal.title),el('p',proposal.reason));for(const change of proposal.changes){const detail=advanced(section,change.path);code(detail,'Antes',change.before);code(detail,'Proposto',change.after)}body.append(section)}
+  for(const proposal of packet.proposals){const section=el('section',undefined,'section');append(section,el('h3',proposal.title),el('p',proposal.reason));for(const change of proposal.changes){const detail=append(el('details'),literal('summary',change.path));section.append(detail);code(detail,validationCopy('Antes','Before'),change.before,literal);code(detail,validationCopy('Proposto','Proposed'),change.after,literal)}body.append(section)}
   const readLimits=budgetFields(body,{...task,...packet.budget})
   const complete=field(body,'Confirmo que a implementação desta etapa está completa nas propostas exibidas e reconfirmo o plano','confirmComplete','','checkbox')
   const runtime=packet.runtimeChanged?field(body,'Aceito usar a versão atual do executor para as próximas etapas','acceptRuntime','','checkbox'):null
@@ -2071,7 +2368,7 @@ function renderPlanDecision(parent,task){
     if(!plan.details?.[key]?.length)continue
     const list=el('ul');for(const item of plan.details[key])list.append(el('li',item));append(parent,el('h4',title),list)
   }
-  const paths=el('ul');for(const path of plan.paths||[])paths.append(el('li',path));append(parent,el('h4','Arquivos autorizados'),paths)
+  const paths=el('ul');for(const path of plan.paths||[])paths.append(literal('li',path));append(parent,el('h4','Arquivos autorizados'),paths)
   const previous=task.planRevisions?.at(-1)?.plan
   if(previous) {
     const ownership=(p,stage)=>stage==='implementation'?p.paths.filter(path=>!['openApi','other'].some(k=>p.documentation?.[k]?.paths.includes(path))):p.documentation?.[stage]?.paths||[]
@@ -2154,7 +2451,7 @@ function renderScopeHold(body,task,usage){
     evidence.append(el('h4','Propostas retidas nesta etapa'),el('p','O conteúdo abaixo é a proposta retornada pelo modelo. Esta etapa parou antes de disponibilizá-la para aprovação; esse conteúdo não foi aplicado pelo fluxo.','message'))
     for(const proposal of retained){
       const section=el('section');append(section,el('strong',proposal.title),el('p',proposal.reason))
-      for(const change of proposal.changes||[])code(section,change.path+' · conteúdo proposto',change.edits|| (change.content===null?'Exclusão proposta':change.content))
+      for(const change of proposal.changes||[])code(section,change.path+validationCopy(' · conteúdo proposto',' · proposed content'),change.edits||(change.content===null?validationCopy('Exclusão proposta','Proposed deletion'):change.content),literal)
       evidence.append(section)
     }
   }
@@ -2194,7 +2491,7 @@ function renderCodeReference(body,task,currentCheckout){
   }
   body.append(panel)
 }
-async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title);const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
+async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
   if(task.lintEvidence?.reportId)history.append(button('Consultar relatório integral do ESLint',async()=>{
     const report=await api('task.lint-report',{taskId:task.id,baseline:task.lintEvidence.baseline})
     code(history,'Diagnósticos da versão verificada',report)
@@ -2386,7 +2683,7 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
   else if(['draft','failed','blocked','interrupted'].includes(task.status))actions.append(button(task.status==='draft'?(task.stage==='plan'?'Iniciar planejamento':'Iniciar atividade'):task.error?.includes('hook verification failed')?'Retomar validação na etapa '+(stageLabels[task.stage]||task.stage):'Iniciar / retomar',async()=>{await api('task.start',{id:key});await inspect(key)}))
   if(['running','queued'].includes(task.status))actions.append(button('Interromper',async()=>{await api('task.stop',{id:key});await inspect(key)},'danger'))
   options.append(button('Atualizar',()=>inspect(key),'quiet'));options.append(button('Anexar evidência',()=>evidenceForm(task),'quiet'));code(history,'Evidências de validação',task.validationEvidence||[]);const currentProgress=progressFromInspection(result)
-  if(task.progress===undefined&&currentProgress)previousServerProgress.set(key,{key:[task.status,task.stage,task.attempts,task.updatedAt].join('/'),progress:currentProgress})
+  if(task.progress===undefined&&currentProgress)previousServerProgress.set(key,{key:previousServerProgressKey(task),progress:currentProgress})
   const live=el('p',progressText(task,currentProgress),'muted');live.id='live-task-progress';next.append(live)
   options.append(button('Criar continuação',()=>taskForm({title:task.title+' · continuação',goal:task.goal+'\n\nContinuar a atividade '+task.id,profile:task.profile,workspaceId:task.workspaceId,parentTask:task}),'quiet'))
   if(task.dependencies.length&&['draft','blocked','interrupted'].includes(task.status))actions.append(button('Registrar integração',async()=>{const note=window.prompt('Descreva a revisão e como as mudanças predecessoras foram integradas neste clone:');if(note){await api('task.integrate',{id:key,note});await inspect(key)}},'quiet'))
@@ -2460,6 +2757,12 @@ function renderDelivery(parent, task, delivery) {
 }
 
 async function findingDecision(task,decision){const note=window.prompt('Registre a decisão sobre os apontamentos:');if(note){await api('task.findings',{id:task.id,decision,note});await inspect(task.id)}}
+function proposalFilePreview(change,suffix=''){
+  const before=change.before??validationCopy('(arquivo novo)','(new file)')
+  const after=change.after??validationCopy('(excluir arquivo)','(delete file)')
+  return append(el('details'),literal('summary',change.path+suffix),
+    append(el('div',undefined,'split'),literal('pre',before,'before'),literal('pre',after,'after')))
+}
 async function transferForm(proposal){
   const candidates=(await api('workspace.existing',{projectId:proposal.projectId})).filter(item=>item.path!==proposal.root)
   const body=modal('Transferir proposta aprovada')
@@ -2473,7 +2776,7 @@ async function transferForm(proposal){
     details.replaceChildren()
     details.append(el('p','Origem: '+view.source.branch+' · '+view.source.head+' · '+view.source.path,'path'),el('p','Destino: '+view.target.branch+' · '+view.target.head+' · '+view.target.path,'path'))
     for(const change of view.changes){
-      const entry=el('details');append(entry,el('summary',change.path+(change.present?' · Já aplicado':'')),append(el('div',undefined,'split'),el('pre',change.before??'(arquivo novo)','before'),el('pre',change.after??'(excluir arquivo)','after')));details.append(entry)
+      details.append(proposalFilePreview(change,change.present?validationCopy(' · Já aplicado',' · Already applied'):''))
     }
     code(details,'Digest da transferência',view.digest)
     if(view.changes.some(item=>!item.present))details.append(button('Aprovar e transferir',async()=>{
@@ -2482,7 +2785,7 @@ async function transferForm(proposal){
     }))
   }),details)
 }
-function renderProposal(parent,proposal){const card=el('article',undefined,'card proposal');append(card,append(el('div',undefined,'row between'),el('h3',proposal.title),badge(proposal.status)),el('p',proposal.reason));code(card,'Evidência e causa',{evidence:proposal.evidence,cause:proposal.cause,digest:proposal.digest});proposal.changes.forEach(change=>{const detail=el('details');append(detail,el('summary',change.path),append(el('div',undefined,'split'),el('pre',change.before??'(arquivo novo)','before'),el('pre',change.after??'(excluir arquivo)','after')));card.append(detail)});if(['pending','deferred'].includes(proposal.status)){const note=field(card,'Observação da decisão (obrigatória para rejeitar ou adiar)','proposalNote','','textarea');const row=el('div',undefined,'actions');[['approve','Aprovar e aplicar'],['reject','Rejeitar'],['defer','Adiar']].forEach(([decision,label])=>row.append(button(label,async()=>{if(decision!=='approve'&&!note.value.trim())invalid('Explique o que precisa mudar ou por que não é necessário.',note);await api('proposal.decide',{id:proposal.id,decision,digest:proposal.digest,note:note.value.trim()||'Aprovo as alterações exibidas.'});await inspect(proposal.taskId)},decision==='approve'?'':'quiet')));row.append(button('Revisar por trecho',()=>reviewHunks(proposal),'quiet'));row.append(button('Editar diff',()=>editProposal(proposal),'quiet'));row.append(button('Reformular proposta',()=>taskForm({profile:proposal.target==='instructions'?'improvement':'feature',title:'Reformular: '+proposal.title,goal:'Reformular a proposta '+proposal.id+'. Alterações desejadas: ',feedbackIds:[]}),'quiet'));card.append(row)}if(proposal.status==='applied'&&proposal.target==='workspace'&&data.tasks.some(item=>item.id===proposal.taskId&&item.status==='ready_for_manual_review'&&item.proposalIds?.includes(proposal.id)))card.append(button('Transferir para outra worktree',()=>transferForm(proposal),'quiet'));if(proposal.status==='applied'&&proposal.target==='instructions')card.append(button('Propor reversão',async()=>{const task=await api('proposal.revert',{id:proposal.id});await refresh(false);await inspect(task.id)},'quiet'));parent.append(card)}
+function renderProposal(parent,proposal){const card=el('article',undefined,'card proposal');append(card,append(el('div',undefined,'row between'),literal('h3',proposal.title),badge(proposal.status)),literal('p',proposal.reason));code(card,tr('Evidência e causa'),{evidence:proposal.evidence,cause:proposal.cause,digest:proposal.digest},literal);proposal.changes.forEach(change=>card.append(proposalFilePreview(change)));if(['pending','deferred'].includes(proposal.status)){const note=field(card,'Observação da decisão (obrigatória para rejeitar ou adiar)','proposalNote','','textarea');const row=el('div',undefined,'actions');[['approve','Aprovar e aplicar'],['reject','Rejeitar'],['defer','Adiar']].forEach(([decision,label])=>row.append(button(label,async()=>{if(decision!=='approve'&&!note.value.trim())invalid('Explique o que precisa mudar ou por que não é necessário.',note);await api('proposal.decide',{id:proposal.id,decision,digest:proposal.digest,note:note.value.trim()||'Aprovo as alterações exibidas.'});await inspect(proposal.taskId)},decision==='approve'?'':'quiet')));row.append(button('Revisar por trecho',()=>reviewHunks(proposal),'quiet'));row.append(button('Editar diff',()=>editProposal(proposal),'quiet'));row.append(button('Reformular proposta',()=>taskForm({profile:proposal.target==='instructions'?'improvement':'feature',title:'Reformular: '+proposal.title,goal:'Reformular a proposta '+proposal.id+'. Alterações desejadas: ',feedbackIds:[]}),'quiet'));card.append(row)}if(proposal.status==='applied'&&proposal.target==='workspace'&&data.tasks.some(item=>item.id===proposal.taskId&&item.status==='ready_for_manual_review'&&item.proposalIds?.includes(proposal.id)))card.append(button('Transferir para outra worktree',()=>transferForm(proposal),'quiet'));if(proposal.status==='applied'&&proposal.target==='instructions')card.append(button('Propor reversão',async()=>{const task=await api('proposal.revert',{id:proposal.id});await refresh(false);await inspect(task.id)},'quiet'));parent.append(card)}
 
 function fileLines(text) {
   return text?.match(/[^\n]*\n|[^\n]+$/g) || []
@@ -2495,7 +2798,7 @@ async function reviewHunks(proposal) {
   for (const [index, file] of files.entries()) {
     const change = proposal.changes[index]
     const section = el('section', undefined, 'section')
-    section.append(el('h3', file.path, 'path'))
+    section.append(literal('h3', file.path, 'path'))
     body.append(section)
     const before = fileLines(change.before), after = fileLines(change.after)
     const hunks = file.wholeFile ? [{ beforeStart: 0, removed: before.length, afterStart: 0, added: after.length }] : file.hunks
@@ -2511,7 +2814,7 @@ async function reviewHunks(proposal) {
       const display = (lines, start, length, prefix, style) => {
         if (!length) return
         const text = lines.slice(start, start + length).map(line => prefix + line.replace(/\r?\n$/, '')).join('\n')
-        preview.append(el('span', text, style))
+        preview.append(literal('span', text, style))
       }
       const previous = hunks[index - 1]
       const start = Math.max(previous ? previous.beforeStart + previous.removed : 0, hunk.beforeStart - 2)
@@ -2568,7 +2871,8 @@ async function reviewHunks(proposal) {
 function editProposal(proposal) {
   const body = modal('Editar proposta')
   const fields = proposal.changes.map(change => {
-    const content = field(body, change.path, 'content', change.after ?? '', 'textarea')
+    const content = field(body, '', 'content', change.after ?? '', 'textarea')
+    content.before(change.path)
     const deleted = el('input'); deleted.type = 'checkbox'; deleted.checked = change.after === null
     body.append(append(el('label', 'Excluir este arquivo'), deleted))
     return { path: change.path, content, deleted }
@@ -2825,7 +3129,9 @@ async function login(kind){
 dialog.addEventListener('close',()=>{clearNotice();modalGeneration++;delete dialog.dataset.taskId;if(location.hash==='#connections'){view.replaceChildren();connectionsPage()}})
 document.querySelectorAll('.locale-switch button[data-locale]').forEach(btn=>{btn.onclick=()=>setLocale(btn.dataset.locale)})
 syncChromeLocale()
-$('#project').onchange=()=>{selected=$('#project').value;localStorage.setItem('engineer-project',selected);renderPage()};$('#refresh').onclick=()=>guard(()=>refresh(true,true));window.onhashchange=()=>guard(async()=>{await refresh(false);renderPage()})
+$('#project').onchange=()=>{selectProject($('#project').value);renderPage()}
+$('#refresh').onclick=()=>guard(()=>refresh(true,true))
+window.onhashchange=()=>guard(async()=>{resetActivityFilters();await refresh(false);renderPage()})
 await guard(async()=>{const response=await fetch('/api/session');token=(await response.json()).token;await refresh()
   const params=new URLSearchParams(location.search), requested=params.get('activity')
   const question=new URLSearchParams(location.hash.slice(1)).get('question') || ''
@@ -2880,6 +3186,7 @@ setInterval(async()=>{
       return
     }
     if(location.hash==='#tasks'){await loadPreviousServerProgress();updateActivityCards();return}
+    if($('#production-floor'))return
     const active=data?.tasks.some(task=>['running','queued'].includes(task.status))
     const canRefresh=!view.querySelector('input,textarea,select') && !view.contains(document.activeElement)
     if(active&&canRefresh)renderPage()
@@ -3079,7 +3386,7 @@ function renderCommitPlan(parent,plan){
     append(item,message,group.reason?el('p',group.reason):null)
     const files=advanced(item,'Arquivos deste commit ('+group.paths.length+')')
     const paths=el('ul')
-    for(const path of group.paths)paths.append(el('li',path,'path'))
+    for(const path of group.paths)paths.append(literal('li',path,'path'))
     files.append(paths)
     list.append(item)
   }
@@ -3137,7 +3444,7 @@ function deliveryForm(task,kind){
   if(kind==='commits'&&task.commitPlanning)body.append(button('Refazer análise',async()=>{body.append(el('p','Analisando a worktree…','muted'));await api('git.suggest',{taskId:task.id,notes:notes.value,refresh:true});await inspect(task.id)}))
   if(kind==='commits')advanced(body,'Preparação manual').append(button('Definir grupos manualmente',()=>manualCommitForm(task),'quiet'))
 }
-async function savePrDraft(task){const proposal=await api('pr.draft-file-preview',{taskId:task.id});const body=modal('Salvar pr-description.md');code(body,'Arquivo proposto',proposal.changes);body.append(button('Aprovar e salvar Markdown',async()=>{await api('pr.save-draft',{taskId:task.id,digest:proposal.digest,note:'Aprovo salvar o Markdown exibido.'});await inspect(task.id)}))}
+async function savePrDraft(task){const proposal=await api('pr.draft-file-preview',{taskId:task.id});const body=modal('Salvar pr-description.md');code(body,validationCopy('Arquivo proposto','Proposed file'),proposal.changes,literal);body.append(button('Aprovar e salvar Markdown',async()=>{await api('pr.save-draft',{taskId:task.id,digest:proposal.digest,note:'Aprovo salvar o Markdown exibido.'});await inspect(task.id)}))}
 async function replanCommits(delivery){
   const packet=await api('git.replan-preview',{id:delivery.id});const body=modal('Replanejar commits restantes')
   append(body,el('p',packet.error),el('p','Confira as alterações. Os commits já criados serão preservados; somente o staging dos arquivos exibidos será desfeito.'))
