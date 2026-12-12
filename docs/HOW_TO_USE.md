@@ -81,7 +81,7 @@ Choose the track that matches your repository today:
    - *(Optional)* To also generate a custom worktree bootstrap script, select **Propose `scripts/worktree.cjs`** and describe which local templates, dependencies, or generated files fresh worktrees need.
 6. Inspect the proposed `AGENTS.md` and project skills diffs and approve the displayed digest. Factory applies the approved files only after your confirmation.
 7. Commit the approved instruction files using your repository's normal Git workflow.
-8. Return to **Projects → Configure → Use instructions from a branch** (`Usar instruções de uma branch`), pick that branch (for example `main` or `develop`), click **Check branch** (`Conferir branch`), verify the revision and recognized skills, and click **Update configuration**.
+8. Return to **Projects → Project options → Configure → Use instructions from a branch** (`Opções do projeto → Configurar → Usar instruções de uma branch`), pick that branch (for example `main` or `develop`), click **Check branch** (`Conferir branch`), verify the revision and recognized skills, and click **Update configuration**.
 9. You are ready to start activities under **Activities → New activity**.
 
 ### Track B — Existing project (already has `AGENTS.md` and skills on a branch)
@@ -90,10 +90,10 @@ Choose the track that matches your repository today:
 2. Open **Projects → Add project**:
    - Enter the local repository checkout path.
    - Select the **Instruction branch** (`Branch das instruções`, e.g. `develop`).
-   - Select the **Activity base branch** (`Branch base padrão`). Features and hotfixes share this branch (`baseBranch`), which defaults to `develop`. If the project uses a separate hotfix base, explicitly set `hotfixBaseBranch` to its exact name. Select the instruction branch independently.
+   - Expand **Project options** (`Opções do projeto`) and select the activity base branch (`Branch base padrão das atividades`). Features and hotfixes share this branch (`baseBranch`), which defaults to `develop`. If the project uses a separate hotfix base, explicitly set `hotfixBaseBranch` to its exact name. Select the instruction branch independently.
 3. Click **Check branch** (`Conferir branch`) to preview the exact commit SHA, recognized skills, missing optional skills, and worktree procedure (plain Git worktrees by default, or a verified project wrapper).
 4. Click **Register project** (`Cadastrar projeto`). Registration never starts model calls, bootstraps, or project commands.
-5. Open **Activities → Check project readiness** (`Ver o que falta configurar`) to verify which activity profiles are unlocked (zero model calls). If your repository provides project hooks (`.codex/hooks/`), click **Inspect agent hooks** (`Conferir hooks do agente`), review the executable files and digest, and authorize them explicitly.
+5. Open **Activities → Execution settings → Check project readiness** (`Configurações de execução → Ver o que falta configurar`) to verify which activity profiles are unlocked (zero model calls). If your repository provides project hooks (`.codex/hooks/`), click **Inspect agent hooks** (`Conferir hooks do agente`), review the executable files and digest, and authorize them explicitly.
 6. You are ready to start activities under **Activities → New activity**.
 
 ### Track C — Fast path: Read-only PR Review in 60 seconds (no repo setup required)
@@ -104,11 +104,25 @@ Choose the track that matches your repository today:
    - Open **Factory Reviews** (`Reviews da Factory`), choose two local Git refs (`base` and `head`), check the Quality and Code Review selections, and preview the exact packet. Both stages can use one provider, or you can select a different provider for either stage. Inspect each recipient, model and applicable effort before authorizing the displayed digest. Code Review also receives the Quality report.
 3. Read the consolidated verdict, PR-impact findings, CI validation gaps, and contextual Q&A in the dashboard, or export a standalone HTML report. Nothing is mutated locally or posted to GitHub.
 
+### Find work on the production floor
+
+**Projects** opens on the production floor. Choose **Add project** for your first checkout. Once a project is active, choose **New activity** or use **Start activity** on a specific project card to open its creation form. Expand **Project options** on the card for configuration, skills, validation recipes, setup checks and Git preparation.
+
+- **Planning**, **Implementation** and **Review** show open activities for the active project, with running, queued and waiting counts. Select a station to open its activities. **Review** includes work awaiting human review even after the last automated stage finishes.
+- Expand the attention summary to see pending actions and usage warnings across projects. **Open** selects the corresponding project and displays the activity without starting it or approving anything.
+- In **Activities**, expand **Execution settings** for readiness checks, workflow templates, concurrency and desktop notifications. **Stage visuals** (`Sala em pixel art`) toggles the pixel-art view.
+
+### Search and filter activities
+
+Press `/` outside an input or dialog to focus **Search by title or goal**. Title matches appear immediately. After a 250 ms typing pause, matching goals from the active project join the results. Search treats text literally, ignores case and accepts up to 200 UTF-16 code units. If goal search is unavailable, including on older servers, the interface indicates that only title matches are available.
+
+Status counts reflect the current search and station. **Running** includes queued activities. **All** excludes archived activities. To search archived history, remove the station with its **×** control and choose **Archived**. Removing the station keeps the search text. Choose **Reset filters** or press `Escape` in the search field to clear the search, station and status filters together.
+
 ---
 
 ## 4. Run your first Feature Delivery activity (`Implementar`)
 
-1. Select your project in the top bar and open **Activities → New activity**.
+1. Select the active project in the top bar and choose **New activity** on **Projects** or **Activities**. Expand **View all activity types** on **Activities** to browse the available profiles.
 2. Choose **New feature** / **Implementar** or select the hotfix profile for a fix. You can import a Jira/Linear link via your configured connector for context. For an identified card, the hotfix working branch is `fix/<CARD>`.
 3. Write a bounded goal and acceptance criteria, then select a workspace and any per-stage worker routing. For a new implementation workspace, prepare the default remote base and check the remote name, comparison and starting refs, full SHAs and working branch. If the fetch fails, retry it or explicitly select a local revision and check its resolved SHA. You can also select an existing workspace.
 4. Check the comparison and starting refs against the expected branch for the selected profile. A new hotfix workspace created from an imported PR also requires base confirmation. If the preview reports a conflict, change the selection and preview again or enter a reason for the displayed exception. Create the draft and inspect its recorded base before starting.
@@ -206,7 +220,7 @@ Instead of burning subscription tokens by running full test suites inside an AI 
 
 ### Project validation recipes
 
-In **Projects**, open **Validation recipes** (**Receitas de validação**) on the project card. Enable integration, typecheck or OpenAPI individually. Enter the executable, arguments as a JSON array of strings, optional path pattern, prerequisites and timeout. Choose **Save recipes** (**Salvar receitas**). The editor preserves the isolated recipe. Disabling a mode removes its configuration. Saving never starts a check.
+In **Projects**, expand **Project options → Validation recipes** (**Opções do projeto → Receitas de validação**) on the project card. Enable integration, typecheck or OpenAPI individually. Enter the executable, arguments as a JSON array of strings, optional path pattern, prerequisites and timeout. Choose **Save recipes** (**Salvar receitas**). The editor preserves the isolated recipe. Disabling a mode removes its configuration. Saving never starts a check.
 
 For the CLI, save the following synthetic example as `recipes.json` and replace the project ID and example commands with reviewed values for your project. The example uses the supported flat form. You can also place the four mode keys inside `recipes`. Include every recipe you want to keep because the command replaces the collection. Use `expectedDigest: null` only for an unconfigured project. For an existing configuration, copy its current `testRecipesDigest` into `expectedDigest` and refresh the project if the save is rejected as stale.
 
@@ -264,7 +278,7 @@ To look up a manual run on different content, use the `baseline` returned by `ta
 
 If your repository already has skills under `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, or `skills/`, Engineer Factory discovers them automatically from the configured instruction source:
 
-1. Open **Projects** and click **Skills & flows** (`Skills e fluxos`) on your project card.
+1. Open **Projects** and choose **Project options → Skills & flows** (`Opções do projeto → Skills e fluxos`) on your project card.
 2. Under **Discovered project skills**:
    - Click **Create activity** to turn a skill into a reusable activity in one click (read-only skills become `[skill:<name>]`; write skills become `[plan, skill:<name>, review]`).
    - Or choose a standard stage (`plan`, `execute`, `quality`, `review`, `draft-pr`, etc.) and click **Bind** to wire your existing skill directly to that built-in stage without renaming files.

@@ -9,6 +9,7 @@ The browser obtains a local token from `GET /api/session`. Commands use `POST /a
 | project.save / project.diagnose | Register explicit repository and instruction roots; static diagnosis never executes project scripts. |
 | workspace.create | Resolve a local revision and create an owned independent clone. No remote fetch or original checkout writes. |
 | task.create / start / inspect / stop | New private task state, explicit execution, evidence inspection and owned cancellation. |
+| task.search-goals | Read-only goal search in one registered project. Accepts `projectId` and `query` and returns only matching activity IDs. |
 | task.approve-plan | Pending plan digest and nonempty human note; unchanged baseline required. |
 | task.answer | Answer pending questions; rerun the same stage under the existing frozen instructions. |
 | task.findings | Human remediation or acceptance decision with a reason. |
@@ -21,6 +22,19 @@ The browser obtains a local token from `GET /api/session`. Commands use `POST /a
 | agent.ask / agent.materialize | Retained for CLI compatibility and existing conversation records; no browser chat screen. Persist conversational task proposals; explicitly create their task graph. No implicit write authorization. |
 
 Private credentials and authentication tokens are not returned by overview or task inspection. Device-auth codes and OAuth authorization URLs are intentionally shown only to complete an operator-initiated connection.
+
+## Activity goal search
+
+`task.search-goals` uses the authenticated command endpoint. Its input must be a JSON object containing exactly two fields.
+
+- `projectId` must identify a registered project and contain 1–128 characters matching `[A-Za-z0-9_-]`.
+- `query` must be a string of at most 200 UTF-16 code units before trimming. It must contain at least one non-whitespace character.
+
+The command trims the query and performs a literal, case-insensitive substring match against string goals in that project, including closed and archived activities. It skips missing and non-string goals. The response is `{ "ids": [...] }` with only matching activity IDs, or `{ "ids": [] }` when nothing matches. Title matching and status filters belong to the browser.
+
+Malformed input, extra fields, invalid identifiers, unregistered projects and invalid queries return HTTP 400 with an `error` message before the task collection is listed. Validation errors do not echo the query.
+
+Each valid search lists the task collection once. It does not inspect individual activities, access Git, read proposals or events, write state or log the query. Goal text is never included in the search response.
 
 ## Activity and workspace creation
 For a new implementation workspace, the standard `task.create` flow confirms a base preview. `createWorkspace: true` alone is insufficient. Legacy callers can still use `createWorkspace: true` with an explicit `revision`. An existing workspace can be selected by `workspaceId`. Validation precedes clone allocation. The returned draft task references its owned workspace and does not start execution. Synchronous creation failures clean up only a newly allocated workspace without a persisted task reference. Existing selected workspaces are never removed. `workspace.create` remains available for explicit standalone preparation. This is not crash-atomic persistence.
@@ -439,7 +453,7 @@ For a reserved external artifact created inside the checkout, `artifact.path-pre
 
 When an approved plan reserves all writable paths for documentation or generated artifacts, the host journals skipped implementation and simplification stages with the plan digest. Simplification also skips when its candidate diff is empty. Inspect and report include objective-wide continuation count, elapsed time to the first observed human review and repeated recorded stages on the same workspace baseline.
 
-The browser requests `overview` with `view: "dashboard"` for compact task summaries. Omit the view for full CLI/API records. The dashboard reuses checkout observations for 15 seconds. Folder instruction readiness has the same display TTL. Branch readiness checks the selected ref on each refresh and reuses successful assessments by commit and project configuration. Manual refresh sends `fresh: true`. Snapshots, inspections, approvals and delivery commands continue to verify their own inputs.
+The browser requests `overview` with `view: "dashboard"` for compact task summaries. These summaries omit `goal`. The browser matches titles locally and requests matching IDs through `task.search-goals` after a 250 ms typing pause. Omit the view for full CLI/API records. The dashboard reuses checkout observations for 15 seconds. Folder instruction readiness has the same display TTL. Branch readiness checks the selected ref on each refresh and reuses successful assessments by commit and project configuration. Manual refresh sends `fresh: true`. Snapshots, inspections, approvals and delivery commands continue to verify their own inputs.
 
 Quality, Code Review and delivery explanations share a private change index keyed by checkout, comparison base, workspace baseline and frozen instructions. Hunk ranges, lexical symbol occurrences and test candidates support navigation. Full coverage and independent assessment still belong to the reviewer. Lint prompts carry a bounded sample of changed-line diagnostics and a pointer to the complete report. A PR draft is reusable when its full prompt, reviewed baseline and committed evidence match.
 

@@ -437,6 +437,48 @@ test('historical instruction and worktree records remain readable after source r
   assert.deepEqual(app.store.get('snapshots', task.snapshotId), frozen)
 })
 
+test('goal search reads one task collection and returns only literal matches in the registered project', async t => {
+  const s=makeSut(t),project=await s.save(),store=s.app.store
+  const other={...project,id:'other-project'}
+  store.put('projects',other)
+  const records=[
+    {id:'active',projectId:project.id,goal:'Check [Scope].* privately'},
+    {id:'archived',projectId:project.id,goal:'[SCOPE].*',organization:{state:'archived'}},
+    {id:'foreign',projectId:other.id,goal:'[scope].*'},
+    {id:'title-only',projectId:project.id,title:'[scope].*',goal:'Unrelated'},
+    {id:'missing',projectId:project.id},
+    {id:'invalid',projectId:project.id,goal:{text:'[scope].*'}},
+  ]
+  for(const task of records)store.put('tasks',task)
+  const list=t.mock.method(store,'list'),get=t.mock.method(store,'get')
+  const forbidden=['put','event','events','stageUsageEvents','timingEvents','lock'].map(name=>t.mock.method(store,name,()=>assert.fail('Unexpected '+name)))
+  const search=query=>s.app.command('task.search-goals',{projectId:project.id,query})
+  assert.deepEqual(await search('  [sCoPe].*  '),{ids:['active','archived']})
+  assert.deepEqual(list.mock.calls.map(call=>call.arguments),[['tasks']])
+  assert.deepEqual(get.mock.calls.map(call=>call.arguments),[['projects',project.id]])
+  assert.deepEqual(await search('x'.repeat(200)),{ids:[]})
+  assert.equal(list.mock.callCount(),2)
+  assert.ok(forbidden.every(method=>method.mock.callCount()===0))
+})
+
+test('goal search rejects malformed, oversized and unregistered inputs before listing tasks', async t => {
+  const s=makeSut(t),project=await s.save(),projectId=project.id
+  const list=t.mock.method(s.app.store,'list')
+  const invalid=[null,[],false,'text',{}, {projectId}, {query:'value'},
+    {projectId,query:null},{projectId,query:[]},{projectId,query:{}},{projectId,query:42},
+    {projectId,query:''},{projectId,query:' \t\n '},{projectId,query:'x'.repeat(201)},
+    {projectId,query:'\u{1f680}'.repeat(101)},{projectId,query:'value',id:'unexpected'},
+    {projectId:[],query:'value'},{projectId:'',query:'value'},{projectId:'../outside',query:'value'},
+    {projectId:'x'.repeat(129),query:'value'},{projectId:'missing-project',query:'private-term'}]
+  for(const input of invalid){
+    await assert.rejects(s.app.command('task.search-goals',input),error=>{
+      assert.doesNotMatch(error.message,/private-term|ENOENT/)
+      return /Goal search|project identifier|search query|registered project/.test(error.message)
+    })
+  }
+  assert.equal(list.mock.callCount(),0)
+})
+
 test('compact dashboard preserves detail commands and manual refresh bypasses cached checkouts', async t=>{
   const s=makeSut(t),project=await s.save()
   const task=await s.app.command('task.create',{projectId:project.id,profile:'question',goal:'Inspect the example'})
@@ -444,6 +486,8 @@ test('compact dashboard preserves detail commands and manual refresh bypasses ca
   const dashboard=await read()
   assert.equal(dashboard.tasks[0].id,task.id)
   assert.equal(dashboard.tasks[0].results,undefined)
+  assert.equal(Object.hasOwn(dashboard.tasks[0],'goal'),false)
+  assert.deepEqual(await s.app.command('task.search-goals',{projectId:project.id,query:'INSPECT THE EXAMPLE'}),{ids:[task.id]})
   assert.ok(Array.isArray((await s.app.command('overview')).tasks[0].results))
   assert.ok(Array.isArray((await s.app.command('task.inspect',{id:task.id})).task.results))
   writeFileSync(join(s.repository,'file.txt'),'external edit')

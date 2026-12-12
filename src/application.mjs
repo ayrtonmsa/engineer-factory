@@ -200,11 +200,19 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
     [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
   async function command(name, input = {}) {
+    if (name === 'task.search-goals') {
+      assert(input && typeof input === 'object' && !Array.isArray(input) &&
+        Object.keys(input).length === 2 && Object.hasOwn(input, 'projectId') && Object.hasOwn(input, 'query'),
+        'Goal search requires only projectId and query.')
+      assert(typeof input.projectId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(input.projectId), 'Invalid project identifier.')
+      assert(typeof input.query === 'string' && input.query.length <= 200 && input.query.trim(),
+        'Provide a nonempty search query of at most 200 UTF-16 code units.')
+    }
     if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
     if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
-    const isReadCommand = ['overview','factory.runtimes','task.inspect','task.progress','task.report','task.review-html',
+    const isReadCommand = ['overview','factory.runtimes','task.inspect','task.progress','task.search-goals','task.report','task.review-html',
       'task.lint-report','task.test-report','task.tests.preview','task.continuation-model-previews','auth.inspect'].includes(name)
     if (!isReadCommand && name !== 'question.cancel') {
       assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
@@ -670,6 +678,18 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.resume-output': return workflows.resumeOutput(input.id, input.digest)
       case 'task.start': return workflows.enqueue(input.id)
       case 'task.stop': return mergeValidation.active.has(input.id) ? mergeValidation.stop(input.id) : workflows.stop(input.id)
+      case 'task.search-goals': {
+        const { projectId } = input
+        assert(existsSync(store.path('projects', projectId)) && store.get('projects', projectId).id === projectId,
+          'Select a registered project.')
+        const query = input.query.trim().toLowerCase()
+        const ids = []
+        for (const task of store.list('tasks')) {
+          if (task.projectId === projectId && typeof task.goal === 'string' &&
+              task.goal.toLowerCase().includes(query)) ids.push(task.id)
+        }
+        return { ids }
+      }
       case 'task.inspect': {
         const task = store.get('tasks', input.id)
         const events = store.events(task.id)
