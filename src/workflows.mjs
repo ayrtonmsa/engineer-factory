@@ -1512,7 +1512,7 @@ export class Workflows {
   }
   evidence(key, input) {
     const task = this.store.get('tasks', key)
-    assert(['unit', 'integration', 'typecheck', 'lint', 'migration', 'provider', 'manual'].includes(input.category), 'Unknown evidence category.')
+    assert(['unit', 'integration', 'typecheck', 'openapi', 'lint', 'migration', 'provider', 'manual'].includes(input.category), 'Unknown evidence category.')
     assert(['passed', 'failed', 'pending'].includes(input.status), 'Unknown evidence status.')
     assert(input.digest === task.baseline && workspaceDigest(task.cwd) === task.baseline, 'Evidence must reference the current task diff.')
     const reference = validationReference(input.reference)

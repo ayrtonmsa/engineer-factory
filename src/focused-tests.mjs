@@ -2,7 +2,7 @@ import { proseLanguage } from './locale.mjs'
 import { execFile } from 'node:child_process'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { existsSync, realpathSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { assert, digest, id, now } from './files.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 import { stagePolicy } from './model-policy.mjs'
@@ -12,7 +12,14 @@ import { resolveValidationExecutable, validationSandbox } from './lint-preflight
 
 const exec = promisify(execFile)
 
-const MODES = ['isolated', 'integration']
+export const focusedModes = Object.freeze(['isolated', 'integration'])
+export const recipeModes = Object.freeze([...focusedModes, 'typecheck', 'openapi'])
+export const mergeOnlyRecipe = mode => recipeModes.includes(mode) && !focusedModes.includes(mode)
+export const sandboxedRecipe = mode => recipeModes.includes(mode) && mode !== 'integration'
+
+export function validationScope(mode, recipe) {
+  return mergeOnlyRecipe(mode) && !recipe?.pathPattern ? 'project' : 'touched-' + mode
+}
 const MAX_OUTPUT_CHARS = 24_000
 
 export const testTriageSchema = {
@@ -39,29 +46,258 @@ export const testTriageSchema = {
   required: ['summary', 'failures'],
 }
 
+const credentialName = /(?:(?:access|refresh|auth|bearer|session|identity|id|api|private|personalAccess|security)[_-]?)?token|(?:client|app|consumer|api|signing)[_-]?secret|password|passwd|secret|api[_-]?key|signature|credential/
+const recipeCredential = new RegExp(String.raw`(?:^|[\s_?&#;+"'-])(?:${credentialName.source})(?:["']?\s*[=:]|\s|$)`, 'i')
+const horizontalSpace = /[^\S\r\n\u2028\u2029]/
+const credentialParameter = String.raw`[?&#](?:${credentialName.source}|key|auth)${horizontalSpace.source}*=${horizontalSpace.source}*`
+const quotedAssignmentValue = new RegExp(String.raw`^${horizontalSpace.source}*\\*["']`)
+const credentialField = String.raw`(?:${credentialName.source}|[?&#](?:key|auth))["']?${horizontalSpace.source}*[=:]${horizontalSpace.source}*`
+const jsonCredentialField = String.raw`"(?:${credentialName.source})"[ \t\r\n]*:[ \t\r\n]*(?=")`
+const credentialOption = String.raw`--?(?:${credentialName.source})(?:\s*[=:]\s*|[ \t]+)`
+const nextParameter = new RegExp(String.raw`(?:&[\w.~-]+=|${credentialParameter})`, 'iy')
+const embeddedCredential = new RegExp(String.raw`(?:${credentialField}|${credentialOption})`, 'iy')
+const adjacentQuotedCredential = new RegExp(String.raw`[,;](?=["']?${credentialField}\\?["'])`, 'iy')
+const compactFieldStart = new RegExp(String.raw`(?<=[,;]${horizontalSpace.source}*["']?)`, 'y')
+const completeCompactValue = /(["'])(?:\\[^\r\n\u2028\u2029]|[^"'\\=:\r\n\u2028\u2029])*\1(?=[,;]|$)/my
+const remainingLine = /[^\r\n\u2028\u2029]*/y
+const jsonStringEnd = /"(?=\s*(?:,\s*"(?:[^"\\\r\n]|\\(?:["\\\/bfnrt]|u[\da-fA-F]{4}))*"\s*:|[}\]]\s*(?:[,}\]]|$)))/my
+
+function credentialBoundary(text, index) {
+  // Only hand off complete assignments to the structured field sanitizer.
+  const boundary = /[?&#]/.test(text[index]) ? nextParameter : adjacentQuotedCredential
+  boundary.lastIndex = index
+  return boundary.test(text)
+}
+
+function isEnclosingJsonQuote(text, index) {
+  jsonStringEnd.lastIndex = index
+  return jsonStringEnd.test(text) && /(?:^|[:,\[\r\n])[ \t]*"(?:[^"\\\r\n]|\\.)*$/.test(text.slice(0, index))
+}
+
+function credentialParameterEnd(text, start) {
+  let index = start
+  const hasLineCharacter = () => index < text.length && !/[\r\n\u2028\u2029]/.test(text[index])
+  let delimiter = '', closed = false, ambiguous = false
+  while (hasLineCharacter()) {
+    const escapeStart = index
+    while (text[index] === '\\') index++
+    if (!hasLineCharacter()) break
+    const escapes = index - escapeStart
+    const char = text[index]
+    // Keep the enclosing JSON quote, including after an empty or truncated value.
+    if (char === '"' && escapes % 2 === 0 && isEnclosingJsonQuote(text, index)) break
+    if (ambiguous) {
+      index++
+      continue
+    }
+    const inQuotedValue = delimiter !== '' && !closed
+    if (char === '"' || char === "'") {
+      const quote = text.slice(escapeStart, index + 1)
+      if (escapeStart === start && escapes <= 1) {
+        delimiter = quote
+      } else if (inQuotedValue && quote === delimiter) {
+        // A matching quote can open a spaced option or another field.
+        const next = index + 1
+        if (horizontalSpace.test(text[escapeStart - 1])) {
+          ambiguous = true
+        } else if (credentialBoundary(text, next)) {
+          return next
+        } else if (/[,;#]/.test(text[next])) {
+          closed = true
+        } else {
+          // Keep scanning only for a verified enclosing JSON quote or line end.
+          ambiguous = true
+        }
+      } else if (!inQuotedValue || escapes % 2 === 0) {
+        // Never resume inside a field whose opening quote was consumed.
+        ambiguous = true
+      }
+    } else if (!escapes) {
+      if (inQuotedValue) {
+        // A later assignment can use the same quote as the unfinished value.
+        if (credentialBoundary(text, index) || (/[=:]/.test(char) && quotedAssignmentValue.test(text.slice(index + 1)))) ambiguous = true
+      } else if (credentialBoundary(text, index)) {
+        break
+      } else {
+        // Never stop at whitespace after consuming another credential's name.
+        embeddedCredential.lastIndex = index
+        if (embeddedCredential.test(text) || (closed && (horizontalSpace.test(char) || /[=:]/.test(char)))) {
+          ambiguous = true
+        } else if (!delimiter && horizontalSpace.test(char)) {
+          break
+        }
+      }
+    }
+    index++
+  }
+  return index
+}
+// Commas delimit structured fields but can be part of an unquoted command-line argument.
+const outputCredential = new RegExp([
+  String.raw`(${credentialParameter}|${credentialField}(?=\\["']))`,
+  String.raw`(${credentialOption}|${credentialField}|${jsonCredentialField})(["'])(?:\\.|[^\\])*?(?:\3|\\?$)`,
+  String.raw`(${credentialOption})[^\s"']+`,
+  String.raw`(${credentialField})[^\s,"']+`,
+].join('|'), 'gis')
+
+function compactCredentialEnd(text, index, start, end) {
+  compactFieldStart.lastIndex = index
+  if (!compactFieldStart.test(text)) return end
+  completeCompactValue.lastIndex = start
+  if (completeCompactValue.test(text) || (text[start] === '"' && isEnclosingJsonQuote(text, end - 1))) return end
+  // A later field's opening quote cannot safely close a truncated assignment.
+  remainingLine.lastIndex = start
+  remainingLine.test(text)
+  return remainingLine.lastIndex
+}
+
+function redactCredentials(text) {
+  let output = '', offset = 0, match
+  outputCredential.lastIndex = 0
+  while ((match = outputCredential.exec(text))) {
+    const [, parameter, quoted, quote = '', option, field] = match
+    output += text.slice(offset, match.index) + `${parameter || quoted || option || field}${quote}[redacted]${quote}`
+    if (parameter) outputCredential.lastIndex = credentialParameterEnd(text, outputCredential.lastIndex)
+    if (quoted) outputCredential.lastIndex = compactCredentialEnd(text, match.index, match.index + quoted.length, outputCredential.lastIndex)
+    offset = outputCredential.lastIndex
+  }
+  return output + text.slice(offset)
+}
+
 export function redactTestOutput(text = '') {
-  return String(text || '')
+  const sanitized = String(text || '')
     .replace(/-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----/g, '[redacted-key]')
     .replace(/(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]+/g, '[redacted]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._+/=-]+/gi, '$1 [redacted]')
+    .replace(/\b(?:xox[baprs]-|ASIA)[A-Za-z0-9_-]+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted]')
+  return redactCredentials(sanitized)
+    .replace(/([a-z][a-z+.-]*:\/\/)[^\s/]+@/gi, '$1[redacted]@')
     .slice(0, MAX_OUTPUT_CHARS)
 }
 
+function assertRecipeText(value) {
+  const invalid = 'Use credential-free recipe values without control characters.'
+  let text = value
+  for (let depth = 0; depth < 3; depth++) {
+    assert(!/[\u0000-\u001f\u007f]/.test(text) && !/[?&#](?:key|auth)\s*=/i.test(text) && !recipeCredential.test(text) &&
+      !/-----BEGIN [^-]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA)[A-Za-z0-9_-]{8,}|\b(?:Bearer|Basic)\s+\S+|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[a-z][a-z+.-]*:\/\/[^\s/]+@/i.test(text), invalid)
+    if (!/%[a-f\d]{2}/i.test(text)) return
+    try { text = decodeURIComponent(text) } catch { throw new Error(invalid) }
+  }
+  throw new Error(invalid)
+}
+
+const executableName = command => basename(command).toLowerCase().replace(/\.(?:exe|cmd)$/, '')
+const shellDispatcher = /^(?:sh|bash|dash|ash|zsh|ksh|csh|tcsh|fish|cmd|powershell|pwsh|env|busybox)$/
+
+// Strip only leading switches that take no separate operand in a short option group.
+const interpreterOptions = new Map([
+  ['python', {flags:/^-[bBdEhiIOPqRsSuvVx]+/, inline:/^-c/, operand:/^(?:-[WX]|--check-hash-based-pycs)$/}],
+  ['ruby', {flags:/^-[acdlnpsSvwWy012]+/, inline:/^-e/, operand:/^-[CEIr]$/}],
+  ['perl', {flags:/^-[acdfghlnpsStTuUvVwWX0-7]+/, inline:/^-[eE]/, operand:/^-I$/}],
+  ['php', {flags:/^-[aehilmnsuvwx]+/, inline:/^-[rBRE]|^--(?:run|process-begin|process-code|process-end)(?:=|$)/,
+    operand:/^(?:-[cdzSt]|--(?:php-ini|define|zend-extension|server|docroot))$/}],
+])
+
+function assertRecipeInvocation(executable, args) {
+  const invalid = 'Inline code is not a validation recipe argument.'
+  const javascript = /^(?:node(?:js)?|deno|bun)$/.test(executable)
+  const interpreter = interpreterOptions.get(/^python[\d.]*$/.test(executable) ? 'python' : executable)
+  const manager = /^(?:npm|npx|pnpm|pnpx|yarn|yarnpkg)$/.test(executable)
+  const separator = args.indexOf('--')
+  let options = manager && separator >= 0 ? args.slice(0, separator) : args
+  if (manager) {
+    const direct = executable === 'npx' || executable === 'pnpx'
+    const operation = options.findIndex(arg => ['exec','x','dlx','run','run-script'].includes(arg))
+    const delegated = direct || ['exec','x','dlx'].includes(options[operation])
+    if (delegated) {
+      assert(direct || !(/^yarn(?:pkg)?$/.test(executable) && options[operation] === 'exec'), invalid)
+      let index = direct ? 0 : operation + 1
+      // Only consume manager options with an unambiguous operand count.
+      while (args[index]?.startsWith('-')) {
+        const option = args[index++]
+        if (option === '--') break
+        if (option === '--package' || (direct && option === '-p')) {
+          assert(args[index] && !args[index].startsWith('-') && !['{paths}','{pathsJson}'].includes(args[index]), invalid)
+          index++
+          continue
+        }
+        assert(/^(?:-y|--yes|--no|--no-install|--offline|--silent|--quiet|--package=\S+)$/.test(option), invalid)
+      }
+      const command = args[index]
+      assert(command && /^(?:@[\w.-]+\/)?[\w./][\w./-]*$/.test(command), invalid)
+      const target = executableName(command)
+      assert(target && !shellDispatcher.test(target), invalid)
+      const forwarded = args.slice(index + 1)
+      // npm consumes its own separator even when it follows the command.
+      if (executable === 'npm' && separator > index) forwarded.splice(separator - index - 1, 1)
+      assertRecipeInvocation(target, forwarded)
+      if (executable !== 'npm') options = options.slice(0, index)
+    }
+    assert(!options.some(arg => /^(?:--call|--shell-mode)(?:=|$)|^-c(?:=|$)/i.test(arg)), invalid)
+    if (delegated) options = direct ? [] : options.slice(0, operation)
+  }
+  for (let index = 0; index < options.length; index++) {
+    const arg = options[index]
+    if (javascript || interpreter) {
+      if (arg === '--') break
+      // The path list can expand to zero arguments, so it cannot establish a script boundary.
+      if (arg === '{paths}') continue
+      if (index === 0 && (executable === 'deno' || executable === 'bun')) {
+        assert(arg !== 'eval', invalid)
+        if (arg === 'run') continue
+      }
+      if (!arg.startsWith('-') || arg === '-') break
+      const option = interpreter ? arg.replace(interpreter.flags, '-') : arg
+      assert(!(javascript ? /^-[ep]/ : interpreter.inline).test(option), invalid)
+      // Skip operands of runtime options before looking for the entry script.
+      if (javascript && /^(?:-r|-C|--require|--import|--loader|--experimental-loader|--conditions|--env-file|--env-file-if-exists|--title|--input-type|--test-reporter|--test-reporter-destination|--test-name-pattern|--test-skip-pattern|--test-concurrency|--test-timeout|--test-shard|--inspect-port|--icu-data-dir|--openssl-config|--redirect-warnings|--diagnostic-dir)$/.test(arg)) {
+        index++
+        continue
+      }
+      if (interpreter?.operand.test(option) && options[index + 1] !== '{paths}') {
+        index++
+        continue
+      }
+    }
+    assert(!/^(?:--eval|--print|--shell|--command|--script-shell)(?:=|$)/i.test(arg), invalid)
+  }
+}
+
 function validateSingleRecipe(mode, raw) {
-  assert(MODES.includes(mode), 'Invalid focused test mode.')
+  assert(recipeModes.includes(mode), 'Invalid validation recipe mode.')
   assert(raw && typeof raw === 'object' && !Array.isArray(raw), 'Invalid test recipe.')
-  const command = String(raw.command || '').trim()
+  assert(Object.keys(raw).every(key => ['mode','command','args','pathPattern','prerequisites','timeoutMs'].includes(key)) &&
+    (raw.mode === undefined || raw.mode === mode), 'Invalid validation recipe fields.')
+  assert(typeof raw.command === 'string', 'Test recipe command must be an explicit executable.')
+  const command = raw.command.trim()
+  assertRecipeText(command)
+  assert(!mergeOnlyRecipe(mode) || (!isAbsolute(command) && !command.split('/').includes('..') && !command.startsWith('-')),
+    'Use an executable name or a workspace-relative executable for project checks.')
+  const executable = executableName(command)
+  assert(!shellDispatcher.test(executable), 'Shell and command dispatchers are not validation executables.')
   assert(command && !/[\s;|&$><`"'\\]/.test(command), 'Test recipe command must be an explicit executable without shell syntax.')
   assert(Array.isArray(raw.args), 'Test recipe args must be an array of strings.')
   const args = raw.args.map(item => {
-    assert(typeof item === 'string' && !item.includes('\0'), 'Invalid test recipe argument.')
+    assert(typeof item === 'string' && item.length <= 8192, 'Invalid test recipe argument.')
+    assertRecipeText(item)
     return item
   })
-  const pathPattern = raw.pathPattern ? String(raw.pathPattern).trim() : ''
+  assert(args.length <= 256, 'Too many validation recipe arguments.')
+  assertRecipeInvocation(executable, args)
+  assert(raw.pathPattern == null || typeof raw.pathPattern === 'string', 'Invalid pathPattern regex in test recipe.')
+  const pathPattern = raw.pathPattern?.trim() || ''
+  assert(pathPattern.length <= 1000, 'Validation path pattern is too long.')
+  assertRecipeText(pathPattern)
   if (pathPattern) {
     try { new RegExp(pathPattern) } catch { assert(false, 'Invalid pathPattern regex in test recipe.') }
   }
-  const prerequisites = String(raw.prerequisites || '').trim().slice(0, 500)
+  assert(raw.prerequisites == null || typeof raw.prerequisites === 'string', 'Invalid validation prerequisites.')
+  const prerequisites = raw.prerequisites?.trim() || ''
+  assert(prerequisites.length <= 500, 'Validation prerequisites are too long.')
+  assertRecipeText(prerequisites)
+  assert(raw.timeoutMs == null || typeof raw.timeoutMs === 'number' ||
+    (typeof raw.timeoutMs === 'string' && /^\d+$/.test(raw.timeoutMs)), 'Invalid validation timeout.')
   const timeoutMs = raw.timeoutMs == null ? 120_000 : Number(raw.timeoutMs)
   assert(Number.isInteger(timeoutMs) && timeoutMs >= 5_000 && timeoutMs <= 600_000, 'timeoutMs must be between 5000 and 600000.')
   return { mode, command, args, pathPattern, prerequisites, timeoutMs }
@@ -69,8 +305,9 @@ function validateSingleRecipe(mode, raw) {
 
 export function validateTestRecipes(input = {}) {
   assert(input && typeof input === 'object' && !Array.isArray(input), 'Invalid test recipes payload.')
+  assert(Object.keys(input).every(mode => recipeModes.includes(mode)), 'Unknown validation recipe mode.')
   const recipes = {}
-  for (const mode of MODES) {
+  for (const mode of recipeModes) {
     if (input[mode] != null) recipes[mode] = validateSingleRecipe(mode, input[mode])
   }
   const keys = Object.keys(recipes)
@@ -97,7 +334,7 @@ function expandArgs(args, paths) {
 export function focusedTestTool(task, mode, modules) {
   const recipe = task.project?.testRecipes?.[mode]
   if (!recipe) return {status:'not_declared',reason:'recipe_not_declared'}
-  const tool = resolveValidationExecutable(task.cwd,recipe.command,{modules:mode === 'isolated' ? modules : [],integration:mode === 'integration'})
+  const tool = resolveValidationExecutable(task.cwd,recipe.command,{modules:sandboxedRecipe(mode) ? modules : [],integration:mode === 'integration'})
   return tool.command ? {status:'ready',reason:'binary_resolved',...tool} : {status:'missing_binary',reason:tool.reason}
 }
 
@@ -118,23 +355,38 @@ export function focusedTestPaths(task, recipe, {includePlanned = false, requireD
   try { changed = changedReviewPaths(task) }
   catch { if (requireDiff) return null }
   const planned = task.plan?.paths || []
-  const candidates = includePlanned ? [...new Set([...changed,...planned])] : changed.length ? changed : planned
+  const candidates = mergeOnlyRecipe(recipe.mode) ? changed
+    : includePlanned ? [...new Set([...changed,...planned])] : changed.length ? changed : planned
   const matcher = recipe.pathPattern ? new RegExp(recipe.pathPattern) : null
   return matcher ? candidates.filter(path=>matcher.test(path)) : [...candidates]
 }
 
+export function hasMatchingRecipeFiles(task, recipe, scope) {
+  if (scope === 'project') return true
+  const paths = focusedTestPaths(task, recipe, {requireDiff:true})
+  return paths === null ? null : paths.length > 0
+}
+
 export function previewFocusedTests(task, mode = 'isolated', prepared = null) {
-  assert(MODES.includes(mode), 'Selecione o modo isolated ou integration.')
+  assert(focusedModes.includes(mode), 'Selecione o modo isolated ou integration.')
+  return previewValidationRecipe(task, mode, prepared)
+}
+
+export function previewValidationRecipe(task, mode, prepared) {
+  assert(recipeModes.includes(mode), 'Invalid validation recipe mode.')
   const recipe = task?.project?.testRecipes?.[mode]
   assert(recipe, `Nenhuma receita de testes focados (${mode}) configurada para este projeto.`)
-  const paths = focusedTestPaths(task,recipe)
+  const scope = validationScope(mode, recipe)
+  const needsPaths = scope !== 'project' || recipe.args.some(arg => ['{paths}','{pathsJson}'].includes(arg))
+  const paths = needsPaths ? focusedTestPaths(task, recipe, {requireDiff:mergeOnlyRecipe(mode)}) : []
+  assert(paths !== null, 'Cannot determine the reviewed paths for this validation recipe.')
   const resolvedArgs = expandArgs(recipe.args, paths)
   const recipeDigest = task.project.testRecipesDigest || digest(task.project.testRecipes)
   const preview = {
     taskId: task.id,
     baseline: task.baseline || task.baseSha || '',
     mode,
-    scope: mode === 'isolated' ? 'touched-isolated' : 'touched-integration',
+    scope,
     command: recipe.command,
     args: resolvedArgs,
     paths,
@@ -373,6 +625,8 @@ export function compactTestEvidence(result, baseline, reportId = null, {includeE
     ...(reportId ? { reportId } : {}),
     ...(result.attemptReportId ? {attemptReportId:result.attemptReportId} : {}),
     ...(result.validationIdentity ? {validationIdentity:result.validationIdentity} : {}),
+    ...(result.validationItemId ? {validationItemId:result.validationItemId, source:result.source,
+      approvalId:result.approvalId, executionDigest:result.executionDigest} : {}),
     ...(result.recipeDigest ? {recipeDigest:result.recipeDigest} : {}),
     ...(result.failureKind ? {failureKind:result.failureKind, reason:result.reason} : {}),
     mode: result.mode,
@@ -401,9 +655,55 @@ export function saveTestReport(store, task, outcome, validationIdentity = outcom
   return compactTestEvidence(report, baseline, reportId, compactOptions)
 }
 
-export async function runFocusedTests(task, input = {}, { model = null, signal = undefined, runner = null, includeFullReport = false, prepared = null } = {}) {
+export function matchesAttemptTarget(item, mode, baseline) {
+  return item.mode === mode && item.baseline === baseline &&
+    (!mergeOnlyRecipe(mode) || (item.validationItemId === mode && item.source === 'factory'))
+}
+
+export function matchesRecipeDigest(item, recipeDigest, allowMissingDigest) {
+  if (!recipeDigest) return false
+  if (item.recipeDigest) return item.recipeDigest === recipeDigest
+  return allowMissingDigest && !mergeOnlyRecipe(item.mode)
+}
+
+export function appendTestEvidence(history = [], evidence, task = {}, receipt) {
+  const items = [...history, evidence]
+  if (items.length <= 20) return items
+  const baseline = task.finalDigest || task.baseline || evidence.baseline
+  const retained = new Set()
+  for (const mode of recipeModes) {
+    const deliveredDigest = receipt?.testRecipesAtDelivery?.[mode]?.recipeDigest
+    if (deliveredDigest) {
+      const delivered = items.findLast(item => matchesAttemptTarget(item, mode, receipt.baseline) &&
+        matchesRecipeDigest(item, deliveredDigest, false))
+      if (delivered) retained.add(delivered)
+    }
+    const recipe = task.project?.testRecipes?.[mode]
+    if (task.project && !recipe) continue
+    const recipeDigest = recipe && focusedTestRecipeDigest(recipe)
+    const latest = items.findLast(item => matchesAttemptTarget(item, mode, baseline) &&
+      (!recipe || matchesRecipeDigest(item, recipeDigest, !task.project.testRecipesDigest)))
+    if (latest) retained.add(latest)
+  }
+  while (items.length > 20) {
+    const duplicate = items.findIndex((item, index) => !retained.has(item) && items.slice(index + 1).some(next =>
+      next.mode === item.mode && next.baseline === item.baseline && next.recipeDigest === item.recipeDigest))
+    const discard = duplicate >= 0 ? duplicate : items.findIndex(item => !retained.has(item))
+    items.splice(discard, 1)
+  }
+  return items
+}
+
+export async function runFocusedTests(task, input = {}, options = {}) {
+  assert(focusedModes.includes(input.mode || 'isolated'), 'Select isolated or integration for focused tests.')
+  return runValidationRecipe(task, input, options)
+}
+
+export async function runValidationRecipe(task, input = {}, { model = null, signal = undefined, runner = null, includeFullReport = false, prepared = null } = {}) {
   const mode = input.mode || 'isolated'
-  const preview = previewFocusedTests(task, mode, prepared)
+  const preview = previewValidationRecipe(task, mode, prepared)
+  assert(!mergeOnlyRecipe(mode) || prepared?.tools?.[mode]?.status === 'ready',
+    'Project validation requires a prepared sandbox executable.')
   assert(input.digest === preview.digest, 'O preview de testes focados expirou. Gere um novo preview antes de executar.')
   if (mode === 'integration') {
     assert(input.confirmDependenciesReady === true, 'Confirme explicitamente que Docker, banco e serviços locais necessários estão rodando antes de executar testes de integração.')
@@ -411,7 +711,7 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
 
   const tool = prepared?.tools[mode]
   assert(!tool || tool.status === 'ready', 'Focused test executable is unavailable. Refresh workspace validation for details.')
-  const execFn = runner || (mode === 'isolated'
+  const execFn = runner || (sandboxedRecipe(mode)
     ? (cwd, cmd, args, timeout, sig) => executeIsolated(cwd, cmd, args, timeout, sig, task.project?.repository, prepared)
     : executeIntegration)
   const raw = await execFn(task.cwd || task.project.repository, runner ? preview.command : tool?.command || preview.command, preview.args, preview.timeoutMs, signal)
@@ -422,7 +722,7 @@ export async function runFocusedTests(task, input = {}, { model = null, signal =
 
   let triage = null
   let triageMeta = null
-  if (!passed && !['not_started','environment'].includes(failure.failureKind) && input.runTriage !== false && model) {
+  if (focusedModes.includes(mode) && !passed && !['not_started','environment'].includes(failure.failureKind) && input.runTriage !== false && model) {
     const overrideProvider = input.triageProvider ? providerName(input.triageProvider) : null
     const overrideReasoning = input.triageReasoning || null
     const currentPolicy = task.project.providerPolicy || { provider: 'codex', stages: {} }

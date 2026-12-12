@@ -9,14 +9,13 @@ import { assert, digest, inside, now, readJson, safePath, workspaceDigest, write
 import { acquireProcessLock } from './process-lock.mjs'
 import { compareDependencies, lintPreflight, parsePackageManifest, pnpmWorkspaceRoot, resolveValidationExecutable, resolveWorkspaceModulePath, validationSystem, workspaceModules } from './lint-preflight.mjs'
 import { probeWorkspaceLint } from './activity-lint.mjs'
-import { focusedTestRecipeDigest, focusedTestTool, probeFocusedSandbox } from './focused-tests.mjs'
+import { focusedTestRecipeDigest, focusedTestTool, mergeOnlyRecipe, probeFocusedSandbox, recipeModes as modes, sandboxedRecipe } from './focused-tests.mjs'
 
 const exec = promisify(execFile)
 const cacheName = 'validation-dependencies'
 const installTimeout = 300_000
 const managerVersionPattern = /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/
 const runtime = [process.platform,process.arch,process.version,process.versions.modules]
-const modes = ['isolated','integration']
 
 function physicalPath(path) {
   try { return realpathSync(path) }
@@ -350,14 +349,24 @@ export class WorkspaceDependencies {
       const context = this.context(task,variant)
       if (variant) assert(context.origin === 'private_cache','The approved dependency installation is unavailable.')
       const checks = Object.fromEntries(modes.map(mode=>[mode,publicTool(context.tools[mode])]))
+      const invalidInputs = context.installation.status === 'invalid_inputs'
       if (selected.includes('eslint')) {
-        checks.eslint = context.installation.status === 'invalid_inputs'
+        checks.eslint = invalidInputs
           ? {status:'config_resolution_failed',reason:'invalid_dependency_inputs'}
           : await probeWorkspaceLint(task,context.installation,activeSignal)
       }
-      if (selected.includes('isolated') && checks.isolated.status === 'ready' && checks.eslint?.status !== 'ready' &&
+      const sandboxChecks = []
+      for (const mode of modes) {
+        if (!selected.includes(mode) || !sandboxedRecipe(mode) || checks[mode].status !== 'ready') continue
+        if (invalidInputs && mergeOnlyRecipe(mode)) {
+          checks[mode] = {status:'config_resolution_failed',reason:'invalid_dependency_inputs'}
+        } else {
+          sandboxChecks.push(mode)
+        }
+      }
+      if (sandboxChecks.length && checks.eslint?.status !== 'ready' &&
           !(await this.focusedSandboxProbe(task,context.modules,activeSignal))) {
-        checks.isolated = {status:'config_resolution_failed',reason:'sandbox_unavailable'}
+        for (const mode of sandboxChecks) checks[mode] = {status:'config_resolution_failed',reason:'sandbox_unavailable'}
       }
       activeSignal.throwIfAborted()
       const latest = this.store.get('tasks',task.id)

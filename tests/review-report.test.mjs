@@ -66,6 +66,43 @@ test('review conditions remain attributable and independent of mutable merge res
   assert.equal(handoffSummary(task).mergeValidation.checks.find(item=>item.id==='integration').status,'unknown')
 })
 
+test('project check evidence follows its recipe and never resolves matching review text',()=>{
+  const {task,report} = makeSut({title:'Fixture note',severity:'optional'})
+  Object.assign(task,{target:'workspace',status:'ready_for_manual_review',finalDigest:'same',cwd:'fixture',
+    lintBeforeReview:false,project:{testRecipes:{typecheck:{mode:'typecheck',command:'node',args:['types.mjs']},
+      openapi:{mode:'openapi',command:'node',args:['contract.mjs']}}}})
+  task.results[1].result.validationGaps = ['OpenAPI validation']
+  const original = report().digest
+  const current = () => handoffSummary(task,{observeWorkspace:()=>task.baseline})
+  const check = (view,name) => view.mergeValidation.checks.find(item=>item.id===name)
+  const initial = current()
+  const types = check(initial,'typecheck'), contract = check(initial,'openapi')
+  assert.equal(types.scope,'project')
+  assert.equal(types.status,'pending')
+  const receipt = {typecheck:{scope:'project',recipeDigest:types.recipeDigest,hasMatchingFiles:true},
+    openapi:{scope:'project',recipeDigest:contract.recipeDigest,hasMatchingFiles:true}}
+  const local = {baseline:'same',mode:'openapi',validationItemId:'openapi',source:'factory',recipeDigest:contract.recipeDigest,
+    status:'failed',failureKind:'code',reason:'test_assertion_failed',ranAt:'2026-01-01',attemptReportId:'first'}
+  const passed = {...local,status:'passed',failureKind:undefined,reason:undefined,ranAt:'2026-01-02',attemptReportId:'second'}
+  task.focusedTests = [local,{...passed,baseline:'other'},{...passed,validationItemId:'typecheck'},
+    {...passed,recipeDigest:'other'},{...passed,source:'operator'},{...passed,recipeDigest:undefined}]
+  assert.equal(check(current(),'openapi').status,'failed_code')
+  assert.equal(check(current(),'openapi').evidence.attemptReportId,'first')
+  task.focusedTests.push(passed)
+  const after = current()
+  assert.equal(check(after,'openapi').evidence.attemptReportId,'second')
+  assert.equal(check(after,'openapi').status,'passed')
+  assert.equal(check(after,initial.reviewStatus.conditions[0].id).status,'pending')
+  task.project.testRecipes.openapi.args = ['replacement.mjs']
+  assert.equal(check(current(),'openapi').status,'pending')
+  assert.equal(check(current(),'typecheck').recipeDigest,types.recipeDigest)
+  const historical = handoffSummary(task,{reviewedBaseline:'same',testRecipesAtDelivery:receipt})
+  assert.equal(check(historical,'openapi').status,'passed')
+  assert.equal(check(historical,'typecheck').scope,'project')
+  assert.equal(check(handoffSummary(task,{reviewedBaseline:'same'}),'openapi'),undefined)
+  assert.equal(report().digest,original)
+})
+
 test('pending non-test gates expose external conditions after static inspection completes',()=>{
   const {task} = makeSut({title:'Informational finding',severity:'optional'})
   Object.assign(task,{target:'workspace',status:'ready_for_manual_review',finalDigest:'same'})

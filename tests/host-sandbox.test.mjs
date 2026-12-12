@@ -95,6 +95,55 @@ if(process.argv[2]==='--print-config') {
   assert.equal(broken.checks.eslint.reason,'plugin_resolution_failed')
 })
 
+test('explicit project checks use read-only workspace and principal modules with bounded execution',async t=>{
+  const sut = makeSut(t), {app,repository} = sut
+  const cwd = sut.workspace.path
+  for (const root of [repository,cwd]) writeFileSync(join(root,'package.json'),'{"name":"fixture-validation"}')
+  const modules = join(repository,'node_modules')
+  mkdirSync(join(modules,'.bin'),{recursive:true})
+  writeFileSync(join(modules,'fixture-input'),'verified')
+  writeFileSync(join(cwd,'fixture-input'),'workspace')
+  writeFileSync(join(modules,'.bin/fixture-verify'),`#!/usr/bin/env node
+const fs = require('node:fs')
+const assert = require('node:assert/strict')
+assert.equal(process.cwd(),${JSON.stringify(cwd)})
+assert.deepEqual(process.argv.slice(2),['argument with spaces','literal;value'])
+assert.equal(fs.readFileSync('fixture-input','utf8'),'workspace')
+assert.equal(fs.readFileSync('node_modules/fixture-input','utf8'),'verified')
+assert.throws(()=>fs.writeFileSync('fixture-input','changed'))
+assert.throws(()=>fs.writeFileSync('node_modules/fixture-input','changed'))
+assert.equal(process.env.HOME,'/tmp')
+console.log('verification completed')
+`,{mode:0o755})
+  writeFileSync(join(cwd,'timeout.mjs'),'setInterval(()=>{},1000)\n')
+  const task = paused(sut), id = task.id
+  app.store.put('tasks',{...task,lintBeforeReview:false,results:[{stage:'review',baseline:task.baseline,
+    result:{summary:'Reviewed fixture',findings:[],validationGaps:[]}}]})
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    typecheck:{command:'fixture-verify',args:['argument with spaces','literal;value']},
+    openapi:{command:'node',args:['timeout.mjs'],timeoutMs:5000},
+  }})
+  const readiness = await app.command('task.validation-check',{id})
+  assert.equal(readiness.checks.typecheck.status,'ready')
+  assert.equal(readiness.checks.openapi.status,'ready')
+  assert.equal(app.store.list('test-reports').length,0)
+  const checkIds = ['typecheck','openapi']
+  const preview = await app.command('task.merge-validation-preview',{id,checkIds})
+  assert.deepEqual(preview.checks.map(item=>item.environment),['sandbox','sandbox'])
+  assert.equal(JSON.stringify(preview).includes(repository),false)
+  const outcome = await app.command('task.merge-validation-run',{id,checkIds,digest:preview.digest,note:'Approve sandbox fixture'})
+  const [types,contract] = outcome.results.map(item=>item.evidence)
+  const report = await app.command('task.test-report',{id,mode:'typecheck',attemptReportId:types.attemptReportId})
+  assert.equal(types.status,'passed',report.stderr)
+  assert.match(report.stdout,/verification completed/)
+  assert.equal(contract.status,'failed')
+  assert.equal(contract.failureKind,'environment')
+  assert.equal(contract.reason,'process_interrupted')
+  assert.equal(readFileSync(join(cwd,'fixture-input'),'utf8'),'workspace')
+  assert.equal(readFileSync(join(modules,'fixture-input'),'utf8'),'verified')
+  assert.equal(sut.calls.length,0)
+})
+
 test('approved merge validation runs ESLint once without preparing a fix',async t=>{
   const sut = makeSut(t), {app,repository} = sut
   const cwd = sut.workspace.path

@@ -2208,13 +2208,183 @@ test('room motion defaults on for active work and preserves an explicit Cards ch
   assert.equal(sceneIsActive(), false)
 })
 
+test('project recipe editing preserves other modes and never executes a check',async t=>{
+  const sut = await makeSut(t,{commands:{'project.test-recipes':input=>input}})
+  const isolated = {mode:'isolated',command:'node',args:['--test','{paths}']}
+  const integration = {mode:'integration',command:'node',args:['integration.mjs'],pathPattern:'',prerequisites:'Fixture services',timeoutMs:120000}
+  Object.assign(sut.state.projects[0],{testRecipes:{isolated,integration},testRecipesDigest:'original'})
+  await sut.navigate('projects')
+  await sut.click('Receitas de validação')
+  const field = name => sut.document.querySelector('[name='+name+']')
+  assert.equal(field('typecheckEnabled').checked,false)
+  assert.equal(field('openapiCommand').disabled,true)
+  field('typecheckEnabled').checked = true; field('typecheckEnabled').onchange()
+  field('typecheckCommand').value = 'node'
+  field('typecheckArgs').value = '["check types.mjs","literal value"]'
+  field('typecheckTimeout').value = '5000'
+  await sut.click('Salvar receitas')
+  const saved = sut.calls.find(call=>call.command==='project.test-recipes').input
+  assert.equal(saved.expectedDigest,'original')
+  assert.deepEqual(saved.recipes.isolated,isolated)
+  assert.deepEqual(saved.recipes.integration.args,integration.args)
+  assert.deepEqual(saved.recipes.typecheck.args,['check types.mjs','literal value'])
+  assert.equal(saved.recipes.typecheck.timeoutMs,5000)
+  assert.equal(saved.recipes.openapi,undefined)
+  assert.equal(sut.calls.some(call=>call.command.startsWith('task.')),false)
+  await sut.click('EN')
+  await sut.click('Validation recipes')
+  assert.match(sut.document.querySelector('dialog').textContent,/OpenAPI validation/)
+})
+
+test('focused test options exclude merge-only recipes in mixed projects',async t=>{
+  const sut = await makeSut(t)
+  sut.task.project.testRecipes = {integration:{command:'node',args:['integration.mjs']},
+    typecheck:{command:'node',args:['types.mjs']},openapi:{command:'node',args:['contract.mjs']}}
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('EN')
+  await sut.click('Review changes'); await sut.click('Run focused tests')
+  const mode = sut.document.querySelector('dialog select')
+  assert.deepEqual(Array.from(mode.options,option=>option.value),['integration'])
+  assert.equal(sut.calls.some(call=>call.command.startsWith('task.tests.')),false)
+})
+
+test('read activities keep historical focused modes when project recipes change',async t=>{
+  const sut = await makeSut(t)
+  const isolated = {command:'node',args:['isolated.mjs']}
+  const integration = {command:'node',args:['integration.mjs']}
+  const current = sut.state.projects[0]
+  sut.task.target = 'read'
+  sut.task.project = {...current,testRecipes:{isolated}}
+  sut.state.tasks = [sut.task]
+  const history = structuredClone(sut.task.project)
+  for (const recipes of [{isolated,integration},{integration},{}]) {
+    current.testRecipes = recipes
+    await sut.navigate('tasks')
+    await sut.click('Revisar alterações')
+    await sut.click('Executar testes focados')
+    const mode = sut.document.querySelector('dialog select')
+    assert.deepEqual(Array.from(mode.options,option=>option.value),['isolated'])
+    sut.document.querySelector('dialog').close()
+  }
+  assert.deepEqual(sut.task.project,history)
+  assert.equal(sut.calls.some(call=>call.command.startsWith('task.tests.')),false)
+})
+
+test('focused tests follow current project recipes without changing activity history',async t=>{
+  const sut = await makeSut(t)
+  const isolated = {command:'node',args:['isolated.mjs']}
+  const integration = {command:'node',args:['integration.mjs']}
+  const mergeOnly = {typecheck:{command:'node',args:['types.mjs']},openapi:{command:'node',args:['contract.mjs']}}
+  const current = sut.state.projects[0]
+  sut.state.projects.unshift({...current,id:'other-project',name:'Other project',testRecipes:{integration}})
+  sut.task.target = 'workspace'
+  sut.task.project = {...current,testRecipes:{isolated}}
+  sut.task.focusedTests = [{mode:'isolated',status:'passed',baseline:sut.task.baseline}]
+  const history = structuredClone({project:sut.task.project,focusedTests:sut.task.focusedTests})
+  sut.state.tasks = [sut.task]
+  const reopenWithRecipes = async recipes=>{
+    if (recipes === undefined) delete current.testRecipes
+    else current.testRecipes = recipes
+    sut.document.querySelector('dialog').close()
+    await sut.navigate('tasks')
+    await sut.click('Revisar alterações')
+  }
+  const hasFocusedButton = ()=>Array.from(sut.document.querySelectorAll('dialog button')).some(node=>node.textContent==='Executar testes focados')
+  const modes = async()=>{
+    assert.equal(hasFocusedButton(),true)
+    await sut.click('Executar testes focados')
+    return Array.from(sut.document.querySelector('dialog select').options,option=>option.value)
+  }
+  await reopenWithRecipes({...mergeOnly,isolated})
+  assert.deepEqual(await modes(),['isolated'])
+  await reopenWithRecipes({...mergeOnly,isolated,integration})
+  assert.deepEqual(await modes(),['isolated','integration'])
+  await reopenWithRecipes({...mergeOnly,isolated})
+  assert.deepEqual(await modes(),['isolated'])
+  await reopenWithRecipes(mergeOnly)
+  assert.equal(hasFocusedButton(),false)
+  await reopenWithRecipes(undefined)
+  assert.equal(hasFocusedButton(),false)
+  assert.deepEqual({project:sut.task.project,focusedTests:sut.task.focusedTests},history)
+  assert.equal(sut.calls.some(call=>call.command.startsWith('task.tests.')),false)
+})
+
+test('project checks require selection, invalidate changed previews and expose attempt reports safely',async t=>{
+  const sut = await makeSut(t,{commands:{
+    'task.merge-validation-preview':input=>({digest:input.checkIds.join('-')+'-digest',workspaceId:'workspace',checkIds:input.checkIds,
+      checks:input.checkIds.map(id=>({id,command:'node',args:['file with spaces.mjs','literal value'],cwd:'.',scope:'project',
+        timeoutMs:5000,environment:'sandbox',prerequisites:'Fixture inputs',recipeDigest:id+'-recipe'})),excluded:[]}),
+    'task.merge-validation-run':input=>{
+      assert.deepEqual(input,{id:'task',checkIds:['openapi'],digest:'openapi-digest',note:'Approved fixture',confirmDependenciesReady:false})
+      Object.assign(sut.task.handoff.mergeValidation.checks[1],{status:'unknown',source:'factory',reason:'cause_not_recorded',
+        evidence:{status:'failed',attemptReportId:'attempt-42'}})
+      return {status:'completed'}
+    },
+    'task.test-report':input=>{
+      assert.deepEqual(input,{taskId:'task',mode:'openapi',baseline:'baseline',attemptReportId:'attempt-42'})
+      return {stderr:'<fixture-output>'}
+    },
+    'task.evidence':input=>{
+      assert.equal(input.category,'openapi'); assert.equal(input.validationItemId,undefined)
+      return sut.task
+    },
+  }})
+  sut.task.project.testRecipes = {typecheck:{command:'node',args:[]},openapi:{command:'node',args:[]}}
+  sut.task.handoff = {reviewStatus:{verdict:'approved'},mergeValidation:{baseline:'baseline',checks:[
+    {id:'typecheck',kind:'local',status:'pending',recipeDigest:'types-recipe'},
+    {id:'openapi',kind:'local',status:'pending',recipeDigest:'contract-recipe'},
+  ]}}
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks'); await sut.click('Revisar alterações')
+  const panel = () => sut.document.querySelector('[data-merge-validation]')
+  const option = id => panel().querySelector('[name=mergeCheck][value='+id+']')
+  const toggle = id => {const node=option(id);node.checked=!node.checked;node.onchange()}
+  assert.equal(option('openapi').checked,false)
+  assert.equal(option('typecheck').checked,false)
+  assert.equal([...sut.document.querySelectorAll('button')].some(node=>node.textContent==='Executar testes focados'),false)
+  toggle('typecheck')
+  await sut.click('Prévia das verificações pendentes')
+  assert.match(panel().textContent,/Projeto inteiro/)
+  assert.match(panel().textContent,/5000 ms/)
+  assert.match(panel().textContent,/Fixture inputs/)
+  assert.deepEqual(JSON.parse(panel().querySelector('pre').textContent),['node','file with spaces.mjs','literal value'])
+  assert.match(panel().textContent,/typecheck-digest/)
+  const previousNote = panel().querySelector('[name=mergeValidationNote]')
+  previousNote.value = 'Approve typecheck only'; previousNote.oninput()
+  toggle('openapi'); toggle('typecheck')
+  assert.equal(panel().querySelector('[name=mergeValidationNote]'),null)
+  assert.equal(panel().textContent.includes('typecheck-digest'),false)
+  assert.equal(sut.calls.some(call=>call.command==='task.merge-validation-run'),false)
+  await sut.click('Prévia das verificações pendentes')
+  const note = panel().querySelector('[name=mergeValidationNote]')
+  assert.equal(note.value,'')
+  note.value = 'Approved fixture'; note.oninput()
+  await sut.click('EN')
+  assert.equal(option('openapi').checked,true)
+  assert.equal(panel().querySelector('[name=mergeValidationNote]').value,'Approved fixture')
+  assert.match(panel().textContent,/Working directory · \./)
+  assert.match(panel().textContent,/openapi-digest/)
+  await sut.click('Run approved checks')
+  assert.match(panel().textContent,/Attempt failed/)
+  assert.match(panel().textContent,/attempt-42/)
+  await sut.click('Open report')
+  assert.match(panel().textContent,/<fixture-output>/)
+  assert.equal(panel().querySelector('fixture-output'),null)
+  await sut.click('Record external evidence')
+  const category = [...sut.document.querySelectorAll('select')].find(node=>node.querySelector('option[value=manual]'))
+  category.value = 'openapi'
+  sut.document.querySelector('[name=reference]').value = 'ci/external-contract'
+  await sut.click('Record for this baseline')
+  assert.equal(sut.calls.filter(call=>call.command==='task.evidence').length,1)
+})
+
 test('merge validation localizes independent states and approves the digest displayed before a language change',async t=>{
   const digest = 'displayed-merge-digest'
   const recipeDigest = 'displayed-integration-recipe'
   const sut = await makeSut(t,{commands:{
     'task.merge-validation-preview':()=>({digest,checks:[{id:'integration',command:'node',args:['tests/integration.mjs'],paths:[],requiresDependencyConfirmation:true}],excluded:[]}),
     'task.merge-validation-run':input=>{
-      assert.deepEqual(input,{id:'task',digest,note:'Review approved',confirmDependenciesReady:true})
+      assert.deepEqual(input,{id:'task',checkIds:['integration'],digest,note:'Review approved',confirmDependenciesReady:true})
       sut.task.handoff.mergeValidation.checks.find(item=>item.id==='integration').status='passed'
       return {status:'completed'}
     },
@@ -2253,6 +2423,11 @@ test('merge validation localizes independent states and approves the digest disp
   assert.match(panel.querySelector('[data-validation-item=integration]').textContent,/Não iniciou.*Bubblewrap/)
   await sut.click('Prévia das verificações pendentes')
   assert.match(panel.textContent,new RegExp(digest))
+  const previousConfirmation = panel.querySelector('[name=confirmMergeDependencies]')
+  previousConfirmation.checked = true; previousConfirmation.onchange()
+  await sut.click('Prévia das verificações pendentes')
+  assert.equal(panel.querySelector('[name=confirmMergeDependencies]').checked,false)
+  assert.equal(sut.calls.some(call=>call.command==='task.merge-validation-run'),false)
   await sut.click('EN')
   assert.equal(panel.isConnected,true)
   assert.match(panel.textContent,/Approved with conditions/)

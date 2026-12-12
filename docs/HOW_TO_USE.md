@@ -117,15 +117,38 @@ From the CLI, pass `{ "id": "<activity-id>" }` in the JSON file for `task.inspec
 
 Open the activity detail and read **Review status** (**Status da revisão**) and **Merge validation** (**Validação de merge**) separately. For example, **Approved with conditions** can appear with **Isolated tests** marked **Passed** and a full-suite condition marked **Pending**. A check that could not start has its own state and readiness reason under merge validation, when recorded. Older activities may show a check as unknown or not recorded.
 
-- To retry local checks, select **Preview pending checks** (**Prévia das verificações pendentes**). Review the listed commands, files and prerequisites. If a focused test shows **Test environment unavailable**, restore the service or connection before retrying. The check stays **Pending** and can appear in the preview when its prerequisites are met. Assertion failures and failures with an unknown cause stay out of the preview. Confirm that the required services are available if integration is listed. Enter an approval note and select **Run approved checks** (**Executar verificações aprovadas**). If the preview expires, open a fresh one. If the reviewed workspace changed, create a continuation.
+- Under **Local checks** (**Verificações locais**), select the checks to run. Eligible ESLint, isolated tests and integration tests start selected. **Typecheck** (**Verificação de tipos**) and **OpenAPI validation** (**Validação OpenAPI**) require explicit selection and a recorded review on this baseline. Configure them under [Project validation recipes](#project-validation-recipes) first.
+- Select **Preview pending checks** (**Prévia das verificações pendentes**). Verify the workspace, the working directory `.` at its root, the executable and each argument in the displayed JSON array, scope, environment, paths, prerequisites, timeout and exclusions. Changing the selection clears the preview and approval. Changing the display language preserves them. Confirm that the required services are available if integration is listed. Enter an approval note and select **Run approved checks** (**Executar verificações aprovadas**). If the preview expires, open a fresh one. If the reviewed workspace changed, create a continuation.
 - Once the full suite has run on the reviewed content, select **Record external evidence** (**Registrar evidência externa**). Choose the full-suite condition under **Validation item**, enter the result and a plain run ID or credential-free HTTPS run URL without parameters or fragments, then confirm coverage of the entire item and save. A passing result closes that condition in **Merge validation**. The original verdict and condition text remain in the review record. Keep the condition pending if the run is still in progress or covered only part of the suite.
-- To record an external run for a configured test recipe, choose **Isolated tests** or **Integration tests** under **Validation item**. The form displays the recipe digest and includes it when you save. Confirm coverage only if the result covers the entire displayed recipe on the reviewed baseline. When a recipe is replaced, its previous result stays in the evidence history. The replacement needs its own result.
+- To record an external run for a configured recipe, choose **Isolated tests**, **Integration tests**, **Typecheck** or **OpenAPI validation** under **Validation item**. The form selects the corresponding category. The form displays the recipe digest and includes it when you save. Confirm coverage only if the result covers the entire displayed recipe on the reviewed baseline. When a recipe is replaced, its previous result stays in the evidence history. The replacement needs its own result.
 - Use the same **Validation item** selector for other external review conditions. The panel and selector show the gate name alongside the condition text when a gate is recorded. If two conditions have the same text, choose the intended gate, such as **Contracts**. From the CLI, find the condition by `reviewStatus.conditions[].sources[].gate`, match its `id` in `mergeValidation.checks` and pass that ID as `validationItemId`. A passing result with full coverage closes only the selected condition.
 - If an external check could not start, choose **Did not start** (**Não iniciou**). If its environment interrupted the run, choose **Environment interrupted the run** (**Ambiente interrompeu a execução**). Enter the cause in **Notes** (**Observações**). **Merge validation** shows the reason with the state **Did not start** or **Pending**, respectively. From the CLI, send `status: "failed"`, `failureKind: "not_started"` or `"environment"`, and the reason in `note`.
 
 If a CI failure is sent for correction through `validation.failure`, the activity detail still shows the review verdict and conditions. Under **Merge validation**, the external check shows **Unknown or not recorded** because the failure cause is unclassified. The evidence records the run as failed. Use the activity's finding decision controls to address the findings before requesting a new preview. Selective retry is blocked while those findings await a decision.
 
-From the CLI, call `task.inspect` or `task.report` with `{ "id": "<activity-id>" }` in the JSON input file. Call `task.merge-validation-preview` with the same input. For `task.merge-validation-run`, pass the activity ID as `id`, the preview's exact `digest` and an approval `note`. Include `"confirmDependenciesReady": true` when the approved selection includes integration and its services are available.
+From the CLI, call `node factory/cli.mjs task.inspect activity.json` or `node factory/cli.mjs task.report activity.json` with `{ "id": "<activity-id>" }` in `activity.json`. Choose eligible local IDs from `mergeValidation.checks`. For example, save the following as `preview.json` when both configured checks are pending.
+
+```json
+{
+  "id": "<activity-id>",
+  "checkIds": ["typecheck", "openapi"]
+}
+```
+
+Run `node factory/cli.mjs task.merge-validation-preview preview.json`. Review `checks`, `excluded`, the workspace and the reviewed `baseline`. If a selected check is excluded, resolve the cause or adjust the selection and request another preview. After reviewing the exact command and prerequisites, save the following as `approval.json` with the displayed preview digest and your approval note.
+
+```json
+{
+  "id": "<activity-id>",
+  "checkIds": ["typecheck", "openapi"],
+  "digest": "<preview-digest>",
+  "note": "Approve the displayed type and contract checks on the reviewed workspace."
+}
+```
+
+Run `node factory/cli.mjs task.merge-validation-run approval.json`. Keep the same selection and order. For integration, include `"integration"` in both selections and add `"confirmDependenciesReady": true` to the approval only after verifying the required services. To preserve the previous selection of eligible ESLint, isolated and integration checks, omit `checkIds` from both files. An empty array is invalid.
+
+Inspect each result even when the request returns `completed`. The handoff shows the latest compatible evidence and its source. Select **Open report** (**Abrir relatório**) beside a local attempt to inspect its bounded, redacted output. A failed attempt can appear as **Unknown or not recorded** when the cause is uncertain. A local pass leaves independent review conditions open until you explicitly record evidence covering them.
 
 For an external result, copy the reviewed baseline from `mergeValidation.baseline` and the full-suite item ID from `mergeValidation.checks`. For example, pass the following input file to `node factory/cli.mjs task.evidence evidence.json` after the full suite passes.
 
@@ -142,7 +165,9 @@ For an external result, copy the reviewed baseline from `mergeValidation.baselin
 }
 ```
 
-For a result covering a configured focused-test recipe, use `validationItemId` set to `isolated` or `integration` with category `unit` or `integration`, respectively. Keep `coversItem` set to `true` and copy `recipeDigest` from that check in `mergeValidation.checks`. A missing or stale recipe digest is rejected.
+Without a configured executor, choose **Unlinked evidence** (**Registro avulso**) and the appropriate category, or select a review condition that the external result fully covers. For an unlinked CLI record, omit `validationItemId`, `coversItem` and `recipeDigest`. The result appears separately and leaves review conditions unchanged.
+
+For a configured recipe, use its ID as `validationItemId`. Use category `unit` for `isolated` and the matching category for `integration`, `typecheck` or `openapi`. Keep `coversItem` set to `true` and copy `recipeDigest` from that check in `mergeValidation.checks`. A missing or stale recipe digest is rejected.
 
 The selector omits **Not applicable** checks, and `task.evidence` rejects links to them. If ESLint was disabled before review, any old link to it remains visible in the evidence history and the check stays out of the retry preview.
 
@@ -150,7 +175,7 @@ Open the activity detail again or call `task.report` to check the updated item. 
 
 Record evidence while the activity is open and the workspace still matches the reviewed baseline. After commits close the activity, the dashboard still shows the original review, its conditions and the recorded evidence. In either view, an older condition link still applies if the ID identifies a single condition. An older link that could refer to several gates remains visible in the history and closes none of them. When the displayed review belongs to a different baseline from the current activity baseline, the dashboard explains that HTML export is unavailable. To retrieve lint or test reports for that review, pass `mergeValidation.baseline` as `baseline` to `task.lint-report` or `task.test-report`. The activity's own baseline now identifies the post-commit checkout.
 
-If integration passed and its recipe was replaced before delivery, the earlier pass remains in the test report or external evidence history. The historical check shows the state of the replacement recipe at delivery. For older receipts with no recipe identity for that mode, the check shows **Unknown or not recorded**. If you reopen the activity, the historical review, conditions and evidence remain visible when the completed delivery receipt is available. If the post-commit baseline differs from the reviewed baseline, create a continuation before retrying validation or linking new evidence to a validation item on the post-commit baseline.
+If integration passed and its recipe was replaced before delivery, the earlier pass remains in the test report or external evidence history. The historical check shows the state of the replacement recipe at delivery. Older receipts without an integration recipe identity can show **Unknown or not recorded**. Historical views omit typecheck and OpenAPI checks that have no recipe identity in the receipt. If you reopen the activity, the historical review, conditions and evidence remain visible when the completed delivery receipt is available. If the post-commit baseline differs from the reviewed baseline, create a continuation before retrying validation or linking new evidence to a validation item on the post-commit baseline.
 
 ---
 
@@ -161,17 +186,20 @@ Instead of burning subscription tokens by running full test suites inside an AI 
 - **If tests pass (`exit 0`):** **0 AI tokens are spent.** The activity records compact evidence, including `status`, `scope`, `paths` and `durationMs`. Quality and Code Review can reuse a manual isolated run when its baseline matches the activity and, on a prepared workspace, its validation identity matches the current readiness check.
 - **If tests fail (`exit != 0`):** Redacted logs (credentials stripped automatically) can be summarized by the read-only **`test-triage`** stage using **any worker and effort level you choose** — such as a local **Ollama** model (`openai-compatible`, zero subscription cost) or a low-effort subscription model (`codex` with `low` effort). The stronger model in `remediate` receives only compact structured failures instead of thousands of log lines.
 
-### Two explicit project-owned test modes
+### Project validation recipes
 
-Configure recipes once per project via the CLI (`project.test-recipes`), using explicit executables and argument arrays (never shell strings):
+In **Projects**, open **Validation recipes** (**Receitas de validação**) on the project card. Enable integration, typecheck or OpenAPI individually. Enter the executable, arguments as a JSON array of strings, optional path pattern, prerequisites and timeout. Choose **Save recipes** (**Salvar receitas**). The editor preserves the isolated recipe. Disabling a mode removes its configuration. Saving never starts a check.
 
-```sh
-node factory/cli.mjs project.test-recipes '{
+For the CLI, save the following synthetic example as `recipes.json` and replace the project ID and example commands with reviewed values for your project. The example uses the supported flat form. You can also place the four mode keys inside `recipes`. Include every recipe you want to keep because the command replaces the collection. Use `expectedDigest: null` only for an unconfigured project. For an existing configuration, copy its current `testRecipesDigest` into `expectedDigest` and refresh the project if the save is rejected as stale.
+
+```json
+{
   "id": "<project-id>",
+  "expectedDigest": null,
   "isolated": {
     "command": "node",
     "args": ["--test", "{paths}"],
-    "pathPattern": "^tests/.*\\.test\\.mjs$",
+    "pathPattern": "^tests/unit/.*\\.test\\.mjs$",
     "timeoutMs": 60000
   },
   "integration": {
@@ -180,9 +208,29 @@ node factory/cli.mjs project.test-recipes '{
     "pathPattern": "^tests/integration/.*\\.test\\.mjs$",
     "prerequisites": "Docker + local Postgres running on localhost:5432",
     "timeoutMs": 180000
+  },
+  "typecheck": {
+    "command": "node",
+    "args": ["tools/check types.mjs", "--strict"],
+    "prerequisites": "Offline type definitions are installed.",
+    "timeoutMs": 60000
+  },
+  "openapi": {
+    "command": "node",
+    "args": ["tools/validate-contract.mjs", "spec/api.json"],
+    "prerequisites": "The specification and its references are available locally.",
+    "timeoutMs": 30000
   }
-}'
+}
 ```
+
+Run `node factory/cli.mjs project.test-recipes recipes.json`. Use explicit executables and separate arguments without credentials, shell commands or inline code. The path containing a space above is one argument. The timeout defaults to 120,000 ms and accepts 5,000 through 600,000 ms. After saving, use **Recheck workspace** or `node factory/cli.mjs task.validation-check activity.json` with the activity ID. Review each tool's readiness and prerequisites.
+
+Typecheck and OpenAPI validation run only through [merge validation](#check-merge-validation-after-human-review), in a read-only Bubblewrap sandbox at the workspace root. They run across the project without a path filter. Add `pathPattern` to restrict applicability to matching changed files. Use `{paths}` as a separate argument to pass those paths individually or `{pathsJson}` to pass one JSON array string. The Factory never infers a command from a review condition. OpenAPI validation checks the supplied specification and does not generate documentation.
+
+### Focused test modes
+
+`task.tests.preview` and `task.tests.run` continue to support the two original modes.
 
 - **`isolated` (unit tests):** runs inside Bubblewrap (`bwrap --unshare-all`, read-only filesystem, no network, no credentials), passing only the touched files matching `pathPattern` via `{paths}` (or `{pathsJson}`).
 - **`integration` (DB / Docker / local network):** never runs automatically. In the activity detail dialog (**Other activity actions → Run focused tests**) or via CLI (`task.tests.preview` followed by `task.tests.run`), the operator inspects the exact command, focused paths, prerequisites, and digest, **explicitly confirms that local services (Docker/DB/network) are running**, and triggers the run.
