@@ -151,6 +151,24 @@ import {StaticPreviews} from '../factory/previews.mjs'
 import {mkdirSync,symlinkSync} from 'node:fs'
 import {diskPreview} from '../factory/operations.mjs'
 import {templateRevision} from '../factory/templates.mjs'
+test('cleanup blocks a linked workspace while its static preview is starting or active',async t=>{
+  const {root,app}=makeSut(t)
+  const project=app.projects.save({repository:root,instructionsRoot:root,instructionPaths:['AGENTS.md'],baseBranch:'develop'})
+  mkdirSync(join(root,'.codex/skills/repo-worktree'),{recursive:true})
+  writeFileSync(join(root,'.codex/skills/repo-worktree/SKILL.md'),'Fixture worktree procedure')
+  await app.command('project.worktree.configure',{projectId:project.id})
+  const workspace=app.projects.workspace(project.id,'develop',null,'feature/preview')
+  writeFileSync(join(root,'.git/info/exclude'),'dist/\nstate/\n')
+  mkdirSync(join(workspace.path,'dist'));writeFileSync(join(workspace.path,'dist/index.html'),'fixture')
+  const inspect=async()=> (await app.command('workspace.cleanup-preview',{projectId:project.id})).candidates.find(item=>item.path===workspace.path)
+  const starting=app.command('factory.preview-start',{workspaceId:workspace.id,directory:'dist',approveTestData:true})
+  assert.ok((await inspect()).blockers.includes('active'))
+  const preview=await starting
+  assert.ok((await inspect()).blockers.includes('active'))
+  await app.command('factory.preview-stop',{id:preview.id})
+  assert.equal((await inspect()).status,'eligible')
+})
+
 test('static previews belong to independent workspace listeners',async t=>{
   const {root,app}=makeSut(t)
   const previews=new StaticPreviews(app.store)

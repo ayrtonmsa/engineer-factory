@@ -378,7 +378,7 @@ function badge(status) { return el('span',labels[status]||status,'badge '+(['com
 function artifactGuidance(status){return {awaiting_artifacts:'Gere o artefato pelo procedimento do projeto e use Importar artefato externo para preparar o diff.',awaiting_artifact_approval:'Revise a origem e o diff da importação pendente. A aplicação exige sua aprovação explícita.'}[status]}
 function project(id=selected) { const value=data.projects.find(item=>item.id===id);if(!value)throw new Error('Selecione ou cadastre um projeto.');return value }
 function code(parent,title,value,render=el) { const details=el('details');append(details,render('summary',title),render('pre',typeof value==='string'?value:JSON.stringify(value,null,2)));parent.append(details) }
-async function refresh(render=true,fresh=false) {
+async function refresh(render=true,fresh=false,{preserveDialog=false}={}) {
   const generation=++overviewGeneration
   const latest=await api('overview',{view:'dashboard',fresh})
   if(generation!==overviewGeneration)return
@@ -398,7 +398,7 @@ async function refresh(render=true,fresh=false) {
   if(picker.value!==selected)picker.value=selected
   renderAttention()
   if(fresh)cancelGoalSearch()
-  if(render)renderPage()
+  if(render)renderPage({preserveDialog})
   else updateProductionFloor()
   return true
 }
@@ -442,7 +442,7 @@ function renderAttention(){
   }
   if(focused){const target=[...list.querySelectorAll('[data-attention-task]')].find(node=>node.dataset.attentionTask===focused);if(target)target.focus({preventScroll:true});else if(tasks.length)summary.focus()}
 }
-function renderPage({preserveDialog=false}={}) { if(!preserveDialog){clearNotice();if(dialog.open)dialog.close();viewGeneration++;modalGeneration++;}const requested=location.hash.slice(1)||'projects',page=requested==='agent'?'tasks':requested;if(requested==='agent')window.history.replaceState(null,'','#tasks');document.querySelectorAll('nav a').forEach(node=>{const active=node.hash==='#'+page;node.classList.toggle('active',active);if(active)node.setAttribute('aria-current','page');else node.removeAttribute('aria-current')});if(page!=='tasks')resetActivityFilters();$('#heading').textContent=tr({projects:'Projetos',tasks:'Atividades',factory:'Reviews da Factory',improvements:'Melhorias do Engineer Factory',connections:'Conexões'}[page]||'Projetos');$('#project').hidden=page==='improvements';document.querySelector('label[for=project]').hidden=page==='improvements';view.replaceChildren();({projects:projectsPage,tasks:tasksPage,factory:factoryPage,improvements:improvementsPage,connections:connectionsPage}[page]||projectsPage)() }
+function renderPage({preserveDialog=false}={}) { if(!preserveDialog&&!dialog.dataset.cleanupPending){clearNotice();if(dialog.open)dialog.close();viewGeneration++;modalGeneration++;}const requested=location.hash.slice(1)||'projects',page=requested==='agent'?'tasks':requested;if(requested==='agent')window.history.replaceState(null,'','#tasks');document.querySelectorAll('nav a').forEach(node=>{const active=node.hash==='#'+page;node.classList.toggle('active',active);if(active)node.setAttribute('aria-current','page');else node.removeAttribute('aria-current')});if(page!=='tasks')resetActivityFilters();$('#heading').textContent=tr({projects:'Projetos',tasks:'Atividades',factory:'Reviews da Factory',improvements:'Melhorias do Engineer Factory',connections:'Conexões'}[page]||'Projetos');$('#project').hidden=page==='improvements';document.querySelector('label[for=project]').hidden=page==='improvements';view.replaceChildren();({projects:projectsPage,tasks:tasksPage,factory:factoryPage,improvements:improvementsPage,connections:connectionsPage}[page]||projectsPage)() }
 function factoryPage(){void guard(async()=>{
   const state=await api('factory.overview')
   const names=[{id:'codex',label:'Codex'},{id:'gemini',label:'Gemini · Antigravity'},{id:'claude',label:'Claude'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'}]
@@ -586,6 +586,7 @@ function projectsPage(){
       options.append(el('p',item.worktree?'Novos ambientes: .worktrees/ neste projeto':'Novos ambientes: clones privados do Engineer Factory','muted'))
       if(item.customActivities?.length)options.append(el('p',item.customActivities.length+validationCopy(' atividade(s) customizada(s)',' custom activities'),'muted'))
       const actions=append(el('div',undefined,'actions'),button('Skills e fluxos',()=>projectSkillsAndFlowsForm(project(item.id)),'quiet'),button('Configurar',()=>projectForm(project(item.id)),'quiet'),button(validationCopy('Receitas de validação','Validation recipes'),()=>projectRecipeForm(project(item.id)),'quiet'),button('Verificar configuração',()=>readinessForm(item.id),'quiet'),button('Preparar base / revisão Git',()=>{selectProject(item.id);renderPage();gitPrepareForm()},'quiet'))
+      actions.append(cleanupButton(item.id))
       options.append(actions);grid.append(card)
     }
   }
@@ -1203,6 +1204,94 @@ function activityBucket(task){
   if(task.organization?.state==='closed'||task.status==='completed')return 'closed'
   return ['running','queued'].includes(task.status)?'running':'pending'
 }
+function cleanupButton(projectId){
+  return button(validationCopy('Limpar worktrees','Clean up worktrees'),()=>cleanupForm(projectId),'quiet')
+}
+async function cleanupForm(projectId){
+  const copy=validationCopy
+  const preview=await api('workspace.cleanup-preview',{projectId})
+  const body=modal(copy('Limpeza opcional de worktrees','Optional worktree cleanup'))
+  const reasons={
+    principal:copy('Checkout principal','Principal checkout'),runtime:copy('Factory em execução ou dados privados','Running Factory or private data'),
+    protected:copy('Projeto ou fonte de instruções em uso','Registered project or instruction source'),locked:copy('Bloqueada pelo Git','Locked by Git'),
+    missing:copy('Diretório ausente','Missing directory'),prunable:copy('Registro pendente de manutenção do Git','Prunable Git record'),
+    conflict:copy('Conflito ou identidade ambígua','Conflict or ambiguous identity'),nested:copy('Repositório ou worktree aninhada','Nested repository or worktree'),
+    submodule:copy('Submódulo presente','Submodule present'),operation:copy('Operação Git em andamento','Git operation in progress'),
+    activity:copy('Atividade não finalizada','Unfinished activity'),active:copy('Execução ou prévia ativa','Active run or preview'),
+    ownership:copy('Cadastro ou identificação divergente','Registration or ownership mismatch'),unsafe:copy('Caminho, link ou leitura insegura','Unsafe path, link or unreadable data'),
+    modified:copy('Alterações locais incompatíveis','Unsupported local changes'),index:copy('Índice com entradas ocultas ou especiais','Hidden or special index entries'),
+    busy:copy('Ambiente ocupado','Workspace busy'),stale:copy('A prévia mudou','Preview changed'),preservation:copy('Falha na preservação','Preservation failed'),
+    reference:copy('Falha na referência de recuperação','Recovery reference failed'),git:copy('O Git recusou a remoção','Git refused removal'),record:copy('Confira o registro e a recuperação manualmente','Check registration and recovery manually')
+  }
+  append(body,literal('p',project(projectId).name),el('p',copy('A remoção é local e preserva as branches. Arquivos ignorados e rascunhos elegíveis serão preservados em armazenamento privado. Diretórios indicados serão movidos por inteiro e permanecerão na recuperação mesmo se a remoção falhar.','Removal is local and keeps branches. Ignored files and eligible drafts will be preserved in private storage. Listed directories will be moved intact and remain in recovery even if removal fails.')),literal('p','Digest · '+preview.digest,'path'))
+  const controls=[]
+  for(const item of preview.candidates){
+    const panel=el('section',undefined,'card section')
+    const checkbox=el('input');checkbox.type='checkbox';checkbox.value=item.id;checkbox.disabled=item.status!=='eligible'
+    const label=append(el('label'),checkbox,literal('span',item.path,'path'))
+    append(panel,label,literal('p',(item.branch||copy('HEAD destacado','Detached HEAD'))+' · '+(item.head||'—'),'path'),el('p',checkbox.disabled?copy('Bloqueada','Blocked'):copy('Disponível para remoção','Eligible for removal')))
+    for(const reason of item.blockers)panel.append(el('p',reasons[reason]||reason,'callout'))
+    if(item.preserve.length){
+      const files=advanced(panel,copy('Arquivos a preservar','Files to preserve')+' ('+item.preserve.length+')')
+      for(const file of item.preserve)files.append(literal('p',file.path+' · '+(file.ignored?copy('ignorado','ignored'):copy('rascunho','draft'))+(file.kind==='directory'?copy(' · mover diretório inteiro',' · move entire directory'):file.kind==='link'?copy(' · link simbólico',' · symbolic link'):''),'path'))
+    }
+    controls.push(checkbox);body.append(panel)
+  }
+  const confirm=field(body,copy('Confirmo a remoção das worktrees selecionadas e a preservação indicada.','I confirm removal of the selected worktrees and the listed preservation.'),'cleanupConfirm','','checkbox')
+  const selection=()=>controls.filter(node=>node.checked&&!node.disabled).map(node=>node.value)
+  const cancel=button(copy('Cancelar','Cancel'),()=>dialog.close(),'quiet')
+  const close=dialog.querySelector('form[method="dialog"] button')
+  const preventDismiss=event=>event.preventDefault()
+  async function submit(candidateIds){
+    const pending=el('p',copy('Remoção em andamento. Aguarde o resultado.','Removal in progress. Wait for the result.'),'callout')
+    pending.setAttribute('role','status')
+    body.append(pending)
+    dialog.dataset.cleanupPending='true'
+    cancel.disabled=close.disabled=true
+    dialog.addEventListener('cancel',preventDismiss)
+    close.form.addEventListener('submit',preventDismiss)
+    try{
+      return await api('workspace.cleanup-apply',{projectId,candidateIds,digest:preview.digest,confirm:true})
+    }finally{
+      dialog.removeEventListener('cancel',preventDismiss)
+      close.form.removeEventListener('submit',preventDismiss)
+      cancel.disabled=close.disabled=false
+      delete dialog.dataset.cleanupPending
+      pending.remove()
+    }
+  }
+  let submitted=false
+  const disabled=()=>submitted||!confirm.checked||!selection().length
+  const apply=button(copy('Remover selecionadas','Remove selected'),async()=>{
+    const candidateIds=selection()
+    if(disabled())return
+    submitted=true
+    for(const node of [...controls,confirm]){node.checked=false;node.disabled=true}
+    let response
+    try{response=await submit(candidateIds)}
+    catch(error){
+      if(error instanceof ObsoleteResponse)throw error
+      body.append(el('p',copy('Não foi possível confirmar esta prévia. Confira o estado atual antes de tentar novamente.','This preview could not be confirmed. Check the current state before retrying.'),'callout'),cleanupButton(projectId))
+      await refresh(true,true,{preserveDialog:true});return
+    }
+    const result=modal(copy('Resultado da limpeza','Cleanup results'))
+    for(const entry of response.results){
+      const item=preview.candidates.find(candidate=>candidate.id===entry.id)
+      const panel=el('section',undefined,'card section')
+      append(panel,literal('p',item?.path||entry.id,'path'),el('p',entry.status==='removed'?copy('Removida','Removed'):copy('Não removida','Not removed')))
+      if(entry.reason)panel.append(el('p',reasons[entry.reason]||entry.reason,'callout'))
+      if(entry.recoveryId)panel.append(literal('p',copy('Cópia privada · ','Private copy · ')+'worktree-recovery-'+entry.recoveryId,'path'))
+      if(entry.recoveryRef)panel.append(literal('p',copy('Referência de recuperação · ','Recovery reference · ')+entry.recoveryRef,'path'))
+      result.append(panel)
+    }
+    result.append(cleanupButton(projectId),button(copy('Fechar','Close'),()=>dialog.close(),'quiet'))
+    await refresh(true,true,{preserveDialog:true})
+  },'',disabled)
+  const update=()=>{apply.disabled=disabled()}
+  for(const node of controls)node.onchange=()=>{confirm.checked=false;update()}
+  confirm.onchange=update;update()
+  append(body,apply,cancel)
+}
 function organizationForm(task){
   const body=modal('Organizar atividade · '+task.title)
   append(body,el('p','Encerrar retira a atividade das pendências, preservando etapas incompletas, perguntas e apontamentos. Arquivar oculta da lista principal. Nenhuma dessas ações aprova código ou apaga histórico.'))
@@ -1210,7 +1299,7 @@ function organizationForm(task){
   const group=field(body,'Grupo / feature (vazio usa a atividade original)','activityGroup',task.organization?.group||'');group.maxLength=120;group.parentElement.hidden=true
   action.onchange=()=>{group.parentElement.hidden=action.value!=='group'}
   const note=field(body,'Motivo','organizationNote','','textarea')
-  body.append(button('Salvar organização',async()=>{if(!note.value.trim())invalid('Informe o motivo.',note);await api('task.organize',{id:task.id,action:action.value,group:group.value,note:note.value});dialog.close();await refresh()}))
+  body.append(button('Salvar organização',async()=>{if(!note.value.trim())invalid('Informe o motivo.',note);const selectedAction=action.value;await api('task.organize',{id:task.id,action:selectedAction,group:group.value,note:note.value});if(['close','archive'].includes(selectedAction)){const done=modal(validationCopy('Organização salva','Organization saved'));append(done,el('p',validationCopy('O histórico foi preservado. A limpeza de worktrees é opcional.','History was preserved. Worktree cleanup is optional.')),cleanupButton(task.projectId),button(validationCopy('Fechar','Close'),()=>dialog.close(),'quiet'));await refresh(true,false,{preserveDialog:true})}else{dialog.close();await refresh()}}))
 }
 function renderImportedReviews(container,item){
   if(item.provider!=='github'||item.kind!=='pull')return
@@ -2749,7 +2838,7 @@ function renderCodeReference(body,task,currentCheckout){
   }
   body.append(panel)
 }
-async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
+async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);if(task.checkoutUnavailable)body.append(el('p',validationCopy('Ambiente indisponível. O histórico da atividade foi preservado.','Workspace unavailable. Activity history was preserved.'),'callout'));const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
   if(task.lintEvidence?.reportId)history.append(button('Consultar relatório integral do ESLint',async()=>{
     const report=await api('task.lint-report',{taskId:task.id,baseline:task.lintEvidence.baseline})
     code(history,'Diagnósticos da versão verificada',report)

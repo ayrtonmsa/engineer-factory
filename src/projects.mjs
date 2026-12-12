@@ -4,7 +4,7 @@ import { skillPath as resolveSkillPath, skillRootPrefixes } from './skill-paths.
 import { prTemplatePaths } from './pr-template.mjs'
 import { hookPackage, hookPaths } from './agent-hooks.mjs'
 import { reviewPolicy, reviewPolicyPath } from './project-pattern-review.mjs'
-import { createProjectWorktree, assertProjectWorktree, ownershipMarker } from './project-worktrees.mjs'
+import { createProjectWorktree, assertProjectWorktree, ownershipMarker, currentWorkspace } from './project-worktrees.mjs'
 import { rmSync, existsSync, readdirSync, lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, isAbsolute, posix, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
@@ -251,7 +251,7 @@ export class Projects {
     if (branchName && !(project.worktree && /^review\/PR-[0-9]+-[a-f0-9]{8}$/.test(branchName))) {
       assert(branchName.length <= maxWorkspaceBranchLength && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branchName) && !branchName.includes('..'), 'Invalid branch name.')
       git(project.repository,['check-ref-format','--branch',branchName])
-      assert(!this.store.list('workspaces').some(item => item.projectId === projectId && item.branch === branchName), 'Já existe um ambiente para esta branch. Selecione o ambiente existente.')
+      assert(!this.store.list('workspaces').some(item => item.projectId === projectId && item.branch === branchName && (item.readiness === 'needs_attention' || currentWorkspace(item))), 'Já existe um ambiente para esta branch. Selecione o ambiente existente.')
       for (const ref of ['refs/heads/' + branchName, 'refs/remotes/origin/' + branchName]) {
         assert(!git(project.repository, ['for-each-ref', '--format=%(refname)', ref]).trim(), 'Esta branch já existe no repositório. Selecione um ambiente existente ou outra atividade.')
       }

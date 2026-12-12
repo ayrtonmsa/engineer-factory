@@ -307,6 +307,37 @@ Feature decomposition and PR splitting are conditional: cohesive work and hotfix
 
 Commit planning invokes `repo-commit` in the reviewed worktree. Commits/hooks, branch publication and PR publication remain separate approvals. No publishing occurs merely by finishing an activity. Static review or content equality does not establish project CI or production behavior.
 
+### Prepare for optional worktree cleanup
+
+Use the [cleanup guide](HOW_TO_USE.md#optional-worktree-cleanup) to request a fresh preview. Cleanup considers local linked worktrees reported by the registered principal's Git inventory, including external locations. Independent clones are outside this inventory. Closing or archiving an activity only offers the action.
+
+Review the absolute path, branch or detached commit, blockers and preservation list for every selection. Stop external writers and allow active jobs and static previews to finish. Factory checks activity working directories and workspace IDs. Completed, closed and archived activities alone do not block removal. Running or queued work, ongoing research and active operations can still block it.
+
+Leave protected, missing, locked, prunable or ambiguous entries untouched. Resolve ownership or preparation problems through the appropriate workspace workflow. Nested repositories, submodules, unsafe links, unsupported index entries, conflicts and Git operations in progress prevent cleanup. A tracked file whose bytes or executable mode differ from the index can also block removal, including differences introduced by checkout filters.
+
+The only permitted non-ignored local change is a single untracked regular `pr-description.md` at the checkout root. Tracked edits, staged changes and other untracked files block removal. Factory privately preserves the eligible draft and uses a process-local Git exclusion for its removal. It does not edit the index. Never bypass a refusal with force, reset, clean or prune.
+
+Apply rechecks the inventory under the worktree lock, then locks and rechecks each selected workspace before removal. Concurrent external changes can still occur between checks. Keep the checkout idle throughout the operation. Git performs ordinary `git worktree remove` without force. Cleanup never deletes branches.
+
+### Recover from worktree cleanup
+
+Keep the per-item results private. For each `recoveryId`, locate `worktree-recovery-<recoveryId>/` under the Factory state root. Its `manifest.json` records the assessed checkout and preservation metadata. `files/` holds preserved entries at their original relative paths. Treat both as sensitive local data and keep them out of Git, shared logs and public reports.
+
+- Factory copies ordinary ignored files and eligible drafts, checks file hashes and permission bits, and recreates safe symbolic links without following them. Unknown ignored files and caches can require substantial private storage.
+- An ignored `node_modules` directory with no tracked descendants can appear as one directory entry. Factory inventories descendant metadata and link targets, then moves the tree intact by rename and verifies it in recovery. It does not hash every dependency file or fall back to a recursive copy. The move requires the same filesystem as private storage, readable mount information and no mounts in the dependency tree. Inspection still takes time on large trees.
+- Relative dependency links may cross package boundaries inside the checkout. For example, `node_modules/pkg` may point to `../packages/pkg`. Factory checks links against the entire checkout and checks moved trees again against the recovery `files/` root. Absolute targets, escapes, intermediate symbolic links and paths into root Git metadata are rejected. A preserved link can legitimately have a missing target when the target was tracked or otherwise absent from recovery. Never dereference links while restoring them.
+- For detached HEAD, Factory creates and verifies `refs/engineer-factory/recovery/<recoveryId>` locally before Git removal. Keep the returned `recoveryRef` until the commit has been recovered and verified.
+
+If an item fails, inspect the actual checkout and private recovery directory before retrying. A manifest describes the intended inventory and does not prove that every directory was moved. Dependency directories already moved stay in recovery even when a later check or Git removal fails. A failed batch does not reverse successful items. If `status` is `removed` with `reason` set to `record`, verify Git's inventory and the workspace registration separately. Avoid reusing the path while its identity is uncertain.
+
+For manual recovery:
+
+1. Compare the result and manifest with the current Git inventory. If the original checkout remains, inspect it for concurrent changes. Otherwise recreate a checkout in a safe, unused location from the retained branch or detached recovery ref and verify the expected commit.
+2. Compare the manifest with the entries actually present in `files/`. Restore only reviewed entries to their intended relative paths. Preserve permissions and link text, check destination parents and link boundaries, and never overwrite newer files. Recheck links after restoring tracked targets.
+3. Verify restored files, dependencies and the checkout identity before resuming work. Keep the private copy and recovery ref until recovery is confirmed. `workspace.recover` handles interrupted preparation and does not undo cleanup.
+
+Activity records remain available for historical inspection. A removed or mismatched checkout cannot supply a current Git review. Select a verified workspace for subsequent work.
+
 ### Diagnose workspace validation and recover an installation
 
 Open **Workspace validation** (**Preparação do workspace**) in the activity detail or call `task.inspect {id}`. Compare the reported manifest, workspace declaration and lockfile paths. The Factory compares current bytes and file presence across the target and principal checkouts, including declared workspace members. Matching inputs select the principal installation. When inputs differ, the Factory selects only the activity's approved private cache variant, provided that the installation is complete and compatible with the current inputs. If that variant is absent or unusable, the report shows `dependencyOrigin: "none"`. ESLint, isolated focused tests, typecheck and OpenAPI validation run from the target checkout with the selected modules mounted read-only. ESLint resolves the target configuration for the reported JavaScript or TypeScript file. Integration recipes use their host execution environment and require separate confirmation to run.

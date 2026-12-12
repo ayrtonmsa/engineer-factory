@@ -160,6 +160,48 @@ Press `/` outside an input or dialog to focus **Search by title or goal**. Title
 
 Status counts reflect the current search and station. **Running** includes queued activities. **All** excludes archived activities. To search archived history, remove the station with its **×** control and choose **Archived**. Removing the station keeps the search text. Choose **Reset filters** or press `Escape` in the search field to clear the search, station and status filters together.
 
+### Optional worktree cleanup
+
+Open **Projects → Project options → Clean up worktrees** (`Opções do projeto → Limpar worktrees`). The same action is available after saving a close or archive action. You can dismiss that dialog and keep every checkout. Cleanup never starts automatically.
+
+1. Review the project, digest and local paths. The list includes linked worktrees created outside Factory. Check the branch or detached HEAD and commit for each item. Blocked rows explain why they cannot be selected.
+2. Expand **Files to preserve** (`Arquivos a preservar`). Check ignored files, links and the eligible root `pr-description.md` draft. An entire listed `node_modules` directory will move into private recovery and can remain there even if removal fails.
+3. Selection starts empty. Select only eligible worktrees you intend to remove. Check the confirmation box after your final selection, then choose **Remove selected** (`Remover selecionadas`). Changing the selection clears confirmation. **Cancel** (`Cancelar`) leaves the worktrees in place.
+4. Review each result and save any private copy identifier and recovery reference. Branches remain available. If a preview expires, open cleanup again and review the fresh inventory. For partial failures, follow [the recovery procedure](OPERATIONS.md#recover-from-worktree-cleanup) before retrying.
+
+Closed and archived activity history remains accessible after removal. An unavailable checkout cannot provide a live Git review.
+
+#### Use the CLI
+
+With the local Factory server running, prepare private JSON input files outside version control. Replace the illustrative placeholders below with values from your own registered project and reviewed preview. The CLI uses the local authenticated session.
+
+For `preview.json`, supply only the project ID.
+
+```json
+{"projectId":"PROJECT_ID"}
+```
+
+```sh
+node factory/cli.mjs workspace.cleanup-preview preview.json
+```
+
+Inspect `candidates`, including each `status`, `blockers` and `preserve` list. For `apply.json`, copy the exact returned `digest` and only the eligible candidate IDs you selected. Set `confirm` to `true` only after reviewing the removal and preservation details.
+
+```json
+{
+  "projectId": "PROJECT_ID",
+  "candidateIds": ["ELIGIBLE_CANDIDATE_ID"],
+  "digest": "EXACT_PREVIEW_DIGEST",
+  "confirm": true
+}
+```
+
+```sh
+node factory/cli.mjs workspace.cleanup-apply apply.json
+```
+
+Check every entry in `results`, including `reason`, `recoveryId` and `recoveryRef` when present. A successful request can contain failed items. See the [command contract](API_CONTRACT.md#optional-worktree-cleanup) for the response fields.
+
 ---
 
 ## 4. Run your first Feature Delivery activity (`Implementar`)

@@ -7,7 +7,8 @@ import {preview,executeReview} from './review.mjs'
 import {cases} from './fixtures.mjs'
 import {reviewCase} from './pilot.mjs'
 export function factoryApplication(options){
-  const app=application(options)
+  const startingPreviews=new Map()
+  const app=application({...options,activePreviews:()=>[...startingPreviews.keys(),...previews.list().map(view=>view.workspaceId)]})
   const previews=new StaticPreviews(app.store)
   const collectHooks=createHookCache()
   const jobs=new Map()
@@ -16,7 +17,17 @@ export function factoryApplication(options){
   }
   return {...app,isIdle:()=>!jobs.size&&app.isIdle(),close(){previews.close();for(const c of jobs.values())c.abort();app.close()},
     async command(name,input={}){
-      if(name==='factory.preview-start')return previews.start(input)
+      if(name==='factory.preview-start'){
+        const key=input.workspaceId
+        const workspace=app.store.get('workspaces',key)
+        if(workspace.kind==='project-worktree')app.projects.assertWorkspace(workspace.projectId,key)
+        startingPreviews.set(key,(startingPreviews.get(key)||0)+1)
+        try{return await previews.start(input)}finally{
+          const count=startingPreviews.get(key)-1
+          if(count)startingPreviews.set(key,count)
+          else startingPreviews.delete(key)
+        }
+      }
       if(name==='factory.preview-list')return previews.list()
       if(name==='factory.preview-stop')return previews.stop(input.id)
       if(name==='factory.templates')return app.store.list('factory-templates').map(t=>templateRevision(t))
