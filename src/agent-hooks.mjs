@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { createRequire } from 'node:module'
+import { providerRuntimes } from './provider-runtimes.mjs'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, symlinkSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -35,8 +35,8 @@ export function hookPackage(files) {
 const quote = value => "'" + value.replaceAll("'","'\\''") + "'"
 const bridge = fileURLToPath(new URL('./hook-dispatch.mjs',import.meta.url))
 
-async function inspectNativeHooks(env, cwd) {
-  const binary = createRequire(import.meta.url).resolve('@openai/codex/bin/codex.js')
+async function inspectNativeHooks(env, cwd, resolveCli) {
+  const binary = resolveCli()
   const child = spawn(process.execPath,[binary,'app-server'],{env,cwd,stdio:['pipe','pipe','ignore']})
   let launchError
   child.once('error',error=>{ launchError = error })
@@ -87,7 +87,7 @@ export function projectChangeHook(pkg,cwd,root,proposal) {
   } finally {rmSync(directory,{recursive:true,force:true})}
 }
 
-export async function prepareAgentHooks(pkg, cwd, neutral, originalEnv) {
+export async function prepareAgentHooks(pkg, cwd, neutral, originalEnv, resolveCli = providerRuntimes.codexCli) {
   const directory = mkdtempSync(join(dirname(neutral),'hook-run-'))
   const home = join(directory,'home')
   const cleanup = () => rmSync(directory,{recursive:true,force:true})
@@ -103,7 +103,7 @@ export async function prepareAgentHooks(pkg, cwd, neutral, originalEnv) {
     }))]))
     const path = join(home,'hooks.json')
     writeFileSync(path,JSON.stringify({hooks}))
-    const native = await inspectNativeHooks(env,neutral)
+    const native = await inspectNativeHooks(env,neutral,resolveCli)
     assert(native.length === Object.values(hooks).flat().length && native.every(h=>h.sourcePath===path && h.command===command && h.enabled), 'Unexpected native hook configuration.')
     writeFileSync(join(home,'config.toml'),native.map(h=>'[hooks.state.'+JSON.stringify(h.key)+']\ntrusted_hash = '+JSON.stringify(h.currentHash)).join('\n'))
     return {env,cleanup,evidence() {

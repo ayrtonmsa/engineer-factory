@@ -4,13 +4,15 @@ import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, rmSync } from 'node:fs'
 import { assert, digest, now } from './files.mjs'
+import { providerRuntimes } from './provider-runtimes.mjs'
 
 const execute = promisify(execFile)
 const key = 'local-integrations'
 const safeName = value => typeof value === 'string' && /^[a-zA-Z0-9_.@-]{1,100}$/.test(value)
 
 export class LocalIntegrations {
-  constructor(store, { environment = process.env, run = execute, idle = () => true } = {}) {
+  constructor(store, { environment = process.env, run = execute, idle = () => true, codexCli = providerRuntimes.codexCli } = {}) {
+    this.codexCli = codexCli
     this.store = store; this.environment = { ...environment }; this.run = run; this.idle = idle
     this.codexHome = resolve(environment.CODEX_HOME || join(environment.HOME || homedir(), '.codex'))
     this.githubHome = resolve(environment.GH_CONFIG_DIR || join(environment.XDG_CONFIG_HOME || join(environment.HOME || homedir(), '.config'), 'gh'))
@@ -40,7 +42,7 @@ export class LocalIntegrations {
     try {
       if(service === 'codex') {
         session = this.prepareCodex()
-        await this.run('codex',['login','status'],{env:session.env,cwd:this.directory,timeout:15000,maxBuffer:100000})
+        await this.run(process.execPath,[this.codexCli(),'login','status'],{env:session.env,cwd:this.directory,timeout:15000,maxBuffer:100000})
         this.checks[service] = {status:'authenticated',checkedAt}
       } else {
         await this.run('gh',['api','user','--hostname','github.com','--jq','.login'],{env:this.githubEnvironment(),cwd:this.directory,timeout:15000,maxBuffer:100000})
@@ -100,7 +102,7 @@ export class LocalIntegrations {
     let session
     try {
       const auth=this.authFile();session=this.session(auth.path)
-      await this.run('codex',['-c','cli_auth_credentials_store="file"','login','status'],{env:this.executorEnvironment(session.home),cwd:session.home,timeout:15000,maxBuffer:100000})
+      await this.run(process.execPath,[this.codexCli(),'-c','cli_auth_credentials_store="file"','login','status'],{env:this.executorEnvironment(session.home),cwd:session.home,timeout:15000,maxBuffer:100000})
       return {ready:true,account:auth.account,source:'Login local em arquivo; configurações pessoais não serão herdadas.',path:auth.path,identity:auth.identity}
     } catch { return {ready:false,source:'Login em arquivo não disponível ou CLI incompatível. Keyring e sessões apenas no aplicativo exigem conexão própria nesta versão.'} }
     finally {session?.cleanup()}
@@ -116,7 +118,7 @@ export class LocalIntegrations {
   }
   async probeJira() {
     try {
-      const {stdout}=await this.run('codex',['mcp','list','--json'],{env:{...this.executorEnvironment(this.codexHome)},cwd:this.directory,timeout:15000,maxBuffer:2_000_000})
+      const {stdout}=await this.run(process.execPath,[this.codexCli(),'mcp','list','--json'],{env:{...this.executorEnvironment(this.codexHome)},cwd:this.directory,timeout:15000,maxBuffer:2_000_000})
       const rows=JSON.parse(stdout);assert(Array.isArray(rows),'Invalid MCP list.')
       const candidates=rows.filter(row=>row.enabled!==false).flatMap(row=>{
         const transport=row.transport || row

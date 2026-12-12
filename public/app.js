@@ -10,6 +10,16 @@ let locale = localStorage.getItem(LOCALE_KEY) === 'en' ? 'en' : 'pt-BR'
 const reasoningOptions = ['none','minimal','low','medium','high','xhigh','max','ultra','persistent'].map(id=>({id,label:id}))
 const effortHelp = 'Codex, Gemini e Claude aceitam low, medium, high, xhigh e max. Só o Codex aceita minimal, ultra e persistent. Só o Gemini aceita none. A Factory omite o esforço para o padrão do executor, valores sem suporte e o endpoint compatível.'
 const EN_MAP = {
+  'Copiado.':'Copied.',
+  'Use Ctrl+C para copiar o texto selecionado.':'Use Ctrl+C to copy the selected text.',
+  'Versões dos clientes':'Client versions',
+  'Consultar versões':'Check versions',
+  'Consultar novamente':'Check again',
+  'Consultando versões…':'Checking versions…',
+  'Não foi possível consultar as versões. Tente novamente.':'Could not check versions. Try again.',
+  'A consulta é local e não instala nem atualiza clientes.':'This local check does not install or update clients.',
+  'Instale as dependências para usar a versão fixada e a CLI correspondente.':'Install dependencies to use the pinned version and its CLI.',
+  'Reinicie a Factory quando estiver ociosa, antes de iniciar novas atividades.':'Restart the Factory when idle before starting new activities.',
   'Velocidade do Codex':'Codex speed',
   'Herdar velocidade':'Inherit speed',
   'Padrão do Codex':'Codex default',
@@ -2605,11 +2615,53 @@ function connectionLabel(value={}) {
   const labels={connected:'Conectado · verificação de acesso concluída',authenticated:'Autenticado · execução ainda não testada',credentials_present_not_verified:'Credenciais salvas · verificar acesso',login_required:'Não conectado',authorization_required:'Aguardando autorização',unavailable:'Indisponível · verifique ou reconecte',not_verified:'Ainda não verificado'}
   return (labels[value.status]||'Ainda não verificado')+(value.checkedAt?' · '+new Date(value.checkedAt).toLocaleString(fmtLocale()):'')
 }
-function copyField(body,label,value){
+function copyField(body,label,value,copyLabel='Copiar '+label.toLowerCase()){
   const input=field(body,label,'',value);input.readOnly=true;input.onclick=()=>input.select()
-  body.append(button('Copiar '+label.toLowerCase(),async()=>{try{await window.navigator.clipboard.writeText(value);notice('Copiado.')}catch{input.focus();input.select();notice('Use Ctrl+C para copiar o texto selecionado.')}},'quiet'))
+  body.append(button(copyLabel,async()=>{try{await window.navigator.clipboard.writeText(value);notice('Copiado.')}catch{input.focus();input.select();notice('Use Ctrl+C para copiar o texto selecionado.')}},'quiet'))
+}
+function runtimeCard(){
+  const copy=(pt,en)=>locale==='en'?en:pt
+  const section=append(el('section',undefined,'card'),el('h2','Versões dos clientes'),el('p','A consulta é local e não instala nem atualiza clientes.','muted'))
+  section.dataset.providerRuntimes=''
+  const results=el('div')
+  results.setAttribute('aria-live','polite')
+  const fieldFor=(label,value)=>copyField(results,label,value,copy('Copiar ','Copy ')+label)
+  const show=report=>{
+    const {codexSdk:sdk,codexCli,agy,claude,guidance}=report
+    const statuses={installed:copy('Instalado','Installed'),missing:copy('Ausente','Missing'),unavailable:copy('Indisponível','Unavailable')}
+    const row=(label,item)=>results.append(el('p',label+' · '+statuses[item.status]+(item.version?' · '+item.version:'')))
+    results.replaceChildren()
+    row('Codex SDK',sdk)
+    results.append(el('p',copy('Versão fixada','Pinned version')+' · '+(sdk.pin||'—')+' · '+copy('Em disco','On disk')+' · '+(sdk.version||'—')+' · '+copy('Carregada no processo','Loaded in process')+' · '+(sdk.loadedVersion||copy('Ainda não carregada','Not loaded yet'))))
+    row(copy('CLI do SDK Codex','Codex SDK CLI'),codexCli)
+    if(sdk.installRequired)results.append(el('p','Instale as dependências para usar a versão fixada e a CLI correspondente.','callout'))
+    if(sdk.restartRequired)results.append(el('p','Reinicie a Factory quando estiver ociosa, antes de iniciar novas atividades.','callout'))
+    results.append(el('p',copy('No diretório da Factory, restaure o SDK opcional e a CLI com a versão fixada. Para mudar a versão, substitua X.Y.Z pela versão aprovada, execute os dois comandos de atualização e revise o manifesto e os dois lockfiles em conjunto.',guidance.sdk)))
+    fieldFor(copy('instalação fixada','pinned installation'),sdk.installCommand)
+    for(const [index,command] of sdk.updateCommands.entries())fieldFor(copy('atualização do SDK ','SDK update ')+(index+1),command)
+    results.append(el('p',copy('Se a versão fixada mudou desde a inicialização ou se o SDK carregado difere da versão instalada ou fixada, conclua a instalação das dependências e reinicie a Factory quando estiver ociosa, antes de iniciar novas atividades. Consulte as versões novamente após reiniciar.',guidance.restart),'muted'))
+    results.append(el('p',copy('Use o comando de atualização somente em instalações nativas confirmadas. Nos demais casos, siga o guia oficial ou use o gerenciador original.',guidance.native)))
+    for(const [label,item] of [['Antigravity agy',agy],['Claude Code',claude]]){
+      row(label,item)
+      const installation={native:copy('Instalação nativa','Native installation'),managed:copy('Instalação gerenciada','Managed installation'),unknown:copy('Origem não confirmada','Unconfirmed installation')}
+      results.append(el('p',installation[item.installation],'muted'))
+      if(item.updateCommand)fieldFor(label,item.updateCommand)
+      else fieldFor(copy('guia oficial de ','official guide for ')+label,item.officialUrl)
+    }
+    results.append(el('p',copy('Escolha o modelo separadamente. Atualizar um cliente não seleciona provedor nem modelo.',guidance.models)),el('p',copy('OpenAI-compatible usa um endpoint informado pelo operador. Esta consulta não acessa esse endpoint.',guidance.endpoint)))
+  }
+  const check=button('Consultar versões',async()=>{
+    results.replaceChildren(el('p','Consultando versões…'))
+    try{show(await api('factory.runtimes',{}))}
+    catch(error){
+      if(error instanceof ObsoleteResponse)throw error
+      results.replaceChildren(el('p','Não foi possível consultar as versões. Tente novamente.','callout'))
+    }finally{check.textContent=tr('Consultar novamente')}
+  })
+  return append(section,check,results)
 }
 function connectionsPage(){
+  view.append(runtimeCard())
   const section=append(el('section',undefined,'card'),el('h2','Executor da Factory'))
   const saved=data.factoryRouting
   const names=[{id:'codex',label:'Codex'},{id:'claude',label:'Claude'},{id:'gemini',label:'Gemini · Antigravity'},{id:'openai-compatible',label:'OpenAI-compatible (Ollama / vLLM)'}]

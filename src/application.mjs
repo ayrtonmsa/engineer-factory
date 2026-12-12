@@ -30,6 +30,7 @@ import { configureWorktrees, recoverProjectWorktree, existingWorktrees, register
 import { promoteTriagedCards, triageCards, updateTriageEffort } from './backlog-triage.mjs'
 import { importedCard } from './imported-card.mjs'
 import { LocalIntegrations } from './local-integrations.mjs'
+import { providerRuntimes } from './provider-runtimes.mjs'
 import { modelPreview, stagePolicy } from './model-policy.mjs'
 import { PullRequests } from './pull-requests.mjs'
 import { GitDelivery } from './git-delivery.mjs'
@@ -52,7 +53,7 @@ import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
 import { assert, id, now, digest, workspaceDigest } from './files.mjs'
 
-export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, workspaceInstallRunner, workspaceManagerResolver }) {
+export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver }) {
   const store = new Store(root)
   const dashboard = new DashboardCache()
   const dashboardBaselines = new Map()
@@ -81,7 +82,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   store.origin=origin
   const projects = new Projects(store)
-  const local = new LocalIntegrations(store, { idle: () => checkpoints.active.size===0 && workflows.active.size===0 && deliveryPlanning.planners.size===0 && !store.list('tasks').some(task=>task.status==='queued') && conversations.size===0 && connectors.connecting.size===0 && [...logins.values()].every(value=>value.status!=='running') })
+  const local = new LocalIntegrations(store, { codexCli: runtimes.codexCli, idle: () => checkpoints.active.size===0 && workflows.active.size===0 && deliveryPlanning.planners.size===0 && !store.list('tasks').some(task=>task.status==='queued') && conversations.size===0 && connectors.connecting.size===0 && [...logins.values()].every(value=>value.status!=='running') })
   model ||= new Model(root, local)
   let settings = { id: 'runtime', concurrency: 10, locale: 'pt-BR' }
   try { settings = { locale: 'pt-BR', ...store.get('settings', 'runtime') } } catch (error) { if (error.code !== 'ENOENT') throw error }
@@ -172,8 +173,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     assert(!logins.has(kind) || logins.get(kind).status !== 'running', 'Login is already active.')
     const directory = join(root, kind === 'codex' ? 'codex' : 'github')
     mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const command = kind === 'codex' ? 'codex' : 'gh'
-    const args = kind === 'codex' ? ['login', '--device-auth'] : ['auth', 'login', '--web', '--hostname', 'github.com', '--git-protocol', 'https']
+    const command = kind === 'codex' ? process.execPath : 'gh'
+    const args = kind === 'codex' ? [runtimes.codexCli(), 'login', '--device-auth'] : ['auth', 'login', '--web', '--hostname', 'github.com', '--git-protocol', 'https']
     const env = kind === 'codex' ? local.executorEnvironment(directory) : { ...local.githubEnvironment(false), GH_BROWSER: 'true' }
     delete env.OPENAI_DECISIONS_API_KEY
     env.NO_COLOR = '1'; env.TERM = 'dumb'
@@ -199,10 +200,11 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
     [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
   async function command(name, input = {}) {
+    if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
     let affectedTask = input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : name === 'pr.publish' ? 'pull-requests' : null
     if (collection && input.id) affectedTask = store.get(collection,input.id).taskId
-    const isReadCommand = ['overview','task.inspect','task.progress','task.report','task.review-html',
+    const isReadCommand = ['overview','factory.runtimes','task.inspect','task.progress','task.report','task.review-html',
       'task.lint-report','task.test-report','task.tests.preview','task.continuation-model-previews','auth.inspect'].includes(name)
     if (!isReadCommand && name !== 'question.cancel') {
       assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
@@ -287,6 +289,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         decisions: decisionStatus, localIntegrations: local.status(), connectionStatus: local.connectionStatus(),
         auth: { codex: local.settings().codex.mode==='local' ? 'local_selected_not_verified' : existsSync(join(root, 'codex', 'auth.json')) ? 'credentials_present_not_verified' : 'login_required' } }
       }
+      case 'factory.runtimes': return runtimes.inspect()
       case 'factory.provider': return saveFactoryProvider(store, input.provider)
       case 'factory.routing.preview': {
         const state = routingState()
