@@ -92,18 +92,274 @@ test('focused results carry assertion, environment and uncertain failure causes'
   const task = app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Record focused outcomes'})
   task.project.testRecipes = {integration:{command:'node',args:[]}}
   const preview = previewFocusedTests(task,'integration')
+  const incidentalMessage = 'ECONNREFUSED was handled during setup, but the result was missing'
+  const jestConnectionFailure = [
+    '  ● service › connects', '', '    Error: connect ECONNREFUSED 127.0.0.1:4100',
+  ]
+  const jestRunWithNetworkFailure = lines => ({
+    exitCode:1, stderr:['FAIL service.test.mjs',...jestConnectionFailure,'',...lines].join('\r\n'),
+  })
+  const jestDefinedFailure = [
+    '  ● service › returns a result', '', '    \x1b[31mexpect(received).toBeDefined()\x1b[39m', '',
+    '    Received: undefined', '      at checkResult (service.test.mjs:18:5)',
+  ]
+  const tapFailure = field => [
+    'TAP version 13', 'not ok 1 - reads records', '  ---', `  ${field}`, '  ...', '1..1', '# fail 1',
+  ].join('\n')
+  const specHeader = [
+    '✔ recovers during setup (1.2ms)', '✖ reads records (2.4ms)', 'ℹ tests 2', 'ℹ pass 1', 'ℹ fail 1', '',
+    '\x1b[31m✖ failing tests:\x1b[39m', '',
+  ]
+  const specConnectionFailure = [
+    'test at service.test.mjs:8:1', '✖ reads records (2.4ms)',
+    '  Error: connect ECONNREFUSED 127.0.0.1:4100',
+    '      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1637:16) {',
+    "    code: 'ECONNREFUSED',", "    syscall: 'connect'", '  }',
+  ]
+  const specAssertionFailure = [
+    'test at service.test.mjs:16:1', '✖ checks the result (1.8ms)',
+    '  AssertionError [ERR_ASSERTION]: result was missing', '      at TestContext.<anonymous> (service.test.mjs:18:5)',
+  ]
+  const specNetwork = [...specHeader,...specConnectionFailure].join('\r\n')
+  const directAssertion = [
+    'AssertionError [ERR_ASSERTION]: response status differs', '    at checkResponse (service.test.mjs:18:5)',
+  ].join('\n')
+  const directValues = ['Expected: 200','Received: 502','Tests: 1 failed'].join('\n')
+  const consoleValues = [
+    'FAIL recovery.test.mjs','  ● Console','    console.log',
+    '      Expected: 200','      Received: 502','','      Tests: 1 failed',
+  ].join('\n')
+  const directFailures = [
+    directAssertion,
+    directValues,
+    'Expected value: available\n      Received: undefined\nTests: 1 failed',
+    '  Expected: 200\r\n\tReceived: 502\r\nTests: 1 failed',
+    '  Expected: 200\n  Received: 502\n  Tests: 1 failed',
+    '  Expected: 200\n  Received: 502\n\nTests: 1 failed',
+    '\tExpected value: available\r\n      Received: undefined\r\n \t\r\n\r\n\t  Tests: 1 failed',
+    '  AssertionError [ERR_ASSERTION]: response status differs\n\t\n    Tests: 1 failed',
+    'Expected: 200\n\tReceived: 502',
+    '  Expected: 200\r\n  Received: 502\r\nTests: 1 failed',
+    '\x1b[31mExpected value:\x1b[39m available\r\nReceived: undefined',
+    'AssertionFailedError: response status differs',
+    'ERR_ASSERTION: response status differs',
+  ]
+  const tapAssertion = tapFailure("code: 'ERR_ASSERTION'")
+  const multilineTapAssertion = tapFailure([
+    'error: |-', '    ok status expected', '    not ok was returned', "  code: 'ERR_ASSERTION'",
+  ].join('\n'))
+  const jestAssertion = ['FAIL service.test.mjs',...jestDefinedFailure].join('\n')
   for (const [raw,kind,reason] of [
+    [{exitCode:1,stdout:tapFailure(`error: '${incidentalMessage}'`)},
+      'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:tapFailure("code: 'ECONNREFUSED'")},'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:tapFailure("error: 'connect ECONNREFUSED 127.0.0.1:4100'")},
+      'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:tapFailure("code: 'connect ECONNREFUSED 127.0.0.1:4100'")},'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:tapFailure("code: 'ECONNREFUSED was handled'")},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:jestAssertion},'code','test_assertion_failed'],
+    [jestRunWithNetworkFailure(jestDefinedFailure),'code','test_assertion_failed'],
+    [jestRunWithNetworkFailure([
+      '  ● service › compares results', '', '    - Expected  - 1', '    + Received  + 1',
+    ]),'code','test_assertion_failed'],
+    [jestRunWithNetworkFailure([
+      '  ● service › calls the client', '', '    Expected number of calls: >= 1', '    Received number of calls: 0',
+    ]),'code','test_assertion_failed'],
+    [jestRunWithNetworkFailure([
+      '  ● service › throws on timeout', '', '    Received function did not throw',
+    ]),'code','test_assertion_failed'],
+    [{exitCode:1,stderr:['FAIL service.test.mjs',...jestDefinedFailure,'',...jestConnectionFailure].join('\n')},
+      'code','test_assertion_failed'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '  ● Console', '    console.log', '      expect(received).toBeDefined()',
+      '      Received: undefined', ...jestConnectionFailure, '    > 18 | expect(result).toBeDefined()',
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:[
+      'PASS recovery.test.mjs', '    expect(received).toBeDefined()', 'FAIL service.test.mjs',
+      '  ● expect(received).toBeDefined()', '    Error: result was missing',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:specNetwork},'environment','test_environment_unavailable'],
+    ...[
+      consoleValues,
+      '  ● Console\r\n    AssertionError: logged during recovery\r\n\t \r\n    Tests: 1 failed',
+      '    console.error\n      Expected: 200\n      Received: 502\n      Tests: 1 failed',
+    ].flatMap(output => [
+      [{exitCode:1,stdout:[output,specNetwork].join('\n')},'environment','test_environment_unavailable'],
+      [{exitCode:1,stdout:[specNetwork,output].join('\r\n')},'environment','test_environment_unavailable'],
+    ]),
+    [{exitCode:1,stdout:[specNetwork,consoleValues,'  Expected: 200','  Received: 502','','  Tests: 1 failed'].join('\n')},
+      'code','test_assertion_failed'],
+    ...directFailures.flatMap(failure => [
+      [{exitCode:1,stdout:[failure,specNetwork].join('\n')},'code','test_assertion_failed'],
+      [{exitCode:1,stdout:[specNetwork,failure].join('\r\n')},'code','test_assertion_failed'],
+    ]),
+    [{exitCode:1,stdout:[directValues,tapFailure("code: 'ECONNREFUSED'"),specNetwork].join('\n')},
+      'code','test_assertion_failed'],
+    [{exitCode:1,stderr:[specNetwork,'FAIL service.test.mjs',...jestConnectionFailure,directValues].join('\n')},
+      'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[specNetwork,'Expected: 200','    at readRecords (service.mjs:12:3)','Received: 502'].join('\n')},
+      'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:['FAIL recovery.test.mjs','  ● Console','    console.log',
+      '      Expected: 200','      Received: 502','  ● reads records','    Error: result was missing',specNetwork,
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:[specNetwork,'    Expected: 200','    Received: 502'].join('\n')},
+      'environment','test_environment_unavailable'],
+    ...['    at readRecords (service.mjs:12:3)','    console.log','  ● reads records','  Tests: 1 passed'].map(line => [
+      {exitCode:1,stdout:[specNetwork,'  Expected: 200','  Received: 502','',line,'  Tests: 1 failed'].join('\r\n')},
+      'environment','test_environment_unavailable',
+    ]),
+    [{exitCode:1,stdout:[specNetwork,'  Expected: 200','  Received: 502'].join('\n'),stderr:'\n  Tests: 1 failed'},
+      'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:'Expected: 200',stdout:['Received: 502',specNetwork].join('\n')},
+      'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:[specNetwork,'AssertionError: response status differs'].join('\n')},
+      'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[
+      'Error: recovered from AssertionError [ERR_ASSERTION] during setup',
+      '✔ handles AssertionError [ERR_ASSERTION] (1.2ms)', specNetwork,
+      '    at AssertionError (service.mjs:12:3)', '  AssertionError [ERR_ASSERTION]: logged during recovery',
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:[tapAssertion,specNetwork].join('\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[specNetwork,tapAssertion].join('\r\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[multilineTapAssertion,specNetwork].join('\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[specNetwork,multilineTapAssertion].join('\r\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stdout:tapFailure("error: |-\n    ok status expected\n  code: 'ECONNREFUSED'")},
+      'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:[
+      'TAP version 13', 'not ok 1 - reads records', '  ---', "  code: 'ECONNREFUSED'",
+      'ok 2 - recovers', '  ---', '  duration_ms: 1', '  ...', '1..2',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[jestAssertion,specNetwork].join('\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:[specNetwork,jestAssertion].join('\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[
+      'TAP version 13', '# AssertionError: handled during setup', 'ok 1 - recovers', '1..1',
+      '✔ handles ERR_ASSERTION (1.2ms)', specNetwork, '    at AssertionError (service.mjs:12:3)',
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:[
+      'FAIL recovery.test.mjs', '  ● Console', '    console.log', '      expect(received).toBeDefined()',
+      '  ● returns a result', '    Error: result was missing', specNetwork,
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:[...specHeader,...specConnectionFailure,'',...specAssertionFailure].join('\n')},
+      'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[...specHeader,...specAssertionFailure,'',...specConnectionFailure].join('\r\n')},
+      'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[
+      'Error: connect ECONNREFUSED 127.0.0.1:4100', ...specHeader,
+      'test at service.test.mjs:8:1', '✖ handles ECONNREFUSED (2.4ms)', '  Error: result was missing',
+      '    at readRecords (service.mjs:12:3)', '  Error: connect ECONNREFUSED 127.0.0.1:4100',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:[
+      ...specHeader, 'test at service.test.mjs:8:1', '✖ reads records (2.4ms)',
+      `  Error: ${incidentalMessage}`,
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:[
+      ...specHeader, 'test at service.test.mjs:8:1', '✔ recovers (1.2ms)',
+      '  Error: connect ECONNREFUSED 127.0.0.1:4100',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:specConnectionFailure.join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:specHeader.join('\n'),stdout:specConnectionFailure.join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'not ok 1 - reads records',stdout:"  ---\n  code: 'ECONNREFUSED'\n  ..."},
+      'unknown','cause_not_recorded'],
+    [{exitCode:0,stdout:'Error: connect ECONNREFUSED 127.0.0.1:4100\n✔ recovers (1.2ms)\nℹ fail 0'},
+      undefined,undefined],
+    [{exitCode:null,failureKind:'not_started',reason:'test_executable_unavailable',stdout:specNetwork,
+      stderr:jestAssertion},'not_started','test_executable_unavailable'],
     [{exitCode:1,stderr:'AssertionError: expected a different value'},'code','test_assertion_failed'],
     [{exitCode:1,stderr:'ECONNREFUSED'},'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:`Error: ${incidentalMessage}`},
+      'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'Error: connect ECONNREFUSED 127.0.0.1:4100'},'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:[
+      'TAP version 13', 'not ok 1 - reads service records', '  ---', "  error: 'connect ECONNREFUSED 127.0.0.1:4100'",
+      "  code: 'ECONNREFUSED'", '  stack: |-', '    at openConnection (service.mjs:12:3)', '  ...', '1..1', '# fail 1',
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:'Test Files  1 failed\n',stderr:[
+      'FAIL service.test.mjs', '  Error: getaddrinfo EAI_AGAIN service.internal', '    at resolveHost (service.mjs:12:3)',
+    ].join('\r\n')},'environment','test_environment_unavailable'],
     [{exitCode:1,stderr:'ECONNREFUSED',stdout:'AssertionError: expected a different value'},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:'  Error: connect ECONNREFUSED 127.0.0.1:4100\n    at openConnection (service.mjs:12:3)',
+      stdout:'  Expected: 200\n  Received: 502\nTests: 1 failed'},'code','test_assertion_failed'],
     [{exitCode:1,stderr:'Fixture log mentioned ECONNREFUSED while another test exited'},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'FAIL service.test.mjs\n  ECONNREFUSED'},'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:'FAIL service.test.mjs\n  ECONNREFUSED was handled during fixture setup\n  Error: result was missing'},
+      'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '  ● returns a result',
+      `    Error: ${incidentalMessage}`,
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'FAIL service.test.mjs\n  ● connects\n    Error: ECONNREFUSED'},
+      'environment','test_environment_unavailable'],
+    [{exitCode:1,stdout:[
+      'PASS recovery.test.mjs', '  Error: connect ECONNREFUSED 127.0.0.1:4100',
+      'FAIL service.test.mjs', '  Error: result was missing',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '  Error: result was missing',
+      '\x1b[32m PASS \x1b[39m recovery.test.mjs', '  Error: connect ECONNREFUSED 127.0.0.1:4100',
+    ].join('\r\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '  Error: result was missing',
+      'Test Suites: 1 failed', 'Error: connect ECONNREFUSED 127.0.0.1:4100',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'FAIL service.test.mjs\n  Error: result was missing',
+      stdout:'Error: connect ECONNREFUSED 127.0.0.1:4100'},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '  ● Console', '', '    console.error',
+      '      Error: connect ECONNREFUSED 127.0.0.1:4100', '        at recover (service.mjs:12:3)', '',
+      '  ● service › returns data', '', '    Error: result was missing',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '    console.error', '      Error: connect ECONNREFUSED 127.0.0.1:4100',
+      '  ● service › returns data', '', '    Error: result was missing',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', '  ● Console', '', '    console.log',
+      '      - Expected  - 1', '      + Received  + 1', '',
+      '      Expected number of calls: >= 1', '      Received number of calls: 0', '',
+      '      expect(received).toThrow(expected)', '',
+      '      Expected substring: "timeout"', '', '      Received function did not throw', '',
+      ...jestConnectionFailure,
+    ].join('\n')},'environment','test_environment_unavailable'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', ...jestConnectionFailure, '',
+      '  ● service › compares results', '', '    expect(received).toEqual(expected) // deep equality', '',
+      '    \x1b[32m- Expected  - 1\x1b[39m', '    \x1b[31m+ Received  + 1\x1b[39m', '',
+      '      Object {', '    -   "status": 200,', '    +   "status": 502,', '      }',
+    ].join('\r\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', ...jestConnectionFailure, '',
+      '  ● service › calls the client', '', '    expect(received).toHaveBeenCalled()', '',
+      '    Expected number of calls: >= 1', '    Received number of calls:    0',
+    ].join('\r\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stdout:[
+      'FAIL service.test.mjs', ...jestConnectionFailure, '',
+      '  ● service › formats the response', '', '    expect(received).toMatch(expected)', '',
+      '    \x1b[32mExpected pattern:\x1b[39m /success/', '    \x1b[31mReceived string:\x1b[39m "pending"',
+    ].join('\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:[
+      'FAIL service.test.mjs', ...jestConnectionFailure, '',
+      '  ● service › throws on timeout', '', '    expect(received).toThrow(expected)', '',
+      '    Expected substring: "timeout"', '', '    Received function did not throw',
+    ].join('\r\n')},'code','test_assertion_failed'],
+    [{exitCode:1,stderr:'Runner output\nError: connect ECONNREFUSED 127.0.0.1:4100'},'unknown','cause_not_recorded'],
+    [{exitCode:1,stdout:[
+      'TAP version 13', '# Error: connect ECONNREFUSED 127.0.0.1:4100', 'ok 1 - recovers from connection refusal',
+      'not ok 2 - reads service records', '  ---', "  error: 'result was missing'", '  ...', '1..2', '# fail 1',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'Error: connect ECONNREFUSED 127.0.0.1:4100',stdout:[
+      'TAP version 13', 'ok 1 - recovers from connection refusal',
+      'not ok 2 - reads service records', '  ---', "  error: 'result was missing'", '  ...', '1..2', '# fail 1',
+    ].join('\n')},'unknown','cause_not_recorded'],
+    [{exitCode:1,stderr:'Error: connect ECONNREFUSED 127.0.0.1:4100',stdout:[
+      'TAP version 13', 'ok 1 - recovers from connection refusal', 'not ok 2 - reads service records', '1..2', '# fail 1',
+    ].join('\n')},'unknown','cause_not_recorded'],
     [{exitCode:null,failureKind:'environment',reason:'process_interrupted',stdout:'AssertionError'},'environment','process_interrupted'],
     [{exitCode:1,stderr:'Command returned a nonzero status'},'unknown','cause_not_recorded'],
     [{exitCode:null,failureKind:'not_started',reason:'test_executable_unavailable'},'not_started','test_executable_unavailable'],
   ]) {
     const result = await runFocusedTests(task,{mode:'integration',digest:preview.digest,confirmDependenciesReady:true,runTriage:false},
       {runner:async()=>({durationMs:1,...raw})})
-    assert.equal(result.status,'failed')
+    assert.equal(result.status,raw.exitCode === 0 ? 'passed' : 'failed')
     assert.equal(result.failureKind,kind)
     assert.equal(result.reason,reason)
   }

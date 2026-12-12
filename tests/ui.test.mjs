@@ -2289,6 +2289,78 @@ test('merge validation localizes independent states and approves the digest disp
   assert.match(sut.document.querySelector('[data-validation-item=full-suite]').textContent,/Full suite pending.*Passed/)
 })
 
+test('identically worded conditions show their gates and submit the selected condition ID in either language',async t=>{
+  const sut = await makeSut(t,{commands:{'task.evidence':()=>sut.task}})
+  const text = 'Confirm release behavior in CI'
+  const conditions = [
+    {id:'tests-condition',text,sources:[{stage:'review',kind:'tests_gate',gate:'tests'}]},
+    {id:'contracts-condition',text,sources:[{stage:'review',kind:'review_gate',gate:'contracts'}]},
+    {id:'legacy-condition',text:'Verify the historical run'},
+  ]
+  sut.task.handoff = {
+    reviewStatus:{verdict:'approved_with_conditions',conditions},
+    mergeValidation:{baseline:'baseline',pendingCount:3,checks:conditions.map(({id,text})=>({
+      id,text,kind:'condition',status:'pending',source:'review',
+    }))},
+  }
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  for (const [language,labels,openForm,submit,id] of [
+    ['PT-BR',['Testes','Contratos'],'Registrar evidência externa','Registrar para este diff','tests-condition'],
+    ['EN',['Tests','Contracts'],'Record external evidence','Record for this baseline','contracts-condition'],
+  ]) {
+    await sut.click(language)
+    for (const [index,condition] of conditions.entries()) {
+      const row = sut.document.querySelector('[data-validation-item='+condition.id+']')
+      const label = labels[index] ? labels[index]+' · '+text : condition.text
+      assert.ok(row.textContent.startsWith(label+' · '))
+    }
+    await sut.click(openForm)
+    const target = sut.document.querySelector('select:has(option[value=contracts-condition])')
+    assert.deepEqual([...target.options].slice(1).map(option=>[option.value,option.textContent]),[
+      ['tests-condition',labels[0]+' · '+text], ['contracts-condition',labels[1]+' · '+text],
+      ['legacy-condition','Verify the historical run'],
+    ])
+    target.value = id; target.onchange()
+    sut.document.querySelector('[name=coversItem]').checked = true
+    sut.document.querySelector('[name=reference]').value = 'ci/'+id
+    await sut.click(submit)
+  }
+  assert.deepEqual(sut.calls.filter(call=>call.command==='task.evidence').map(call=>call.input.validationItemId),
+    ['tests-condition','contracts-condition'])
+})
+
+test('review detail gate names follow the selected language and preserve unknown names',async t=>{
+  const gates = ['contracts','tests','legacy_gate'].map(name=>({name,status:'pass',reason:'Verified behavior'}))
+  const reviewAssessment = {gates,coverage:[],remainingChecks:[],priorFindings:[]}
+  const report = {baseline:'reviewed',complete:true,stages:[{stage:'review',result:{reviewAssessment}}],
+    questions:[],findings:[],markdown:'Recorded review'}
+  const sut = await makeSut(t,{commands:{
+    'task.inspect':()=>({task:sut.task,reviewReport:report,events:[],proposals:[],instructions:{source:'fixture',digest:'frozen'}}),
+  }})
+  Object.assign(sut.task,{baseline:report.baseline,status:'ready_for_manual_review',stage:'done',
+    handoff:{reviewStatus:{verdict:'approved'},mergeValidation:{baseline:report.baseline,pendingCount:0,checks:[]}}})
+  sut.state.tasks = [sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Abrir atividade')
+  const table = sut.document.querySelector('[data-review-report] details table')
+  table.closest('details').open = true
+  const names = () => [...table.querySelectorAll('tbody tr')].map(row=>row.cells[0].textContent)
+  assert.deepEqual(names(),['Contratos','Testes','legacy_gate'])
+  for (const [language,expected] of [
+    ['EN',['Contracts','Tests','legacy_gate']],
+    ['PT-BR',['Contratos','Testes','legacy_gate']],
+  ]) {
+    await sut.click(language)
+    assert.equal(table.isConnected,true)
+    assert.equal(table.closest('dialog').open,true)
+    assert.equal(table.closest('details').open,true)
+    assert.deepEqual(names(),expected)
+    assert.equal(table.querySelector('tbody tr').cells[2].textContent,'Verified behavior')
+  }
+})
+
 test('the review detail offers HTML only for the current baseline and explains historical availability',async t=>{
   const report = {baseline:'reviewed',complete:true,stages:[{stage:'review',result:{}}],questions:[],findings:[],markdown:'Recorded review'}
   const sut = await makeSut(t,{commands:{

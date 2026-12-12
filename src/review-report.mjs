@@ -140,7 +140,7 @@ export function recordReviewResponse(store, workflows, input) {
 }
 
 function validationConditions(records, baseline) {
-  const conditions = new Map()
+  const sourcesByText = new Map()
   for (const [stage, result] of records) {
     const assessment = result.reviewAssessment
     const staticReviewComplete = assessment?.reviewedBaseline === baseline &&
@@ -148,22 +148,30 @@ function validationConditions(records, baseline) {
     const entries = [
       ...(result.validationGaps || []).map(text => [text, 'validation_gap']),
       ...(assessment?.gates || []).filter(gate => gate.status === 'pending' && (gate.name === 'tests' || staticReviewComplete))
-        .map(gate => gate.name === 'tests' ? [gate.reason, 'tests_gate'] : [gate.reason, 'review_gate', gate.name]),
+        .map(gate => [gate.reason, gate.name === 'tests' ? 'tests_gate' : 'review_gate', gate.name]),
       ...(result.findings || []).filter(finding => finding.disposition === 'external_evidence' ||
         (!finding.disposition && finding.severity === 'validation_gap')).map(finding => [finding.title, 'external_finding']),
     ]
     for (const [rawText, kind, gate] of entries) {
       const text = rawText?.trim()
       if (!text) continue
-      const id = digest(['review-condition', baseline, text])
-      if (!conditions.has(id)) conditions.set(id, {id, text, sources: []})
-      const {sources} = conditions.get(id)
+      if (!sourcesByText.has(text)) sourcesByText.set(text, [])
+      const sources = sourcesByText.get(text)
       if (!sources.some(source => source.stage === stage && source.kind === kind && source.gate === gate)) {
         sources.push(gate ? {stage, kind, gate} : {stage, kind})
       }
     }
   }
-  return [...conditions.values()]
+  return [...sourcesByText].flatMap(([text, sources]) => {
+    const key = ['review-condition', baseline, text]
+    const gates = new Set(sources.map(source => source.gate).filter(Boolean))
+    if (gates.size < 2) return [{id:digest(key), text, sources}]
+
+    // The text-only ID cannot identify a gate when several share the same reason.
+    return [...gates].map(gate => ({
+      id:digest([...key, gate]), text, sources:sources.filter(source => !source.gate || source.gate === gate),
+    }))
+  })
 }
 
 function localResult(evidence) {
@@ -239,6 +247,13 @@ function mergeChecks(task, baseline, conditions, lint, tests, {historical, testR
   const checks = []
   for (const [name, evidence] of [['eslint', lint], ['isolated', tests], ['integration', null]]) {
     const isLint = name === 'eslint'
+    const scope = isLint ? 'changed-files' : 'touched-' + name
+    const check = {id:name, kind:'local', scope, baseline, source:'none'}
+    if (isLint && task.lintBeforeReview === false) {
+      checks.push({...check, status:'not_applicable'})
+      continue
+    }
+
     const recipe = isLint ? null : recipes?.[name]
     const recipeDigest = recipeDigests.get(name)
     const manual = isLint ? null : (task.focusedTests || []).findLast(item =>
@@ -248,12 +263,10 @@ function mergeChecks(task, baseline, conditions, lint, tests, {historical, testR
     const configured = isLint ? task.lintBeforeReview : Boolean(recipeDigest)
     const useReadiness = isLint || (!historical && !recipe) || (recipeDigest && readiness?.recipeDigests?.[name] === recipeDigest)
     const tool = useReadiness ? readiness?.checks?.[name] : null
-    const explicitlyUnconfigured = isLint ? task.lintBeforeReview === false
-      : historical ? testRecipesAtDelivery?.[name] === null : Boolean(recipes)
+    const explicitlyUnconfigured = !isLint &&
+      (historical ? testRecipesAtDelivery?.[name] === null : Boolean(recipes))
     const notApplicable = tool?.status === 'not_declared' || explicitlyUnconfigured
-    const scope = isLint ? 'changed-files' : 'touched-' + name
-    let row = {id:name, kind:'local', scope, baseline, source:'none',
-      ...(recipeDigest && {recipeDigest}),
+    let row = {...check, ...(recipeDigest && {recipeDigest}),
       status:configured ? 'pending' : notApplicable ? 'not_applicable' : 'unknown'}
     if (latest) {
       row = {...row, ...localResult(latest), source:'factory', paths:latest.paths,

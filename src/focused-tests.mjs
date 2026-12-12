@@ -1,6 +1,6 @@
 import { proseLanguage } from './locale.mjs'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { promisify, stripVTControlCharacters } from 'node:util'
 import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { assert, digest, id, now } from './files.mjs'
@@ -167,13 +167,160 @@ function processFailure(error, start, isolated = false) {
       interrupted ? {failureKind:'environment', reason:'process_interrupted'} : {})}
 }
 
+const sectionBoundary = /(?=^[ \t]*(?:●[ \t]+|console\.\w+[ \t]*(?=\r?\n|$)))/m
+const consoleHeader = /^([ \t]*)(?:●[ \t]+Console|console\.\w+)[ \t]*(?=\r?\n|$)/
+
+function jestFailureDiagnostics(streams) {
+  const suiteBoundary = /(?=^[ \t]*(?:(?:PASS|FAIL)[ \t]+\S|(?:Test Suites|Tests|Snapshots|Time):|Ran all test suites\b))/m
+  const testHeader = /^[ \t]*●[ \t]+/
+  return streams.flatMap(stream => stream.split(suiteBoundary)
+    .filter(suite => /^[ \t]*FAIL[ \t]+\S/.test(suite))
+    .flatMap(suite => {
+      const [preamble, ...sections] = suite.split(sectionBoundary)
+      // Suite output without section headers can contain a direct failure diagnostic.
+      if (!sections.length) return [preamble]
+      return sections.filter(section => testHeader.test(section) && !consoleHeader.test(section))
+    }))
+}
+
+function tapFailureDiagnostics(streams) {
+  const failures = []
+  for (const stream of streams) {
+    const lines = stream.split(/\r?\n/)
+    for (let i = 0; i < lines.length; i++) {
+      const result = /^([ \t]*)(not ok|ok)\b/.exec(lines[i])
+      if (!result) continue
+      const indent = /^([ \t]+)---[ \t]*$/.exec(lines[i + 1])?.[1]
+      let block = null
+      if (indent && indent.length > result[1].length) {
+        // A multiline YAML value can contain lines beginning with ok or not ok.
+        const start = i + 2
+        i++
+        while (i + 1 < lines.length) {
+          const line = lines[i + 1].trimEnd()
+          if (line && !line.startsWith(indent)) break
+          i++
+          if (line === indent + '...') {
+            block = {indent, diagnostic:lines.slice(start, i).join('\n')}
+            break
+          }
+        }
+      }
+      // Keep incomplete failures so their console output cannot establish a network error.
+      if (result[2] === 'not ok') failures.push(block)
+    }
+  }
+  return failures
+}
+
+const assertionName = /\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError)\b/
+const assertionValues = /Expected(?: value)?:.*\r?\n\s*Received:/
+const assertionError = new RegExp(String.raw`${assertionName.source}|^\s*${assertionValues.source}`, 'mi')
+const directAssertionPattern = new RegExp(
+  String.raw`^([^\S\r\n]*)(?:${assertionName.source}(?: \[ERR_\w+\])?(?=:|[ \t]*$)|${assertionValues.source})`, 'gmi')
+
+function hasDirectAssertionInSpecStream(stream) {
+  return stream.split(sectionBoundary).some(section => {
+    const header = consoleHeader.exec(section)
+    if (!header) return hasDirectAssertion(section)
+    // Console output is nested under its header. A dedented line can start
+    // an independent diagnostic from another step of the same recipe.
+    const lines = section.split(/\r?\n/)
+    const next = lines.findIndex((line, index) => {
+      const indent = line.search(/\S/)
+      return index > 0 && indent >= 0 && indent <= header[1].length
+    })
+    return next >= 0 && hasDirectAssertion(lines.slice(next).join('\n'))
+  })
+}
+
+function hasDirectAssertion(stream) {
+  // Match complete assertions before checking their context. The two value
+  // labels can have different indentation, but a stack frame breaks the pair.
+  for (const match of stream.matchAll(directAssertionPattern)) {
+    const [diagnostic, indent] = match
+    // Spec details and console output are indented. A failed test summary
+    // identifies a separate recipe step that prints indented diagnostics.
+    if (!indent) return true
+    // Only blank lines may separate the diagnostic from its failed summary.
+    const remainder = stream.slice(match.index + diagnostic.length)
+    if (/^[^\r\n]*\r?\n(?:[ \t]*\r?\n)*[ \t]*Tests:[ \t]+.*\bfailed\b/i.test(remainder)) {
+      return true
+    }
+  }
+  return false
+}
+
+function failureDiagnostics(streams) {
+  const tap = tapFailureDiagnostics(streams)
+  const spec = [], jestReports = []
+  let directAssertion = false
+  for (const stream of streams) {
+    const header = /^✖ failing tests:[ \t]*\r?$/m.exec(stream)
+    if (!header) {
+      directAssertion ||= assertionError.test(stream)
+      jestReports.push(stream)
+      continue
+    }
+    directAssertion ||= hasDirectAssertionInSpecStream(stream)
+    // Separate Jest sections from adjacent reports after reading intact TAP blocks.
+    jestReports.push(...stream.split(/(?=^(?:[✔✖ℹ▶][ \t]|test at |TAP version \d+|[ \t]*(?:not )?ok\b))/m))
+    // The spec reporter repeats each failed case with its location, title and error.
+    // Only the first indented diagnostic line belongs to the error itself.
+    const cases = /^test at [^\r\n]+\r?\n[ \t]*✖[ \t]+[^\r\n]+\r?\n[ \t]+(\S[^\r\n]*)/gm
+    for (const [, message] of stream.slice(header.index).matchAll(cases)) spec.push(message.trimEnd())
+  }
+  const jest = jestFailureDiagnostics(jestReports).map(section => section.replace(/^[^\r\n]*/, ''))
+  return {spec, directAssertion, tap, jest}
+}
+
+function hasNetworkFailure(output, {spec, tap, jest}) {
+  const networkError = /^(?<label>Error:[ \t]+)?(?:(?<operation>connect|read|getaddrinfo|request)[ \t]+)?(?:ECONNREFUSED|ENETUNREACH|ETIMEDOUT|EAI_AGAIN)(?<details>[ \t]+[^\r\n]*)?$/i
+  function isNetworkDiagnostic(message, field) {
+    const diagnostic = networkError.exec(message)?.groups
+    if (!diagnostic) return false
+    const {label, operation, details} = diagnostic
+    if (field === 'code') return !label && !operation && !details
+    // Free-form messages need a network operation before a code with trailing text.
+    return !details || Boolean(operation)
+  }
+  if (spec.some(message => isNetworkDiagnostic(message, 'error'))) return true
+  if (tap.length) {
+    // Console output in a TAP run may come from a passing test.
+    for (const block of tap) {
+      if (!block) continue
+      const {indent, diagnostic} = block
+      for (const [, padding, field, , message] of diagnostic.matchAll(/^([ \t]+)(error|code):[ \t]+(['"]?)([^\r\n]*?)\3[ \t]*\r?$/gm)) {
+        if (padding === indent && isNetworkDiagnostic(message, field)) return true
+      }
+    }
+    return false
+  }
+
+  if (isNetworkDiagnostic(output.trim(), 'error')) return true
+
+  return jest.some(section => section.split(/\r?\n/).some(line => isNetworkDiagnostic(line.trim(), 'error')))
+}
+
+function hasAssertionFailure({directAssertion, spec, tap, jest}) {
+  const assertionHeaders = /^[ \t]*Expected[^:\r\n]*:[^\r\n]*\r?\n[ \t]*Received[^:\r\n]*:/mi
+  const assertionDiff = /^[ \t]*-[ \t]+Expected(?:[ \t]+-[ \t]+\d+)?[ \t]*\r?\n[ \t]*\+[ \t]+Received(?:[ \t]+\+[ \t]+\d+)?[ \t]*\r?$/m
+  const assertionNoThrow = /^[ \t]*Received function did not throw[ \t]*\r?$/m
+  const assertionMatcher = /^[ \t]*expect\([^\r\n]*\)(?:\.(?:resolves|rejects|not))*\.\w+\([^\r\n]*\)/m
+  return directAssertion || spec.some(message => assertionError.test(message)) ||
+    tap.some(block => block && assertionError.test(block.diagnostic)) ||
+    jest.some(diagnostic => assertionError.test(diagnostic) || assertionMatcher.test(diagnostic) || assertionHeaders.test(diagnostic) ||
+      assertionDiff.test(diagnostic) || assertionNoThrow.test(diagnostic))
+}
+
 function testFailure(raw, stdout, stderr) {
   if (raw.failureKind) return {failureKind:raw.failureKind, reason:raw.reason}
-  const output = stderr + '\n' + stdout
-  if (/\b(?:AssertionError|ERR_ASSERTION|AssertionFailedError)\b|^\s*Expected(?: value)?:.*\n\s*Received:/mi.test(output)) {
+  const streams = [stderr, stdout].map(stream => stripVTControlCharacters(stream))
+  const diagnostics = failureDiagnostics(streams)
+  if (hasAssertionFailure(diagnostics)) {
     return {failureKind:'code', reason:'test_assertion_failed'}
   }
-  if (/^(?:(?:Error: )?(?:connect|read|getaddrinfo|request) )?(?:ECONNREFUSED|ENETUNREACH|ETIMEDOUT|EAI_AGAIN)(?:[ \t]+[^\r\n]*)?$/i.test(output.trim())) {
+  if (hasNetworkFailure(streams.join('\n'), diagnostics)) {
     return {failureKind:'environment', reason:'test_environment_unavailable'}
   }
   return {failureKind:'unknown', reason:'cause_not_recorded'}

@@ -220,7 +220,10 @@ function setLocale(next) {
   const mergePanel = dialog.open ? content.querySelector('[data-merge-validation]') : null
   panel?.redraw()
   mergePanel?.redraw()
-  if (dialog.open) content.querySelector('[data-historical-review-html]')?.redraw()
+  if (dialog.open) {
+    content.querySelector('[data-historical-review-html]')?.redraw()
+    content.querySelectorAll('[data-review-gate]').forEach(cell => cell.redraw())
+  }
   if (data) {
     renderAttention(); renderPage({preserveDialog:Boolean(panel || mergePanel)})
     if (data.settings && Object.hasOwn(data.settings, 'locale') && data.settings.locale !== locale) {
@@ -734,8 +737,21 @@ const validationSources = {
   factory:['Engineer Factory','Engineer Factory'], operator:['Operador','Operator'], readiness:['Prontidão do workspace','Workspace readiness'],
   review:['Parecer','Review'], none:['Sem registro','Not recorded'],
 }
-function validationLabel(item) {
-  return item.text || validationCopy(...(validationNames[item.id] || validationNames[item.kind] || validationNames.external))
+const reviewGateNames = {
+  scope:['Escopo','Scope'], architecture:['Arquitetura','Architecture'], security:['Segurança','Security'],
+  reliability:['Confiabilidade','Reliability'], contracts:['Contratos','Contracts'], tests:['Testes','Tests'], design:['Design','Design'],
+}
+function reviewGateName(gate) {
+  return Object.hasOwn(reviewGateNames, gate) ? validationCopy(...reviewGateNames[gate]) : undefined
+}
+function validationLabel(item, reviewStatus) {
+  if (item.text) {
+    const condition = reviewStatus?.conditions?.find(condition => condition.id === item.id)
+    const gate = condition?.sources?.find(source => source.gate)?.gate
+    const name = reviewGateName(gate)
+    return name ? name+' · '+item.text : item.text
+  }
+  return validationCopy(...(validationNames[item.id] || validationNames[item.kind] || validationNames.external))
 }
 const mergeValidationReasons = {
   awaiting_external_result:['Aguardando evidência externa ou CI.','Awaiting external evidence or CI.'],
@@ -783,7 +799,7 @@ function mergeValidationPanel(task) {
     for (const item of mergeValidation.checks) {
       const state = validationStates[item.status] || validationStates.unknown
       const source = validationSources[item.source] || validationSources.none
-      const details = [validationLabel(item), copy(...state), copy(...source), validationReason(item.reason), item.evidence?.reference].filter(Boolean)
+      const details = [validationLabel(item, reviewStatus), copy(...state), copy(...source), validationReason(item.reason), item.evidence?.reference].filter(Boolean)
       const entry = el('li',details.join(' · ')); entry.dataset.validationItem = item.id; list.append(entry)
     }
     panel.append(list)
@@ -802,7 +818,7 @@ function mergeValidationPanel(task) {
     panel.append(load,record)
     if (!preview) return
     panel.append(el('p',preview.digest,'path'))
-    for (const item of preview.excluded || []) panel.append(el('p',validationLabel(item)+' · '+validationReason(item.reason),'muted'))
+    for (const item of preview.excluded || []) panel.append(el('p',validationLabel(item, reviewStatus)+' · '+validationReason(item.reason),'muted'))
     if (!preview.checks.length) {
       panel.append(el('p',copy('Nenhuma verificação local elegível.','No eligible local checks.')))
       return
@@ -1755,8 +1771,15 @@ function renderReviewReport(body,task,report){
     if(!assessment)continue
     const section=advanced(panel,'Gates · '+(stageLabels[stage.stage]||stage.stage)),table=el('table'),head=el('tr')
     for(const label of ['Gate','Resultado','Motivo'])head.append(el('th',label));table.append(append(el('thead'),head));const rows=el('tbody');table.append(rows)
-    const names={scope:'Escopo',architecture:'Arquitetura',security:'Segurança',reliability:'Confiabilidade',contracts:'Contratos',tests:'Testes',design:'Design'},states={pass:'Atendido',fail:'Reprovado',pending:'Evidência pendente',not_applicable:'Não aplicável'}
-    for(const gate of assessment.gates){const row=el('tr');for(const value of [names[gate.name]||gate.name,states[gate.status]||gate.status,gate.reason])row.append(el('td',value));rows.append(row)}section.append(table)
+    const states={pass:'Atendido',fail:'Reprovado',pending:'Evidência pendente',not_applicable:'Não aplicável'}
+    for(const gate of assessment.gates){
+      const name=el('td')
+      name.dataset.reviewGate=gate.name
+      name.redraw=()=>{name.textContent=reviewGateName(gate.name)??gate.name}
+      name.redraw()
+      rows.append(append(el('tr'),name,el('td',states[gate.status]||gate.status),el('td',gate.reason)))
+    }
+    section.append(table)
     code(section,'Cobertura e evidências',assessment.coverage);if(assessment.remainingChecks.length)code(section,'Inspeções pendentes',assessment.remainingChecks)
     if(assessment.priorFindings.length)code(section,'Situação dos apontamentos anteriores',assessment.priorFindings)
   }
@@ -2628,7 +2651,8 @@ function evidenceForm(task) {
   const choices = checks.filter(item => item.kind === 'condition' ||
     (item.kind === 'local' && item.status !== 'not_applicable' && (item.id === 'eslint' || item.recipeDigest)))
   const target = choices.length ? select(body,copy('Item de validação','Validation item'),[
-    {id:'',label:copy('Registro avulso','Unlinked evidence')}, ...choices.map(item=>({id:item.id,label:validationLabel(item)})),
+    {id:'',label:copy('Registro avulso','Unlinked evidence')},
+    ...choices.map(item=>({id:item.id,label:validationLabel(item, task.handoff?.reviewStatus)})),
   ]) : null
   const category = select(body,copy('Categoria','Category'),['unit','integration','typecheck','lint','migration','provider','manual'].map(id=>({id,label:id})))
   const status = select(body,copy('Resultado','Result'),[
