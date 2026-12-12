@@ -57,9 +57,11 @@ const idle = app => waitFor(()=>app.isIdle())
 const preview = (app,task) => app.command('task.install-preview',{id:task.id})
 const approve = (app,task,view) => app.command('task.install-approve',{id:task.id,digest:view.digest,note:'Displayed installation approved'})
 
+const pnpmInstallArgs = ['install','--frozen-lockfile','--ignore-scripts','--store-dir','/install/.cache/pnpm','--config.enable-global-virtual-store=false']
+
 for (const [manager,version,flags] of [
   ['npm','10.0.0',['ci','--ignore-scripts','--no-audit','--no-fund']],
-  ['pnpm','10.0.0',['install','--frozen-lockfile','--ignore-scripts','--store-dir','/install/.cache/pnpm','--config.enable-global-virtual-store=false']],
+  ['pnpm','10.0.0',pnpmInstallArgs],
   ['yarn','1.22.22',['install','--frozen-lockfile','--ignore-scripts']],
   ['yarn','4.0.0',['install','--immutable','--mode=skip-build']],
 ]) {
@@ -401,6 +403,104 @@ test('preview and approval report denied manifest reads using only relative inpu
   assert.equal(sut.calls.length,0)
 })
 
+const pnpmLock = `lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+  .:
+    dependencies:
+      fixture-dep:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+  fixture-dep@1.0.0:
+    resolution: {integrity: sha512-${Buffer.alloc(64).toString('base64')}}
+
+snapshots:
+  fixture-dep@1.0.0: {}
+`
+
+test('pnpm settings preserve the original lockfile bytes and require current approval',async t=>{
+  const bytes = Buffer.from(pnpmLock.replaceAll('\n','\r\n'))
+  const sut = await makeSut(t,{manager:'pnpm',runner:({staging})=>{
+    assert.deepEqual(readFileSync(join(staging,'pnpm-lock.yaml')),bytes)
+  }})
+  const task = sut.activity(), app = sut.app
+  const manifest = join(task.cwd,'package.json')
+  writeFileSync(manifest,JSON.stringify({...JSON.parse(readFileSync(manifest,'utf8')),dependencies:{'fixture-dep':'^1.0.0'}}))
+  const lock = join(task.cwd,sut.lock)
+  writeFileSync(lock,pnpmLock)
+  const old = await preview(app,task)
+  writeFileSync(lock,bytes)
+  const view = await preview(app,task)
+  assert.equal(view.manager,'pnpm')
+  assert.equal(view.version,'10.0.0')
+  assert.equal(view.lockfile,sut.lock)
+  assert.equal(view.lockfileDigest,digest(bytes))
+  assert.notEqual(view.digest,old.digest)
+  assert.notEqual(view.destination,old.destination)
+  assert.ok(view.destination.startsWith('factory-private:/validation-dependencies/'+view.lockfileDigest+'/'))
+  assert.equal(view.scripts,'disabled')
+  assert.deepEqual(view.args,pnpmInstallArgs)
+  assert.equal(sut.calls.length,0)
+  await assert.rejects(app.command('task.install-approve',{id:task.id,digest:view.digest}),/explicit approval/)
+  await assert.rejects(approve(app,task,old),/expired/)
+  assert.equal(sut.calls.length,0)
+
+  const installed = await approve(app,task,view)
+  assert.equal(installed.status,'completed')
+  assert.equal(installed.validation.dependencyOrigin,'private_cache')
+  assert.equal(sut.calls.length,1)
+  assert.deepEqual(sut.calls[0].args,view.args)
+  assert.deepEqual(readFileSync(lock),bytes)
+  assert.equal(readFileSync(join(sut.repo,sut.lock),'utf8'),sut.bytes)
+  for (const root of [sut.repo,task.cwd]) assert.equal(existsSync(join(root,'node_modules')),false)
+})
+
+test('ordinary pnpm settings do not hide external specs or credentials',async t=>{
+  const sut = await makeSut(t,{manager:'pnpm'})
+  const task = sut.activity(), app = sut.app
+  const lock = join(task.cwd,sut.lock)
+  writeFileSync(lock,pnpmLock)
+  const view = await preview(app,task)
+  const assertLockRejected = async content=>{
+    writeFileSync(lock,content)
+    const denied = {message:'Dependency input requires external preparation. Check pnpm-lock.yaml.'}
+    await assert.rejects(preview(app,task),denied)
+    await assert.rejects(approve(app,task,view),denied)
+  }
+  for (const spec of [
+    'file:../outside',"'FiLe:../outside'",'"link:../outside"','portal:../outside',
+    'git+https://example.invalid/repo.git','git://example.invalid/repo.git',
+    'github:owner/repo','gitlab:owner/repo','bitbucket:owner/repo',
+    'patch:fixture-dep@1.0.0#./fixture.patch','exec:./fixture.js',
+    "'fixture-dep@file:../outside'",'"1.0.0(peer@link:../outside)"',
+    String.raw`"fixture-dep\u0040file:../outside"`,
+    String.raw`"1.0.0(peer\x40link:../outside)"`,
+    'npm:fixture-dep@portal:../outside',
+    'https://user:fixture-secret@example.invalid/archive.tgz',
+    'https://example.invalid/archive.tgz?token=fixture-secret',
+    'https://example.invalid/archive.tgz?download=1&signature=fixture-secret',
+  ]) {
+    await assertLockRejected(pnpmLock.replace('specifier: ^1.0.0','specifier: '+spec))
+  }
+  for (const value of ['file:../outside','https://example.invalid/archive.tgz?token=fixture-secret']) {
+    await assertLockRejected(pnpmLock.replace('excludeLinksFromLockfile: false','excludeLinksFromLockfile: '+value))
+  }
+  writeFileSync(lock,pnpmLock)
+  const manifest = join(task.cwd,'package.json')
+  const pkg = JSON.parse(readFileSync(manifest,'utf8'))
+  writeFileSync(manifest,JSON.stringify({...pkg,dependencies:{'fixture-dep':'file:../outside'}}))
+  await assert.rejects(preview(app,task),{message:'Dependency input requires external preparation. Check package.json.'})
+  writeFileSync(manifest,JSON.stringify({...pkg,pnpm:{patchedDependencies:{'fixture-dep@1.0.0':'fixture.patch'}}}))
+  await assert.rejects(preview(app,task),/extensions require external preparation/)
+  assert.equal(sut.calls.length,0)
+})
+
 test('pnpm installation accepts links between staged workspace members',async t=>{
   const sut = await makeSut(t,{manager:'pnpm',runner:({staging})=>{
     assert.equal(readFileSync(join(staging,'packages/core/package.json'),'utf8'),'{"name":"core","bin":"bin.cjs"}')
@@ -417,6 +517,10 @@ test('pnpm installation accepts links between staged workspace members',async t=
   const lock = join(task.cwd,sut.lock)
   const lockContent = link=>`lockfileVersion: '9.0'
 
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
 importers:
   .: {}
   packages/app:
@@ -426,8 +530,10 @@ importers:
         version: link:${link}
   packages/core: {}
 `
-  writeFileSync(lock,lockContent('../../../outside'))
-  await assert.rejects(preview(app,task),/external preparation.*pnpm-lock\.yaml/)
+  for (const link of ['../../../outside','../undeclared']) {
+    writeFileSync(lock,lockContent(link))
+    await assert.rejects(preview(app,task),/external preparation.*pnpm-lock\.yaml/)
+  }
   assert.equal(sut.calls.length,0)
   writeFileSync(lock,lockContent('../core'))
   assert.equal((await approve(app,task,await preview(app,task))).validation.dependencyOrigin,'private_cache')

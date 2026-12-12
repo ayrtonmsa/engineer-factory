@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { digest, git } from '../src/files.mjs'
+import { digest, git, workspaceDigest } from '../src/files.mjs'
 import { assessActivityLint } from '../src/activity-lint.mjs'
 import {hookContext} from '../factory/hooks.mjs'
 import { makeFactorySut, makeSut, paused } from './parity-fixture.mjs'
@@ -93,6 +93,105 @@ if(process.argv[2]==='--print-config') {
   writeFileSync(join(mods,'.bin','eslint'),'#!/bin/sh\necho "Cannot find module fixture-plugin" >&2\nexit 2\n',{mode:0o755})
   const broken = await sut.app.command('task.validation-check',{id:task.id})
   assert.equal(broken.checks.eslint.reason,'plugin_resolution_failed')
+})
+
+test('isolated node tests import approved private pnpm modules and reject a stale cache',async t=>{
+  const {app,repository,project,workspace} = makeSut(t)
+  const cwd = workspace.path
+  const link = '.pnpm/fixture-dep@2.0.0/node_modules/fixture-dep'
+  const writePackage = (directory,version,origin)=>{
+    mkdirSync(directory,{recursive:true})
+    writeFileSync(join(directory,'package.json'),JSON.stringify({name:'fixture-dep',version,type:'module',exports:'./index.mjs'}))
+    writeFileSync(join(directory,'index.mjs'),'export default '+JSON.stringify(origin)+'\n')
+  }
+  for (const [root,version] of [[repository,'1.0.0'],[cwd,'2.0.0']]) {
+    writeFileSync(join(root,'package.json'),JSON.stringify({name:'fixture',private:true,packageManager:'pnpm@10.0.0',dependencies:{'fixture-dep':version}}))
+    writeFileSync(join(root,'pnpm-lock.yaml'),`lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+  .:
+    dependencies:
+      fixture-dep:
+        specifier: ${version}
+        version: ${version}
+
+packages:
+  fixture-dep@${version}:
+    resolution: {integrity: sha512-${Buffer.alloc(64).toString('base64')}}
+
+snapshots:
+  fixture-dep@${version}: {}
+`)
+  }
+  writePackage(join(repository,'node_modules/fixture-dep'),'1.0.0','principal')
+  const file = 'tests/private.test.mjs'
+  mkdirSync(join(cwd,'tests'))
+  writeFileSync(join(cwd,file),`import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readlinkSync, writeFileSync } from 'node:fs'
+import origin from 'fixture-dep'
+
+test('loads the approved private dependency',()=>{
+  assert.equal(origin,'private')
+  assert.equal(readlinkSync('node_modules/fixture-dep'),${JSON.stringify(link)})
+  assert.throws(()=>writeFileSync('node_modules/fixture-dep/index.mjs','modified'),{code:'EROFS'})
+  console.log('private import verified')
+})
+`)
+  const dependencies = app.workflows.workspaceDependencies
+  dependencies.resolveManager = async name=>({executable:'/fixture/'+name,version:'10.0.0',fingerprint:digest(name)})
+  let installs = 0
+  dependencies.installRunner = async ({staging})=>{
+    installs++
+    const modules = join(staging,'node_modules')
+    writePackage(join(modules,link),'2.0.0','private')
+    symlinkSync(link,join(modules,'fixture-dep'))
+  }
+  await app.command('project.test-recipes',{id:project.id,isolated:{command:'node',args:['--test','{paths}'],pathPattern:'^tests/.*\\.test\\.mjs$'}})
+  const {id} = app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'feature',goal:'Verify private dependency resolution'})
+  const checkoutDigests = () => [workspaceDigest(repository),workspaceDigest(cwd)]
+  const before = checkoutDigests()
+  const initial = await app.command('task.validation-check',{id})
+  assert.equal(initial.dependencyOrigin,'none')
+  assert.equal(initial.canInstall,true)
+  const install = await app.command('task.install-preview',{id})
+  assert.equal(installs,0)
+  const approved = await app.command('task.install-approve',{id,digest:install.digest,note:'Approve the displayed private installation'})
+  assert.equal(approved.validation.dependencyOrigin,'private_cache')
+  assert.equal(installs,1)
+  const ready = await app.command('task.validation-check',{id})
+  assert.equal(ready.dependencyOrigin,'private_cache')
+  assert.equal(ready.checks.isolated.status,'ready')
+  assert.equal(ready.identity,approved.validation.identity)
+
+  const preview = await app.command('task.tests.preview',{id})
+  assert.deepEqual(preview.paths,[file])
+  assert.deepEqual(preview.args,['--test',file])
+  const tested = await app.command('task.tests.run',{id,digest:preview.digest,runTriage:false})
+  assert.equal(tested.status,'passed',tested.excerpt)
+  assert.equal(tested.validationIdentity,ready.identity)
+  const report = await app.command('task.test-report',{id,baseline:tested.baseline,attemptReportId:tested.attemptReportId})
+  assert.match(report.stdout,/private import verified/)
+  const modules = join(app.store.root,install.destination.slice('factory-private:/'.length),'node_modules')
+  assert.equal(readFileSync(join(modules,link,'index.mjs'),'utf8'),'export default "private"\n')
+  assert.equal(readFileSync(join(repository,'node_modules/fixture-dep/index.mjs'),'utf8'),'export default "principal"\n')
+  assert.equal(existsSync(join(cwd,'node_modules')),false)
+  assert.deepEqual(checkoutDigests(),before)
+
+  rmSync(join(modules,'fixture-dep'))
+  const invalid = await app.command('task.validation-check',{id})
+  assert.equal(invalid.dependencyOrigin,'none')
+  assert.notEqual(invalid.identity,ready.identity)
+  const current = await app.command('task.tests.preview',{id})
+  assert.notEqual(current.validationIdentity,preview.validationIdentity)
+  assert.notEqual(current.digest,preview.digest)
+  await assert.rejects(app.command('task.tests.run',{id,digest:preview.digest,runTriage:false}),/preview expired/)
+  assert.equal(installs,1)
+  assert.deepEqual(checkoutDigests(),before)
 })
 
 test('approved merge validation runs ESLint once without preparing a fix',async t=>{
