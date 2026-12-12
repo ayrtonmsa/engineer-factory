@@ -570,6 +570,28 @@ test('workspace inventory compares current member manifests and ignores nonmembe
   assert.deepEqual(pnpm.target.members,['.'])
 })
 
+test('Factory pnpm workspace ignores nested packages and detects root manifest changes',async t=>{
+  const sut = await makeSut(t,{manager:'pnpm',version:'12.21.0'})
+  const task = sut.activity()
+  const policy = readFileSync(new URL('../pnpm-workspace.yaml', import.meta.url))
+  const manifest = readFileSync(join(sut.repo,'package.json'))
+  writeFileSync(join(task.cwd,'package.json'),manifest)
+  for (const checkout of [sut.repo,task.cwd]) {
+    writeFileSync(join(checkout,'pnpm-workspace.yaml'),policy)
+  }
+  const nested = join(sut.repo,'packages','example')
+  mkdirSync(nested,{recursive:true})
+  writeFileSync(join(nested,'package.json'),JSON.stringify({name:'example'}))
+
+  const {source,target,differences} = compareDependencies(task.cwd,sut.repo)
+  assert.deepEqual(source.members,['.'])
+  assert.deepEqual(target.members,['.'])
+  assert.deepEqual(differences,[])
+
+  writeFileSync(join(task.cwd,'package.json'),JSON.stringify({...target.pkg,private:true}))
+  assert.deepEqual(compareDependencies(task.cwd,sut.repo).differences,[{path:'package.json',change:'changed'}])
+})
+
 test('pnpm inline workspace patterns include quoted alternatives and preserve embedded comment markers',async t=>{
   const sut = await makeSut(t,{manager:'pnpm',version:'10.0.0'})
   const app = sut.app, task = sut.activity()
