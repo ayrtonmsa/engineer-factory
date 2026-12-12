@@ -266,7 +266,7 @@ export class WorkspaceDependencies {
     this.approvals = new Map()
     this.jobs = new Map()
     this.closing = false
-    for (const task of store.list('tasks')) {
+    for (const task of store.tasksWhere(row => row.installing)) {
       if (task.workspaceInstall?.status === 'running') this.recordInstall(task.id,task.workspaceInstall.digest,'interrupted')
     }
   }

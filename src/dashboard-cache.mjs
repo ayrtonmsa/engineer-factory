@@ -8,10 +8,22 @@ export class DashboardCache {
     this.clock = clock
     this.checkouts = new Map()
     this.projects = new Map()
+    this.activities = new WeakMap()
   }
   clear() {
     this.checkouts.clear()
     this.projects.clear()
+    this.activities = new WeakMap()
+  }
+  // Saves replace the row. Model events can advance without a task save.
+  activity(row, eventId, unavailable, build, baselineExpiry) {
+    let entry = this.activities.get(row)
+    if (!entry || entry.eventId !== eventId || entry.unavailable !== unavailable || this.clock() >= entry.expires) {
+      const value = build()
+      entry = {value, eventId, unavailable, expires:value.handoff ? baselineExpiry() ?? Infinity : Infinity}
+      this.activities.set(row, entry)
+    }
+    return structuredClone(entry.value)
   }
   checkout(path) {
     const cached = this.checkouts.get(path)

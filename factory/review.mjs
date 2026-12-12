@@ -5,7 +5,7 @@ import {hookContext} from './hooks.mjs'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
-import {assert,digest,git,id,now} from '../src/files.mjs'
+import {assert,digest,filePatches,git,id,now} from '../src/files.mjs'
 import {snapshot} from '../src/projects.mjs'
 import {readiness,structuredReview,openaiCompatibleTarget,EndpointChangedError} from './pilot.mjs'
 
@@ -26,7 +26,7 @@ export function preview(store,input,collectHooks=hookContext){
   const mergeBase=git(project.repository,['merge-base',base,head])
   const files=git(project.repository,['diff','--no-renames','--name-only','-z',mergeBase,head]).split('\0').filter(Boolean)
   assert(files.length>0&&files.length<=40&&!files.some(path=>protectedPath.test(path)),'Escolha um diff de até 40 arquivos sem caminhos protegidos.')
-  const changes=files.map(path=>({path,diff:git(project.repository,['--literal-pathspecs','diff','--no-ext-diff','--no-textconv','--no-renames',mergeBase,head,'--',path])}))
+  const changes = Array.from(filePatches(project.repository, [mergeBase,head], files), ({path,patch}) => ({path,diff:patch}))
   const frozen=snapshot(project)
   const {rules,missing}=reviewRules(project,frozen.files)
   const policy=providerPolicy(store,input)

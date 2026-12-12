@@ -2,6 +2,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { posix } from 'node:path'
 import { digest, git, safePath } from './files.mjs'
+import { collectRepositoryPrecedents } from './repository-precedents.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 
 // Navigation hints only. Unsupported syntax and truncated searches still require inspection.
@@ -87,18 +88,28 @@ export function changeEvidence(store, task, frozen) {
   const id = digest([1,task.projectId,task.cwd,task.baseline,base,frozen.digest])
   const fullReport = store.path('change-evidence',id)
   let record
-  if (existsSync(fullReport)) record = store.get('change-evidence',id)
+  const cached = existsSync(fullReport)
+  if (cached) record = store.get('change-evidence',id)
   else {
     const index = changeRows(task,base,changedReviewPaths(task))
     const occurrences = references(task.cwd,index.files)
-    record = store.put('change-evidence',{id,base,head:git(task.cwd,['rev-parse','HEAD']),baseline:task.baseline,
+    record = {id,base,head:git(task.cwd,['rev-parse','HEAD']),baseline:task.baseline,
       ...index,occurrences,testCandidates:(() => {
         const bySymbol = occurrences.filter(({path}) => testPath.test(path))
         const named = namedTestCandidates(task.cwd,index.files.map(file => file.path)).filter(item => !bySymbol.some(row => row.path === item.path))
         return [...bySymbol, ...named]
-      })()})
+      })()}
   }
-  return {paths:record.files.map(row => row.path),summary:{fullReport,base,head:record.head,
+  const paths = record.files.map(row => row.path)
+  // Reuse navigation hints only within the same frozen base and workspace digest.
+  const previous = record.precedents
+  let precedents
+  if (['quality','review'].includes(task.stage) && task.continuationReview?.toBaseline !== task.baseline) {
+    precedents = record.precedents ?? collectRepositoryPrecedents(task, paths, paths)
+    if (precedents.status !== 'unavailable') record.precedents = precedents
+  }
+  if (!cached || previous !== record.precedents) store.put('change-evidence', record)
+  return {paths, precedents, summary:{fullReport,base,head:record.head,
     files:record.files.slice(0,25).map(({path,status,from,hunks,symbols}) => ({path,status,from,hunks:hunks.slice(0,4),symbols:symbols.slice(0,4)})),
     testCandidates:record.testCandidates.slice(0,12),navigationOnly:true}}
 }

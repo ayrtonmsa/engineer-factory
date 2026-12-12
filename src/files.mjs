@@ -40,6 +40,36 @@ export function git(root, args, environment = {}, mountArgs = []) {
   return execFileSync(isolated ? 'bwrap' : 'git', isolated ? ['--args','0','--','git',...argv] : argv, {
     ...(isolated && {input:Buffer.from(mountArgs.join('\0')+'\0')}), encoding: 'utf8', stdio: [isolated ? 'pipe' : 'ignore', 'pipe', 'pipe'], timeout: 30_000, maxBuffer: 20 * 1024 * 1024, env: { ...inherited, ...environment, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } }).trimEnd()
 }
+// Preserve literal per-file diff semantics and caller order. A patch body line
+// has a diff marker, so an unprefixed "diff --git" starts the next file.
+export function* filePatches(root, revisions, paths, contextLines) {
+  const args = ['--literal-pathspecs','diff', ...(contextLines == null ? [] : ['-U' + contextLines]),
+    '--no-ext-diff','--no-textconv','--no-renames',...revisions,'--']
+  for (let start = 0; start < paths.length; start += 32) {
+    const batch = paths.slice(start, start + 32)
+    const headers = new Map(batch.map(path => ['diff --git a/' + path + ' b/' + path, path]))
+    const patches = new Map()
+    let fallback = false
+    try {
+      const raw = git(root, [...args, ...batch])
+      if (batch.length === 1) {
+        yield {path:batch[0], patch:raw}
+        continue
+      }
+      for (const patch of raw ? raw.split(/\n(?=diff --git )/) : []) {
+        const path = headers.get(patch.split('\n',1)[0])
+        if (!path || patches.has(path)) { fallback = true; break }
+        patches.set(path, patch.trimEnd())
+      }
+    } catch (error) {
+      if (batch.length === 1 || !['ENOBUFS','E2BIG'].includes(error.code)) throw error
+      fallback = true
+    }
+    // Quoted names, custom prefixes, type changes and oversized batches.
+    for (const path of batch) yield {path, patch:fallback ? git(root, [...args, path]) : patches.get(path) ?? ''}
+  }
+}
+
 export async function fetchGit(root, args, environment = {}, execute = promisify(execFile), onProgress = () => {}) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/API_KEY|TOKEN|SECRET|PASSWORD/i.test(name)))
   try {

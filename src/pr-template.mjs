@@ -23,7 +23,8 @@ function allowedTemplatePath(path) {
 
 export function prTemplatePaths(project, revision, files) {
   const binding = project.skills?.['draft-pr'] || 'repo-pr-write'
-  const skill = files.find(file=>file.path===resolveSkillPath(files,binding))
+  const skillPath = resolveSkillPath(files, binding)
+  const skill = files.find(file => file.path === skillPath)
   if (!skill) return []
   const declared = declaredTemplates(skill.content)
   if (declared.length) return declared.filter(allowedTemplatePath)

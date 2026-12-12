@@ -15,7 +15,8 @@ export function projectReadiness(project, includeInventory = false, repository =
   const missingInstructions = [...new Set([project.entryInstruction, ...(project.requiredInstructionPaths || [])])]
     .filter(path => path && !files.has(instructionPathKey(project, path)))
   const prBinding = project.skills?.['draft-pr'] || 'repo-pr-write'
-  const prSkill = frozen?.files.find(file=>file.path===resolveSkillPath(frozen.files,prBinding))
+  const prPath = frozen && resolveSkillPath(frozen.files, prBinding)
+  const prSkill = frozen?.files.find(file => file.path === prPath)
   let prTemplate = null, prTemplateError = null
   if (prSkill) {
     try { prTemplate = selectedPrTemplate(frozen,prSkill)?.path || null }

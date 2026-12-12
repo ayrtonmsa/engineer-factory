@@ -376,6 +376,32 @@ Never share `.data/`, `preservation/`, credentials, environment files or depende
 
 See the [command contract](API_CONTRACT.md) and [validation guide](VALIDATION.md).
 
+### Monitor an activity
+
+The server rebuilds its task index at startup and summarizes event journals on first use. Writes through the application update the indexes. Keep a single writer per data directory. The compact dashboard reuses unchanged activity cards and refreshes their clocks. Use a manual refresh to recheck cached workspace observations. Execution still checks the saved task, checkout and applicable approvals. The CLI and dashboard use `activity.wait` to detect stage changes and retain polling compatibility with older servers.
+
+With the local server running, put `{"id":"<activity-id>"}` in `input.json`, replacing the placeholder with the activity ID. Run `node src/cli.mjs task.progress input.json` for a single read or `node src/cli.mjs task.watch input.json` to follow the activity until it leaves `queued` or `running`.
+
+The watcher prints distinct observed states. A quiet period can include repeated 15-second waits with no state change. Use `node src/cli.mjs task.inspect input.json` to inspect the full event history. If the server reports `Too many activity monitors.`, close redundant watchers and retry after pending waits finish. See [Activity monitoring](API_CONTRACT.md#activity-monitoring) for the `activity.wait` request and response fields.
+
+The browser combines a global wait with a four-second refresh interval. If an activity changes while you are editing it, the dialog preserves your draft. Save or copy your edits before choosing to discard the draft and reload. Use manual refresh to clear cached dashboard observations when checking whether a checkout has become available again.
+
+### Run the local synthetic benchmark
+
+From the Factory repository root, use Node.js 24 or later and Git with a writable temporary directory.
+
+```sh
+node scripts/benchmark-activities.mjs
+```
+
+The script creates a temporary Git repository, local activity data and a simulated model. It runs the application in process without a running server, provider account or registered production project. It closes the application and removes the temporary directory in its cleanup block.
+
+The fixture contains 101 pinned instruction files, 300 historical tasks and proposals, and a journal with 5,000 model events. Creation is measured separately from execution. The seven-stage feature workflow uses immediate synthetic approvals.
+
+The `40 patches` row measures six calls to `workspaceContext` over the same 40 modified fixture files. Each sample times only the synchronous call to `workspaceContext`, using `performance.now()` immediately before and after the call. Fixture preparation, sample storage, result parsing and patch assertions are outside the timed interval. After each call the script checks that `omitted` is empty, the sorted paths match all 40 expected paths exactly, and every patch contains non-whitespace text. An assertion failure invalidates the run.
+
+Read `first ms` as the first sample and `warm median ms` for `40 patches` as the median of the remaining five samples. Separate rows cover activity creation, question and review workflows, inspection, dashboard reads, progress, search and the feature workflow. `Prompt characters` reports the first observed prompt length per stage. Compare runs under similar local conditions. These synthetic timings do not establish provider latency or production performance.
+
 
 Simplification and delivery-understanding stages require `repo-simplify` and
 `repo-delivery-understanding` (or explicit project skill bindings) in the activity's

@@ -5,7 +5,8 @@ import { prTemplatePaths } from './pr-template.mjs'
 import { hookPackage, hookPaths } from './agent-hooks.mjs'
 import { reviewPolicy, reviewPolicyPath } from './project-pattern-review.mjs'
 import { createProjectWorktree, assertProjectWorktree, ownershipMarker, currentWorkspace } from './project-worktrees.mjs'
-import { rmSync, existsSync, readdirSync, lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { closeSync, writeSync, openSync, unlinkSync, rmSync, existsSync, readdirSync, lstatSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, isAbsolute, posix, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { assert, git, gitRoot, digest, id, now, safePath, inside, readJson } from './files.mjs'
@@ -31,13 +32,56 @@ export function instructionRevision(project) {
   return git(project.instructionsRoot,['rev-parse','--verify',project.instructionsRef+'^{commit}'])
 }
 
+// Use a finite input descriptor so synchronous batch reads always see EOF.
+function readBlobs(root, entries, total) {
+  const file = join(tmpdir(), 'factory-blobs-' + id())
+  const fd = openSync(file, 'wx+', 0o600)
+  try {
+    unlinkSync(file)
+    const input = Buffer.from(entries.map(entry => entry.sha + '\n').join(''))
+    let written = 0
+    while (written < input.length) written += writeSync(fd, input, written, input.length - written, written)
+    return execFileSync('git', ['-C', root, 'cat-file', '--batch'], {
+      stdio:[fd, 'pipe', 'pipe'], maxBuffer: total + entries.length * 96, timeout: 30_000,
+    })
+  } finally { closeSync(fd) }
+}
+
+// Pin the tree once and frame blobs by byte count, including empty files and trailing newlines.
+function pinnedInstructions(project, revision) {
+  const root = project.instructionsRoot
+  const tree = git(root, ['ls-tree', '-rlz', revision, '--', ...project.instructionPaths])
+  if (!tree) return []
+  let total = 0
+  const entries = tree.split('\0').filter(Boolean).map(row => {
+    const tab = row.indexOf('\t')
+    const path = row.slice(tab + 1)
+    const [mode, type, sha, length] = row.slice(0, tab).split(/ +/)
+    assert(tab > 0 && type === 'blob' && mode !== '120000' && !forbidden.test(path), 'Unsupported selected instruction path: ' + path)
+    const size = Number(length)
+    assert(Number.isSafeInteger(size) && size >= 0 && size < 1024 * 1024, 'Unsupported instruction file: ' + path)
+    total += size
+    assert(total <= 3 * 1024 * 1024, 'Instruction selection exceeds 3 MB.')
+    return {path, sha, size}
+  })
+  const output = readBlobs(root, entries, total)
+  const decoder = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true})
+  let offset = 0
+  const files = entries.map(({path, sha, size}) => {
+    const end = output.indexOf(10, offset)
+    assert(end >= offset && output.toString('utf8', offset, end) === sha + ' blob ' + size, 'Unexpected instruction blob: ' + path)
+    const bytes = output.subarray(end + 1, end + 1 + size)
+    offset = end + 2 + size
+    assert(output[offset - 1] === 10 && !bytes.includes(0), 'Unsupported instruction file: ' + path)
+    const content = decoder.decode(bytes)
+    return {path, content, digest:digest(content)}
+  })
+  assert(offset === output.length, 'Unexpected trailing instruction data.')
+  return files.sort((a,b) => a.path.localeCompare(b.path))
+}
+
 export function instructionFiles(project, revision = instructionRevision(project)) {
-  if(project.instructionsRef){
-    const files=[]
-    const entries=git(project.instructionsRoot,['ls-tree','-r','-z',revision,'--',...project.instructionPaths]).split('\0').filter(Boolean)
-    for(const entry of entries){const [metadata,path]=entry.split('\t'),[mode,type,sha]=metadata.split(' ');assert(type==='blob'&&mode!=='120000'&&!forbidden.test(path),'Unsupported selected instruction path: '+path);const bytes=execFileSync('git',['-C',project.instructionsRoot,'cat-file','blob',sha],{maxBuffer:1024*1024,stdio:['ignore','pipe','pipe']});assert(bytes.length<1024*1024&&!bytes.includes(0),'Unsupported instruction file: '+path);const content=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);files.push({path,content,digest:digest(content)})}
-    assert(files.reduce((sum,file)=>sum+Buffer.byteLength(file.content),0)<=3*1024*1024,'Instruction selection exceeds 3 MB.');return files.sort((a,b)=>a.path.localeCompare(b.path))
-  }
+  if (project.instructionsRef) return pinnedInstructions(project, revision)
   const root = realpathSync(project.instructionsRoot)
   const files = new Map()
   const visit = name => {
@@ -112,9 +156,11 @@ export function snapshot(project, allowEmpty = false) {
 
 export function checkoutReference(directory) {
   try {
-    const commit = git(directory, ['rev-parse', 'HEAD'])
-    const branch = git(directory, ['rev-parse', '--abbrev-ref', 'HEAD'])
-    return { commit, branch: branch === 'HEAD' ? null : branch, dirty: Boolean(git(directory, ['status', '--porcelain'])) }
+    const rows = git(directory, ['status','--porcelain=v2','--branch','--no-ahead-behind','-z']).split('\0')
+    const commit = rows.find(row => row.startsWith('# branch.oid '))?.slice(13)
+    const branch = rows.find(row => row.startsWith('# branch.head '))?.slice(14)
+    if (!commit || commit === '(initial)' || !branch) return null
+    return { commit, branch: branch === '(detached)' ? null : branch, dirty: rows.some(row => row && !row.startsWith('# ')) }
   } catch { return null }
 }
 
@@ -216,7 +262,8 @@ export class Projects {
     const previous = input.id ? this.store.get('projects', input.id) : null
     const { instructionPaths, entryInstruction, requiredInstructionPaths } = projectInstructionSelection(input, previous, instructionsRoot)
     const selectedFiles=input.instructionsRef?instructionFiles({instructionsRoot,instructionsRef:input.instructionsRef,instructionPaths}):null
-    const skills = input.skills ?? Object.fromEntries(Object.entries(defaultStageSkills).filter(([, name]) => selectedFiles?selectedFiles.some(file=>file.path===resolveSkillPath(selectedFiles,name)):skillRootPrefixes.some(prefix=>existsSync(safePath(instructionsRoot, prefix+name+'/SKILL.md')))))
+    const selectedPaths = selectedFiles && new Set(selectedFiles.map(file => file.path))
+    const skills = input.skills ?? Object.fromEntries(Object.entries(defaultStageSkills).filter(([, name]) => selectedPaths?selectedPaths.has(resolveSkillPath(selectedPaths,name)):skillRootPrefixes.some(prefix=>existsSync(safePath(instructionsRoot, prefix+name+'/SKILL.md')))))
     assert(skills && typeof skills === 'object' && !Array.isArray(skills), 'Skill bindings must be an object.')
     for (const [stage, name] of Object.entries(skills)) {
       assert(['commit-plan','intake','feature-decompose','feature-split-prs','plan','execute','remediate','quality','review','answer','propose','openapi','draft-pr','simplify','understanding'].includes(stage) && typeof name === 'string', 'Invalid project skill binding.')

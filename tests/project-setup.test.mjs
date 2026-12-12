@@ -437,7 +437,7 @@ test('historical instruction and worktree records remain readable after source r
   assert.deepEqual(app.store.get('snapshots', task.snapshotId), frozen)
 })
 
-test('goal search reads one task collection and returns only literal matches in the registered project', async t => {
+test('goal search uses indexed literal matches without loading activity histories in the registered project', async t => {
   const s=makeSut(t),project=await s.save(),store=s.app.store
   const other={...project,id:'other-project'}
   store.put('projects',other)
@@ -454,10 +454,10 @@ test('goal search reads one task collection and returns only literal matches in 
   const forbidden=['put','event','events','stageUsageEvents','timingEvents','lock'].map(name=>t.mock.method(store,name,()=>assert.fail('Unexpected '+name)))
   const search=query=>s.app.command('task.search-goals',{projectId:project.id,query})
   assert.deepEqual(await search('  [sCoPe].*  '),{ids:['active','archived']})
-  assert.deepEqual(list.mock.calls.map(call=>call.arguments),[['tasks']])
+  assert.equal(list.mock.callCount(),0)
   assert.deepEqual(get.mock.calls.map(call=>call.arguments),[['projects',project.id]])
   assert.deepEqual(await search('x'.repeat(200)),{ids:[]})
-  assert.equal(list.mock.callCount(),2)
+  assert.equal(list.mock.callCount(),0)
   assert.ok(forbidden.every(method=>method.mock.callCount()===0))
 })
 

@@ -4578,3 +4578,89 @@ test('EN locale translates lint delegation, test-before-review, per-stage routin
   await sut.click('Clear per-stage routing')
   assert.equal(sut.document.querySelector('#notice').textContent, 'Per-stage routing removed.')
 })
+
+for(const locale of ['pt-BR','en'])for(const editing of [true,false])test('an organization-only wake '+(editing?'preserves an answer draft and offers one refresh':'refreshes the open activity automatically')+' in '+locale,async t=>{
+  const label=(pt,en)=>locale==='en'?en:pt
+  const archived=label('Atividade arquivada. Reabra para alterar sua execução.','Activity archived. Reopen it to change how it runs.')
+  const discard=label('Atualizar atividade e descartar rascunho','Refresh activity and discard draft')
+  let wake
+  const sut=await makeSut(t,{state:{activityRevision:'initial',settings:{locale,concurrency:2}},commands:{
+    'activity.wait':()=>new Promise(resolve=>{wake=resolve}),
+    'task.progress':()=>({status:'awaiting_answers',stage:'execute',attempts:2,tokens:10})
+  }})
+  Object.assign(sut.task,{status:'awaiting_answers',questions:['Which environment?']})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click(label('Abrir atividade','Open activity'))
+  const dialog=sut.document.querySelector('dialog[open]')
+  const input=dialog.querySelector('[name=answer-0]')
+  if(editing){
+    input.value='Keep this answer'
+    input.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  }
+  Object.defineProperty(sut.document,'hidden',{value:false,configurable:true})
+  await sut.timers[0]()
+  assert.deepEqual(sut.calls.at(-1),{command:'activity.wait',input:{revision:'initial'}})
+  assert.equal(dialog.querySelector('[data-state-update]'),null)
+  const inspections=()=>sut.calls.filter(call=>call.command==='task.inspect').length
+  assert.equal(inspections(),1)
+  const changeOrganization=async (state,deliveryId)=>{
+    sut.task.organization={state,deliveryId}
+    sut.state.activityRevision=state
+    wake({revision:state})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(sut.calls.at(-1),{command:'activity.wait',input:{revision:state}})
+  }
+  await changeOrganization('archived')
+  if(editing){
+    assert.equal(dialog.querySelectorAll('[data-state-update]').length,1)
+    await sut.timers[0]()
+    assert.equal(dialog.querySelectorAll('[data-state-update]').length,1)
+    assert.equal(dialog.querySelector('[name=answer-0]'),input)
+    assert.equal(input.value,'Keep this answer')
+    assert.equal(inspections(),1)
+    assert.equal(sut.calls.some(call=>call.command==='task.answer'),false)
+    const notice=dialog.querySelector('[data-state-update]')
+    assert.equal(notice.querySelector('p').textContent,label('Esta atividade mudou em outro cliente. Seu rascunho foi preservado.','This activity changed in another client. Your draft has been preserved.'))
+    assert.equal(notice.querySelector('button').textContent,discard)
+    assert.equal(dialog.textContent.includes(archived),false)
+    await sut.click(discard)
+    assert.equal(input.isConnected,false)
+  }
+  assert.equal(inspections(),2)
+  assert.ok(dialog.textContent.includes(archived))
+  assert.ok(dialog.textContent.includes(label('Organizar atividade','Organize activity')))
+  assert.equal(dialog.querySelector('[data-state-update]'),null)
+  await changeOrganization('active')
+  assert.equal(inspections(),3)
+  assert.equal(dialog.textContent.includes(archived),false)
+  assert.equal(dialog.querySelector('[data-state-update]'),null)
+  if(!editing){
+    await changeOrganization('closed')
+    assert.ok(dialog.textContent.includes(label('Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','Activity closed manually. The technical result below has been preserved.')))
+    await changeOrganization('active')
+    await changeOrganization('closed','synthetic-delivery')
+    assert.ok(dialog.textContent.includes(label('Atividade encerrada após os commits.','Activity closed after the commits.')))
+    assert.equal(inspections(),6)
+    assert.equal(dialog.querySelector('[data-state-update]'),null)
+  }
+  wake({})
+})
+
+test('a dashboard revision refreshes the current screen before its periodic timer',async t=>{
+  let wake
+  const sut = await makeSut(t,{state:{activityRevision:'initial'},commands:{
+    'activity.wait':()=>new Promise(resolve=>{wake=resolve})
+  }})
+  await sut.navigate('tasks')
+  Object.defineProperty(sut.document,'hidden',{value:false,configurable:true})
+  await sut.timers[0]()
+  assert.equal(sut.calls.at(-1).command,'activity.wait')
+  sut.task.status='running'
+  sut.state.tasks=[sut.task]
+  sut.state.activityRevision='new'
+  wake({revision:'new'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.match(sut.document.querySelector('#activity-list').textContent,/Trabalho em andamento/)
+  assert.deepEqual(sut.calls.at(-1),{command:'activity.wait',input:{revision:'new'}})
+  wake({})
+})

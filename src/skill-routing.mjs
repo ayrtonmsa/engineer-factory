@@ -34,7 +34,7 @@ export function resolveSkill(store, projects, input) {
   const stage = stages[0]
   const delivery = ['commit-plan','draft-pr'].includes(stage)
   if (delivery && workspace) {
-    const reviewed = store.list('tasks').filter(task => task.workspaceId === workspace.id && task.target === 'workspace' &&
+    const reviewed = store.tasksWhere(row => row.workspaceId === workspace.id).filter(task => task.target === 'workspace' &&
       (task.status === 'ready_for_manual_review' || stage === 'commit-plan' && canPlanDuringReview(task)) && !['closed','archived'].includes(task.organization?.state))
     const baseline = reviewed.length && workspaceDigest(cwd)
     const matches = reviewed.filter(task => (canPlanDuringReview(task) ? task.baseline : task.finalDigest) === baseline && stagesFor(task.project).includes(stage) &&
@@ -63,8 +63,8 @@ export function resolveSkill(store, projects, input) {
   if (calculator) return {status:'resolved',skill,command:'skill.calculate',input:{...target,skill,digest:calculator.digest},sourceFields:calculator.sourceFields,requiresInputs:true}
   if (stage === 'commit-plan') return {status:'review_required',skill,...target}
   if (['plan','execute','remediate','openapi','documentation','documentation-check'].includes(stage)) {
-    const activities = workspace ? store.list('tasks').filter(task =>
-      task.workspaceId === workspace.id && stages.includes(task.stage) &&
+    const activities = workspace ? store.tasksWhere(row => row.workspaceId === workspace.id).filter(task =>
+      stages.includes(task.stage) &&
       !['closed','archived'].includes(task.organization?.state) && stagesFor(task.project).includes(task.stage)
     ).map(({id,status,stage})=>({id,status,stage})) : []
     return {status:'activity_stage_required',skill,stages,activities,...target}

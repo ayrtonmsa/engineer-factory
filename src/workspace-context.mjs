@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync } from 'node:fs'
 import { isUtf8 } from 'node:buffer'
-import { git, safePath } from './files.mjs'
+import { filePatches, git, safePath } from './files.mjs'
 import { instructionPathKey } from './projects.mjs'
 
 export const protectedPath = /(^|\/)(\.|node_modules\/|credentials|secrets)|\.(pem|key|p12|lock)$/i
@@ -86,24 +86,23 @@ export function workspaceContext(directory, project, {paths = [], baseSha, revie
   let diffBytes = 0
   if (!snapshotProposal && baseSha && /^[a-f0-9]{40}$/.test(baseSha)) {
     const orderedDiffPaths = reviewOnly || preferDiff ? prioritizeReviewPaths(paths) : [...new Set(paths)]
+    const readable = orderedDiffPaths.filter(path => !protectedPath.test(path))
     const initialBudget = mcpRead ? 64000 : reviewOnly ? 480000 : diffOnly || preferDiff ? 160000 : 100000
     const collectDiffs = (unified, stripHeader) => {
       const entries = []
-      const skipped = []
+      const skipped = new Set(orderedDiffPaths.filter(path => protectedPath.test(path)))
       let budget = initialBudget
       let bytes = 0
-      for (const path of orderedDiffPaths) {
-        if (protectedPath.test(path)) { skipped.push(path); continue }
-        const raw = git(directory, ['--literal-pathspecs', 'diff', ...(unified ? [`-U${unified}`] : []), '--no-ext-diff', '--no-textconv', baseSha, '--', path])
+      for (const {path, patch:raw} of filePatches(directory, [baseSha], readable, unified)) {
         if (!raw) continue
         const patch = stripHeader ? compactPatch(raw) : raw
         const size = Buffer.byteLength(patch)
-        if (size > budget || secret.test(patch)) { skipped.push(path); continue }
+        if (size > budget || secret.test(patch)) { skipped.add(path); continue }
         entries.push({ path, patch })
         budget -= size
         bytes += size
       }
-      return { entries, skipped, bytes }
+      return { entries, skipped:orderedDiffPaths.filter(path => skipped.has(path)), bytes }
     }
     let collected = collectDiffs(null, false)
     if (collected.skipped.length && !mcpRead) {

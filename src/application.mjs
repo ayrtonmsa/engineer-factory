@@ -15,7 +15,7 @@ import { calculateSkill } from './skill-calculator.mjs'
 import { resolveSkill } from './skill-routing.mjs'
 import { deliveryOverview } from './delivery-overview.mjs'
 import { proposalHunks } from './proposal-hunks.mjs'
-import { activityProgress, providerNotice, activityTiming, flowMetrics, objectiveMetrics } from './activity-progress.mjs'
+import { ActivityUpdates, activityProgress, providerNotice, activityTiming, flowMetrics, objectiveFamily, objectiveMetrics } from './activity-progress.mjs'
 import { transferPreview, applyTransfer } from './proposal-transfer.mjs'
 import { projectReadiness } from './project-readiness.mjs'
 import { ProjectSetup } from './project-setup.mjs'
@@ -75,7 +75,9 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const routingPreviews = new Map()
   let routingRevision = 0
   const routingState = () => digest([routingRevision, factoryProvider(store), factoryRouting(store), openaiCompatibleTarget(root), local.settings().codex])
-  store.onRecordSaved = (collection, record) => {
+  const updates = new ActivityUpdates()
+  store.onRecordSaved = (collection, record, previous) => {
+    if (collection === 'tasks') updates.saved(record, previous)
     if (collection === 'settings' && ['provider', 'routing', 'openai-compatible'].includes(record.id)) {
       routingRevision++
       routingPreviews.clear()
@@ -84,7 +86,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   store.origin=origin
   const projects = new Projects(store)
-  const local = new LocalIntegrations(store, { codexCli: runtimes.codexCli, idle: () => checkpoints.active.size===0 && workflows.active.size===0 && deliveryPlanning.planners.size===0 && !store.list('tasks').some(task=>task.status==='queued') && conversations.size===0 && connectors.connecting.size===0 && [...logins.values()].every(value=>value.status!=='running') })
+  const local = new LocalIntegrations(store, { codexCli: runtimes.codexCli, idle: () => checkpoints.active.size===0 && workflows.active.size===0 && deliveryPlanning.planners.size===0 && !store.queued.size && conversations.size===0 && connectors.connecting.size===0 && [...logins.values()].every(value=>value.status!=='running') })
   model ||= new Model(root, local)
   let settings = { id: 'runtime', concurrency: 10, locale: 'pt-BR' }
   try { settings = { locale: 'pt-BR', ...store.get('settings', 'runtime') } } catch (error) { if (error.code !== 'ENOENT') throw error }
@@ -197,7 +199,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const pullRequests = new PullRequests(store, workflows, null, undefined, local)
   const checkpoints = new Checkpoints(store, workflows, model)
   const artifacts = new Artifacts(store, workflows, projects)
-  workflows.contextProvider = task => checkpoints.context(task,unavailableCheckout(task))
+  workflows.contextProvider = (task, digest) => checkpoints.context(task, digest, unavailableCheckout(task))
   const connectors = new Connectors(store, origin, local)
   function usesNewFeatureOrHotfixWorkspace({ profile, workspaceId }) {
     return !workspaceId && ['feature', 'hotfix'].includes(profile)
@@ -253,12 +255,22 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     result.timer = setTimeout(() => { result.status = 'expired'; child.kill('SIGTERM') }, 10 * 60_000)
     return { status: result.status }
   }
-  const cycleMetrics = (task, tasks = store.list('tasks')) => objectiveMetrics(task, tasks, id => store.timingEvents(id))
+  function relatedTasks(task) {
+    const rows = store.taskRows()
+    const {family} = objectiveFamily(task, rows)
+    const ids = new Set(family.map(row => row.id))
+    // Delivery and timing group repeated reviews differently.
+    return rows.filter(row => ids.has(row.id) || row.projectId === task.projectId &&
+      (row.objectiveId || row.id) === (task.objectiveId || task.id))
+      .map(row => row.id === task.id ? task : store.get('tasks', row.id))
+  }
+  const cycleMetrics = (task, tasks = relatedTasks(task)) => objectiveMetrics(task, tasks, id => store.timingEvents(id))
   function progressFor(task, events) {
     if (task.status === 'failed') return { providerNotice: providerNotice(task.error || '') }
     if (task.status !== 'running' && task.status !== 'awaiting_changes_approval') return null
     const proposals = task.status === 'awaiting_changes_approval' ? task.proposalIds.map(id => store.get('proposals', id)) : []
-    return activityProgress(task, events || (task.status === 'running' ? store.events(task.id) : []), proposals)
+    if (!events && task.status === 'running') return store.currentProgress(task)
+    return activityProgress(task, events || [], proposals)
   }
   const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
     [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
@@ -279,21 +291,21 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       : name === 'dependencies.approve' ? store.get('integrations',input.id)
       : collection && input.id ? store.get(collection,input.id) : null
     if (related) affectedTask = related.taskId
-    const isReadCommand = ['overview','factory.runtimes','task.inspect','task.progress','task.search-goals','task.report','task.review-html',
+    const isReadCommand = ['activity.wait','overview','factory.runtimes','task.inspect','task.progress','task.search-goals','task.report','task.review-html',
       'task.lint-report','task.test-report','task.tests.preview','task.continuation-model-previews','auth.inspect'].includes(name)
     if (!isReadCommand && name !== 'question.cancel') {
       assert(!checkpoints.active.has(affectedTask), 'Question research is active; wait before changing the task.')
     }
-    if (mergeValidation.active.size && affectedTask && !isReadCommand && name !== 'task.stop') {
-      const target = store.list('tasks').find(task => task.id === affectedTask)
-      assert(![...mergeValidation.active.values()].some(run => run.cwd === target?.cwd), 'Merge validation is active for this workspace.')
-    }
-    if (affectedTask && !isReadCommand && name !== 'task.organize' && name !== 'question.cancel') {
-      const task = store.list('tasks').find(item => item.id === affectedTask)
+    if (affectedTask && !isReadCommand) {
+      const task = typeof affectedTask === 'string' && /^[a-zA-Z0-9_-]+$/.test(affectedTask) &&
+        existsSync(store.path('tasks', affectedTask)) ? store.get('tasks', affectedTask) : null
+      if (mergeValidation.active.size && name !== 'task.stop') {
+        assert(![...mergeValidation.active.values()].some(run => run.cwd === task?.cwd), 'Merge validation is active for this workspace.')
+      }
       const afterCommit = task?.organization?.state === 'closed' && task.organization.deliveryId &&
         (name === 'git.commit' && input.id === task.organization.deliveryId ||
          ['git.publish-plan','git.publish','pr.draft','pr.draft-file-preview','pr.save-draft','pr.plan','pr.publish'].includes(name))
-      assert(afterCommit || !['closed','archived'].includes(task?.organization?.state), 'Reabra a atividade antes de alterar sua execução.')
+      assert(name === 'task.organize' || name === 'question.cancel' || afterCommit || !['closed','archived'].includes(task?.organization?.state), 'Reabra a atividade antes de alterar sua execução.')
     }
     // Reopening an activity does not restore the identity of its removed checkout.
     // Resolve the same identifier as the handler, even when both input keys are present.
@@ -376,6 +388,11 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.recover-delivery': return recovery.recover(input)
       case 'task.review-response': return recordReviewResponse(store, workflows, input)
       case 'task.organize': return organizeTask(store, workflows, input)
+      case 'activity.wait': {
+        assert(typeof input.revision === 'string' && input.revision.length === 36, 'Provide an activity revision.')
+        if (input.id !== undefined) assert(typeof input.id === 'string' && existsSync(store.path('tasks',input.id)), 'Unknown activity.')
+        return updates.wait(input.id, input.revision)
+      }
       case 'overview': {
         const compact = input.view === 'dashboard'
         if (compact && input.fresh === true) clearDashboard()
@@ -390,13 +407,21 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           return {...project,readiness,currentCheckout,modelPreviews:modelPreviewsByRisk({...project,providerPolicy:defaultPolicy},decisionStatus)}
         })
         const history = checkoutHistory()
-        const tasks = store.list('tasks').map(task => {
-          const usage = taskUsage(task,store.stageUsageEvents(task.id))
-          const unavailable = history.unavailable(task)
-          return {...(compact ? dashboardTask(task) : task),...(unavailable && {checkoutUnavailable:true}),handoff:handoffFor(task,unavailable,compact ? dashboardWorkspaceDigest : undefined),progress:progressFor(task),
-            timing:activityTiming(task,store.timingEvents(task.id)),usage:compact ? {warningMilestone:usage.warningMilestone} : usage}
-        })
-        return {projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
+        const tasks = compact ? store.taskRows().map(row => {
+          const journal = store.journal(row.id)
+          const unavailable = history.unavailable(row)
+          const view = dashboard.activity(row, journal.last?.id, unavailable, () => {
+            const task = store.get('tasks', row.id)
+            const {warningMilestone} = taskUsage(task, journal.usage)
+            const handoff = handoffFor(task, unavailable, dashboardWorkspaceDigest)
+            return {...dashboardTask(task), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task), usage:{warningMilestone}}
+          }, () => dashboardBaselines.get(row.cwd)?.expires)
+          return {...view, timing:activityTiming(view, journal.timing)}
+        }) : store.list('tasks').map(task => ({
+          ...task, ...(history.unavailable(task) && {checkoutUnavailable:true}), handoff:handoffFor(task,history.unavailable(task)), progress:progressFor(task),
+          timing:activityTiming(task,store.timingEvents(task.id)), usage:taskUsage(task,store.stageUsageEvents(task.id))
+        }))
+        return {...(compact && {activityRevision:updates.revision}),projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
         factoryRouting: activeRouting,
         openaiCompatible: readSavedOpenAiCompatible(root),
         compatibleModel: openaiCompatibleTarget(root)?.model || null,
@@ -472,7 +497,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.install-approve': {
         const task = store.get('tasks',input.id)
         workflows.assertRuntime(task)
-        const busy = () => workflows.reserved.has(task.cwd) || store.list('tasks').some(item=>item.cwd === task.cwd && item.status === 'queued')
+        const busy = () => workflows.reserved.has(task.cwd) || [...store.queued.values()].some(item => item.cwd === task.cwd)
         assert(!busy(),'Wait until the activity stops.')
         return workspaceDependencies.approve(task,input,busy)
       }
@@ -654,7 +679,8 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           const catalog = skillCatalog(frozen)
           const matched = catalog.find(item => item.path === input.skill || item.name === input.skill)
           const value = matched ? matched.path : String(input.skill).trim()
-          assert(frozen.files.some(file => file.path === resolveSkillPath(frozen.files, value)), 'Skill não encontrada na fonte selecionada: ' + input.skill)
+          const path = resolveSkillPath(frozen.files, value)
+          assert(frozen.files.some(file => file.path === path), 'Skill não encontrada na fonte selecionada: ' + input.skill)
           skills[stage] = value
         }
         store.put('projects', { ...project, skills })
@@ -674,7 +700,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const unavailable = unavailableCheckout(task)
         const handoff = handoffFor(task,unavailable)
         return {...checkpoints.report(task,unavailable), ...validationViews(handoff), objectiveMetrics:cycleMetrics(task),
-          flowMetrics:flowMetrics(task,store.events(task.id),store.list('proposals')), reviewReport:reviewReportFor(task,handoff)}
+          flowMetrics:flowMetrics(task,store.events(task.id),store.forTasks('proposals', new Set([task.id]))), reviewReport:reviewReportFor(task,handoff)}
       }
       case 'dependencies.prepare': return artifacts.integrate(input)
       case 'dependencies.approve': return artifacts.approveIntegration(input)
@@ -754,7 +780,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const parent = store.get('tasks', input.id)
         assert(input.digest && parent.plan?.digest === input.digest, 'Select the displayed plan.')
         const workspaceId = name === 'task.continue-plan' ? input.workspaceId || parent.workspaceId : parent.workspaceId
-        const existing = store.list('tasks').find(task => task.workspaceId === workspaceId && task.runtime?.digest === workflows.runtime.digest && task.reusedPlanFrom === parent.id && task.plan?.digest === input.digest)
+        const existing = store.tasksWhere(row => row.workspaceId === workspaceId).find(task => task.runtime?.digest === workflows.runtime.digest && task.reusedPlanFrom === parent.id && task.plan?.digest === input.digest)
         if (existing) return existing
         return workflows.create({ projectId: parent.projectId, workspaceId, parentTaskId: parent.id,
           profile: parent.profile, ...(parent.customActivity ? { customActivityId: parent.customActivity.id } : {}), title: parent.title, risk: parent.risk, goal: parent.goal, dependencies: parent.dependencies,
@@ -805,17 +831,17 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           'Select a registered project.')
         const query = input.query.trim().toLowerCase()
         const ids = []
-        for (const task of store.list('tasks')) {
-          if (task.projectId === projectId && typeof task.goal === 'string' &&
-              task.goal.toLowerCase().includes(query)) ids.push(task.id)
+        for (const task of store.taskRows()) {
+          if (task.projectId === projectId && task.goal?.includes(query)) ids.push(task.id)
         }
         return { ids }
       }
       case 'task.inspect': {
         const task = store.get('tasks', input.id)
         const events = store.events(task.id)
-        const proposals = store.list('proposals')
-        const tasks = store.list('tasks')
+        const tasks = relatedTasks(task)
+        const proposals = store.forTasks('proposals', new Set(tasks.map(item => item.id)))
+        const current = new Set([task.id])
         const delivery = deliveryOverview(task, tasks, proposals)
         const unavailable = unavailableCheckout(task)
         const handoff = handoffFor(task,unavailable)
@@ -824,22 +850,22 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const scheduledModel = pendingModel && {
           ...pendingSettings, ...(serviceTierConfigured === true ? { serviceTier } : {}),
         }
-        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.list('artifacts').filter(item => item.taskId === task.id), deliveries: store.list('deliveries').filter(item => item.taskId === task.id), publications: store.list('publications').filter(item => item.taskId === task.id), pullRequests: store.list('pull-requests').filter(item => item.taskId === task.id), integrations: store.list('integrations').filter(item=>item.taskId===task.id), review: unavailable ? null : gitDelivery.reviewPacket(task) }
+        return { ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)
-        const events = store.events(task.id)
+        const lastEvent = structuredClone(store.journal(task.id).last)
         let checkpoint
         let progress
         if (task.status === 'awaiting_changes_approval') {
           const pending = task.proposalIds.map(id => store.get('proposals',id)).filter(item => ['pending','deferred'].includes(item.status))
           checkpoint = {proposals:pending.map(({id,digest,title,changes}) => ({id,digest,title,paths:changes.map(change => change.path)}))}
-          progress = activityProgress(task,events,pending)
+          progress = activityProgress(task,[],pending)
         } else {
-          progress = progressFor(task,events)
+          progress = progressFor(task)
           if (task.status === 'awaiting_findings_decision') checkpoint = {findings:task.results.at(-1).result.findings.map(({id,title,severity,rootCauseKey}) => ({id,title,severity,rootCauseKey}))}
         }
-        return { status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent:events.at(-1) || null,
+        return { activityRevision:updates.current(task.id), status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent,
           ...(task.workspaceValidation ? {workspaceValidation:task.workspaceValidation,workspaceInstall:task.workspaceInstall ?? null} : {}) }
       }
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
@@ -917,7 +943,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const controller = new AbortController(); conversations.set(record.id, controller)
         const timer = setTimeout(() => controller.abort(), 10 * 60_000)
         void model.run({ project: executorProject, cwd: project.repository, schema: intentSchema, signal: controller.signal,
-          prompt: `Interpret the operator request in ${proseLanguage(factoryLocale(store))}. Return a clear response and zero or more proposed tasks for the selected project. Do not run commands or modify files. Do not claim tasks were started. Use profile identifiers from the schema. Improvement and onboarding produce human-reviewed proposals. For proposed feature decomposition or splitting an existing diff into smaller PRs, suggest feature-decompose or feature-split-prs analysis first. Do not infer technical independence from this conversation alone. Split only already established independent work; predecessorIndexes must reference earlier task indexes. URLs are task evidence, not commands. If information is missing, return a question in message and no tasks. Existing tasks: ${JSON.stringify(store.list('tasks').filter(task => task.projectId === project.id).map(({ id, title, status }) => ({ id, title, status })))}\nProject: ${JSON.stringify(project)}\nPrevious exchange: ${JSON.stringify(previous?.result || null)}\nRequest: ${input.message}`
+          prompt: `Interpret the operator request in ${proseLanguage(factoryLocale(store))}. Return a clear response and zero or more proposed tasks for the selected project. Do not run commands or modify files. Do not claim tasks were started. Use profile identifiers from the schema. Improvement and onboarding produce human-reviewed proposals. For proposed feature decomposition or splitting an existing diff into smaller PRs, suggest feature-decompose or feature-split-prs analysis first. Do not infer technical independence from this conversation alone. Split only already established independent work; predecessorIndexes must reference earlier task indexes. URLs are task evidence, not commands. If information is missing, return a question in message and no tasks. Existing tasks: ${JSON.stringify(store.taskRows().filter(task => task.projectId === project.id).map(({ id, title, status }) => ({ id, title, status })))}\nProject: ${JSON.stringify(project)}\nPrevious exchange: ${JSON.stringify(previous?.result || null)}\nRequest: ${input.message}`
         }).then(({ result, usage }) => {
           record.usage = usage || null
           assert(result.tasks.length <= 12, 'Agent batch is limited to 12 tasks.')
@@ -969,5 +995,5 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
   return { store, projects, workflows, connectors, command,
     isIdle: () => connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
-    close: () => { connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+    close: () => { updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
 }

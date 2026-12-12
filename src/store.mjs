@@ -3,12 +3,32 @@ import { join } from 'node:path'
 import { mkdirSync, appendFileSync, openSync, closeSync, unlinkSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import { writeJson, readJson, listJson, assert, now, id } from './files.mjs'
 
-import { timingTransition } from './activity-progress.mjs'
+import { timingTransition, progressTransition } from './activity-progress.mjs'
+
+// Only the server owning the data directory writes these collections. Index scalar
+// fields for selection. Always load selected records before executing an action.
+function taskRow(task) {
+  const { id, projectId, workspaceId, objectiveId, repeatedReviewId, parentTaskId, status, title, cwd, updatedAt } = task
+  return Object.freeze({ stage:task.stage, attempts:task.attempts, organization:task.organization?.state, id, projectId, workspaceId, objectiveId, repeatedReviewId, parentTaskId, status, title, cwd, updatedAt,
+    resource:task.target === 'instructions' ? task.project?.instructionsRoot : cwd,
+    goal:typeof task.goal === 'string' ? task.goal.toLowerCase() : null,
+    research:Boolean(task.currentResearch), installing:task.workspaceInstall?.status === 'running',
+    autoConduct:task.autoConduct, runtimeDigest:task.runtime?.digest })
+}
+
+function appendSummary(summary, event) {
+  summary.last = event
+  if (isStageUsageEvent(event)) summary.usage.push(event)
+  const transition = timingTransition(event)
+  if (transition) summary.timing.push(transition)
+  summary.progress = progressTransition(summary.progress, event)
+}
 
 export class Store {
   constructor(root) {
-    this.usageEvents = new Map()
-    this.transitions = new Map()
+    this.journals = new Map()
+    this.owners = new Map()
+    this.queued = new Map()
     this.root = root; mkdirSync(root, { recursive: true, mode: 0o700 })
     const marker = join(root, 'engineer-factory-data.json')
     const previousMarker = join(root, 'engineer-loop-data.json')
@@ -27,13 +47,59 @@ export class Store {
   put(collection, value) {
     const path = this.path(collection, value.id)
     const observe = collection === 'tasks' && this.onTaskSaved
+    const previousRow = collection === 'tasks' ? this.rows?.get(value.id) : undefined
     const previous = observe && existsSync(path) ? readJson(path) : null
     writeJson(path, value)
-    this.onRecordSaved?.(collection,value)
+    if (collection === 'tasks') {
+      const row = taskRow(value)
+      this.rows?.set(value.id, row)
+      if (row.status === 'queued') this.queued.set(row.id, row)
+      else this.queued.delete(row.id)
+    }
+    this.owners.get(collection)?.set(value.id, value.taskId)
+    this.onRecordSaved?.(collection,value,previousRow)
     if (observe) observe(previous, value)
     return value
   }
-  list(collection) { return listJson(join(this.root, collection)) }
+  list(collection) {
+    const records = listJson(join(this.root, collection))
+    // Startup recovery already reads all proposals. Remember owners, never patch bodies.
+    if (collection === 'proposals') this.owners.set(collection, new Map(records.map(item => [item.id,item.taskId])))
+    return records
+  }
+  taskRows() {
+    if (!this.rows) {
+      const rows = new Map()
+      for (const key of this.keys('tasks')) {
+        const row = taskRow(this.get('tasks', key))
+        rows.set(key, row)
+        if (row.status === 'queued') this.queued.set(key, row)
+      }
+      this.rows = rows
+    }
+    return [...this.rows.keys()].sort().map(key => this.rows.get(key))
+  }
+  tasksWhere(matches) {
+    return this.taskRows().filter(matches).map(row => this.get('tasks', row.id))
+  }
+  keys(collection) {
+    const directory = join(this.root, collection)
+    if (!existsSync(directory)) return []
+    return readdirSync(directory).filter(name => name.endsWith('.json')).sort().map(name => name.slice(0,-5))
+  }
+  // Enumerate keys to account for files removed by proposal rollback.
+  forTasks(collection, ids) {
+    if (!this.owners.has(collection)) this.owners.set(collection, new Map())
+    const owners = this.owners.get(collection)
+    const result = []
+    for (const key of this.keys(collection)) {
+      if (owners.has(key) && !ids.has(owners.get(key))) continue
+      const record = this.get(collection, key)
+      owners.set(key, record.taskId)
+      if (ids.has(record.taskId)) result.push(record)
+    }
+    return result
+  }
   event(task, type, data = {}) {
     const record = { id: id(), at: now(), taskId: task.id, type, data }
     if (type !== 'model' && task.status) {
@@ -41,12 +107,10 @@ export class Store {
       record.organization = task.organization?.state
     }
     mkdirSync(join(this.root, 'events'), { recursive: true, mode: 0o700 })
-    appendFileSync(join(this.root, 'events', task.id + '.jsonl'), JSON.stringify(record) + '\n', { mode: 0o600 })
-    if (isStageUsageEvent(record)) this.usageEvents.get(task.id)?.push(record)
-    if (this.transitions.has(task.id)) {
-      const transition = timingTransition(record)
-      if (transition) this.transitions.get(task.id).push(transition)
-    }
+    const line = JSON.stringify(record)
+    appendFileSync(join(this.root, 'events', task.id + '.jsonl'), line + '\n', { mode: 0o600 })
+    const summary = this.journals.get(task.id)
+    if (summary) appendSummary(summary, JSON.parse(line))
     return record
   }
   events(key) {
@@ -54,17 +118,21 @@ export class Store {
     try { return readFileSync(join(this.root, 'events', key + '.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) }
     catch (error) { if (error.code === 'ENOENT') return []; throw error }
   }
-  stageUsageEvents(key) {
-    if (!this.usageEvents.has(key)) {
-      const events = this.events(key)
-      this.usageEvents.set(key, events.filter(isStageUsageEvent))
-      this.transitions.set(key, events.map(timingTransition).filter(Boolean))
+  journal(key) {
+    if (!this.journals.has(key)) {
+      const summary = {last:null, progress:null, usage:[], timing:[]}
+      for (const event of this.events(key)) appendSummary(summary, event)
+      this.journals.set(key, summary)
     }
-    return this.usageEvents.get(key)
+    return this.journals.get(key)
   }
-  timingEvents(key) {
-    this.stageUsageEvents(key)
-    return this.transitions.get(key)
+  stageUsageEvents(key) { return this.journal(key).usage }
+  timingEvents(key) { return this.journal(key).timing }
+  currentProgress(task) {
+    const progress = this.journal(task.id).progress
+    if (task.status !== 'running' || !progress || progress.stage !== task.stage) return null
+    const {stage, ...details} = progress
+    return {...details, lastAction:{...details.lastAction}, limitMinutes:task.limits?.minutes}
   }
   lock(key) {
     const path = this.path('locks', key)

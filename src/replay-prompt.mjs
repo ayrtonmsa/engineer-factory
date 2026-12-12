@@ -1,6 +1,6 @@
 import { proseLanguage } from './locale.mjs'
 import {reviewRules} from '../factory/context.mjs'
-import {assert,git} from './files.mjs'
+import {assert,filePatches} from './files.mjs'
 import {reviewGates} from './stage-contract.mjs'
 
 export function replayPrompt(task,frozen,paths) {
@@ -8,9 +8,10 @@ export function replayPrompt(task,frozen,paths) {
   assert(!missing.length,'Missing frozen review instructions: '+missing.join(', '))
   const provenance=task.reviewProvenance
   const base=provenance?.mergeBase || provenance?.baseSha || task.baseSha
-  const changes=paths.map(path=>{
+  for (const path of paths) {
     assert(!/(^|\/)(\.env[^/]*|\.npmrc|\.aws|\.ssh|credentials|secrets)(\/|$)|\.(pem|key|p12)$/i.test(path),'Protected review path.')
-    const patch=git(task.cwd,['--literal-pathspecs','diff','-U1','--no-ext-diff','--no-textconv','--no-renames',base,'--',path])
+  }
+  const changes = Array.from(filePatches(task.cwd, [base], paths, 1), ({path, patch}) => {
     const hunk=patch.indexOf('\n@@')
     return path+'\n'+(hunk<0 ? patch : patch.slice(hunk+1))
   })

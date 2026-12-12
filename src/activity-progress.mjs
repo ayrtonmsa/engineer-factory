@@ -1,3 +1,49 @@
+import { randomUUID } from 'node:crypto'
+
+// A revision is a wake-up hint. Clients always read fresh state after a transition.
+export class ActivityUpdates {
+  revision = randomUUID()
+  revisions = new Map()
+  listeners = new Set()
+  closed = false
+
+  current(id) {
+    if (!id) return this.revision
+    if (!this.revisions.has(id)) this.revisions.set(id, randomUUID())
+    return this.revisions.get(id)
+  }
+
+  saved(task, previous) {
+    if (previous && previous.status === task.status && previous.stage === task.stage &&
+        previous.attempts === task.attempts && previous.organization === task.organization?.state) return
+    this.revision = randomUUID()
+    this.revisions.set(task.id, this.revision)
+    for (const listener of this.listeners) {
+      if (!listener.id || listener.id === task.id) listener.finish()
+    }
+  }
+
+  wait(id, revision) {
+    const result = () => ({revision:this.current(id)})
+    if (this.closed || revision !== this.current(id)) return result()
+    if (this.listeners.size >= 128) throw new Error('Too many activity monitors.')
+    return new Promise(resolve => {
+      const listener = {id, finish:() => {
+        clearTimeout(timer)
+        this.listeners.delete(listener)
+        resolve(result())
+      }}
+      const timer = setTimeout(listener.finish, 15000)
+      this.listeners.add(listener)
+    })
+  }
+
+  close() {
+    this.closed = true
+    for (const listener of this.listeners) listener.finish()
+  }
+}
+
 // Summarize only observable events from the current attempt.
 export function activityProgress(task, events, proposals = []) {
   if (task.status === 'awaiting_changes_approval') {
@@ -12,18 +58,22 @@ export function activityProgress(task, events, proposals = []) {
   if (task.status !== 'running') return null
   const start = events.findLastIndex(event => event.type === 'stage_started')
   if (start < 0 || events[start].data.stage !== task.stage) return null
-  let lastAction = { kind: 'stage_started', at: events[start].at }
-  let providerNotice = null
-  for (const event of events.slice(start + 1)) {
-    if (event.type !== 'model') continue
-    const data = event.data
-    if (data.type === 'provider_notice') { providerNotice = data.kind; continue }
-    if (data.type === 'activity' && ['command_execution','mcp_tool_call','web_search'].includes(data.itemType)) {
-      lastAction = { kind: data.itemType, at: event.at, phase: data.phase || 'started', file: data.file || null }
-      providerNotice = null
-    }
+  let progress = null
+  for (let i=start; i<events.length; i++) progress = progressTransition(progress, events[i])
+  const {stage, ...details} = progress
+  return {...details, limitMinutes:task.limits?.minutes}
+}
+
+export function progressTransition(progress, event) {
+  if (event.type === 'stage_started') return {stage:event.data.stage, startedAt:event.at,
+    lastAction:{kind:'stage_started', at:event.at}, providerNotice:null}
+  if (!progress || event.type !== 'model') return progress
+  const data = event.data
+  if (data.type === 'provider_notice') return {...progress, providerNotice:data.kind}
+  if (data.type === 'activity' && ['command_execution','mcp_tool_call','web_search'].includes(data.itemType)) {
+    return {...progress, lastAction:{kind:data.itemType, at:event.at, phase:data.phase || 'started', file:data.file || null}, providerNotice:null}
   }
-  return { startedAt: events[start].at, limitMinutes: task.limits?.minutes, lastAction, providerNotice }
+  return progress
 }
 
 export function providerNotice(message = '') {
@@ -37,12 +87,12 @@ export function providerNotice(message = '') {
 export async function watchTask(read, emit, wait = () => new Promise(resolve => setTimeout(resolve, 3000))) {
   let previous
   for (;;) {
-    const {stage,status,attempts,checkpoint,remediationEstimate} = await read()
+    const {stage,status,attempts,checkpoint,remediationEstimate,activityRevision} = await read()
     const state = JSON.stringify({stage,status,attempts, ...(checkpoint ? {checkpoint} : {}), ...(remediationEstimate ? {remediationEstimate} : {})})
     if (state !== previous) emit(state)
     if (!['queued','running'].includes(status)) return
     previous = state
-    await wait()
+    await wait(activityRevision)
   }
 }
 
@@ -197,7 +247,7 @@ export function activityTiming(task, transitions, now = Date.now()) {
 }
 
 // A continuation keeps the same objective even when the parent remains paused.
-export function objectiveMetrics(task, tasks, transitions) {
+export function objectiveFamily(task, tasks) {
   const byId = new Map(tasks.filter(item => item.projectId === task.projectId).map(item => [item.id,item]))
   function familyId(item) {
     const seen = new Set()
@@ -209,6 +259,11 @@ export function objectiveMetrics(task, tasks, transitions) {
   }
   const objectiveId = familyId(task)
   const family = tasks.filter(item => item.projectId === task.projectId && familyId(item) === objectiveId)
+  return {objectiveId, family}
+}
+
+export function objectiveMetrics(task, tasks, transitions) {
+  const {objectiveId, family} = objectiveFamily(task, tasks)
   const root = family.find(item => item.id === objectiveId)
   const reviews = []
   const outputs = []

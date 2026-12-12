@@ -11,15 +11,14 @@ const comparable = path => {
   const name = parts(basename(path, ext))
   const parent = dirname(path).split('/')
   const directoryEntry = parts(parent.at(-1)).join(' ') === name.join(' ')
-  return {ext,name,parent,directoryEntry,test: /(?:^|[./_-])(?:spec|test|tests|__tests__)(?:[./_-]|$)/i.test(path)}
+  return {ext,name,directory:dirname(path),layers:parent.slice(-2),directoryEntry,test: /(?:^|[./_-])(?:spec|test|tests|__tests__)(?:[./_-]|$)/i.test(path)}
 }
 
 function similarity(target, candidate) {
   if (!target.ext || target.ext !== candidate.ext || target.test !== candidate.test) return 0
-  const near = target.parent.join('/') === candidate.parent.join('/')
+  const near = target.directory === candidate.directory
   const duty = target.name.at(-1) && target.name.at(-1) === candidate.name.at(-1)
-  const layer = target.parent.slice(-2).some(part =>
-    part !== '.' && candidate.parent.slice(-2).includes(part))
+  const layer = target.layers.some(part => part !== '.' && candidate.layers.includes(part))
   const stem = target.name.filter(word => candidate.name.includes(word)).length
   const sameOperation = target.name.length > 1 && target.name[0] === candidate.name[0]
   const analogousEntry = target.directoryEntry && candidate.directoryEntry
@@ -31,23 +30,28 @@ function similarity(target, candidate) {
 // Candidate paths only. Actual equivalence and behavior need source inspection.
 export function rankRepositoryPrecedents(basePaths, targets, changed = targets) {
   const touched = new Set([...targets,...changed])
-  const candidates = basePaths.filter(path => allowed(path) && !touched.has(path))
-    .map(path => ({path, key:comparable(path)}))
-  return targets.filter(allowed).slice(0,24).flatMap(path => {
-    const target = comparable(path)
-    const peers = candidates.map(candidate => ({path:candidate.path, score:similarity(target,candidate.key)}))
-      .filter(peer=>peer.score)
-      .sort((a,b)=>b.score-a.score || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-      .slice(0,3).map(peer=>peer.path)
-    return peers.length ? [{path, peers}] : []
-  })
+  const shortlist = targets.filter(allowed).slice(0,24).map(path => ({path, key:comparable(path), peers:[]}))
+  const extensions = new Set(shortlist.map(item => item.key.ext).filter(Boolean))
+  for (const path of basePaths) {
+    if (touched.has(path) || !extensions.has(extname(path)) || !allowed(path)) continue
+    const candidate = comparable(path)
+    for (const {key, peers} of shortlist) {
+      const score = similarity(key, candidate)
+      if (!score) continue
+      const index = peers.findIndex(peer => score > peer.score || score === peer.score && path < peer.path)
+      if (index >= 0) peers.splice(index, 0, {path, score})
+      else if (peers.length < 3) peers.push({path, score})
+      if (peers.length > 3) peers.pop()
+    }
+  }
+  return shortlist.filter(item => item.peers.length).map(({path, peers}) => ({path, peers:peers.map(peer => peer.path)}))
 }
 
-export function collectRepositoryPrecedents(task, scope) {
+export function collectRepositoryPrecedents(task, scope, changedPaths) {
   const base = task.reviewProvenance?.mergeBase || task.baseSha
   if (!/^[a-f0-9]{40,64}$/.test(base ?? '')) return {status:'unavailable'}
   try {
-    const changed = changedReviewPaths(task)
+    const changed = changedPaths ?? changedReviewPaths(task)
     const paths = git(task.cwd,['ls-tree','-rz',base]).split('\0')
       .filter(entry => /^100(?:644|755) blob /.test(entry))
       .map(entry => entry.slice(entry.indexOf('\t')+1))

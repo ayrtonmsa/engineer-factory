@@ -76,10 +76,27 @@ For a new implementation workspace, the standard `task.create` flow confirms a b
 
 If `question.research` receives valid provider usage and then fails, is cancelled or returns evidence the Factory rejects, the question stays open. The matching `checkpoints[]` entry in `task.inspect` and `task.report` includes a `researchFailures[]` receipt with `id`, `requestedRuntime`, `usage`, `baseline`, `instructionDigest`, `at` and `reason: "question_research_rejected"`. Only accepted research in `research[]` is eligible for `source_fact` resolution or reuse. The failed call's usage is counted once in `task.inspect.task.tokens` and in `usage.total` in both views. `task.report.tokens` is the reported total.
 
-`task.progress` includes a stage-count estimate at a review decision when mandatory findings can be remediated. The estimate follows the currently scheduled documentation and review stages. Operator decisions, additional findings and retries can change it. The CLI command `node src/cli.mjs task.watch input.json` takes the same activity ID, emits one JSON line per state transition, and exits when the activity needs attention or finishes.
+`task.progress` includes a stage-count estimate at a review decision when mandatory findings can be remediated. The estimate follows the currently scheduled documentation and review stages. Operator decisions, additional findings and retries can change it. The CLI command `node src/cli.mjs task.watch input.json` takes the same activity ID, emits the initial state and one JSON line per distinct observed state, and exits when the status leaves `queued` or `running`.
 
 For an activity with workspace validation, `task.progress {id}` also returns the latest `workspaceValidation` and `workspaceInstall` records as top-level fields. `workspaceInstall` is `null` until the activity has an installation record. Poll `task.progress` while `task.install-approve` is pending to observe the installation status and readiness updates.
 
+
+## Activity monitoring
+
+`activity.wait {revision, id?}` is a read-only command. Obtain the opaque `activityRevision` from a state read and send it as `revision` in the same scope.
+
+| Scope | State read | Wait input |
+| --- | --- | --- |
+| One activity | `task.progress {id}` | `{id, revision}` with the same activity ID |
+| All activities | `overview {view: "dashboard"}` | `{revision}` with `id` omitted |
+
+The response is `{revision}`. A different current revision returns immediately, including when a change occurred between the state read and the wait. A matching revision waits for a relevant save or a 15-second timeout. A timeout returns the unchanged revision. Application shutdown releases pending waits with the current revision.
+
+Creating an activity or saving a change to its status, stage, attempt count or organization state renews both its individual revision and the global revision. Token-only saves and journal events alone do not renew them. A revision signals that the client should read state again. Several transitions can occur before that read. Use `task.inspect {id}` for the full event history.
+
+`revision` must be a string of length 36. An optional `id` must identify an existing activity. Invalid revisions return `Provide an activity revision.` and unknown activities return `Unknown activity.` The application shares 128 pending wait slots across both scopes. An additional request that would block returns `Too many activity monitors.` These errors use the standard HTTP 400 error envelope. Completion, timeout and shutdown release pending slots.
+
+`task.watch` reads `task.progress` again after each wait, including a timeout. If the progress response lacks a revision or the wait returns an unsuccessful HTTP response, the CLI delays the next read by three seconds. The browser uses one global wait while visible and retains its four-second refresh interval for clocks, model events and compatibility with older servers. When an open activity changes, the browser preserves unsaved edits and offers to reload the activity.
 
 ## Simplification and understanding
 
@@ -526,7 +543,7 @@ For a reserved external artifact created inside the checkout, `artifact.path-pre
 
 When an approved plan reserves all writable paths for documentation or generated artifacts, the host journals skipped implementation and simplification stages with the plan digest. Simplification also skips when its candidate diff is empty. Inspect and report include objective-wide continuation count, elapsed time to the first observed human review and repeated recorded stages on the same workspace baseline.
 
-The browser requests `overview` with `view: "dashboard"` for compact task summaries. These summaries omit `goal`. The browser matches titles locally and requests matching IDs through `task.search-goals` after a 250 ms typing pause. Omit the view for full CLI/API records. The dashboard reuses checkout observations for 15 seconds. Folder instruction readiness has the same display TTL. Branch readiness checks the selected ref on each refresh and reuses successful assessments by commit and project configuration. Manual refresh sends `fresh: true`. Snapshots, inspections, approvals and delivery commands continue to verify their own inputs.
+The browser requests `overview` with `view: "dashboard"` for compact task summaries. These summaries omit `goal`. The compact response includes a global `activityRevision`. The dashboard builds cards from indexed task rows and journal summaries. It rebuilds a cached card when the task row changes, the latest event ID changes, checkout availability changes or the cached handoff baseline expires. A checkout can disappear or return without a task save. Each response updates activity timing from the journal summary. The browser matches titles locally and requests matching IDs through `task.search-goals` after a 250 ms typing pause. Omit the view for full CLI/API records. The dashboard reuses checkout observations for 15 seconds. Folder instruction readiness has the same display TTL. Branch readiness checks the selected ref on each refresh and reuses successful assessments by commit and project configuration. Manual refresh sends `fresh: true`. Snapshots, inspections, approvals and delivery commands continue to verify their own inputs.
 
 Quality, Code Review and delivery explanations share a private change index keyed by checkout, comparison base, workspace baseline and frozen instructions. Hunk ranges, lexical symbol occurrences and test candidates support navigation. Full coverage and independent assessment still belong to the reviewer. Lint prompts carry a bounded sample of changed-line diagnostics and a pointer to the complete report. A PR draft is reusable when its full prompt, reviewed baseline and committed evidence match.
 

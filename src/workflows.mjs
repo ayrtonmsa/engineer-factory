@@ -56,7 +56,7 @@ export class Workflows {
     this.workspaceDependencies = new WorkspaceDependencies(store,projects,{installRunner:workspaceInstallRunner,resolveManager:workspaceManagerResolver,focusedSandboxProbe})
     this.runtime = runtimeIdentity(); this.decisions = decisions; this.focusedTestRunner = focusedTestRunner
     this.active = new Map(); this.reserved = new Set()
-    for (const task of store.list('tasks')) {
+    for (const task of store.tasksWhere(row => row.research || ['running','queued'].includes(row.status))) {
       if (task.currentResearch) { task.currentResearch = null; store.put('tasks',task); store.event(task,'question_research_interrupted_on_restart') }
       if (['running', 'queued'].includes(task.status)) {
         task.status = 'interrupted'; task.error = 'Application restarted. Explicit retry is required.'
@@ -64,7 +64,7 @@ export class Workflows {
         store.event(task, 'interrupted_on_restart')
       }
     }
-    const waiting = store.list('tasks').filter(task => task.autoConduct && task.runtime?.digest === this.runtime.digest &&
+    const waiting = store.taskRows().filter(task => task.autoConduct && task.runtimeDigest === this.runtime.digest &&
       ['awaiting_changes_approval','awaiting_findings_decision'].includes(task.status))
     for (const task of waiting) queueMicrotask(() => this.conduct(store.get('tasks',task.id)))
     for (const proposal of store.list('proposals')) {
@@ -216,22 +216,24 @@ export class Workflows {
     }
     assert(spec.id === 'onboarding' || input.preparationMode === undefined, 'Roteiros disponíveis apenas em Preparar projeto.')
     if (spec.id === 'onboarding') frozen.preparation = preparationGuides(frozen, input.preparationMode)
+    const files = new Map(frozen.files.map(file => [file.path, file.content]))
+    const paths = new Set(files.keys())
     const discovered = Object.entries(defaultStageSkills).filter(([, name]) =>
-      frozen.files.some(file => file.path === resolveSkillPath(frozen.files, name) && file.content.trim()))
+      files.get(resolveSkillPath(paths, name))?.trim())
     project.skills = { ...Object.fromEntries(discovered), ...project.skills }
     if (project.setup && spec.id !== 'onboarding') {
       const required = customActivity ? stages.filter(stage => !isSkillStage(stage)) : spec.target === 'workspace' ? [...stages,'simplify','understanding'] : stages
       for (const stage of new Set(required)) {
         const name = project.skills[stage] || defaultStageSkills[stage]
         if (!name) continue
-        const path = resolveSkillPath(frozen.files, name)
-        assert(frozen.files.some(file=>file.path===path && file.content.trim()), 'A atividade precisa da skill '+name+' na fonte de instruções selecionada.')
+        const path = resolveSkillPath(paths, name)
+        assert(files.get(path)?.trim(), 'A atividade precisa da skill '+name+' na fonte de instruções selecionada.')
       }
     }
     if (analysisSkills[spec.id]) {
       const name = project.skills?.[spec.id] || analysisSkills[spec.id]
-      const path = resolveSkillPath(frozen.files, name)
-      assert(frozen.files.some(file => file.path === path), 'Analysis skill missing from the frozen instruction source: ' + name)
+      const path = resolveSkillPath(paths, name)
+      assert(files.has(path), 'Analysis skill missing from the frozen instruction source: ' + name)
     }
     if (input.executionSkill) {
       const selected = skillCatalog(frozen).find(item => item.name === input.executionSkill && (item.executable||spec.id==='question'&&item.access==='read-only'))
@@ -305,8 +307,9 @@ export class Workflows {
       codeReference: checkoutReference(checkoutRoot), branch: workspace?.branch || null, card: input.card || null, executionSkill: input.executionSkill || null, skillInput: input.skillInput || {}, images: createdImages, reviewProvenance: workspace?.provenance || null, dependencies, integration: null, source: input.source || (!gitSnapshot ? parent?.source : null) || null, feedbackIds, results: [], plan: null,
       baseline: workspaceDigest(checkoutRoot), baseSha, answers: [], attempts: 0, remediationRounds: 0,
       limits, tokens: 0, proposalIds: [] }
-    if(['feature','hotfix'].includes(spec.id)&&frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,'repo-feature-brainstorm'))){task.stages.unshift('intake');task.stage='intake'}
-    if(spec.id==='discovery')assert(frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,'repo-feature-brainstorm')),'Discovery skill missing from the frozen source.')
+    const hasIntake = files.has(resolveSkillPath(paths,'repo-feature-brainstorm'))
+    if(['feature','hotfix'].includes(spec.id)&&hasIntake){task.stages.unshift('intake');task.stage='intake'}
+    if(spec.id==='discovery')assert(hasIntake,'Discovery skill missing from the frozen source.')
     if (input.rejectedPlanDigest || input.continuePlanDigest) {
       const continuing = Boolean(input.continuePlanDigest)
       const reusableState = continuing
@@ -447,8 +450,13 @@ export class Workflows {
   }
   pump() {
     if (this.closing) return
-    for (const task of this.store.list('tasks').filter(item => item.status === 'queued').sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))) {
+    const queued = [...this.store.queued.values()]
+    queued.sort((a,b) => a.updatedAt.localeCompare(b.updatedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    for (const row of queued) {
       if (this.concurrency !== null && this.active.size >= this.concurrency) break
+      if (this.active.has(row.id) || this.reserved.has(row.resource)) continue
+      const task = this.store.get('tasks', row.id)
+      if (task.status !== 'queued') continue
       const resource = task.target === 'instructions' ? task.project.instructionsRoot : task.cwd
       if (this.reserved.has(resource)) continue
       const controller = new AbortController()
@@ -631,7 +639,7 @@ export class Workflows {
       }
       const feedback = task.feedbackIds.map(key => this.store.get('feedback', key))
       const { project: effectiveProject, escalation: _, ...selectedRuntime } = stagePolicy(task.project, task.stage, task.risk, undefined, task)
-      task.context = this.contextProvider ? this.contextProvider(task) : []
+      task.context = this.contextProvider ? this.contextProvider(task, frozen.digest) : []
       const triage = task.stage === 'backlog-triage'
       const routing = this.decisions && !triage && effectiveProject.provider === 'codex' ? await this.decisions.route(task, controller.signal, effectiveProject) : { project: effectiveProject, assessment: null }
       task.decisionAssessments ||= []
@@ -657,7 +665,7 @@ export class Workflows {
       if (task.stage === 'propose' && task.target === 'instructions') promptTask = { ...promptTask, proposalBaseHashes: frozenBaseHashes(frozen) }
       if (['quality','review','understanding','draft-pr','feature-split-prs'].includes(task.stage) || (customRead && task.target === 'workspace')) {
         const index = changeEvidence(this.store,task,frozen)
-        promptTask = {...promptTask,changeEvidence:index.summary,requiredReviewPaths:index.paths}
+        promptTask = {...promptTask,changeEvidence:index.summary,requiredReviewPaths:index.paths,repositoryPrecedents:index.precedents}
       }
       if (customStep?.skillPath) {
         promptTask = {...promptTask,skillSources:skillSourceIndex(task,frozen,customStep.skillPath)}
@@ -669,7 +677,10 @@ export class Workflows {
       }
       if (['quality', 'review'].includes(task.stage)) {
         const focus = task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline ? task.continuationReview : null
-        if (focus) promptTask.requiredReviewPaths = focus.paths
+        if (focus) {
+          promptTask.repositoryPrecedents = collectRepositoryPrecedents(task,focus.paths,promptTask.requiredReviewPaths)
+          promptTask.requiredReviewPaths = focus.paths
+        }
         const delta = task.reviewDelta
         if (delta?.toBaseline === task.baseline && delta.proposalIds?.length &&
             task.results.some(record => record.stage === task.stage && record.baseline === delta.fromBaseline && ['pass','fail'].includes(record.result.reviewAssessment?.objectiveGate))) {
@@ -710,7 +721,7 @@ export class Workflows {
         }
       }
       if (triage) schema = triageSchema(task.source.items)
-      if (['simplify','quality','review'].includes(task.stage) || (task.stage === 'execute' && task.profile === 'simplify')) {
+      if (task.stage === 'simplify' || (task.stage === 'execute' && task.profile === 'simplify')) {
         promptTask = {...promptTask,repositoryPrecedents:collectRepositoryPrecedents(task,promptTask.requiredReviewPaths)}
       }
       const activeLocale = task.locale || factoryLocale(this.store)
@@ -1041,7 +1052,8 @@ export class Workflows {
     const kind=splitCandidate(task,result,stage)
     if(!kind||task.splitChecks?.some(item=>item.kind===kind&&item.baseline===task.baseline))return false
     const frozen=this.store.get('snapshots',task.snapshotId),skill=task.project.skills?.[kind]||analysisSkills[kind]
-    if(!frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,skill)))return false
+    const path = resolveSkillPath(frozen.files, skill)
+    if (!frozen.files.some(file => file.path === path)) return false
     task.splitChecks ||= [];task.splitChecks.push({kind,baseline:task.baseline,reason:result.splitAssessment.reason})
     task.splitReturn=stage==='plan'?'plan':'delivery'
     task.stages.splice(task.stageIndex+1,0,kind);this.next(task);return true

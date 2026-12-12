@@ -14,14 +14,21 @@ if (!command || command === '--help') {
 } else {
   const session = JSON.parse(readFileSync(join(root, 'session.json'), 'utf8'))
   const input = command === 'skill.resolve' && cwd ? {skill:file,cwd:resolve(cwd)} : file ? JSON.parse(readFileSync(resolve(file), 'utf8')) : {}
-  const request = command => fetch(session.origin + '/api/command', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Engineer-Token': session.token }, body: JSON.stringify({ command, input }) })
+  const request = (command, payload = input) => fetch(session.origin + '/api/command', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Engineer-Token': session.token }, body: JSON.stringify({ command, input:payload }) })
   if (command === 'task.watch') {
     await watchTask(async () => {
       const response = await request('task.progress')
       const view = await response.json()
       if (!response.ok) throw new Error(view.error || 'Unable to read activity progress.')
       return view
-    }, state => process.stdout.write(state + '\n'))
+    }, state => process.stdout.write(state + '\n'), async revision => {
+      if (revision) {
+        const response = await request('activity.wait', {id:input.id,revision})
+        await response.text()
+        if (response.ok) return
+      }
+      await new Promise(resolve => setTimeout(resolve, 3000))
+    })
   } else {
     const response = await request(command)
     let result = await response.json()
