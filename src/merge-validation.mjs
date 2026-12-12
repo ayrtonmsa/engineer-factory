@@ -53,6 +53,7 @@ export function validationLink(task, input) {
   const validation = handoffSummary(task)?.mergeValidation
   const item = validation?.checks.find(check => check.id === input.validationItemId && check.kind !== 'external')
   assert(item && validation.baseline === input.digest, invalidLink)
+  assert(item.status !== 'not_applicable', 'Evidence cannot be linked to a validation item that is not applicable.')
   const categories = {eslint:'lint', isolated:'unit', integration:'integration'}
   assert(item.kind !== 'local' || input.category === categories[item.id], 'Evidence category must match the selected check.')
   if (item.kind === 'local' && item.id !== 'eslint') {

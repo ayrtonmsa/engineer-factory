@@ -393,7 +393,22 @@ test('a failed remote prepare requires selecting and confirming a local revision
 
 test('commit plan requires exact reviewed files, hook authorization and explicit publication',async t=>{
   const sut=makeSut(t);writeFileSync(join(sut.workspace.path,'file.txt'),'after');const task=paused(sut)
-  sut.app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)]})
+  const review = reviewWithPendingSuite(task.baseline)
+  const sharedReason = 'Confirm release behavior in CI'
+  review.result.reviewAssessment.gates = ['tests','contracts'].map(name=>({
+    name,status:'pending',reason:sharedReason,evidence:[],
+  }))
+  const legacy = (id,validationItemId,category,status='passed') => ({
+    id,digest:task.baseline,validationItemId,coversItem:true,category,status,
+    reference:'ci/'+id,at:'2026-01-01',actor:'local_operator',
+  })
+  const oldId = text => digest(['review-condition',task.baseline,text])
+  const history = [
+    legacy('legacy-full-suite',oldId('Full suite pending'),'manual'),
+    legacy('legacy-shared-reason',oldId(sharedReason),'manual'),
+    legacy('legacy-eslint','eslint','lint','pending'),
+  ]
+  sut.app.store.put('tasks',{...task,lintBeforeReview:false,results:[review],validationEvidence:history})
   const configureIntegration = name => sut.app.command('project.test-recipes',{id:task.projectId,recipes:{
     integration:{command:process.execPath,args:[name,'{paths}']},
   }})
@@ -407,10 +422,29 @@ test('commit plan requires exact reviewed files, hook authorization and explicit
   const integration = view => view.mergeValidation.checks.find(item=>item.id==='integration')
   assert.equal(integration(before).status,'passed')
   assert.equal(integration(before).recipeDigest,attempt.recipeDigest)
-  const condition = before.reviewStatus.conditions[0]
-  const evidence = {id:task.id,digest:task.baseline,validationItemId:condition.id,coversItem:true,
-    category:'manual',status:'passed',reference:'ci/fixture-full-suite'}
-  await sut.app.command('task.evidence',evidence)
+  const check = (view,id) => view.mergeValidation.checks.find(item=>item.id===id)
+  const conditionFor = gate => before.reviewStatus.conditions.find(item=>item.sources.some(source=>source.gate===gate))
+  const tests = conditionFor('tests')
+  const contracts = conditionFor('contracts')
+  assert.notEqual(tests.id,contracts.id)
+  assert.equal(check(before,tests.id).status,'pending')
+  assert.equal(check(before,contracts.id).status,'pending')
+  assert.equal(check(before,history[0].validationItemId).status,'passed')
+  assert.equal(check(before,history[1].validationItemId),undefined)
+  assert.equal(check(before,'eslint').status,'not_applicable')
+
+  const cli = await fixtureCli(t,sut)
+  const evidence = {id:task.id,digest:task.baseline,validationItemId:tests.id,coversItem:true,
+    category:'manual',status:'passed',reference:'ci/fixture-release-tests'}
+  await assert.rejects(cli('task.evidence',{...evidence,validationItemId:history[1].validationItemId}),/Select a validation item/)
+  await cli('task.evidence',evidence)
+  const open = await cli('task.report',{id:task.id})
+  assert.equal(check(open,tests.id).status,'passed')
+  assert.equal(check(open,contracts.id).status,'pending')
+  assert.equal(open.mergeValidation.pendingCount,before.mergeValidation.pendingCount-1)
+  assert.equal(open.reviewReport.digest,before.reviewReport.digest)
+  assert.deepEqual(open.validationEvidence.slice(0,history.length),history)
+
   const plan=await sut.app.command('git.plan',{taskId:task.id,groups:[{message:'Update fixture',paths:['file.txt']}]})
   await assert.rejects(sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Yes'}),/hook/)
   const committed=await sut.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Approve exact commit and fixture hooks',hooksAuthorized:true})
@@ -432,9 +466,14 @@ test('commit plan requires exact reviewed files, hook authorization and explicit
     assert.deepEqual(view.reviewStatus,before.reviewStatus)
     assert.equal(view.reviewReport.digest,before.reviewReport.digest)
     assert.equal(view.mergeValidation.baseline,task.baseline)
-    const checked = view.mergeValidation.checks.find(item=>item.id===condition.id)
+    const checked = check(view,tests.id)
     assert.equal(checked.status,'passed')
     assert.equal(checked.evidence.reference,evidence.reference)
+    assert.equal(check(view,contracts.id).status,'pending')
+    assert.equal(check(view,history[0].validationItemId).evidence.reference,history[0].reference)
+    assert.equal(check(view,history[1].validationItemId),undefined)
+    assert.equal(check(view,'eslint').status,'not_applicable')
+    assert.deepEqual((view.task?.validationEvidence || view.validationEvidence).slice(0,history.length),history)
   }
   const historicalAttempt = await sut.app.command('task.test-report',{
     ...testInput,baseline:task.baseline,attemptReportId:attempt.attemptReportId,
@@ -727,6 +766,110 @@ test('merge retry is selective, serialized, and preserves reviewed state after a
   await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/create a continuation/i)
 })
 
+test('merge retry includes multiline network failures and excludes assertion failures and incidental logs',async t=>{
+  const sut = makeSut(t), {app} = sut
+  writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
+  const task = paused(sut)
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{
+    integration:{command:process.execPath,args:['{paths}']},
+  }})
+  const incidentalMessage = 'ECONNREFUSED was handled during setup, but the result was missing'
+  const network = 'FAIL service.test.mjs\n  Error: connect ECONNREFUSED 127.0.0.1:4100\n    at openConnection (service.mjs:12:3)'
+  const tapFailure = field => `TAP version 13\nnot ok 1 - reads records\n  ---\n  ${field}\n  ...\n1..1\n# fail 1`
+  const specHeader = '✖ reads records (2.4ms)\nℹ fail 1\n\n✖ failing tests:\n\n'
+  const specCase = 'test at service.test.mjs:8:1\n✖ reads records (2.4ms)\n'
+  const connection = '  Error: connect ECONNREFUSED 127.0.0.1:4100\n      at openConnection (service.mjs:12:3)'
+  const specNetwork = specHeader + specCase + connection
+  const directAssertion = [
+    'AssertionError [ERR_ASSERTION]: response status differs', '    at checkResponse (service.test.mjs:18:5)',
+  ].join('\n')
+  const directValues = ['Expected: 200','Received: 502','Tests: 1 failed'].join('\n')
+  const consoleValues = [
+    'FAIL recovery.test.mjs','  ● Console','    console.log',
+    '      Expected: 200','      Received: 502','','      Tests: 1 failed',
+  ].join('\n')
+  const jestAssertion = [
+    'FAIL service.test.mjs', '  ● returns a result', '    expect(received).toBeDefined()', '    Received: undefined',
+  ].join('\n')
+  const tapAssertion = tapFailure("code: 'ERR_ASSERTION'")
+  const multilineTapAssertion = tapFailure([
+    'error: |-', '    ok status expected', '    not ok was returned', "  code: 'ERR_ASSERTION'",
+  ].join('\n'))
+  for (const [output,status,reason,eligible] of [
+    [{stderr:`Error: ${incidentalMessage}`},
+      'unknown','cause_not_recorded',[]],
+    [{stderr:'Error: connect ECONNREFUSED 127.0.0.1:4100'},'pending','test_environment_unavailable',['integration']],
+    [{stdout:tapFailure(`error: '${incidentalMessage}'`)},
+      'unknown','cause_not_recorded',[]],
+    [{stdout:tapFailure("code: 'ECONNREFUSED'")},'pending','test_environment_unavailable',['integration']],
+    [{stdout:tapFailure("error: 'connect ECONNREFUSED 127.0.0.1:4100'")},
+      'pending','test_environment_unavailable',['integration']],
+    [{stderr:[
+      'FAIL service.test.mjs', '  ● connects', '', connection, '', '  ● returns a result', '',
+      '    expect(received).toBeDefined()', '', '    Received: undefined',
+    ].join('\n')},'failed_code','test_assertion_failed',[]],
+    [{stdout:specNetwork},'pending','test_environment_unavailable',['integration']],
+    [{stdout:[consoleValues,specNetwork].join('\n')},'pending','test_environment_unavailable',['integration']],
+    [{stdout:[specNetwork,consoleValues].join('\r\n')},'pending','test_environment_unavailable',['integration']],
+    [{stdout:[specNetwork,consoleValues,'  Expected: 200','  Received: 502','','  Tests: 1 failed'].join('\n')},
+      'failed_code','test_assertion_failed',[]],
+    ...[
+      directAssertion,directValues,'Expected value: available\r\nReceived: undefined',
+      'Expected value: available\n      Received: undefined\nTests: 1 failed',
+      '  Expected: 200\r\n\tReceived: 502\r\nTests: 1 failed',
+      '  Expected: 200\n  Received: 502\n  Tests: 1 failed',
+      '  Expected: 200\n  Received: 502\n\nTests: 1 failed',
+      '\tExpected value: available\r\n      Received: undefined\r\n \t\r\n\r\n\t  Tests: 1 failed',
+      '  AssertionError [ERR_ASSERTION]: response status differs\n\t\n    Tests: 1 failed',
+      'Expected: 200\n\tReceived: 502',jestAssertion,
+    ].flatMap(failure => [
+      [{stdout:[failure,specNetwork].join('\n')},'failed_code','test_assertion_failed',[]],
+      [{stdout:[specNetwork,failure].join('\r\n')},'failed_code','test_assertion_failed',[]],
+    ]),
+    [{stdout:[specNetwork,'Expected: 200','    at readRecords (service.mjs:12:3)','Received: 502'].join('\n')},
+      'pending','test_environment_unavailable',['integration']],
+    [{stdout:[specNetwork,'    Expected: 200','    Received: 502'].join('\n')},
+      'pending','test_environment_unavailable',['integration']],
+    ...['    at readRecords (service.mjs:12:3)','    console.log','  ● reads records','  Tests: 1 passed'].map(line => [
+      {stdout:[specNetwork,'  Expected: 200','  Received: 502','',line,'  Tests: 1 failed'].join('\r\n')},
+      'pending','test_environment_unavailable',['integration'],
+    ]),
+    [{stdout:[specNetwork,'  Expected: 200','  Received: 502'].join('\n'),stderr:'\n  Tests: 1 failed'},
+      'pending','test_environment_unavailable',['integration']],
+    [{stdout:[tapAssertion,specNetwork].join('\n')},'failed_code','test_assertion_failed',[]],
+    [{stdout:[specNetwork,tapAssertion].join('\r\n')},'failed_code','test_assertion_failed',[]],
+    [{stdout:[multilineTapAssertion,specNetwork].join('\n')},'failed_code','test_assertion_failed',[]],
+    [{stdout:[specNetwork,multilineTapAssertion].join('\r\n')},'failed_code','test_assertion_failed',[]],
+    [{stdout:[specNetwork,'','test at service.test.mjs:16:1','✖ checks the result (1.8ms)',
+      '  AssertionError [ERR_ASSERTION]: result was missing'].join('\n')},'failed_code','test_assertion_failed',[]],
+    [{stdout:`${connection}\n✔ recovers (1.2ms)\n${specHeader}${specCase}  Error: result was missing`},
+      'unknown','cause_not_recorded',[]],
+    [{exitCode:0,stdout:`${connection}\n✔ recovers (1.2ms)\nℹ fail 0`},'passed',undefined,[]],
+    [{stderr:[
+      'FAIL service.test.mjs', '  ● returns a result',
+      `    Error: ${incidentalMessage}`,
+    ].join('\n')},'unknown','cause_not_recorded',[]],
+    [{stderr:'FAIL service.test.mjs\n  ● connects\n    Error: ECONNREFUSED'},
+      'pending','test_environment_unavailable',['integration']],
+    [{stderr:network,stdout:'Tests: 1 failed'},'pending','test_environment_unavailable',['integration']],
+    [{stderr:network,stdout:'AssertionError: response status differs'},'failed_code','test_assertion_failed',[]],
+    [{stdout:'# Error: connect ECONNREFUSED 127.0.0.1:4100\nok 1 - retries\nnot ok 2 - returns data'},
+      'unknown','cause_not_recorded',[]],
+  ]) {
+    app.workflows.focusedTestRunner = async()=>({exitCode:1,durationMs:1,...output})
+    const input = {id:task.id,mode:'integration',confirmDependenciesReady:true,runTriage:false}
+    const attempt = await app.command('task.tests.preview',input)
+    await app.command('task.tests.run',{...input,digest:attempt.digest})
+    const {mergeValidation} = await app.command('task.inspect',{id:task.id})
+    const integration = mergeValidation.checks.find(item=>item.id==='integration')
+    assert.equal(integration.status,status)
+    assert.equal(integration.reason,reason)
+    const retry = await app.command('task.merge-validation-preview',{id:task.id})
+    assert.deepEqual(retry.checks.map(item=>item.id),eligible)
+  }
+  assert.equal(sut.calls.length,0)
+})
+
 test('replacing one tested recipe opens only that check and keeps retry logs in its report',async t=>{
   const sut = makeSut(t), {app} = sut
   writeFileSync(join(sut.workspace.path,'file.txt'),'reviewed bytes')
@@ -880,9 +1023,19 @@ test('compact overview reuses a workspace observation while detail and retry ver
   assert.equal(status(await overview(true)),'unknown')
 })
 
-test('a reviewed recipe with no matching files and an explicit lint opt-out are inapplicable',async t=>{
-  const sut = makeSut(t), {app} = sut
-  writeFileSync(join(sut.workspace.path,'guide.md'),'Documented fixture behavior')
+test('CLI rejects links to inapplicable checks and legacy evidence cannot re-enable ESLint',async t=>{
+  const sut = makeSut(t), {app,repository,workspace,project} = sut
+  writeFileSync(join(workspace.path,'guide.md'),'Documented fixture behavior')
+  writeFileSync(join(workspace.path,'fixture.mjs'),'export const fixture = true')
+  const manifest = '{"devDependencies":{"eslint":"8.57.1"}}'
+  for (const cwd of [repository,workspace.path]) writeFileSync(join(cwd,'package.json'),manifest)
+  const modules = join(repository,'node_modules')
+  mkdirSync(join(modules,'.bin'),{recursive:true})
+  mkdirSync(join(modules,'eslint'))
+  writeFileSync(join(modules,'.bin','eslint'),'fixture',{mode:0o755})
+  writeFileSync(join(modules,'eslint','package.json'),'{"version":"8.57.1"}')
+  const tool = await app.command('lint.preflight',{projectId:project.id,workspaceId:workspace.id})
+  assert.equal(tool.status,'matched')
   const created = await app.command('task.create',{projectId:sut.project.id,workspaceId:sut.workspace.id,
     profile:'feature',goal:'Document fixture without lint',lintBeforeReview:false})
   assert.equal(created.lintBeforeReview,false)
@@ -890,16 +1043,35 @@ test('a reviewed recipe with no matching files and an explicit lint opt-out are 
   await app.command('project.test-recipes',{id:task.projectId,recipes:{
     integration:{command:process.execPath,args:['{paths}'],pathPattern:'[.]test[.]mjs$'},
   }})
-  const readiness = await app.command('task.validation-check',{id:task.id})
-  app.store.put('tasks',{...app.store.get('tasks',task.id),
-    workspaceValidation:{...readiness,checks:{...readiness.checks,eslint:{status:'ready'}}}})
-  const {mergeValidation} = await app.command('task.inspect',{id:task.id})
+  app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)],
+    workspaceValidation:{baseline:task.baseline,checks:{eslint:{status:'ready'}}}})
+  const cli = await fixtureCli(t,sut)
+  const {mergeValidation} = await cli('task.inspect',{id:task.id})
   assert.equal(mergeValidation.checks.find(item=>item.id==='eslint').status,'not_applicable')
   const integration = mergeValidation.checks.find(item=>item.id==='integration')
   assert.equal(integration.status,'not_applicable')
   assert.equal(integration.reason,'no_matching_files')
-  assert.equal(mergeValidation.pendingCount,0)
-  const preview = await app.command('task.merge-validation-preview',{id:task.id})
+
+  const before = app.store.get('tasks',task.id)
+  const events = app.store.events(task.id)
+  const lint = {id:task.id,digest:task.baseline,validationItemId:'eslint',coversItem:true,
+    category:'lint',status:'pending',reference:'ci/eslint'}
+  await assert.rejects(cli('task.evidence',lint),/not applicable/)
+  await assert.rejects(cli('task.evidence',{
+    ...lint,validationItemId:'integration',category:'integration',recipeDigest:integration.recipeDigest,
+  }),/not applicable/)
+  assert.deepEqual(app.store.get('tasks',task.id),before)
+  assert.deepEqual(app.store.events(task.id),events)
+
+  const legacy = {...lint,id:'legacy-eslint',at:'2026-01-01',actor:'local_operator'}
+  app.store.put('tasks',{...before,validationEvidence:[legacy]})
+  const inspected = await cli('task.inspect',{id:task.id})
+  const reported = await cli('task.report',{id:task.id})
+  assert.deepEqual(inspected.mergeValidation,mergeValidation)
+  assert.deepEqual(reported.mergeValidation,mergeValidation)
+  assert.deepEqual(inspected.task.validationEvidence,[legacy])
+  assert.deepEqual(reported.validationEvidence,[legacy])
+  const preview = await cli('task.merge-validation-preview',{id:task.id})
   assert.deepEqual(preview.checks,[])
   assert.ok(preview.excluded.some(item=>item.id==='integration' && item.reason==='no_matching_files'))
 })

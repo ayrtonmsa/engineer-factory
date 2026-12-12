@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { findingDetails, handoffSummary, reviewReport } from '../src/review-report.mjs'
 import { resultSchema, reviewResultSchema } from '../src/model.mjs'
+import { digest } from '../src/files.mjs'
 
 function makeSut(finding) {
   const task={target:'read',profile:'code-review',title:'Fixture review',status:'completed',baseline:'same',baseSha:'head',results:[{stage:'quality',baseline:'same',result:{summary:'Quality result',findings:[finding]}},{stage:'review',baseline:'same',result:{summary:'Review result',findings:[]}}]}
@@ -34,7 +35,7 @@ test('review conditions remain attributable and independent of mutable merge res
   assert.equal(condition.status,'pending')
   assert.deepEqual(before.reviewStatus.conditions.find(item=>item.id===condition.id).sources,[
     {stage:'review',kind:'validation_gap'},
-    {stage:'review',kind:'tests_gate'},
+    {stage:'review',kind:'tests_gate',gate:'tests'},
   ])
   assert.equal(before.mergeValidation.checks.find(item=>item.id==='eslint').status,'pending')
   const isolated = before.mergeValidation.checks.find(item=>item.id==='isolated')
@@ -85,6 +86,74 @@ test('pending non-test gates expose external conditions after static inspection 
   assert.deepEqual(incomplete.reviewStatus.remainingChecks,[condition.text])
   assert.deepEqual(incomplete.reviewStatus.conditions,[])
   assert.ok(!incomplete.mergeValidation.checks.some(item=>item.id===condition.id))
+})
+
+test('a single pending gate keeps its legacy condition ID and accepts evidence linked by that ID',()=>{
+  const {task} = makeSut({title:'Informational finding',severity:'optional'})
+  const baseline = task.baseline
+  const text = 'Verify the published contract in CI'
+  const legacyId = digest(['review-condition',baseline,text])
+  Object.assign(task,{target:'workspace',status:'ready_for_manual_review',finalDigest:baseline})
+  task.results[1].result.reviewAssessment = {
+    reviewedBaseline:baseline,verdict:'approved_with_conditions',objectiveGate:'pass',remainingChecks:[],
+    gates:[{name:'contracts',status:'pending',reason:text,evidence:[]}],
+  }
+
+  const before = handoffSummary(task)
+  assert.equal(before.reviewStatus.conditions.length,1)
+  const [condition] = before.reviewStatus.conditions
+  assert.deepEqual(condition.sources,[{stage:'review',kind:'review_gate',gate:'contracts'}])
+  assert.equal(condition.id,legacyId)
+  assert.equal(before.mergeValidation.checks.find(item=>item.id===legacyId).status,'pending')
+
+  task.validationEvidence = [{digest:baseline,validationItemId:legacyId,coversItem:true,status:'passed'}]
+  const after = handoffSummary(task)
+  assert.equal(after.mergeValidation.checks.find(item=>item.id===legacyId).status,'passed')
+})
+
+test('identically worded gates have independent condition IDs and keep shared review sources',()=>{
+  const text = 'Confirm the release in CI'
+  const {task,report} = makeSut({title:text,severity:'validation_gap',disposition:'external_evidence'})
+  Object.assign(task,{target:'workspace',status:'ready_for_manual_review',finalDigest:'same'})
+  const [quality,review] = task.results
+  quality.result.validationGaps = [text]
+  const gates = ['tests','contracts'].map(name=>({name,status:'pending',reason:text,evidence:[]}))
+  review.result.reviewAssessment = {reviewedBaseline:'same',verdict:'approved_with_conditions',
+    objectiveGate:'pass',remainingChecks:[],gates,coverage:[],priorFindings:[]}
+  const before = handoffSummary(task)
+  const originalDigest = report().digest
+  const conditions = before.reviewStatus.conditions
+  const gateOf = condition => condition.sources.find(source=>source.gate).gate
+  const ids = items => Object.fromEntries(items.map(condition=>[gateOf(condition),condition.id]))
+  const {tests,contracts} = ids(conditions)
+  assert.equal(conditions.length,2)
+  assert.ok(tests && contracts)
+  assert.notEqual(tests,contracts)
+  for (const condition of conditions) {
+    const gate = gateOf(condition)
+    assert.equal(condition.text,text)
+    assert.deepEqual(condition.sources,[
+      {stage:'quality',kind:'validation_gap'}, {stage:'quality',kind:'external_finding'},
+      {stage:'review',kind:gate === 'tests' ? 'tests_gate' : 'review_gate',gate},
+    ])
+  }
+  review.result.reviewAssessment.gates = [...gates].reverse()
+  assert.deepEqual(ids(handoffSummary(task).reviewStatus.conditions),ids(conditions))
+  review.result.reviewAssessment.gates = gates
+
+  const legacyId = digest(['review-condition','same',text])
+  task.validationEvidence = [{digest:'same',validationItemId:legacyId,coversItem:true,status:'passed'}]
+  const legacy = handoffSummary(task)
+  assert.deepEqual(legacy.mergeValidation,before.mergeValidation)
+  assert.ok(!legacy.mergeValidation.checks.some(item=>item.id===legacyId))
+
+  task.validationEvidence.push({digest:'same',validationItemId:tests,coversItem:true,status:'passed'})
+  const after = handoffSummary(task)
+  assert.equal(after.mergeValidation.checks.find(item=>item.id===tests).status,'passed')
+  assert.equal(after.mergeValidation.checks.find(item=>item.id===contracts).status,'pending')
+  assert.equal(after.mergeValidation.pendingCount,before.mergeValidation.pendingCount-1)
+  assert.deepEqual(after.reviewStatus,before.reviewStatus)
+  assert.equal(report().digest,originalDigest)
 })
 
 test('historical findings never acquire fabricated reproduction or location',()=>{
