@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/store.mjs'
@@ -12,6 +12,277 @@ function makeSut(t) {
   const store = new Store(root)
   return { store, connectors: new Connectors(store, 'http://127.0.0.1:4328') }
 }
+
+test('generic MCP requires an explicit public endpoint and privately bound environment reference', t => {
+  const { connectors, store } = makeSut(t)
+  for (const endpoint of [undefined, 'http://example.com/mcp', 'https://127.0.0.1/mcp', 'https://user:password@example.com/mcp', 'https://example.com/mcp?token=value']) {
+    assert.throws(() => connectors.save({ kind: 'mcp', endpoint }), /HTTPS/)
+  }
+  const endpoint = 'https://mcp.example.com/mcp', tokenEnv = 'EF_CONNECTION_DEMO'
+  assert.throws(() => connectors.save({ kind: 'mcp', endpoint, tokenEnv }), /not authorized/)
+  assert.throws(() => connectors.save({ kind: 'mcp', endpoint, token: 'private-value' }), /Unexpected/)
+  writeFileSync(join(store.root, 'connection-profiles.json'), JSON.stringify({ version: 1, profiles: [], bindings: [{ endpoint, tokenEnv }] }), { mode: 0o600 })
+  const saved = connectors.save({ kind: 'mcp', endpoint, tokenEnv })
+  assert.equal(saved.endpoint, endpoint)
+  assert.deepEqual(saved.readTools, [])
+  assert.throws(() => connectors.save({ kind: 'mcp', endpoint: 'https://other.example.com/mcp', tokenEnv }), /not authorized/)
+  assert.throws(() => connectors.save({ kind: 'mcp', endpoint, readTools: ['listIssues'] }), /Discover/)
+})
+
+test('generic HTTPS endpoints validate complete path segments up to the length limit', t => {
+  const { connectors } = makeSut(t)
+  const origin = 'https://mcp.example.com'
+  const longest = '/' + 'a'.repeat(512 - origin.length - 1)
+  for (const path of ['/', '/mcp', '/mcp/', '/A0._~-/v2/reads/', longest]) {
+    const endpoint = origin + path
+    assert.equal(connectors.save({ kind: 'mcp', endpoint }).endpoint, endpoint)
+  }
+  for (const path of ['//', '//mcp', '/mcp//v2', '/mcp//', '/mcp!', '/mcp%20read', longest.slice(0, -1) + '!', longest + 'a']) {
+    assert.throws(() => connectors.save({ kind: 'mcp', endpoint: origin + path }), /HTTPS/)
+  }
+})
+
+function makeManualSut(t) {
+  const sut = makeSut(t), calls = []
+  const connector = sut.connectors.save({ kind: 'mcp', endpoint: 'https://mcp.example.com/mcp' })
+  const tools = [
+    { name: 'listIssues', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
+    { name: 'getFile', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } },
+    { name: 'getUnknown', inputSchema: { type: 'object' } },
+    { name: 'listAndDelete', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } },
+    { name: 'getIssue', annotations: { readOnlyHint: true, destructiveHint: true }, inputSchema: { type: 'object' } },
+    { name: 'readData', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
+  ]
+  sut.connectors.manualUse = async (_connector, _signal, operation) => operation({
+    async request(request) { assert.equal(request.method, 'tools/list'); return { tools } },
+    async callTool(input) { calls.push(input); return { content: [{ type: 'text', text: 'fixture response' }] } },
+  })
+  const verify = () => sut.connectors.connect(connector.id, sut.store.get('connectors', connector.id).revision)
+  const allow = async () => {
+    const result = await verify()
+    const saved = await sut.connectors.manual('tools', { id: connector.id, revision: result.revision, readTools: ['listIssues'] })
+    return { id: connector.id, revision: saved.revision, tool: 'listIssues', arguments: { id: 'DEMO-1' } }
+  }
+  return { ...sut, calls, connector, tools, verify, allow }
+}
+
+function makeLegacyTaskSut(t) {
+  const sut = makeManualSut(t)
+  const { id, kind, endpoint, name, createdAt } = sut.connector
+  sut.store.put('connectors', { id, kind, endpoint, name, createdAt, tokenEnv: null, readTools: ['listIssues'], taskTool: 'listIssues', taskArguments: { id: '$url', issueKey: '$key' } })
+  sut.tools[0].inputSchema.properties.issueKey = { type: 'string' }
+  return sut
+}
+
+function makeLegacyReferenceSut(t) {
+  const sut = makeLegacyTaskSut(t)
+  const { id, endpoint } = sut.connector
+  const tokenEnv = 'EF_CONNECTION_LEGACY_FIXTURE'
+  const legacy = sut.store.put('connectors', { ...sut.store.get('connectors', id), tokenEnv: 'MCP_TOKEN', connection: { status: 'connected' }, catalog: ['listIssues'], catalogDigest: 'previous' })
+  const credentials = sut.store.put('credentials', { id, state: 'fixture-state', verifier: 'fixture-verifier' })
+  const bind = destination => writeFileSync(join(sut.store.root, 'connection-profiles.json'), JSON.stringify({ version: 1, profiles: [], bindings: [{ endpoint: destination, tokenEnv }] }), { mode: 0o600 })
+  bind(endpoint)
+  const input = { id, revision: null, tokenEnv }
+  return { ...sut, legacy, credentials, bind, input }
+}
+
+test('legacy MCP environment recovery preserves task mappings and requires fresh authorization', async t => {
+  const { connectors, store, legacy, input, calls, verify } = makeLegacyReferenceSut(t)
+  const { id, tokenEnv } = input
+  const result = await connectors.manual('rebind', input)
+  assert.equal(result.status, 'not_verified')
+  assert.ok(result.revision)
+  assert.deepEqual(result.readTools, [])
+  const saved = store.get('connectors', id)
+  assert.equal(store.list('connectors').length, 1)
+  assert.equal(saved.id, legacy.id)
+  assert.equal(saved.endpoint, legacy.endpoint)
+  assert.equal(saved.tokenEnv, tokenEnv)
+  assert.equal(saved.taskTool, legacy.taskTool)
+  assert.deepEqual(saved.taskArguments, legacy.taskArguments)
+  assert.equal(saved.revision, result.revision)
+  assert.equal(saved.connection.status, 'not_verified')
+  assert.deepEqual(saved.catalog, [])
+  assert.equal(saved.catalogDigest, null)
+  assert.deepEqual(saved.readTools, [])
+  assert.deepEqual(store.get('credentials', id), { id })
+  await assert.rejects(connectors.manual('rebind', input), /changed/)
+  await assert.rejects(connectors.manual('rebind', { ...input, revision: saved.revision }), /legacy/)
+  const url = 'https://tasks.example.com/issue/DEMO-1'
+  await assert.rejects(connectors.resolve(id, url), /Configure the connector task tool/)
+  await assert.rejects(connectors.manual('tools', { id, revision: saved.revision, readTools: ['listIssues'] }), /verified reads/)
+  const verified = await verify()
+  assert.deepEqual(verified.readTools, [])
+  await assert.rejects(connectors.resolve(id, url), /Configure the connector task tool/)
+  assert.deepEqual(calls, [])
+  await connectors.manual('tools', { id, revision: verified.revision, readTools: ['listIssues'] })
+  const resolved = await connectors.resolve(id, url)
+  assert.equal(resolved.provider, 'mcp')
+  assert.deepEqual(calls, [{ name: 'listIssues', arguments: { id: url, issueKey: 'DEMO-1' } }])
+})
+
+test('legacy MCP recovery rejects stale or unauthorized replacements without changing state', async t => {
+  const { connectors, store, legacy, credentials, bind, input } = makeLegacyReferenceSut(t)
+  const { id, tokenEnv } = input
+  await assert.rejects(connectors.manual('rebind', { id, tokenEnv }), /changed/)
+  await assert.rejects(connectors.manual('rebind', { ...input, revision: 'stale' }), /changed/)
+  await assert.rejects(connectors.manual('rebind', { ...input, endpoint: 'https://other.example.com/mcp' }), /Unexpected/)
+  await assert.rejects(connectors.manual('rebind', { ...input, tokenEnv: 'MCP_TOKEN' }), /not authorized/)
+  await assert.rejects(connectors.manual('rebind', { ...input, tokenEnv: 'EF_CONNECTION_OTHER' }), /not authorized/)
+  await assert.rejects(connectors.manual('rebind', { ...input, id: 'local_demo' }), /legacy remote/)
+  bind('https://mcp.example.com/other')
+  await assert.rejects(connectors.manual('rebind', input), /not authorized/)
+  assert.deepEqual(store.get('connectors', id), legacy)
+  assert.deepEqual(store.get('credentials', id), credentials)
+  bind(legacy.endpoint)
+  const current = store.put('connectors', { ...legacy, revision: 'after-failed-check', connection: { status: 'unavailable' } })
+  await assert.rejects(connectors.manual('rebind', input), /changed/)
+  assert.deepEqual(store.get('connectors', id), current)
+  assert.deepEqual(store.get('credentials', id), credentials)
+  const recovered = await connectors.manual('rebind', { ...input, revision: current.revision })
+  assert.notEqual(recovered.revision, current.revision)
+  assert.equal(store.get('connectors', id).tokenEnv, tokenEnv)
+})
+
+test('environment recovery leaves OAuth, specialized connectors and busy connections untouched', async t => {
+  const { connectors, store, legacy, input, credentials } = makeLegacyReferenceSut(t)
+  const { id } = input
+  for (const record of [{ ...legacy, tokenEnv: null }, { ...legacy, kind: 'jira' }]) {
+    store.put('connectors', record)
+    await assert.rejects(connectors.manual('rebind', input), /legacy|manual MCP/)
+    assert.deepEqual(store.get('connectors', id), record)
+  }
+  store.put('connectors', legacy)
+  await connectors.bounded(id, async signal => {
+    await assert.rejects(connectors.manual('rebind', input), /busy/)
+    assert.equal(signal.aborted, false)
+  })
+  assert.deepEqual(store.get('connectors', id), legacy)
+  assert.deepEqual(store.get('credentials', id), credentials)
+})
+
+test('legacy MCP task mappings resolve verified HTTPS links without changing the selection', async t => {
+  const sut = makeLegacyTaskSut(t)
+  const url = 'https://tasks.example.com/issue/DEMO-1'
+  const { id } = sut.connector
+  await assert.rejects(sut.connectors.resolve(id, url), /Select a verified MCP read/)
+  const verified = await sut.verify()
+  await assert.rejects(sut.connectors.resolve(id, url), /Configure the connector task tool/)
+  const selected = await sut.connectors.manual('tools', { id, revision: verified.revision, readTools: ['listIssues'] })
+  await assert.rejects(sut.connectors.manual('read', { id, revision: verified.revision, tool: 'listIssues', arguments: { id: url } }), /changed/)
+  assert.deepEqual(sut.calls, [])
+  const result = await sut.connectors.resolve(id, url)
+  assert.equal(result.provider, 'mcp')
+  assert.equal(result.url, url)
+  assert.equal(result.tool, 'listIssues')
+  assert.deepEqual(result.result.content, [{ type: 'text', text: 'fixture response' }])
+  assert.deepEqual(sut.calls, [{ name: 'listIssues', arguments: { id: url, issueKey: 'DEMO-1' } }])
+  const current = sut.store.get('connectors', id)
+  assert.equal(current.revision, selected.revision)
+  assert.equal(current.connection.status, 'connected')
+  assert.deepEqual(current.readTools, ['listIssues'])
+  sut.tools[0].inputSchema.properties.id.maxLength = 100
+  await assert.rejects(sut.connectors.resolve(id, url), /MCP verification or read failed/)
+  assert.equal(sut.calls.length, 1)
+  assert.deepEqual(sut.store.get('connectors', id).readTools, [])
+})
+
+test('legacy task URL validation cannot be requested through manual reads or unrelated arguments', async t => {
+  const sut = makeLegacyTaskSut(t)
+  const input = await sut.allow()
+  const url = 'https://tasks.example.com/issue/DEMO-1'
+  for (const invalid of ['http://tasks.example.com/issue/DEMO-1', 'https://user:pass@tasks.example.com/issue/DEMO-1', 'https://127.0.0.1/issue/DEMO-1', url + '?token=value', url + '#fragment']) {
+    await assert.rejects(sut.connectors.resolve(input.id, invalid), /HTTPS/)
+  }
+  assert.equal(sut.store.get('connectors', input.id).revision, input.revision)
+  const read = { ...input, arguments: { id: url } }
+  await assert.rejects(sut.connectors.read(input.id, { ...read, taskUrls: { id: url } }), /Unexpected connection fields/)
+  await assert.rejects(sut.connectors.read(input.id, read), /MCP verification or read failed/)
+  await sut.allow()
+  const current = sut.store.get('connectors', input.id)
+  sut.store.put('connectors', { ...current, taskArguments: { id: '$url', issueKey: url } })
+  await assert.rejects(sut.connectors.resolve(input.id, url), /MCP verification or read failed/)
+  assert.deepEqual(sut.calls, [])
+})
+
+test('mapped task URLs still obey declared string limits and enums', async t => {
+  const sut = makeLegacyTaskSut(t)
+  const url = 'https://tasks.example.com/issue/DEMO-1'
+  for (const rule of [{ maxLength: 12 }, { minLength: 100 }, { enum: ['DEMO-1'] }]) {
+    sut.tools[0].inputSchema.properties.id = { type: 'string', ...rule }
+    await sut.allow()
+    await assert.rejects(sut.connectors.resolve(sut.connector.id, url), /MCP verification or read failed/)
+  }
+  sut.tools[0].inputSchema.properties.id = { type: 'string' }
+  await sut.allow()
+  await assert.rejects(sut.connectors.resolve(sut.connector.id, url + '/' + 'a'.repeat(180)), /MCP verification or read failed/)
+  assert.deepEqual(sut.calls, [])
+})
+
+test('generic discovery accepts additionalProperties only when absent or false', async t => {
+  const sut = makeManualSut(t)
+  const schema = sut.tools[0].inputSchema
+  assert.deepEqual((await sut.verify()).tools.map(tool => tool.name), ['listIssues'])
+  schema.additionalProperties = false
+  assert.deepEqual((await sut.verify()).tools.map(tool => tool.name), ['listIssues'])
+  const input = await sut.allow()
+  schema.additionalProperties = {}
+  await assert.rejects(sut.connectors.manual('read', input))
+  assert.deepEqual(sut.store.get('connectors', input.id).readTools, [])
+  for (const value of [true, {}, { type: 'string' }, null, 0, 'false', [], undefined]) {
+    schema.additionalProperties = value
+    assert.deepEqual((await sut.verify()).tools, [])
+  }
+  assert.deepEqual(sut.calls, [])
+})
+
+test('generic discovery requires a safe schema and positive read evidence without invoking tools', async t => {
+  const sut = makeManualSut(t)
+  const result = await sut.verify()
+  assert.deepEqual(result.tools.map(item => item.name), ['listIssues'])
+  assert.deepEqual(result.readTools, [])
+  assert.deepEqual(sut.calls, [])
+  for (const readTools of [['getFile'], ['listIssues', 'listIssues']]) {
+    await assert.rejects(sut.connectors.manual('tools', { id: sut.connector.id, revision: result.revision, readTools }), /Select verified reads/)
+  }
+  const input = await sut.allow()
+  await assert.rejects(sut.connectors.manual('read', { ...input, revision: result.revision }), /changed/)
+  assert.equal((await sut.connectors.manual('read', input)).text, 'fixture response')
+  assert.deepEqual(sut.calls, [{ name: 'listIssues', arguments: { id: 'DEMO-1' } }])
+  sut.tools[0].inputSchema.properties.id.maxLength = 20
+  await assert.rejects(sut.connectors.manual('read', input))
+  assert.equal(sut.calls.length, 1)
+  assert.deepEqual(sut.store.get('connectors', input.id).readTools, [])
+})
+
+test('generic reads reject filesystem arguments and disconnect invalidates OAuth and selection', async t => {
+  const sut = makeManualSut(t)
+  const input = await sut.allow()
+  await assert.rejects(sut.connectors.manual('read', { ...input, arguments: { id: '../../private' } }))
+  assert.equal(sut.calls.length, 0)
+  const current = await sut.allow()
+  const provider = sut.connectors.provider(sut.connector)
+  provider.saveTokens({ access_token: 'fixture-secret', token_type: 'Bearer' })
+  const state = provider.state()
+  await assert.rejects(sut.connectors.manual('disconnect', { id: input.id, revision: current.revision }), /Unexpected connection fields/)
+  await sut.connectors.manual('disconnect', { id: input.id })
+  assert.deepEqual(sut.store.get('credentials', input.id), { id: input.id })
+  await assert.rejects(sut.connectors.callback(input.id, state, 'fixture-code'), /invalid or expired/)
+  await assert.rejects(sut.connectors.manual('read', current))
+  assert.equal(JSON.stringify(sut.store.list('connectors')).includes('fixture-secret'), false)
+})
+
+test('late generic discovery cannot restore a revoked connection', async t => {
+  const sut = makeManualSut(t)
+  let release
+  sut.connectors.manualUse = () => new Promise(resolve => { release = resolve })
+  const pending = sut.verify()
+  await sut.connectors.manual('disconnect', { id: sut.connector.id })
+  release({ status: 'connected', tools: [], catalogDigest: 'stale' })
+  await assert.rejects(pending)
+  assert.equal(sut.store.get('connectors', sut.connector.id).connection.status, 'not_verified')
+  assert.equal(sut.connectors.connecting.size, 0)
+})
 
 test('provider write tools cannot be selected for connector reads', async t => {
   const sut = makeSut(t)

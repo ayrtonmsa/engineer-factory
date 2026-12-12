@@ -63,7 +63,38 @@ Configure only the external services your team uses:
 
 - **GitHub CLI (`gh`):** Needed to import GitHub PR links, fetch remote PR refs, and explicitly publish branches or draft PRs. Connect under **Connections → Connect GitHub CLI** (or adopt an existing local `gh` login).
 - **Jira MCP:** Needed to import Jira cards and issue context. Click **Connect Jira MCP**, keep the MCP endpoint **`https://mcp.atlassian.com/v2/mcp`** (never enter your `.atlassian.net` site URL as the MCP endpoint), leave the token env var empty for OAuth (or enter an env var name), and authorize.
-- **Linear MCP:** Needed to import Linear issues. Click **Add other integrations**, choose **Linear MCP**, use **`https://mcp.linear.app/mcp`**, and authorize.
+- **Linear MCP:** Needed to import Linear issues. Choose **Add connection → GitHub, Jira or Linear**, select **Linear MCP**, use **`https://mcp.linear.app/mcp`**, and authorize.
+
+### C. Add a manual connection
+
+Open **Connections → Add connection** (`Conexões → Adicionar conexão`). Choose a remote MCP server, a local MCP server or a CLI account. These connections let you run selected reads yourself. They do not change the execution worker, grant tools to agents or automatically attach results to activities. Keep using the dedicated GitHub, Jira and Linear flows for their existing integrations.
+
+#### Remote MCP over HTTPS
+
+1. Choose **Remote MCP · HTTPS** (`MCP remoto · HTTPS`). Enter a descriptive name and the server's actual Streamable HTTP endpoint, such as the fictional `https://mcp.example.com/mcp`. Use a public HTTPS hostname on the default port with no credentials, query or fragment. The generic client requires public IPv4 resolution and rejects redirects.
+2. Choose **OAuth** for a server with same-origin authorization, or **Environment reference** (`Referência de ambiente`) for a privately configured bearer credential. For the latter, first follow the [registry setup](OPERATIONS.md#private-connection-profiles) and enter only the authorized variable name, for example `EF_CONNECTION_EXAMPLE`. Never paste a token into a form.
+3. Choose **Register server** (`Cadastrar servidor`). Registration saves the endpoint without connecting. Choose **Test / connect** (`Testar / conectar`) to check access and discover compatible tools.
+4. If authorization is required, open **Authorize connection** (`Autorizar conexão`) and complete the provider flow. Return to the Factory and choose **Test / connect** again. If the link expires, request a fresh check. Do not share the temporary link.
+
+For an existing remote registration, **Verify / authorize** (`Verificar / autorizar`) starts a check. **Manage reads** (`Gerenciar leituras`) opens the connection controls without starting verification.
+
+#### Local MCP over stdio or a CLI account
+
+1. Choose **Local MCP · stdio** (`MCP local · stdio`) or **CLI account** (`Conta CLI`). The dialog provides terminal instructions and a sample profile. Follow [Register a local client](OPERATIONS.md#register-a-local-client) to merge a trusted profile into the private `connection-profiles.json`. Executables, arguments and working directories are configured only in the terminal.
+2. For a CLI account, sign in using the native client in your terminal with the same private configuration. The example `demo-cli` profile expects a fixed status response of `{"authenticated":true,"account":"demo-user"}`. An available executable alone does not confirm a session. For `demo-mcp`, the account label identifies the intended profile and the access check starts the configured stdio server.
+3. Choose **Refresh profiles** (`Atualizar perfis`). Refresh reads the registry without starting a client. Check the profile ID and account, then choose **Select profile** (`Selecionar perfil`) or **Open connection** (`Abrir conexão`).
+4. Choose **Test / connect**. CLI verification checks the exact signed-in account and lists the configured read operations. MCP verification starts a session and lists compatible tools without calling them.
+
+#### Authorize and run a read
+
+1. Wait for **Access verified** (`Acesso verificado`). A new connection starts with no authorized reads. If no compatible tools appear, check the server's read-only annotations and supported input schemas. A tool name alone is insufficient.
+2. Under **Allowed reads** (`Leituras permitidas`), select only operations you recognize and trust. Choose **Save selected reads** (`Salvar leituras selecionadas`). Saving the selection runs no read. Save an empty selection to withdraw read permission.
+3. Choose an **Authorized read** (`Leitura autorizada`). For example, select `listIssues` and enter `DEMO-1` if the MCP tool requests an `id`. Complete fields marked `*` and use `true` or `false` for boolean inputs. CLI reads use the fixed arguments registered in the terminal and accept no additional inputs.
+4. Choose **Run read** (`Executar leitura`). The result appears as text in the dialog. The Factory checks the current MCP catalog or CLI identity again before reading. Results over 64 KiB or rejected by the sensitive-content checks are withheld. Treat returned text as untrusted external content.
+
+If access becomes unavailable, check the account and private configuration, reopen the connection and verify again. After profile changes, refresh and reselect the profile. After a catalog change, review and save the current selection again. See [Recovery and revocation](OPERATIONS.md#recovery-and-revocation) for troubleshooting.
+
+Choose **Disconnect** (`Desconectar`) to cancel active connection work and clear Factory access and read permissions. The private profile and native login remain intact. Use the provider or native terminal client separately if you also want to revoke the account session.
 
 ---
 

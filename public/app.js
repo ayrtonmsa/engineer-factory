@@ -3222,7 +3222,147 @@ function runtimeCard(){
   })
   return append(section,check,results)
 }
+const connectionText=(pt,en)=>locale==='en'?en:pt
+function addConnection(){
+  const t=connectionText,body=modal(t('Adicionar conexão','Add connection'))
+  append(body,el('p',t('Escolha o tipo de integração. Nenhuma ferramenta será executada ao cadastrar ou descobrir uma conexão.','Choose a connection type. Registering or discovering a connection runs no tools.')),
+    button(t('MCP remoto · HTTPS','Remote MCP · HTTPS'),remoteConnection),
+    button(t('MCP local · stdio','Local MCP · stdio'),()=>localProfiles('stdio'),'quiet'),
+    button(t('Conta CLI','CLI account'),()=>localProfiles('cli'),'quiet'),
+    button(t('GitHub, Jira ou Linear','GitHub, Jira or Linear'),()=>connectorForm('github'),'quiet'))
+}
+const connectionVariable=/^EF_CONNECTION_[A-Z][A-Z0-9_]{0,63}$/
+function rebindConnection(connection){
+  const t=connectionText,body=modal(t('Recuperar conexão · ','Recover connection · ')+connection.name)
+  append(body,el('p',connection.endpoint,'path'),el('p',t('Cadastre uma variável EF_CONNECTION_* para este endpoint em bindings no arquivo privado connection-profiles.json. Informe somente o nome, nunca o valor.','Register an EF_CONNECTION_* variable for this endpoint in bindings in the private connection-profiles.json. Enter only the name, never the value.')),el('p',t('O mapeamento de tarefas será mantido. A troca remove as autorizações anteriores. Verifique a conexão e selecione as leituras novamente.','The task mapping will be kept. Replacing the reference clears previous authorizations. Verify the connection and select reads again.')))
+  const tokenEnv=field(body,t('Nome da variável autorizada','Authorized variable name'),'tokenEnv')
+  tokenEnv.placeholder='EF_CONNECTION_EXAMPLE'
+  body.append(button(t('Substituir referência','Replace reference'),async()=>{
+    if(!connectionVariable.test(tokenEnv.value))invalid(t('Use somente o nome da variável autorizada.','Use only the authorized variable name.'),tokenEnv)
+    await api('connector.rebind',{id:connection.id,revision:connection.revision??null,tokenEnv:tokenEnv.value})
+    await refresh()
+    notice(t('Referência substituída. Verifique a conexão e selecione as leituras novamente.','Reference replaced. Verify the connection and select reads again.'))
+  }))
+}
+function remoteConnection(){
+  const t=connectionText,body=modal(t('Adicionar MCP remoto','Add remote MCP'))
+  body.append(el('p',t('Informe o endpoint Streamable HTTP do servidor escolhido. Use HTTPS público, sem credenciais ou parâmetros. OAuth requer a mesma origem do servidor.','Enter the chosen Streamable HTTP endpoint. Use public HTTPS without credentials or query parameters. OAuth requires the server origin.')))
+  const name=field(body,t('Nome','Name'),'name'),endpoint=field(body,'Endpoint HTTPS','endpoint')
+  endpoint.placeholder='https://mcp.example.com/mcp'
+  const auth=select(body,t('Autorização','Authorization'),[{id:'oauth',label:'OAuth'},{id:'env',label:t('Referência de ambiente','Environment reference')}])
+  const tokenEnv=field(body,t('Nome da variável autorizada','Authorized variable name'),'tokenEnv')
+  tokenEnv.placeholder='EF_CONNECTION_EXAMPLE'
+  const help=el('p',t('Cadastre a referência em bindings no arquivo privado connection-profiles.json e defina a variável no ambiente da Factory. Nunca cole o valor aqui.','Add the reference to bindings in the private connection-profiles.json and set the variable in the Factory environment. Never paste the value here.'))
+  const sample=el('pre',JSON.stringify({version:1,profiles:[],bindings:[{endpoint:'https://mcp.example.com/mcp',tokenEnv:'EF_CONNECTION_EXAMPLE'}]},null,2))
+  append(body,help,sample)
+  auth.onchange=()=>{tokenEnv.parentElement.hidden=help.hidden=sample.hidden=auth.value!=='env';tokenEnv.value=''};auth.onchange()
+  body.append(button(t('Cadastrar servidor','Register server'),async()=>{
+    if(!endpoint.value.trim())invalid(t('Informe o endpoint HTTPS.','Enter the HTTPS endpoint.'),endpoint)
+    if(auth.value==='env'&&!connectionVariable.test(tokenEnv.value))invalid(t('Use somente o nome da variável autorizada.','Use only the authorized variable name.'),tokenEnv)
+    const saved=await api('connector.save',{kind:'mcp',name:name.value.trim(),endpoint:endpoint.value.trim(),...(auth.value==='env'?{tokenEnv:tokenEnv.value}:{})})
+    await refresh(false);manualConnection(saved)
+  }))
+}
+function localProfiles(kind){
+  const t=connectionText,body=modal(kind==='cli'?t('Contas CLI','CLI accounts'):t('Servidores MCP locais','Local MCP servers'))
+  const example={id:'demo',kind,account:'demo-user',executable:kind==='cli'?'/opt/example/bin/account-client':'/opt/example/bin/mcp-server',args:[],cwd:'demo',env:[],...(kind==='cli'?{status:['auth','status','--json'],reads:[{name:'listIssues',args:['issues','list','--json']}]}:{})}
+  body.append(el('p',t('No terminal, abra a pasta privada de dados já inicializada da Factory. Use apenas um executável confiável, fora dos projetos, com caminho absoluto sem links simbólicos. Mescle o exemplo ao registro existente e preserve os outros perfis.','In your terminal, open the initialized private Factory data directory. Use a trusted absolute executable outside projects without symbolic links. Merge the example into the existing registry and preserve other profiles.')))
+  body.append(el('pre','umask 077\nmkdir -p connection-work/demo\nchmod 700 connection-work connection-work/demo\n${EDITOR:-vi} connection-profiles.json\nchmod 600 connection-profiles.json'))
+  body.append(el('pre',JSON.stringify({version:1,profiles:[example],bindings:[]},null,2)))
+  body.append(el('p',t('Adapte os exemplos no terminal. Use somente nomes EF_CONNECTION_* na lista env. O navegador nunca recebe executáveis ou argumentos do registro.','Adapt the examples in your terminal. Only EF_CONNECTION_* names are allowed in env. Executables and registry arguments stay out of the browser.')))
+  if(kind==='cli')body.append(el('p',t('Faça login com o comando nativo do cliente no terminal, usando a mesma configuração privada. Exemplo fictício: account-client auth login. O status fixo deve retornar JSON com authenticated igual a true e account igual à conta cadastrada. A instalação sozinha não confirma a sessão.','Sign in using the native client in your terminal with the same private configuration. Fictional example: account-client auth login. The fixed status command must return JSON with authenticated set to true and account matching the registered account. Installation alone does not verify a session.')))
+  const list=el('div');let sequence=0
+  const load=async()=>{
+    const current=++sequence;list.replaceChildren(el('p',t('Consultando registro…','Reading registry…')))
+    let profiles
+    try{profiles=await api('connector.profiles')}catch(error){if(error instanceof ObsoleteResponse)throw error;if(current===sequence)list.replaceChildren(el('p',t('Registro inválido. Confira o JSON, o proprietário, os caminhos e as permissões privadas.','Invalid registry. Check JSON, ownership, paths and private permissions.'),'error'));return}
+    if(current!==sequence)return
+    const items=profiles.filter(item=>item.kind===kind);list.replaceChildren()
+    if(!items.length)list.append(el('p',t('Nenhum perfil disponível. Cadastre um perfil no terminal e atualize a lista.','No profiles available. Register one in your terminal and refresh.')))
+    for(const item of items){
+      const card=el('article',undefined,'card section'),label=item.profileId+' · '+item.account
+      append(card,el('h3',label),el('p',item.connection?manualStatus(item.connection.status):t('Executável disponível · conta não verificada','Executable available · account unverified')))
+      card.append(button(item.connection?t('Abrir conexão','Open connection'):t('Selecionar perfil','Select profile'),async()=>{
+        const connection=item.connection||await api('connector.select',{profileId:item.profileId,revision:item.revision})
+        if(current===sequence)manualConnection({...connection,kind,name:label,connection:{status:connection.status}})
+      }));list.append(card)
+    }
+  }
+  append(body,button(t('Atualizar perfis','Refresh profiles'),load),list)
+  return load()
+}
+function manualStatus(status){
+  const t=connectionText
+  return ({connected:t('Acesso verificado','Access verified'),authorization_required:t('Aguardando autorização','Awaiting authorization'),unavailable:t('Indisponível · verifique a conta e reconecte','Unavailable · verify the account and reconnect'),not_verified:t('Ainda não verificado','Not verified yet')})[status]||t('Verificação necessária','Verification required')
+}
+function manualConnection(connection){
+  const t=connectionText,body=modal(t('Conexão · ','Connection · ')+connection.name),local=connection.kind!=='mcp'
+  const status=el('p',manualStatus(connection.connection?.status)),panel=el('div')
+  let revision=connection.revision,sequence=0
+  const request=async(action,input={})=>{
+    const current=++sequence
+    try{
+      const value=await api('connector.'+action,{id:connection.id,...(action==='disconnect'&&!local?{}:{revision}),...input})
+      if(current!==sequence)return null
+      if(value.revision)revision=value.revision
+      if(!local&&action!=='read')await refresh(false)
+      return current===sequence?value:null
+    }catch(error){
+      if(error instanceof ObsoleteResponse)throw error
+      if(current===sequence){status.textContent=t('Falha na conexão. Confira a configuração e reabra a conexão para verificar novamente.','Connection failed. Check the configuration and reopen the connection to verify again.');panel.replaceChildren();if(!local)await refresh(false)}
+      return null
+    }
+  }
+  const reads=(tools,selected)=>{
+    panel.replaceChildren()
+    if(!selected.length){panel.append(el('p',t('Nenhuma leitura autorizada.','No reads authorized.')));return}
+    const tool=select(panel,t('Leitura autorizada','Authorized read'),selected.map(id=>({id,label:id}))),form=el('div'),output=el('pre')
+    const render=()=>{
+      sequence++;form.replaceChildren();output.textContent=''
+      const selectedTool=tools.find(item=>item.name===tool.value),inputs=[]
+      for(const item of selectedTool?.parameters||[]){
+        const node=field(form,item.name+(item.required?' *':''),item.name,'',item.type==='integer'?'number':'text')
+        if(item.type==='boolean')node.placeholder='true / false'
+        inputs.push({item,node})
+      }
+      form.append(button(t('Executar leitura','Run read'),async()=>{
+        const args={}
+        for(const {item,node} of inputs){
+          if(!node.value){if(item.required)invalid(t('Preencha este campo.','Complete this field.'),node);continue}
+          if(item.type==='boolean'&&!['true','false'].includes(node.value))invalid(t('Use true ou false.','Use true or false.'),node)
+          args[item.name]=item.type==='integer'?Number(node.value):item.type==='boolean'?node.value==='true':node.value
+        }
+        output.textContent=''
+        const result=await request('read',{tool:tool.value,...(connection.kind==='cli'?{}:{arguments:args})})
+        if(result)output.textContent=result.text
+      }))
+    }
+    tool.onchange=render;append(panel,form,output);render()
+  }
+  const verify=async()=>{
+    panel.replaceChildren();status.textContent=t('Verificando acesso e descobrindo leituras…','Verifying access and discovering reads…')
+    const result=await request('connect');if(!result)return
+    status.textContent=manualStatus(result.status)
+    if(result.status==='authorization_required'){
+      const link=el('a',t('Autorizar conexão','Authorize connection'),'button');link.href=result.authorizationUrl;link.target='_blank';link.rel='noopener noreferrer'
+      append(panel,el('p',t('Abra o provedor e volte para verificar o acesso.','Open the provider and return to verify access.')),link);return
+    }
+    const tools=result.tools||[]
+    if(!tools.length){panel.append(el('p',t('Nenhuma leitura compatível foi descoberta.','No compatible reads were discovered.')));return}
+    panel.append(el('p',t('Autorize somente leituras conhecidas de servidores confiáveis. Descoberta e autorização não executam ferramentas.','Authorize only known reads from trusted servers. Discovery and authorization do not execute tools.')))
+    const allowed=choices(panel,t('Leituras permitidas','Allowed reads'),tools.map(tool=>({id:tool.name,label:tool.name})),result.readTools||[])
+    panel.append(button(t('Salvar leituras selecionadas','Save selected reads'),async()=>{
+      const saved=await request('tools',{readTools:allowed()});if(saved)reads(tools,saved.readTools)
+    }))
+  }
+  append(body,status,button(t('Testar / conectar','Test / connect'),verify),button(t('Desconectar','Disconnect'),async()=>{
+    const result=await request('disconnect');if(!result)return
+    if(local)await localProfiles(connection.kind);else{dialog.close();await refresh()}
+  },'quiet'),panel)
+  return verify
+}
 function connectionsPage(){
+  view.append(button(connectionText('Adicionar conexão','Add connection'),addConnection),button(connectionText('Perfis MCP locais','Local MCP profiles'),()=>localProfiles('stdio'),'quiet'),button(connectionText('Contas CLI','CLI accounts'),()=>localProfiles('cli'),'quiet'))
   view.append(runtimeCard())
   const section=append(el('section',undefined,'card'),el('h2','Executor da Factory'))
   const saved=data.factoryRouting
@@ -3358,16 +3498,21 @@ function connectionsPage(){
   for(const [service,label,kind] of [['codex','Codex','codex'],['github','GitHub CLI','github']]){
     actions.append(settings[service].mode==='local'?button('Usar conexão própria · '+label,async()=>{await api('local.select',{service,mode:'isolated'});await refresh()},'quiet'):button(((data.connectionStatus?.[service]?.status||data.auth[service]||'login_required')==='login_required'?'Conectar ':'Reconectar ')+label,()=>login(kind),service==='codex'?'':'quiet'))
   }
-  append(actions,button(data.connectors.some(c=>c.kind==='jira')?'Adicionar outra conexão Jira':'Conectar Jira MCP',()=>connectorForm('jira'),'quiet'),button('Adicionar outras integrações',()=>connectorForm('mcp'),'quiet'));ownBody.append(actions)
+  append(actions,button(data.connectors.some(c=>c.kind==='jira')?'Adicionar outra conexão Jira':'Conectar Jira MCP',()=>connectorForm('jira'),'quiet'),button('Adicionar outras integrações',addConnection,'quiet'));ownBody.append(actions)
   const updateChoice=()=>{ownBody.hidden=!ownRadio.checked;localBody.hidden=!localRadio.checked;own.classList.toggle('selected',ownRadio.checked);local.classList.toggle('selected',localRadio.checked)}
   ownRadio.onchange=()=>{connectionModeChoice='isolated';updateChoice()};localRadio.onchange=()=>{connectionModeChoice='local';updateChoice()};updateChoice()
   options.append(el('p','Escolher uma opção mostra seus controles. As conexões ativas só mudam quando você confirma a ação de cada serviço.','muted connection-choice-note'))
   if(data.connectors.length)view.append(el('h2','Integrações cadastradas','section'))
-  data.connectors.forEach(connector=>{const card=el('article',undefined,'card section');append(card,el('h3',connector.name),el('p',connector.endpoint||'GitHub CLI'),el('p',connectionLabel(connector.connection)),append(el('div',undefined,'actions'),button('Verificar / autorizar',()=>configureConnection(connector)),button('Ler tarefa',()=>readItem(connector),'quiet')));view.append(card)})
+  data.connectors.forEach(connector=>{
+    const card=el('article',undefined,'card section'),manual=connector.kind==='mcp'
+    append(card,el('h3',connector.name),el('p',connector.endpoint||'GitHub CLI'),el('p',manual?manualStatus(connector.connection?.status):connectionLabel(connector.connection)),append(el('div',undefined,'actions'),button(connectionText('Verificar / autorizar','Verify / authorize'),()=>manual?manualConnection(connector)():configureConnection(connector)),manual?button(connectionText('Gerenciar leituras','Manage reads'),()=>manualConnection(connector),'quiet'):button('Ler tarefa',()=>readItem(connector),'quiet')))
+    if(manual&&connector.tokenEnv&&!connectionVariable.test(connector.tokenEnv))card.append(button(connectionText('Recuperar referência de ambiente','Recover environment reference'),()=>rebindConnection(connector),'quiet'))
+    view.append(card)
+  })
   view.append(el('h2','Recursos opcionais','section'));decisionsCard()
 }
 
-function connectorForm(service='github'){const body=modal(service==='jira'?'Cadastrar Jira MCP':'Adicionar integração');const kind=select(body,'Serviço',[{id:'github',label:'GitHub CLI'},{id:'jira',label:'Jira MCP'},{id:'linear',label:'Linear MCP'},{id:'mcp',label:'Outro MCP'}],service);const name=field(body,'Nome','name',service==='jira'?'Jira MCP':''),endpoint=field(body,'Endpoint MCP HTTPS (não é o link do site Jira)','endpoint',service==='jira'?'https://mcp.atlassian.com/v2/mcp':''),tokenEnv=field(body,'Variável de token (opcional; vazio usa OAuth)','tokenEnv');append(body,button('Adicionar',async()=>{await api('connector.save',{kind:kind.value,name:name.value,endpoint:endpoint.value,tokenEnv:tokenEnv.value});dialog.close();await refresh()}))}
+function connectorForm(service='github'){const body=modal(service==='jira'?'Cadastrar Jira MCP':'Adicionar integração');const kind=select(body,'Serviço',[{id:'github',label:'GitHub CLI'},{id:'jira',label:'Jira MCP'},{id:'linear',label:'Linear MCP'}],service);const name=field(body,'Nome','name',service==='jira'?'Jira MCP':''),endpoint=field(body,'Endpoint MCP HTTPS (não é o link do site Jira)','endpoint',service==='jira'?'https://mcp.atlassian.com/v2/mcp':''),tokenEnv=field(body,'Variável de token (opcional; vazio usa OAuth)','tokenEnv');append(body,button('Adicionar',async()=>{await api('connector.save',{kind:kind.value,name:name.value,endpoint:endpoint.value,tokenEnv:tokenEnv.value});dialog.close();await refresh()}))}
 function readItem(connector){if(connector.kind==='jira'&&connector.jiraSite)return readJira(connector);const body=modal('Ler tarefa · '+connector.name);const url=field(body,'Link da tarefa','url');const tool=select(body,'Ferramenta MCP (GitHub ignora)',connector.readTools.map(id=>({id,label:id})));const args=field(body,'Argumentos JSON da ferramenta','args','{}','textarea');append(body,button('Consultar',async()=>{const result=await api('connector.read',{id:connector.id,url:url.value,tool:tool.value,arguments:JSON.parse(args.value),includeReviews:true});code(body,'Conteúdo recebido',result);if(result.status!=='authorization_required'){body.append(button('Usar como objetivo',()=>taskForm({title:result.title||'Tarefa importada',goal:JSON.stringify(result,null,2)})));body.append(button('Registrar como feedback',()=>feedbackForm({origin:'manual',text:JSON.stringify(result,null,2),evidence:url.value}),'quiet'))}}))}
 async function login(kind){
   await api('auth.start',{kind});const body=modal('Conectar '+kind),status=el('p','Aguardando autorização…'),instructions=el('div'),output=el('pre','Iniciando autenticação…');append(body,status,instructions,output)

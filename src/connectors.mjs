@@ -3,10 +3,67 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { assert, id, now } from './files.mjs'
+import { assert, digest, id, now } from './files.mjs'
+import { request as httpsRequest } from 'node:https'
+import { lookup } from 'node:dns/promises'
+import { Readable } from 'node:stream'
+import { boundVariable, endpointUrl, fields, isConnectionVariableName } from './connection-profiles.mjs'
+import { LocalConnections, discover, invokeRead, publicTools, validReadSelection } from './local-connections.mjs'
 import { join } from 'node:path'
 
 const execute = promisify(execFile)
+
+function publicAddress(address) {
+  const [a, b, c] = address.split('.').map(Number)
+  return a > 0 && a < 224 && a !== 10 && a !== 127 && !(a === 100 && b >= 64 && b <= 127) && !(a === 169 && b === 254) && !(a === 172 && b >= 16 && b <= 31) && !(a === 192 && (b === 168 || b === 0 || b === 88 && c === 99)) && !(a === 198 && (b === 18 || b === 19 || b === 51 && c === 100)) && !(a === 203 && b === 0 && c === 113)
+}
+
+// Validate DNS answers and connect to the exact checked address while preserving TLS identity.
+async function publicHost(hostname, signal) {
+  signal.throwIfAborted()
+  const addresses = await Promise.race([lookup(hostname, { family: 4, all: true }), new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('Connection expired.')), { once: true }))])
+  signal.throwIfAborted()
+  assert(addresses.length && addresses.every(item => publicAddress(item.address)), 'Private network destinations are unavailable.')
+  return addresses[0].address
+}
+
+function remoteFetch(endpoint, signal) {
+  const origin = endpointUrl(endpoint).origin
+  let remaining = 1024 * 1024, count = 0
+  return async (target, init = {}) => {
+    const url = new URL(target)
+    assert(++count <= 32 && url.origin === origin && url.protocol === 'https:' && !url.username && !url.password && !url.hash, 'Unapproved MCP or OAuth destination.')
+    const combined = init.signal ? AbortSignal.any([signal, init.signal]) : signal
+    const address = await publicHost(url.hostname, combined)
+    const headers = new Headers(init.headers)
+    assert(!headers.has('host') && !headers.has('cookie') && !headers.has('proxy-authorization'), 'Unsupported request headers.')
+    const body = init.body instanceof URLSearchParams ? init.body.toString() : init.body
+    assert(body == null || typeof body === 'string' && Buffer.byteLength(body) <= 128 * 1024, 'Unsupported request body.')
+    if (init.body instanceof URLSearchParams && !headers.has('content-type')) headers.set('content-type', 'application/x-www-form-urlencoded')
+    return new Promise((resolve, reject) => {
+      const request = httpsRequest(url, { agent: false, family: 4, signal: combined, method: init.method || 'GET', headers: Object.fromEntries(headers), lookup: (_host, _options, callback) => callback(null, address, 4) }, response => {
+        const status = response.statusCode
+        if (status >= 300 && status < 400 || Number(response.headers['content-length']) > remaining || response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') {
+          response.destroy(); reject(new Error('Redirect or oversized MCP response.')); return
+        }
+        const output = Readable.from((async function * () {
+          for await (const chunk of response) {
+            remaining -= chunk.length
+            if (remaining < 0) { response.destroy(); throw new Error('MCP response too large.') }
+            yield chunk
+          }
+        })())
+        try {
+          const empty = [204, 205, 304].includes(status)
+          if (empty) response.resume()
+          resolve(new Response(empty ? null : Readable.toWeb(output), { status, headers: response.headers }))
+        } catch (error) { response.destroy(); reject(error) }
+      })
+      request.on('error', reject)
+      request.end(body ?? undefined)
+    })
+  }
+}
 const timedFetch = (url, init = {}) => fetch(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000) })
 function githubEnvironment(root) {
   const env = { ...process.env, GH_CONFIG_DIR: join(root, 'github') }
@@ -58,8 +115,44 @@ function prose(value) {
 }
 
 export class Connectors {
-  constructor(store, origin, local = null, run = execute) { this.run = run; this.local = local; this.store = store; this.origin = origin; this.connecting = new Set() }
-  save(input) {
+  constructor(store, origin, local = null, run = execute) {
+    this.run = run; this.local = local; this.store = store; this.origin = origin; this.connecting = new Set()
+    this.active = new Map()
+    this.profiles = new LocalConnections(store, this.active)
+    this.closed = false
+  }
+  close() {
+    this.closed = true
+    for (const controller of this.active.values()) controller.abort()
+  }
+  async bounded(key, operation) {
+    assert(!this.closed && !this.connecting.has(key) && this.active.size < 4, 'Connection is busy or unavailable.')
+    const controller = new AbortController()
+    this.active.set(key, controller); this.connecting.add(key)
+    const timer = setTimeout(() => controller.abort(), 20000)
+    try { return await operation(controller.signal) }
+    finally { clearTimeout(timer); controller.abort(); this.active.delete(key); this.connecting.delete(key) }
+  }
+  record(key) {
+    assert(typeof key === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(key), 'Invalid connector identifier.')
+    const record = this.store.list('connectors').find(item => item.id === key)
+    assert(record, 'Unknown connector.')
+    return record
+  }
+  save(input, trustedReference = false) {
+    fields(input, ['kind', 'name', 'endpoint', 'tokenEnv', 'readTools'])
+    if (input.kind === 'mcp') {
+      const endpoint = endpointUrl(input.endpoint).href
+      assert(input.readTools === undefined, 'Discover and select reads after connecting.')
+      const name = input.name || new URL(endpoint).hostname
+      assert(typeof name === 'string' && /^[\p{L}\p{N} ._-]{1,80}$/u.test(name) && !/(?:bearer|secret|password|token|api[_-]?key)/i.test(name), 'Invalid connection name.')
+      const tokenEnv = input.tokenEnv ? boundVariable(this.store, endpoint, input.tokenEnv) : null
+      return this.store.put('connectors', { id: id(), kind: 'mcp', name, endpoint, tokenEnv, readTools: [], taskTool: null, taskArguments: {}, createdAt: now(), revision: id(), connection: { status: 'not_verified' } })
+    }
+    if (input.tokenEnv && !trustedReference) {
+      const destination = input.endpoint || (input.kind === 'jira' ? 'https://mcp.atlassian.com/v2/mcp' : 'https://mcp.linear.app/mcp')
+      boundVariable(this.store, destination, input.tokenEnv)
+    }
     assert(['github', 'jira', 'linear', 'mcp'].includes(input.kind), 'Unsupported connector kind.')
     const endpoint = input.kind === 'github' ? null : input.endpoint || (input.kind === 'jira' ? 'https://mcp.atlassian.com/v2/mcp' : 'https://mcp.linear.app/mcp')
     if (endpoint) {
@@ -74,10 +167,10 @@ export class Connectors {
     const value = { id: id(), kind: input.kind, name: String(input.name || input.kind), endpoint, readTools, taskTool: null, taskArguments: {}, tokenEnv: input.tokenEnv || null, createdAt: now() }
     return this.store.put('connectors', value)
   }
-  provider(connector) {
+  provider(connector, signal) {
     let secret
     try { secret = this.store.get('credentials', connector.id) } catch (error) { if (error.code !== 'ENOENT') throw error; secret = { id: connector.id } }
-    const persist = () => this.store.put('credentials', secret)
+    const persist = () => { signal?.throwIfAborted(); return this.store.put('credentials', secret) }
     const callback = this.origin + '/oauth/callback/' + connector.id
     return {
       redirectUrl: callback,
@@ -87,7 +180,13 @@ export class Connectors {
       saveClientInformation: client => { secret.client = client; persist() },
       tokens: () => secret.tokens,
       saveTokens: tokens => { secret.tokens = tokens; persist() },
-      redirectToAuthorization: url => { secret.authorizationUrl = url.toString(); persist() },
+      redirectToAuthorization: async url => {
+        if (connector.kind === 'mcp') {
+          assert(signal && url.protocol === 'https:' && url.origin === endpointUrl(connector.endpoint).origin && !url.username && !url.password && !url.hash && url.href.length <= 4096 && url.searchParams.get('state') === secret.state && url.searchParams.get('redirect_uri') === callback && !['access_token', 'client_secret', 'refresh_token'].some(key => url.searchParams.has(key)), 'Invalid OAuth destination.')
+          await publicHost(url.hostname, signal)
+        }
+        secret.authorizationUrl = url.toString(); persist()
+      },
       saveCodeVerifier: verifier => { secret.verifier = verifier; persist() },
       codeVerifier: () => { assert(secret.verifier, 'Missing OAuth verifier. Reconnect.'); return secret.verifier },
       invalidateCredentials: scope => {
@@ -96,12 +195,129 @@ export class Connectors {
       },
     }
   }
-  transport(connector) {
+  transport(connector, signal) {
+    if (connector.kind === 'mcp') {
+      assert(signal, 'Use an explicit manual MCP operation.')
+      const endpoint = endpointUrl(connector.endpoint)
+      const fetch = remoteFetch(endpoint.href, signal)
+      if (connector.tokenEnv) {
+        const token = process.env[boundVariable(this.store, endpoint.href, connector.tokenEnv)]
+        assert(token && token.length <= 8192 && !/[\r\n]/.test(token), 'Missing environment reference.')
+        return new StreamableHTTPClientTransport(endpoint, { fetch, requestInit: { headers: { Authorization: 'Bearer ' + token } } })
+      }
+      return new StreamableHTTPClientTransport(endpoint, { fetch, authProvider: this.provider(connector, signal) })
+    }
     const token = connector.tokenEnv ? process.env[connector.tokenEnv] : null
     assert(!connector.tokenEnv || token, 'Configured token environment variable is missing.')
     return new StreamableHTTPClientTransport(new URL(connector.endpoint), token
       ? { fetch: timedFetch, requestInit: { headers: { Authorization: 'Bearer ' + token } } }
       : { fetch: timedFetch, authProvider: this.provider(connector) })
+  }
+  async manualUse(connector, signal, operation, authorize = false) {
+    const transport = this.transport(connector, signal)
+    const client = new Client({ name: 'engineer-factory', version: '0.1.0' })
+    const cancel = () => { void transport.close().catch(() => {}) }
+    signal.addEventListener('abort', cancel, { once: true })
+    let initialized = false
+    try {
+      await client.connect(transport, { signal, timeout: 12000 }); initialized = true
+      return await operation(client)
+    } catch {
+      signal.throwIfAborted()
+      if (authorize && !initialized && !connector.tokenEnv) {
+        let secret
+        try { secret = this.store.get('credentials', connector.id) } catch {}
+        if (secret?.state && secret.authorizationUrl && Date.now() - secret.stateAt < 600000) {
+          const url = new URL(secret.authorizationUrl)
+          assert(url.origin === endpointUrl(connector.endpoint).origin && url.searchParams.get('state') === secret.state, 'Invalid authorization request.')
+          return { status: 'authorization_required', authorizationUrl: url.href }
+        }
+      }
+      throw new Error('MCP connection failed.')
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      await client.close().catch(() => {})
+      await transport.close().catch(() => {})
+    }
+  }
+  async manual(action, input, taskUrls) {
+    const key = input?.id
+    assert(typeof key === 'string', 'Invalid connection.')
+    const local = key.startsWith('local_')
+    const allowed = { connect: ['id', 'revision'], tools: ['id', 'revision', 'readTools'], read: ['id', 'revision', 'tool', 'arguments'], disconnect: local ? ['id', 'revision'] : ['id'], rebind: ['id', 'revision', 'tokenEnv'] }
+    fields(input, allowed[action])
+    if (local) {
+      assert(action !== 'rebind', 'Select a legacy remote MCP connection.')
+      if (action === 'disconnect') return this.profiles.disconnect(key, input.revision)
+      return this.bounded(key, signal => this.profiles.perform(action, input, signal))
+    }
+    const connector = this.record(key)
+    assert(connector.kind === 'mcp', 'Select a manual MCP connection.')
+    const reset = status => ({ ...connector, revision: id(), readTools: [], catalog: [], catalogDigest: null, connection: { status, checkedAt: now() } })
+    if (action === 'rebind') {
+      assert(input.revision === (connector.revision ?? null), 'The connection changed. Refresh and retry.')
+      assert(typeof connector.tokenEnv === 'string' && connector.tokenEnv && !isConnectionVariableName(connector.tokenEnv), 'Select a legacy MCP environment reference.')
+      return this.bounded(key, () => {
+        const tokenEnv = boundVariable(this.store, connector.endpoint, input.tokenEnv)
+        this.provider(connector).invalidateCredentials('all')
+        const saved = this.store.put('connectors', { ...reset('not_verified'), tokenEnv })
+        return { status: 'not_verified', revision: saved.revision, readTools: [] }
+      })
+    }
+    if (action === 'disconnect') {
+      this.active.get(key)?.abort()
+      this.provider(connector).invalidateCredentials('all')
+      this.store.put('connectors', reset('not_verified'))
+      return { status: 'not_verified' }
+    }
+    assert(input.revision === connector.revision, 'The connection changed. Refresh and retry.')
+    return this.bounded(key, async signal => {
+      if (action === 'tools') {
+        assert(connector.connection?.status === 'connected' && connector.catalogDigest && validReadSelection(input.readTools, connector.catalog), 'Select verified reads from the latest catalog.')
+        const saved = this.store.put('connectors', { ...connector, revision: id(), readTools: input.readTools })
+        return { status: 'connected', revision: saved.revision, readTools: saved.readTools }
+      }
+      if (action === 'read') assert(connector.connection?.status === 'connected' && connector.catalogDigest && connector.readTools.includes(input.tool), 'Select a verified MCP read.')
+      try {
+        if (action === 'connect' && !connector.tokenEnv) {
+          let secret
+          try { secret = this.store.get('credentials', key) } catch (error) { if (error.code !== 'ENOENT') throw error }
+          if (secret?.state) { delete secret.state; delete secret.authorizationUrl; delete secret.verifier; this.store.put('credentials', secret) }
+        }
+        const result = await this.manualUse(connector, signal, async client => {
+          const tools = await discover(client, signal)
+          const catalogDigest = digest(tools)
+          signal.throwIfAborted()
+          assert(this.record(key).revision === connector.revision, 'Connection changed.')
+          if (action === 'read') {
+            assert(connector.catalogDigest === catalogDigest, 'The tool catalog changed.')
+            let secrets = []
+            if (connector.tokenEnv) secrets = [process.env[boundVariable(this.store, connector.endpoint, connector.tokenEnv)]]
+            else {
+              const tokens = this.provider(connector, signal).tokens()
+              secrets = [tokens?.access_token, tokens?.refresh_token]
+            }
+            const text = await invokeRead(client, tools, input, signal, secrets, taskUrls)
+            return { tool: input.tool, text, fetchedAt: now() }
+          }
+          return { status: 'connected', tools: publicTools(tools), catalogDigest }
+        }, action === 'connect')
+        signal.throwIfAborted()
+        assert(this.record(key).revision === connector.revision, 'Connection changed.')
+        if (action === 'read') return result
+        const saved = reset(result.status)
+        if (result.status === 'connected') {
+          saved.catalogDigest = result.catalogDigest
+          saved.catalog = result.tools.map(tool => tool.name)
+          if (connector.catalogDigest === saved.catalogDigest) saved.readTools = connector.readTools
+        }
+        this.store.put('connectors', saved)
+        return { ...result, revision: saved.revision, readTools: saved.readTools }
+      } catch {
+        if (this.record(key).revision === connector.revision) this.store.put('connectors', reset('unavailable'))
+        throw new Error('MCP verification or read failed. Check the endpoint, authorization and selected tools.')
+      }
+    })
   }
   async use(key, operation) {
     const connector = this.store.get('connectors', key)
@@ -132,8 +348,9 @@ export class Connectors {
     this.provider(connector).invalidateCredentials('all')
     return this.store.put('connectors', { ...connector, endpoint:'https://mcp.atlassian.com/v2/mcp', connection:{status:'not_verified'} })
   }
-  async connect(key) {
-    const connector = this.store.get('connectors', key)
+  async connect(key, revision) {
+    const connector = this.record(key)
+    if (connector.kind === 'mcp') return this.manual('connect', { id: key, revision })
     try {
       if(connector.kind === 'jira' && new URL(connector.endpoint).hostname.endsWith('.atlassian.net')) throw new Error('O endereço informado é um site Jira. Corrija para o endpoint MCP da Atlassian antes de autorizar.')
       const result = await this.probe(key)
@@ -179,13 +396,32 @@ export class Connectors {
   }
   async callback(key, state, code) {
     assert(!this.connecting.has(key), 'Connector is busy.')
-    const secret = this.store.get('credentials', key)
+    const connector = this.record(key)
+    let secret
+    try { secret = this.store.get('credentials', key) } catch { throw new Error('OAuth state is invalid or expired.') }
+    if (connector.kind === 'mcp') {
+      assert(!connector.tokenEnv && connector.connection?.status === 'authorization_required' && typeof state === 'string' && state && state === secret.state && typeof code === 'string' && code.length > 0 && code.length <= 4096 && Date.now() - secret.stateAt < 600000, 'OAuth state is invalid or expired.')
+      return this.bounded(key, async signal => {
+        delete secret.state; delete secret.authorizationUrl
+        this.store.put('credentials', secret)
+        let transport
+        try {
+          transport = this.transport(connector, signal)
+          await transport.finishAuth(code)
+          signal.throwIfAborted()
+          assert(this.record(key).revision === connector.revision, 'Connection changed.')
+          this.store.put('connectors', { ...connector, connection: { status: 'not_verified' } })
+          return { status: 'authorized' }
+        } catch { throw new Error('OAuth authorization failed. Reconnect and try again.') }
+        finally { await transport?.close().catch(() => {}) }
+      })
+    }
     assert(secret.state === state && state && Date.now() - secret.stateAt < 600_000 && code, 'OAuth state is invalid or expired.')
     delete secret.state; delete secret.authorizationUrl
     this.store.put('credentials', secret)
     const transport = this.transport(this.store.get('connectors', key))
     this.connecting.add(key)
-    try { await transport.finishAuth(code) } finally { try { await transport.close() } finally { this.connecting.delete(key) } }
+    try { await transport.finishAuth(code) } catch { throw new Error('OAuth authorization failed. Reconnect and try again.') } finally { try { await transport.close().catch(() => {}) } finally { this.connecting.delete(key) } }
     return { status: 'authorized' }
   }
   async read(key, input) {
@@ -219,6 +455,7 @@ export class Connectors {
       }
       return { provider: 'github', url: input.url, id: String(item.id), title: item.title, body: item.body, kind, pull, reviews, truncated, fetchedAt: now() }
     }
+    if (connector.kind === 'mcp') return this.manual('read', { ...input, id: key })
     assert(connector.readTools.includes(input.tool) && readName.test(input.tool), 'Select a configured read tool.')
     return this.use(key, async client => {
       const catalog = await toolCatalog(client)
@@ -330,7 +567,20 @@ export class Connectors {
     assert(connector.taskTool && connector.readTools.includes(connector.taskTool), 'Configure the connector task tool and argument template.')
     const substitute = value => typeof value === 'string' ? value.replaceAll('$url', url).replaceAll('$key', issueKey)
       : Array.isArray(value) ? value.map(substitute) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, val]) => [key, substitute(val)])) : value
-    const result = await this.read(key, { url, tool: connector.taskTool, arguments: substitute(connector.taskArguments) })
+    const args = substitute(connector.taskArguments)
+    if (connector.kind === 'mcp') {
+      const taskUrls = new Map()
+      for (const [name, template] of Object.entries(connector.taskArguments ?? {})) {
+        if (template === '$url') taskUrls.set(name, url)
+      }
+      if (taskUrls.size) {
+        assert(typeof url === 'string' && /^https:\/\//i.test(url) && !/[\u0000-\u001f\u007f]/.test(url), 'Invalid HTTPS task link.')
+        endpointUrl(url)
+      }
+      const response = await this.manual('read', { id: key, revision: connector.revision, tool: connector.taskTool, arguments: args }, taskUrls)
+      return { provider: 'mcp', url, tool: response.tool, fetchedAt: response.fetchedAt, result: { content: [{ type: 'text', text: response.text }] } }
+    }
+    const result = await this.read(key, { url, tool: connector.taskTool, arguments: args })
     assert(result.status !== 'authorization_required', 'Authorize the connector before importing a task.')
     if (connector.jiraSite) {
       const issue = payload(result.result)
