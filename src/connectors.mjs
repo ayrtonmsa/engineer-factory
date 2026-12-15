@@ -387,9 +387,12 @@ export class Connectors {
     const site = discovery.jira.sites.find(site => site.id === input.siteId)
     assert(site, 'Selecione um site disponível na conexão atual.')
     connector.connection = this.store.get('connectors', input.id).connection
+    if(input.siteUrl!==undefined)assert(input.siteUrl===site.url &&
+      input.search===discovery.tools.some(t=>t.name==='searchJiraIssuesUsingJql'),'Jira capabilities changed.')
     connector.jiraSite = site
     connector.readTools = ['getJiraIssue']
     if (discovery.tools.some(tool => tool.name === 'listJiraIssueComments')) connector.readTools.push('listJiraIssueComments')
+    if (discovery.tools.some(tool => tool.name === 'searchJiraIssuesUsingJql' && tool.annotations?.readOnlyHint!==false)) connector.readTools.push('searchJiraIssuesUsingJql')
     connector.taskTool = 'getJiraIssue'
     connector.taskArguments = { cloudId: site.id, issueIdOrKey: '$key' }
     return this.store.put('connectors', connector)
@@ -474,6 +477,7 @@ export class Connectors {
     return connector.kind === 'jira' && connector.jiraSite?.url === parsed.origin && /\b[A-Z][A-Z0-9]+-\d+\b/.test(parsed.pathname)
   }
   async importLinks(input) {
+    assert(input.followRelated === undefined || typeof input.followRelated === 'boolean','Invalid link scope.')
     assert(Array.isArray(input.links) && input.links.length > 0 && input.links.length <= 10, 'Informe de 1 a 10 links.')
     const queue = input.links.map(entry => ({ url: typeof entry === 'string' ? entry : entry.url, connectorId: entry.connectorId || input.connectorId || null, excerpt: entry.excerpt }))
     for (const entry of queue) {
@@ -509,7 +513,7 @@ export class Connectors {
         const card = importedCard(source)
         items.push({ ...source, ...(card ? {card, title:source.title || card.title} : {}), connectorId: connector.id, connectorName: connector.name })
         // Follow only one level of explicit issue links in a PR description, never arbitrary URLs.
-        if (!entry.related && source.provider === 'github' && source.kind === 'pull') {
+        if (input.followRelated !== false && !entry.related && source.provider === 'github' && source.kind === 'pull') {
           const links = (source.body || '').match(/https:\/\/[^\s<>"')\]]+/g) || []
           for (const link of links) {
             if (queue.length >= 10) break
@@ -524,7 +528,7 @@ export class Connectors {
         errors.push({ url: entry.url, message: /^(Informe|Use |Mais de|Nenhuma|Configure|Autorize|O link)/.test(error.message) ? error.message : 'Não foi possível ler este link. Verifique a conexão e sua permissão de acesso.' })
       }
     }
-    const record = { id: id(), projectId: input.projectId, items, errors, links: input.links.map(link => typeof link === 'string' ? link : link.url), fetchedAt: now() }
+    const record = { id: id(), projectId: input.projectId, items, errors, ...(input.followRelated === false && {followRelated:false}), links: input.links.map(link => typeof link === 'string' ? link : link.url), fetchedAt: now() }
     assert(JSON.stringify(record).length < 6_000_000, 'Contexto muito grande. Importe menos links.')
     return this.store.put('source-imports', record)
   }

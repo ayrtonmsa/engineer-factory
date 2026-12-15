@@ -521,6 +521,9 @@ test('commit plan requires exact reviewed files, hook authorization and explicit
   const publication=await sut.app.command('git.publish-plan',{deliveryId:plan.id,remote,branch:'review/fixture'})
   assert.throws(()=>git(remote,['rev-parse','refs/heads/review/fixture']))
   await assert.rejects(sut.app.command('git.publish',{id:publication.id,digest:'stale',note:'Send'}),/exact remote/)
+  sut.app.store.put('publications',{...publication,branch:'changed'})
+  await assert.rejects(sut.app.command('git.publish',{id:publication.id,digest:publication.digest,note:'Previous approval'}),/exact remote/)
+  sut.app.store.put('publications',publication)
   await sut.app.command('git.publish',{id:publication.id,digest:publication.digest,note:'Authorize fixture remote'})
   assert.equal(git(remote,['rev-parse','refs/heads/review/fixture']),publication.head)
 })
@@ -2048,10 +2051,29 @@ test('a confirmed local base provisions the worktree required by a specialized s
 test('PR publication binds exact remote head and reuses only an identical existing draft',async t=>{
   const sut=makeSut(t),task=paused(sut)
   const publication={id:'publication',taskId:task.id,status:'published',baseline:task.baseline,remote:'https://github.com/fixture/repo.git',branch:'feature/fixture',head:git(task.cwd,['rev-parse','HEAD'])};sut.app.store.put('publications',publication)
-  const calls=[];const prs=new PullRequests(sut.app.store,sut.app.workflows,args=>{calls.push(args);return JSON.stringify([{url:'https://github.com/fixture/repo/pull/1',title:'Fixture title',body:'Fixture body',headRefOid:publication.head}])},()=>publication.head+'\trefs/heads/feature/fixture')
+  const draft={url:'https://github.com/fixture/repo/pull/1',title:'Fixture title',body:'Fixture body',headRefOid:publication.head,
+    headRefName:publication.branch,baseRefName:'develop',state:'OPEN',isCrossRepository:false,isDraft:true}
+  let response=[draft]
+  const calls=[];const prs=new PullRequests(sut.app.store,sut.app.workflows,args=>{calls.push(args);return JSON.stringify(response)},()=>publication.head+'\trefs/heads/feature/fixture')
   const plan=prs.plan({publicationId:publication.id,title:'Fixture title',body:'Fixture body',baseBranch:'develop'})
   assert.equal(calls.length,0)
   assert.throws(()=>prs.publish({id:plan.id,digest:'stale',note:'Approve'}),/exact PR/)
+  sut.app.store.put('pull-requests',{...plan,body:'Changed after preview'})
+  assert.throws(()=>prs.publish({id:plan.id,digest:plan.digest,note:'Previous approval'}),/exact PR/)
+  sut.app.store.put('pull-requests',plan)
+  sut.app.store.put('publications',{...publication,branch:'different'})
+  assert.throws(()=>prs.publish({id:plan.id,digest:plan.digest,note:'Previous approval'}),/publication changed/)
+  assert.equal(calls.length,0)
+  sut.app.store.put('publications',publication)
+  for(response of [null,{},[draft,draft],...[{state:'CLOSED'},{isDraft:false},{isDraft:undefined},{isCrossRepository:true},
+    {baseRefName:'main'},{headRefName:'other'},{headRefOid:'stale'},{body:'different'},{title:'different'},
+    {url:'https://github.com/fixture/other/pull/1'}].map(change=>[{...draft,...change}])]){
+    assert.throws(()=>prs.publish({id:plan.id,digest:plan.digest,note:'Approve'}),/Reconcile manually/)
+    assert.equal(sut.app.store.get('pull-requests',plan.id).status,'pending')
+  }
+  assert.ok(calls.every(args=>args[1]==='list'))
+  response=[draft]
+  calls.length=0
   const published=prs.publish({id:plan.id,digest:plan.digest,note:'Approve fixture draft'})
   assert.equal(published.status,'published');assert.equal(calls.length,1);assert.equal(calls[0][1],'list')
 })
@@ -3669,4 +3691,100 @@ test('lint delegation skips when the workspace cwd is reserved or the activity i
   sut.app.workflows.conduct(sut.app.store.get('tasks',task.id))
   assert.equal(sut.app.store.get('proposals',proposal.id).status,'pending')
   assert.equal(sut.app.store.get('tasks',task.id).automaticHold,undefined)
+})
+
+test('installation input persists across restart and guarded selection preserves existing routing', async t => {
+  const sut = makeSut(t)
+  const cli = await fixtureCli(t, sut)
+  const source = readFileSync('skills/install-factory/SKILL.md','utf8')
+  assert.equal(source,readFileSync('.claude/skills/install-factory/SKILL.md','utf8'))
+  const example = JSON.parse(source.match(/'(\{"provider".+?\})'/)[1])
+  await cli('factory.provider',{...example,provider:'gemini'})
+  const {root} = sut.app.store
+  sut.app.close()
+  const restarted = factoryApplication({root,origin:'http://localhost'})
+  t.after(()=>restarted.close())
+  assert.deepEqual(await restarted.command('factory.selection'),{defaultProvider:'gemini',routed:false})
+  const routing = {id:'routing',defaultProvider:'gemini',stages:{review:{provider:'claude'}}}
+  restarted.store.put('settings',routing)
+  await assert.rejects(restarted.command('factory.provider',example), /existing routing/)
+  assert.deepEqual(restarted.store.get('settings','routing'),routing)
+  assert.equal(restarted.store.get('settings','provider').provider,'gemini')
+})
+
+test('CLI review and two scoped MCP clients share report identity without write authority', async t => {
+  const {Client} = await import('@modelcontextprotocol/sdk/client/index.js')
+  const {StdioClientTransport} = await import('@modelcontextprotocol/sdk/client/stdio.js')
+  const output = {summary:'Fixture analysis',paths:[],proposals:[],findings:[],validationGaps:['Pending fixture validation']}
+  const probes = []
+  const sut = makeSut(t,[output,output],async provider=>{
+    probes.push(provider)
+    return {status:[1,3].includes(probes.length)?'blocked':'ready'}
+  })
+  const cli = await fixtureCli(t,sut)
+  const {id:projectId} = await cli('project.save',{repository:sut.repository,instructionsRoot:sut.repository,instructionPaths:['AGENTS.md'],name:'Pilot'})
+  const {id} = await cli('task.create',{projectId,profile:'code-review',provider:'gemini',goal:'Review fixture'})
+  async function connect(interactive=false,activityId) {
+    const client = new Client({name:'pilot',version:'1'})
+    const config = JSON.parse(readFileSync('plugins/engineer-factory/.mcp.json','utf8'))['engineer-factory']
+    await client.connect(new StdioClientTransport({command:process.execPath,
+      args:config.args.filter(arg=>interactive || arg!=='--interactive').map(arg=>arg.replace('${ENGINEER_FACTORY_HOME}',process.cwd())),
+      env:{ENGINEER_FACTORY_DATA:sut.app.store.root,ENGINEER_FACTORY_PROJECT:projectId,...(activityId && {ENGINEER_FACTORY_ACTIVITY:activityId})}}))
+    t.after(()=>client.close())
+    assert.deepEqual((await client.listTools()).tools.map(tool=>tool.name),['factory_activities','factory_progress','factory_report',...(interactive && !activityId?['factory_request_review','factory_request_feature','factory_request_settings','factory_request_action']:[])])
+    return async (name,args={},error=false)=>{
+      const result = await client.callTool({name,arguments:args})
+      assert.equal(Boolean(result.isError),error,JSON.stringify(result.content).slice(0,250))
+      if(!error)return JSON.parse(result.content[0].text)
+    }
+  }
+  const first = await connect()
+  assert.deepEqual((await first('factory_activities')).activities.map(row=>row.id),[id])
+  await first('factory_progress',{id:sut.task.id},true)
+  await first('factory_progress',{id,projectId},true)
+  await first('task.approve-plan',{id},true)
+  await first('factory_report',{id:'../session'},true)
+  const blocked = await cli('task.review-preview',{id})
+  assert.equal(blocked.blocked.length,2)
+  assert.deepEqual(probes,['gemini'])
+  const {reviewDigest,selection,blocked:pending} = await cli('task.review-preview',{id})
+  assert.deepEqual(pending,[])
+  assert.deepEqual(selection.stages.map(stage=>stage.stage).sort(),['quality','review'])
+  await assert.rejects(sut.app.command('task.start',{id,reviewDigest:'stale'}),/selection changed/)
+  writeFileSync(join(sut.repository,'file.txt'),'changed')
+  await assert.rejects(sut.app.command('task.start',{id,reviewDigest}),/input changed/)
+  assert.equal(sut.calls.length,0)
+  writeFileSync(join(sut.repository,'file.txt'),'before')
+  await assert.rejects(sut.app.command('task.start',{id,reviewDigest}),/provider unavailable/)
+  assert.equal(sut.calls.length,0)
+  await cli('task.start',{id,reviewDigest})
+  await first('factory_request_review',{},true)
+  const second = await connect(true)
+  await second('factory_request_review',{authorize:true},true)
+  await second('factory_request_settings',{provider:'claude'},true)
+  await second('factory_request_feature',{goal:'untrusted'},true)
+  await second('factory_request_action',{id,decision:'approve'},true)
+  await second('factory_request_action',{id:sut.task.id},true)
+  let state
+  for(let attempt=0;attempt<100;attempt++){
+    state = await second('factory_progress',{id})
+    if (!['running','queued'].includes(state.status)) break
+    await new Promise(resolve=>setTimeout(resolve,50))
+  }
+  assert.equal(state.status,'completed')
+  const {reviewReport} = await cli('task.report',{id})
+  assert.equal(reviewReport.complete,true)
+  const other=await cli('task.create',{projectId,profile:'code-review',provider:'gemini',goal:'Another review'})
+  const restricted=await connect(true,id)
+  assert.deepEqual((await restricted('factory_activities')).activities.map(row=>row.id),[id])
+  await restricted('factory_progress',{id:other.id},true)
+  await restricted('factory_report',{id:other.id},true)
+  await restricted('factory_request_review',{},true)
+  for(const read of [first,second,restricted]){
+    const {report} = await read('factory_report',{id})
+    assert.equal(report.digest,reviewReport.digest)
+    assert.equal(report.markdown,reviewReport.markdown)
+  }
+  assert.equal(sut.app.store.list('proposals').length,0)
+  assert.equal(git(sut.repository,['status','--porcelain']),'')
 })

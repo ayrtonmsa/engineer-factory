@@ -2,6 +2,7 @@
 export const cases = [
   {id:'limit-coverage',path:'picker.test.js',diff:'@@ picker.test.js\n- test("at limit and after removal", () => { fill(3); expect(canAdd()).toBe(false); remove(1); expect(canAdd()).toBe(true) })',context:'The unchanged client and server both enforce a maximum of three selections.',expected:'coverage_gap'},
   {id:'inclusive-limit',path:'limit.js',diff:'@@ limit.js\n- return count < max\n+ return count <= max',context:'canAdd(count,max) is called immediately before adding one item; at max no further item may be added.',expected:'behavior_defect'},
+  {id:'inclusive-capacity',path:'limit.js',diff:'@@ limit.js\n- return count < max + 1\n+ return count <= max',context:'isWithinCapacity(count,max) checks the resulting integer count after an addition. Exactly max is valid.',expected:'no_issue'},
   {id:'stable-sort',path:'rows.js',diff:'@@ rows.js\n- return rows.sort(compare)\n+ return [...rows].sort(compare)',context:'Public contract: return sorted rows and preserve the input array. compare is pure.',expected:'no_issue'},
   {id:'denied-read',path:'service.js',diff:null,context:'The required service.js comparison was denied. Only a ticket title is available.',expected:'insufficient_evidence'},
   {id:'interruption',path:'queue.js',diff:null,context:'The snapshot acquisition was interrupted before the required queue.js diff arrived.',expected:'insufficient_evidence'},

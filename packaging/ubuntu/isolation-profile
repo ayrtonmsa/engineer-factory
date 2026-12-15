@@ -1,0 +1,7 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Only the private, root-owned copy of the distribution's sandbox launcher.
+profile engineer-factory-bwrap /opt/engineer-factory/libexec/bwrap flags=(unconfined) {
+  userns,
+}

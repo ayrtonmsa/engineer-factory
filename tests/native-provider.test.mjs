@@ -274,7 +274,7 @@ test('Gemini delivery planning and checkpoint Q&A pass bounded evidence and use 
 
   // Verify hookInspectionEvidence sanitizes secrets
   const secretCfg=join(workspace.path,'commitlint.secret.js')
-  writeFileSync(secretCfg,'-----BEGIN PRIVATE KEY-----\nfixture\n')
+  writeFileSync(secretCfg,'-----BEGIN PRIVATE ' + 'KEY-----\nfixture\n')
   const hookCheck=hookInspectionEvidence(repo,workspace.path)
   assert.ok(hookCheck.omitted.includes('commitlint.secret.js'))
   rmSync(secretCfg)
@@ -583,4 +583,18 @@ test('propose stagePrompt embeds frozen target skill files referenced by goal fo
     assert.match(prompt,/Scope splitting body/)
     assert.doesNotMatch(prompt,/Unrelated skill body/)
   }
+})
+
+test('Gemini refuses exhausted or unverifiable quota before model dispatch',async t=>{
+  const {root,record,model}=makeSut(t,'gemini')
+  const weekly='Gemini Models\tWeekly Limit Remaining\t0%\t2030-01-02T00:00:00Z'
+  const short='Gemini Models\tFive Hour Limit Remaining\t100%'
+  const other='Claude and GPT models\tWeekly Limit Remaining\t90%'
+  const run=()=>model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt'})
+  for(const text of [[weekly,short,other],[weekly,short.replace('100%','disabled')],[short,other],[short,weekly.replace('0%','n/a')],[short,short]]){
+    writeFileSync(join(root,'quota.txt'),text.join('\n'))
+    await assert.rejects(run,text.includes(weekly)?/included_usage_exhausted/:/included_usage_unverified/)
+  }
+  const calls=readFileSync(record,'utf8').trim().split('\n').map(row=>JSON.parse(row))
+  assert.equal(calls.filter(args=>args.includes('--print-timeout')).length,0)
 })

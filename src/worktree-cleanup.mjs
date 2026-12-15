@@ -83,7 +83,7 @@ function safeLink(root, path, target) {
   return true
 }
 
-function assertNoMounts(root) {
+export function assertNoMounts(root) {
   // Device numbers alone do not detect bind mounts.
   const data = readFileSync('/proc/self/mountinfo','utf8')
   assert(data.endsWith('\n') && !data.includes('\ufffd') && !data.includes('\0'), 'Mount information unavailable.')
@@ -115,18 +115,27 @@ function looksLikeBareRepository(names) {
   return names.includes('HEAD') && names.includes('objects') && names.includes('refs')
 }
 
-function dependencyState(root, device, linkRoot) {
+export function dependencyState(root, device, linkRoot) {
   assert(inside(linkRoot,root) && realpathSync(root) === root, 'Invalid dependency directory.')
   assertNoMounts(root)
   const before = statOf(root)
   assert(before.isDirectory() && before.dev === device, 'Unsupported dependency filesystem.')
   const hash = createHash('sha256')
+  const links = new Set()
+  const allocation = {logicalBytes:0,singleLinkAllocatedBytes:0,multiLinkAllocatedBytes:0}
   function visit(directory) {
     const names = sortedEntryNames(directory,'Unsupported dependency filename.')
     assert(!names.some(name => name.toLowerCase() === '.git') && !looksLikeBareRepository(names), 'Nested dependency repository.')
     for (const name of names) {
       const path = join(directory,name), stat = statOf(path)
       assert(stat.dev === device && (stat.isDirectory() || stat.isFile() || stat.isSymbolicLink()), 'Unsafe dependency entry.')
+      assert(!['.pnpm-store','pnpm-store'].includes(name),'Shared package store must stay in place.')
+      if (stat.isFile()) {
+        allocation.logicalBytes+=Number(stat.size)
+        const field=stat.nlink===1n?'singleLinkAllocatedBytes':'multiLinkAllocatedBytes'
+        if (stat.nlink===1n || !links.has(stat.ino)) allocation[field]+=Number(stat.blocks*512n)
+        if (stat.nlink>1n) links.add(stat.ino)
+      }
       let target = null
       if (stat.isSymbolicLink()) {
         target = readlinkSync(path,'utf8')
@@ -140,7 +149,7 @@ function dependencyState(root, device, linkRoot) {
   visit(root)
   const after = statOf(root)
   assert(digest(identity(before)) === digest(identity(after)) && before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs, 'Dependency directory changed.')
-  return {identity:identity(before),mode:Number(before.mode & 0o7777n),mtime:String(before.mtimeNs),metadata:hash.digest('hex')}
+  return {identity:identity(before),mode:Number(before.mode & 0o7777n),mtime:String(before.mtimeNs),metadata:hash.digest('hex'),allocation}
 }
 
 function ignoredDirectory(root,key) {
@@ -178,6 +187,7 @@ function inspectFiles(root, blockers, state) {
     for (const name of entries) {
       const path = join(directory,name), key = relative(root,path)
       if (key === '.git') continue
+      if (['.pnpm-store','pnpm-store'].includes(name)) { blockers.add('unsafe'); continue }
       if (name.toLowerCase() === '.git') { blockers.add('nested'); continue }
       const stat = statOf(path), mode = Number(stat.mode & 0o7777n)
       if (stat.dev !== rootStat.dev) { blockers.add('unsafe'); continue }
@@ -277,7 +287,7 @@ function assess(context, record, records) {
   const tasks = allTasks.filter(task => (task.cwd && inside(path,physical(task.cwd))) || environments.some(workspace => workspace.id === task.workspaceId))
   item.taskIds = tasks.map(task => task.id).sort()
   if (tasks.some(taskBlocksCleanup)) blockers.add('activity')
-  if (active(path,tasks,environments)) blockers.add('active')
+  if (context.workingDirectories.some(cwd=>inside(path,cwd)) || active(path,tasks,environments)) blockers.add('active')
   try {
     if (!blockers.size) {
       assertNoMounts(path)
@@ -309,16 +319,41 @@ function assess(context, record, records) {
   return item
 }
 
+// External shells and development servers are not necessarily Factory jobs.
+// Only use visible working directories as an additional veto, never as proof of idleness.
+function visibleWorkingDirectories() {
+  if(process.platform!=='linux')return []
+  const paths=[]
+  for(const pid of readdirSync('/proc')) {
+    if(!/^\d+$/.test(pid))continue
+    try { paths.push(readlinkSync('/proc/'+pid+'/cwd')) } catch { /* inaccessible or already exited */ }
+  }
+  return paths
+}
+
 function snapshot(context, selectedPath) {
   const records = inventory(context.project)
   const {store} = context
-  const current = {...context,projects:store.list('projects'),workspaces:store.list('workspaces'),allTasks:store.list('tasks')}
+  const current = {...context,workingDirectories:visibleWorkingDirectories(),projects:store.list('projects'),workspaces:store.list('workspaces'),allTasks:store.list('tasks')}
   return records.filter(record => !selectedPath || record.path === selectedPath).map(record => assess(current,record,records))
+}
+
+// Same-device renames preserve every dependency inode. Allocation is scoped
+// per directory. Hard links can span directories, so never sum them as freed.
+function preservationSpace(item) {
+  return {
+    action:'recover',dependencyBytesReleased:0,filesystemBytesReleased:null,
+    dependencies:item.files.filter(file=>file.kind==='directory')
+      .map(file=>({path:file.path,...file.tree.allocation})),
+    pythonSources:item.files.filter(file=>/\.py[wi]?$/i.test(file.path)).length,
+    pythonCaches:item.files.filter(file=>/(^|\/)__pycache__\/.*\.py[co]$/i.test(file.path)).length,
+  }
 }
 
 function publicItem(item) {
   const {id,path,head,branch,detached,blockers} = item
   return {id,path,head,branch,detached,blockers,status:blockers.length ? 'blocked' : 'eligible',
+    space:blockers.length ? null : preservationSpace(item),
     preserve:item.files.map(file => ({path:file.path,kind:file.kind,ignored:file.ignored}))}
 }
 
@@ -393,10 +428,64 @@ function recheck(context, item) {
   assert(current.length === 1 && !current[0].blockers.length && digest(current[0]) === digest(item), 'Cleanup candidate changed.')
 }
 
+// The durable intent lists every move before the first rename. On restart
+// decide what is still outstanding from inode identities, not a progress counter.
+function interruptedMoves(store,record){
+  assert(record.pending && originalCheckoutPresent(record),'Original checkout unavailable.')
+  const dir=join(realpathSync(store.root),'worktree-recovery-'+record.id)
+  assert(realpathSync(dir)===dir,'Recovery directory changed.')
+  const manifest=readJson(join(dir,'manifest.json'))
+  const {item}=manifest
+  assert(record.manifestDigest && digest(manifest)===record.manifestDigest &&
+    manifest.projectId===record.projectId && item.path===record.pending.path &&
+    digest(item.identity)===digest(record.pending.identity),'Recovery identity changed.')
+  assertNoMounts(item.path)
+  assertNoMounts(dir)
+  const moves=[]
+  for(const entry of item.files.filter(file=>file.kind==='directory')){
+    const from=join(dir,'files',entry.path),to=join(item.path,entry.path)
+    assert(inside(join(dir,'files'),from) && inside(item.path,to) &&
+      realpathSync(dirname(to))===dirname(to),'Unsafe restoration path.')
+    const saved=statOfOptional(from),live=statOfOptional(to)
+    assert(Boolean(saved)!==Boolean(live) && (saved||live).isDirectory() &&
+      digest(identity(saved||live))===digest(entry.tree.identity),'Refusing to overwrite changed dependencies.')
+    if(saved){
+      assert(realpathSync(from)===from,'Recovery path changed.')
+      moves.push({from,to,identity:entry.tree.identity})
+    }
+  }
+  return moves
+}
+function undoMoves(store,record,moves){
+  for(const {from,to,identity:expected} of moves){
+    assert(originalCheckoutPresent(record) && realpathSync(from)===from &&
+      realpathSync(dirname(to))===dirname(to) && !statOfOptional(to) &&
+      digest(identity(statOf(from)))===digest(expected),'Restore selection changed.')
+    renameSync(from,to)
+  }
+  assert(!interruptedMoves(store,record).length,'Recovery incomplete.')
+  store.put('worktree-removals',{...record,pending:{...record.pending,restored:true}})
+}
+export function restoreMoves(store,input,apply,lockWorkspace,active){
+  const project=store.get('projects',input.projectId)
+  return withWorktreeLock(project,'cleanup',()=>{
+    const record=store.get('worktree-removals',input.recoveryId)
+    assert(record.projectId===project.id && !record.pending?.restored,'Select a pending recovery.')
+    const moves=interruptedMoves(store,record)
+    const packet={projectId:project.id,recoveryId:record.id,paths:moves.map(m=>m.to),digest:digest([record,moves])}
+    if(!apply)return packet
+    assert(input.confirm===true && packet.digest===input.digest,'Confirm the current restoration.')
+    const path=record.pending.path
+    assert(!active(path,store.list('tasks').filter(t=>t.cwd===path),store.list('workspaces').filter(w=>w.path===path)),'Checkout busy.')
+    const release=lockWorkspace(path)
+    try{undoMoves(store,record,moves);return {...packet,restored:true}}finally{release()}
+  })
+}
+
 function removeOne(context, item) {
   const {store,project,lockWorkspace} = context
   const result = {id:item.id,status:'failed'}
-  let release, phase = 'busy'
+  let release, intent, phase = 'busy'
   try {
     release = lockWorkspace(item.path)
     phase = 'stale'
@@ -422,9 +511,9 @@ function removeOne(context, item) {
       args.push('-c','core.excludesFile=' + exclude)
     }
     const removal = {id:key,projectId:project.id,workspaceId:item.workspace?.id || null,taskIds:item.taskIds}
-    if (item.taskIds.length) {
+    if (item.taskIds.length || item.files.some(file=>file.kind==='directory')) {
       phase = 'record'
-      const pending = {...removal,at:now(),pending:{path:item.path,identity:item.identity}}
+      const pending = {...removal,at:now(),manifestDigest:digest(readJson(join(directory,'manifest.json'))),pending:{path:item.path,identity:item.identity}}
       store.put('worktree-removals',pending)
       assert(digest(store.get('worktree-removals',key)) === digest(pending), 'Removal history could not be verified.')
     }
@@ -433,6 +522,7 @@ function removeOne(context, item) {
     const dependencies = item.files.filter(file => file.kind === 'directory')
     if (dependencies.length) {
       phase = 'preservation'
+      intent=store.get('worktree-removals',key)
       moveDependencies(directory,item,dependencies)
       verifyCopy(directory,item,true)
       phase = 'stale'
@@ -445,15 +535,24 @@ function removeOne(context, item) {
     phase = 'git'
     git(project.repository,[...args,'worktree','remove','--',item.path])
     result.status = 'removed'
+    result.space=preservationSpace(item)
     phase = 'record'
     assert(!existsSync(item.path) && !inventory(project).some(record => record.path === item.path), 'Removal could not be confirmed.')
-    store.put('worktree-removals',{...removal,at:now()})
+    store.put('worktree-removals',{...removal,at:now(),manifestDigest:digest(readJson(join(directory,'manifest.json')))})
     if (item.workspace) {
       const current = store.get('workspaces',item.workspace.id)
       assert(digest(current) === digest(item.workspace), 'Workspace record changed.')
       unlinkSync(store.path('workspaces',current.id))
     }
-  } catch { result.reason = phase }
+  } catch {
+    result.reason=phase
+    if(intent && result.status==='failed'){
+      try{
+        undoMoves(store,intent,interruptedMoves(store,intent))
+        result.dependencies='restored'
+      }catch{result.dependencies='manual_recovery_required'}
+    }
+  }
   finally { if (release) { try { release() } catch { result.reason ||= 'busy' } } }
   return result
 }
@@ -476,4 +575,67 @@ export function cleanupWorktrees(store, input, apply, active, lockWorkspace) {
   }
   if (!apply) return inspect()
   return withWorktreeLock(project,'cleanup',inspect)
+}
+
+// Only completed recoveries created with a bound manifest are eligible.
+// Dependency trees have no trusted installation baseline and stay in recovery.
+function recoveredCaches(store,projectId,record) {
+  assert(record.projectId===projectId && record.manifestDigest && !record.pending,'Unavailable recovery.')
+  const directory=join(realpathSync(store.root),'worktree-recovery-'+record.id)
+  assert(realpathSync(directory)===directory,'Invalid recovery directory.')
+  assertNoMounts(directory)
+  const file=join(directory,'manifest.json')
+  assert(lstatSync(file).isFile(),'Invalid recovery manifest.')
+  const manifest=readJson(file)
+  assert(manifest.projectId===projectId && digest(manifest)===record.manifestDigest,'Recovery manifest changed.')
+  const root=join(directory,'files')
+  const candidates=[]
+  for(const entry of manifest.item.files){
+    if(entry.kind!=='file' || !entry.ignored ||
+      !/(^|\/)__pycache__\/[\w-]+\.cpython-\d{2,3}(?:\.opt-[12])?\.pyc$/.test(entry.path))continue
+    const path=join(root,entry.path)
+    const stat=statOfOptional(path)
+    if(!stat)continue
+    assert(inside(root,path) && realpathSync(path)===path && stat.isFile() && stat.nlink===1n &&
+      stat.dev===statOf(directory).dev && readRegular(path)===entry.sha256,'Recovered cache changed.')
+    const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+    try{
+      const header=Buffer.alloc(16)
+      if(readSync(fd,header,0,16,0)!==16 || header.readUInt16LE(2)!==0x0a0d ||
+        ![0,1,3].includes(header.readUInt32LE(4)))continue
+    }finally{closeSync(fd)}
+    candidates.push({path:entry.path,sha256:entry.sha256,identity:identity(stat),
+      changed:String(stat.ctimeNs),allocatedBytes:Number(stat.blocks*512n)})
+  }
+  return candidates
+}
+
+function statOfOptional(path) {
+  return lstatSync(path,{bigint:true,throwIfNoEntry:false})
+}
+
+export function recoveryCache(store,input,apply) {
+  const {projectId,recoveryId}=input
+  const project=store.get('projects',projectId)
+  function inspect(){
+    const record=store.get('worktree-removals',recoveryId)
+    assert(record.id===recoveryId,'Recovery ID mismatch.')
+    const candidates=recoveredCaches(store,project.id,record)
+    const packet={projectId,recoveryId,manifestDigest:record.manifestDigest,candidates}
+    const fingerprint=digest(packet)
+    if(!apply)return {...packet,candidates:candidates.map(item=>({...item,digest:digest([fingerprint,item.path])}))}
+    const entry=candidates.find(item=>item.path===input.path)
+    assert(entry && input.confirm===true && input.digest===digest([fingerprint,entry.path]),'Confirm one unchanged recovery cache.')
+    const path=join(realpathSync(store.root),'worktree-recovery-'+recoveryId,'files',entry.path)
+    const parent=openSync(dirname(path),constants.O_DIRECTORY|constants.O_NOFOLLOW)
+    try{
+      const target='/proc/self/fd/'+parent+'/'+entry.path.split('/').at(-1)
+      const stat=statOf(target)
+      assert(realpathSync(target)===path && stat.isFile() && stat.nlink===1n &&
+        digest(identity(stat))===digest(entry.identity) && String(stat.ctimeNs)===entry.changed,'Cache identity changed.')
+      unlinkSync(target)
+    }finally{closeSync(parent)}
+    return {projectId,recoveryId,path:entry.path,status:'removed',allocatedBytes:entry.allocatedBytes,filesystemBytesReleased:null}
+  }
+  return apply?withWorktreeLock(project,'cache',inspect):inspect()
 }

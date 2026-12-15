@@ -1,3 +1,4 @@
+import {executorEnvironment} from './executor-environment.mjs'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join, resolve } from 'node:path'
@@ -68,8 +69,7 @@ export class LocalIntegrations {
     catch(error){rmSync(home,{recursive:true,force:true});throw error}
   }
   executorEnvironment(home) {
-    const allowed = ['PATH','HOME','TMPDIR','LANG','LC_ALL','SHELL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY']
-    return { ...Object.fromEntries(allowed.filter(name=>this.environment[name]).map(name=>[name,this.environment[name]])), CODEX_HOME:home }
+    return executorEnvironment(this.environment,home,{codex:true})
   }
   prepareCodex() {
     const selected=this.settings().codex
@@ -134,6 +134,37 @@ export class LocalIntegrations {
       return {candidates:[...new Map(candidates.map(item=>[item.id,item])).values()],source:'OAuth do Codex/plugin não é transferido. Apenas referências a tokens de ambiente disponíveis podem ser reaproveitadas diretamente.'}
     }catch{return {candidates:[],source:'Nenhuma conexão Jira local compatível foi detectada. A conexão deste aplicativo pode estar disponível somente pelo plugin.'}}
   }
+  async inspectGithub() {
+    const github=await this.probeGithub()
+    const record={github,at:now()}
+    record.digest=digest(record)
+    this.preview=record
+    return {digest:record.digest,ready:github.ready,account:github.account}
+  }
+  async publisher(repository) {
+    assert(/^[\w-]+\/[\w.-]+$/.test(repository) && !repository.includes('..'),'Invalid GitHub repository.')
+    const env=this.githubEnvironment()
+    const invoke=async args=>(await this.run('/usr/bin/gh',args,{env,cwd:this.directory,timeout:10000,maxBuffer:100000})).stdout.trim()
+    for(const operation of ['view','list']){
+      const help=await invoke(['pr',operation,'--help'])
+      assert(['isDraft','isCrossRepository','headRefOid','baseRefName','headRefName'].every(field=>help.includes(field)),'Update GitHub CLI.')
+    }
+    assert((await invoke(['pr','create','--help'])).includes('--draft'),'GitHub CLI lacks draft PR support.')
+    const user=JSON.parse(await invoke(['api','--hostname','github.com','user','--jq','{id,login}']))
+    const repo=JSON.parse(await invoke(['api','--hostname','github.com','repos/'+repository,'--jq','{id,full_name,permissions}']))
+    assert(safeName(user.login) && Number.isSafeInteger(user.id) && Number.isSafeInteger(repo.id) &&
+      repo.full_name?.toLowerCase()===repository.toLowerCase() && repo.permissions?.push===true,'Check GitHub account and write permission.')
+    const selected=this.settings().github
+    assert(selected.mode!=='local'||selected.account===user.login,'GitHub account changed.')
+    return {account:user.login,userId:user.id,repositoryId:repo.id,mode:selected.mode}
+  }
+  async inspectCodex() {
+    const codex=await this.probeCodex()
+    const record={codex,at:now()}
+    record.digest=digest(record)
+    this.preview=record
+    return {digest:record.digest,ready:codex.ready,account:codex.account}
+  }
   async inspect() {
     const [codex,github,jira]=await Promise.all([this.probeCodex(),this.probeGithub(),this.probeJira()])
     const record={codex,github,jira,at:now()};record.digest=digest(record);this.preview=record
@@ -149,6 +180,7 @@ export class LocalIntegrations {
     let selection={mode:'isolated'}
     if(input.mode==='local') {
       const shown=this.reviewed(input.digest)[input.service]
+      assert(shown,'Verify the selected service first.')
       const current=await (input.service==='codex'?this.probeCodex():this.probeGithub())
       assert(shown.ready&&current.ready&&shown.account===current.account&&shown.path===current.path&&shown.identity===current.identity&&shown.directory===current.directory,'A conexão local mudou ou não está disponível. Verifique novamente.')
       selection={mode:'local',account:current.account,...(input.service==='codex'?{path:current.path,identity:current.identity}:{directory:current.directory,identity:current.identity})}
@@ -159,7 +191,7 @@ export class LocalIntegrations {
     return this.status()
   }
   async jiraSelection(input) {
-    const shown=this.reviewed(input.digest).jira.candidates.find(item=>item.id===input.candidateId)
+    const shown=this.reviewed(input.digest).jira?.candidates.find(item=>item.id===input.candidateId)
     assert(shown,'Selecione a conexão Jira exibida.')
     const current=(await this.probeJira()).candidates.find(item=>item.id===shown.id)
     assert(current&&current.reusable===shown.reusable,'A conexão Jira local mudou. Verifique novamente.')

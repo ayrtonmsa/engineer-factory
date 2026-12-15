@@ -1,6 +1,6 @@
 {
   "name": "engineer-factory",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "license": "FSL-1.1-MIT",
   "private": true,
   "packageManager": "pnpm@12.21.0",

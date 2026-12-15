@@ -1,3 +1,4 @@
+import {installed} from './self-project.mjs'
 import { acquireProcessLock } from '../src/process-lock.mjs'
 import { createServer } from 'node:http'
 import { readFileSync, mkdirSync, openSync, writeFileSync, closeSync, unlinkSync, realpathSync } from 'node:fs'
@@ -9,6 +10,7 @@ import { assert, writeJson } from '../src/files.mjs'
 
 const product = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const root = resolve(process.env.ENGINEER_FACTORY_DATA || process.env.ENGINEER_LOOP_DATA || join(product, '.data'))
+import manifest from '../package.json' with {type:'json'}
 const port = Number(process.env.ENGINEER_FACTORY_PORT || process.env.ENGINEER_LOOP_PORT || 4328)
 assert(Number.isInteger(port) && port > 1024 && port <= 65535, 'Invalid local port.')
 const origin = `http://127.0.0.1:${port}`
@@ -17,6 +19,12 @@ const lockPath = join(root, 'server.lock')
 acquireProcessLock(lockPath, origin)
 const token = randomBytes(32).toString('hex')
 const app = factoryApplication({ root, origin })
+if(installed || process.env.ENGINEER_FACTORY_REGISTER_SELF==='1' || (process.env.npm_lifecycle_event==='start' && !process.env.ENGINEER_LOOP_DATA && !process.env.ENGINEER_FACTORY_DATA)){
+  try {
+    const result=await app.command('factory.self-register')
+    if(!result.ready)console.error('Factory project needs skill repair.',result.missing)
+  }catch{console.error('Factory project unavailable. Check factory.self-status and installation permissions.')}
+}
 const assets = {
   '/room-inspection.webp': ['room-inspection.webp', 'image/webp'],
   '/room-inspection-active.webp': ['room-inspection-active.webp', 'image/webp'],
@@ -67,13 +75,14 @@ const server = createServer(async (request, response) => {
 })
 server.requestTimeout = 150_000
 server.listen(port, '127.0.0.1', () => {
-  writeJson(join(root, 'session.json'), { origin, token, pid: process.pid })
+  writeJson(join(root, 'session.json'), { origin, token, pid: process.pid, version:manifest.version })
   process.stdout.write(`Engineer Factory: ${origin}\nDados isolados: ${root}\n`)
 })
+const polling=setInterval(()=>app.pollAutomation().catch(()=>console.error('Check local Jira automation state.')),15000)
 let stopping = false
 function shutdown() {
   if (stopping) return
-  stopping = true; app.close(); server.close(); server.closeIdleConnections()
+  stopping = true; clearInterval(polling); app.close(); server.close(); server.closeIdleConnections()
   // Do not release ownership until all model operations have observed cancellation.
   const wait = setInterval(() => {
     if (!app.isIdle()) return

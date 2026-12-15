@@ -42,7 +42,7 @@ function makeSut(t) {
   write('prisma/migrations/001_init/migration.sql', 'ALTER TABLE users ADD COLUMN last_seen TIMESTAMPTZ;\n')
   write('docs/openapi/paths/greet.yaml', 'get:\n  summary: Greet trimmed\n')
   write('src/untracked.ts', 'export const newlyAdded = true\n')
-  write('src/leaked.ts', 'export const key = "-----BEGIN PRIVATE KEY-----\\nabc\\n"\n')
+  write('src/leaked.ts', 'export const key = "-----BEGIN PRIVATE ' + 'KEY-----\\nabc\\n"\n')
   write('src/binary.bin', Buffer.from([0x00, 0x01, 0x02, 0x03]))
   symlinkSync(outside, join(repo, 'src/escape-link.ts'))
   symlinkSync(join(repo, 'AGENTS.md'), join(repo, 'src/instructions-link.ts'))
@@ -142,7 +142,7 @@ test('factory-read MCP reads only explicitly declared head instruction files as 
   write(skill, 'Uncommitted worktree skill\n')
   write(sibling, 'Modified sibling skill\n')
   write('AGENTS.md', 'Uncommitted entry guide\n')
-  write(secret, '-----BEGIN PRIVATE KEY-----\nsynthetic fixture\n')
+  write(secret, '-----BEGIN PRIVATE ' + 'KEY-----\nsynthetic fixture\n')
   write(binary, Buffer.from([0]))
   write(large, Buffer.alloc(2 * 1024 * 1024 + 1, 'x'))
   for (const path of protectedFiles) write(path, 'Protected fixture\n')
@@ -214,4 +214,25 @@ test('factory-read MCP server speaks stdio protocol end-to-end and cleans sessio
   assert.ok(claudeCfg.mcpServers.factory_read)
   claudeSession.cleanup()
   assert.equal(existsSync(claudeSession.claudeMcpConfigPath), false)
+})
+
+test('Codex only receives scoped checkout reads and exact frozen instructions over stdio',async t=>{
+  const {repo,baseSha,instructionPaths}=makeSut(t)
+  const session=prepareReadMcpSession('codex',{cwd:repo,baseSha,instructionPaths,
+    frozenFiles:[{path:'AGENTS.md',content:'Frozen synthetic instructions'}]})
+  const client=new Client({name:'codex-fixture',version:'1'})
+  t.after(async()=>{try{await client.close()}finally{session.cleanup()}})
+  await client.connect(new StdioClientTransport(session.serverEntry))
+  const listed=(await client.listTools()).tools
+  for(const tool of listed)assert.deepEqual(tool.annotations,{readOnlyHint:true,destructiveHint:false,openWorldHint:false})
+  const tools=listed.map(entry=>entry.name).sort()
+  assert.deepEqual(tools,['get_file_diff','list_changed_files','read_file','read_instruction','search_code'])
+  const read=(name,path)=>client.callTool({name,arguments:{path}})
+  assert.match((await read('read_instruction','AGENTS.md')).content[0].text,/Frozen synthetic/)
+  assert.match((await read('read_file','src\/service.ts')).content[0].text,/trim/)
+  for(const path of ['../outside.txt','.env','.git/config','AGENTS.md','.ssh/id_ed25519']){
+    assert.ok((await read('read_file',path)).isError,path)
+  }
+  assert.ok((await read('read_instruction','../outside.txt')).isError)
+  assert.ok((await read('read_instruction','src/service.ts')).isError)
 })

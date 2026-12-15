@@ -499,7 +499,7 @@ test('a rejected focused-test triage retains valid Codex usage in its attempt re
 })
 
 test('failed focused tests redact secrets and run pluggable test-triage via saved Ollama endpoint', async t => {
-  const leakedToken = 'sk-proj-secretshouldneverleak123456'
+  const leakedToken = 'sk' + '-proj-secretshouldneverleak123456'
   let receivedPrompt = ''
   const { app, project, baseUrl } = await makeSut(t, {
     ollamaHandler: (req, res, body) => {

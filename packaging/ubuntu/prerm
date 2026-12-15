@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ]; then
+  cd /opt/engineer-factory
+  rm -f libexec/bwrap libexec/bwrap.new
+  profile=/etc/apparmor.d/engineer-factory-bwrap
+  if cmp -s libexec/isolation-profile "$profile"; then
+    apparmor_parser -R "$profile" || true
+    rm -f "$profile"
+  fi
+fi

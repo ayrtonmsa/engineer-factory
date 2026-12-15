@@ -16,3 +16,22 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+  ubuntu-package:
+    needs: standalone
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install desktop metadata validators
+        run: sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils
+      - name: Build and check the Ubuntu candidate
+        run: |
+          set -euo pipefail
+          bash packaging/ubuntu/build.sh
+          deb="dist/engineer-factory_$(node -p 'require("./package.json").version')_amd64.deb"
+          bash packaging/ubuntu/check-package.sh "$deb"
+          bash packaging/ubuntu/smoke.sh "$deb"
+          bash packaging/ubuntu/cold-install.sh "$deb"
+          sha256sum "$deb"

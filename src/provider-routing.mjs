@@ -114,9 +114,9 @@ function tierSpec(provider, tier, localModel = null) {
   return { model: spec.model, reasoning: spec.reasoning }
 }
 
-export async function probeAvailableProviders({ root, cwd, signal, probe = null, local } = {}) {
+export async function probeAvailableProviders({ root, cwd, signal, probe = null, local, required = ALL_PROVIDERS } = {}) {
   const check = probe || ((provider, connection) => readiness(provider, cwd || root, signal, undefined, root, connection))
-  const results = await Promise.all(ALL_PROVIDERS.map(async provider => {
+  const results = await Promise.all(ALL_PROVIDERS.filter(provider => required.includes(provider)).map(async provider => {
     let session
     try {
       let connection
@@ -128,6 +128,7 @@ export async function probeAvailableProviders({ root, cwd, signal, probe = null,
       return {
         provider,
         status: outcome?.status === 'ready' ? 'ready' : 'blocked',
+        ...(outcome?.status==='blocked' && Number.isFinite(Date.parse(outcome.resetsAt)) ? {resetsAt:new Date(outcome.resetsAt).toISOString()} : {}),
         ...(outcome?.version ? { version: String(outcome.version).slice(0, 100) } : {}),
         ...(outcome?.status !== 'ready' && outcome?.reason ? { reason: String(outcome.reason).slice(0, 120) } : {}),
       }

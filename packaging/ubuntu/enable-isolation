@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 022
+cd /opt/engineer-factory
+test "$(id -u)" = 0
+test "$#" = 0
+test "$(stat -c %u:%a . libexec)" = "$(printf '0:755\n0:755')"
+grep -qx 'ID=ubuntu' /etc/os-release
+grep -qx 'VERSION_ID="24.04"' /etc/os-release
+test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+test -x /usr/bin/bwrap
+test ! -L /usr/bin/bwrap
+test "$(stat -c %u:%a /usr/bin/bwrap)" = 0:755
+profile=/etc/apparmor.d/engineer-factory-bwrap
+test ! -L "$profile"
+test -f libexec/isolation-profile
+test "$(stat -c %u:%a libexec/isolation-profile)" = 0:644
+if test -e "$profile"; then
+  test -f "$profile"
+  test "$(stat -c %u:%a "$profile")" = 0:644
+  cmp -s libexec/isolation-profile "$profile"
+else
+  install -m644 libexec/isolation-profile "$profile"
+fi
+apparmor_parser -r "$profile"
+install -m755 /usr/bin/bwrap libexec/bwrap.new
+mv -f libexec/bwrap.new libexec/bwrap

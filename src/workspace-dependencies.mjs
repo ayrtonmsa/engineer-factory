@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, openSync, readSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -59,12 +59,24 @@ function corepackDistribution(name, version, home) {
   } catch { return null }
 }
 
+// Node distributions (including NVM) keep npm outside the mounted bin directory.
+// Bind only that distribution, never the global package tree or the user's home.
+function bundledNpm() {
+  const bin = dirname(realpathSync(process.execPath))
+  const distribution = resolve(bin,'../lib/node_modules/npm')
+  const entry = 'bin/npm-cli.js'
+  if (!existsSync(join(bin,'npm')) || !existsSync(join(distribution,entry))) return null
+  if (realpathSync(join(bin,'npm')) !== join(distribution,entry)) return null
+  const fingerprint = artifactTreeDigest(distribution,[distribution],[],true)
+  return {distribution,launcherArgs:[join(managerMount,entry)],fingerprint}
+}
+
 export async function managerIdentity(name, signal, requestedVersion, {
   corepackHome = process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(),'.cache'),'node','corepack'),
   probe = exec,
 } = {}) {
   const { path } = validationSystem()
-  const cached = corepackDistribution(name,requestedVersion,corepackHome)
+  const cached = name === 'npm' ? bundledNpm() : corepackDistribution(name,requestedVersion,corepackHome)
   const tool = cached ? null : resolveValidationExecutable('/tmp',name,{path})
   assert(cached || tool.command,'Install the matching package manager on the Factory host.')
   const env = { PATH:path.join(':'), HOME:'/tmp', COREPACK_ENABLE_NETWORK:'0', COREPACK_ENABLE_AUTO_PIN:'0', COREPACK_DEFAULT_TO_LATEST:'0' }
@@ -92,7 +104,7 @@ function installPolicy(managerName, modernYarn) {
     PATH:validationSystem().path.join(':'), HOME:'/install/.home', TMPDIR:'/tmp', CI:'true',
     XDG_CACHE_HOME:'/install/.cache', XDG_CONFIG_HOME:'/install/.home', XDG_DATA_HOME:'/install/.home',
     COREPACK_ENABLE_NETWORK:'0', COREPACK_ENABLE_AUTO_PIN:'0',
-    npm_config_userconfig:'/dev/null', npm_config_globalconfig:'/dev/null', npm_config_cache:'/install/.cache/npm', npm_config_ignore_scripts:'true',
+    npm_config_userconfig:'/dev/null', npm_config_globalconfig:'/install/.home/empty-global.npmrc', npm_config_cache:'/install/.cache/npm', npm_config_ignore_scripts:'true',
     YARN_CACHE_FOLDER:'/install/.cache/yarn', YARN_ENABLE_GLOBAL_CACHE:'false', YARN_ENABLE_SCRIPTS:'false', YARN_ENABLE_TELEMETRY:'false',
     ...(modernYarn ? {YARN_NODE_LINKER:'node-modules'} : {}),
   }
@@ -175,7 +187,16 @@ function assertInstallInputs(cwd, target) {
   }
 }
 
-function installedArtifacts(root, members) {
+function contentHash(path) {
+  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW)
+  try {
+    const hash=createHash('sha256'),buffer=Buffer.allocUnsafe(65536)
+    for(let length;(length=readSync(fd,buffer))>0;)hash.update(buffer.subarray(0,length))
+    return hash.digest('hex')
+  } finally {closeSync(fd)}
+}
+
+function installedArtifacts(root, members, strong=false) {
   const modules = workspaceModules(root,root,members)
   const pending = []
   for (const {target} of modules) {
@@ -184,6 +205,10 @@ function installedArtifacts(root, members) {
     assert(stat.isDirectory(),'Expected an installed dependency directory.')
     pending.push(target)
   }
+  return artifactTreeDigest(root,pending,modules,strong)
+}
+
+function artifactTreeDigest(root,pending,modules,strong) {
   const hash = createHash('sha256')
   while (pending.length) {
     const path = pending.pop()
@@ -205,14 +230,14 @@ function installedArtifacts(root, members) {
       entry.push(link)
     } else {
       assert(stat.isFile(),'Unexpected installed dependency entry.')
-      entry.push(stat.size,stat.mtimeMs)
+      entry.push(stat.size,strong ? contentHash(path) : stat.mtimeMs)
     }
     hash.update(JSON.stringify(entry)+'\n')
   }
   return hash.digest('hex')
 }
 
-function hasVerifiedInstallation(directory, inventory) {
+function hasVerifiedInstallation(directory, inventory, independent=false) {
   try {
     if (!lstatSync(directory).isDirectory() || !lstatSync(join(directory,'.complete.json')).isFile() ||
         !lstatSync(join(directory,'node_modules')).isDirectory()) return false
@@ -220,7 +245,8 @@ function hasVerifiedInstallation(directory, inventory) {
     if (receipt.inventory !== inventory.key || receipt.lockfileDigest !== inventory.lock?.sha256 ||
         digest(receipt.runtime) !== digest(runtime) || receipt.variant !== basename(directory) ||
         typeof receipt.artifacts !== 'string') return false
-    return receipt.artifacts === installedArtifacts(directory,inventory.members)
+    return Boolean(receipt.independent)===independent &&
+      receipt.artifacts === installedArtifacts(directory,inventory.members,independent)
   } catch { return false }
 }
 
@@ -267,6 +293,7 @@ export class WorkspaceDependencies {
     this.jobs = new Map()
     this.closing = false
     for (const task of store.tasksWhere(row => row.installing)) {
+      if(task.verificationPreparation?.status==='running')this.recordInstall(task.id,task.verificationPreparation.digest,'interrupted',undefined,true)
       if (task.workspaceInstall?.status === 'running') this.recordInstall(task.id,task.workspaceInstall.digest,'interrupted')
     }
   }
@@ -396,10 +423,22 @@ export class WorkspaceDependencies {
     }
   }
 
-  async installPlan(task, signal) {
+  verificationDependencies(task,target) {
+    const receipt=task.verificationInstall
+    if (!receipt || !target.lock || receipt.inventory!==target.key) return null
+    assert(/^[a-f0-9]{64}$/.test(receipt.variant),'Invalid verifier installation.')
+    const root=safePath(this.cacheRoot(task),join(target.lock.sha256,receipt.variant))
+    assert(hasVerifiedInstallation(root,target,true) && readJson(join(root,'.complete.json')).artifacts===receipt.artifacts,
+      'Verifier dependencies changed. Prepare them again.')
+    return {root,artifacts:receipt.artifacts}
+  }
+
+  async installPlan(task, signal, independent=false) {
     this.verify(task)
     const { target,differences } = compareDependencies(task.cwd,task.project.repository)
-    assert(differences.length,'Private installation requires different dependency inputs.')
+    if(independent)assert(task.status==='ready_for_manual_review' && task.finalDigest===task.baseline &&
+      task.baseline===workspaceDigest(task.cwd),'Select an unchanged reviewed implementation.')
+    assert(independent || differences.length,'Private installation requires different dependency inputs.')
     assertInstallInputs(task.cwd,target)
     const observedBaseline = workspaceDigest(task.cwd)
     const cacheRoot = this.cacheRoot(task)
@@ -412,38 +451,39 @@ export class WorkspaceDependencies {
       assert(modernLock === modernYarn,'Use the Yarn family matching the target lockfile.')
     }
     const policy = installPolicy(target.lock.manager,modernYarn)
-    const variant = digest([target.key,target.lock,manager.executable,manager.fingerprint,manager.version,runtime,policy,
+    const variant = digest([...(independent?['independent-v1',task.id]:[]),target.key,target.lock,manager.executable,manager.fingerprint,manager.version,runtime,policy,
       ...(manager.distribution ? [manager.distribution,manager.launcherArgs] : [])])
     const logical = join(cacheName,target.lock.sha256,variant)
-    const body = {taskId:task.id,workspaceId:task.workspaceId,inventoryDigest:target.key,lockfile:target.lock.path,
+    const body = {...(independent?{independent:true,network:true}:{}),taskId:task.id,workspaceId:task.workspaceId,inventoryDigest:target.key,lockfile:target.lock.path,
       lockfileDigest:target.lock.sha256,manager:target.lock.manager,version:manager.version,command:target.lock.manager,args:policy.args,
       scripts:policy.scripts,timeoutMs:policy.timeoutMs,destination:'factory-private:/' + logical}
     const latest = this.store.get('tasks',task.id)
     this.verify(latest)
     const current = compareDependencies(latest.cwd,latest.project.repository)
     assert(latest.cwd === task.cwd && latest.workspaceId === task.workspaceId && workspaceDigest(latest.cwd) === observedBaseline &&
-      current.differences.length && current.target.key === target.key && this.cacheRoot(latest) === cacheRoot,
+      (independent || current.differences.length) && current.target.key === target.key && this.cacheRoot(latest) === cacheRoot,
     'Workspace changed while preparing the installation preview.')
     assertInstallInputs(latest.cwd,current.target)
-    return {task:latest,target,manager,policy,variant,cacheRoot,observedBaseline,
+    return {task:latest,target,manager,policy,variant,cacheRoot,observedBaseline,independent,
       directory:join(cacheRoot,target.lock.sha256,variant),view:{...body,digest:digest([body,cacheRoot,task.cwd,observedBaseline])}}
   }
 
-  async preview(task) {
-    try { return (await this.installPlan(task)).view }
+  async preview(task,independent=false) {
+    try { return (await this.installPlan(task,undefined,independent)).view }
     catch (error) { throw publicInstallError(error) }
   }
 
-  recordInstall(id, approvedDigest, status, variant) {
+  recordInstall(id, approvedDigest, status, variant, independent=false) {
     const task = this.store.get('tasks',id)
-    if (status !== 'running' && (task.workspaceInstall?.digest !== approvedDigest || task.workspaceInstall.status !== 'running')) return
-    const selected = variant ?? task.workspaceInstall?.variant
+    const field=independent?'verificationPreparation':'workspaceInstall'
+    if (status !== 'running' && (task[field]?.digest !== approvedDigest || task[field].status !== 'running')) return
+    const selected = variant ?? task[field]?.variant
     const workspaceInstall = {digest:approvedDigest,status,at:now(),...(selected ? {variant:selected} : {})}
-    this.store.put('tasks',{...task,workspaceInstall})
-    this.store.event(task,'workspace_install_' + status,workspaceInstall)
+    this.store.put('tasks',{...task,[field]:workspaceInstall})
+    this.store.event(task,(independent?'verification_install_':'workspace_install_') + status,workspaceInstall)
   }
 
-  async approve(task,{digest:expected,note},busy) {
+  async approve(task,{digest:expected,note,independent},busy) {
     assert(typeof note === 'string' && note.trim() && note.length <= 4000,'Record explicit approval of the displayed installation.')
     assert(!this.closing && !this.approvals.has(task.id),'An installation decision is already active for this activity.')
     const controller = new AbortController()
@@ -455,10 +495,10 @@ export class WorkspaceDependencies {
     }
     signal.addEventListener('abort',release,{once:true})
     try {
-      plan = await this.installPlan(task,signal)
+      plan = await this.installPlan(task,signal,independent===true)
       assert(expected === plan.view.digest,'Installation preview expired. Generate a new preview.')
       assert(!busy() && !['closed','archived'].includes(plan.task.organization?.state),'Activity is busy or closed.')
-      this.recordInstall(task.id,expected,'running')
+      this.recordInstall(task.id,expected,'running',undefined,plan.independent)
       job = this.jobs.get(plan.directory)
       if (job?.controller.signal.aborted) {
         await job.promise.catch(()=>{})
@@ -482,13 +522,21 @@ export class WorkspaceDependencies {
       this.verify(latest)
       if (!this.installEligible(latest,waiter) || workspaceDigest(latest.cwd) !== plan.observedBaseline ||
           compareDependencies(latest.cwd,latest.project.repository).target.key !== plan.target.key) throw new ExpiredInstallApproval()
+      if(plan.independent){
+        assert(hasVerifiedInstallation(plan.directory,plan.target,true),'Unverified verifier installation.')
+        const {artifacts}=readJson(join(plan.directory,'.complete.json'))
+        const verificationInstall={inventory:plan.target.key,variant:plan.variant,artifacts,digest:expected}
+        this.store.put('tasks',{...latest,verificationInstall})
+        this.recordInstall(task.id,expected,'completed',plan.variant,true)
+        return {status:'completed',verificationInstall}
+      }
       const {report} = await this.check(latest,{signal,variant:plan.variant})
       signal.throwIfAborted()
       if (!this.installEligible(this.store.get('tasks',task.id),waiter)) throw new ExpiredInstallApproval()
       this.recordInstall(task.id,expected,'completed',plan.variant)
       return {status:'completed',validation:report}
     } catch (error) {
-      if (plan?.view.digest === expected) this.recordInstall(task.id,expected,signal.aborted ? 'interrupted' : 'failed')
+      if (plan?.view.digest === expected) this.recordInstall(task.id,expected,signal.aborted ? 'interrupted' : 'failed',undefined,plan.independent)
       if (signal.aborted) throw new Error('Workspace dependency installation was cancelled.')
       throw publicInstallError(error)
     } finally {
@@ -498,8 +546,9 @@ export class WorkspaceDependencies {
   }
 
   installEligible(task,{plan,busy,signal}) {
+    const install=plan.independent?task.verificationPreparation:task.workspaceInstall
     return !signal.aborted && task.cwd === plan.task.cwd && task.workspaceId === plan.task.workspaceId &&
-      task.workspaceInstall?.digest === plan.view.digest && task.workspaceInstall.status === 'running' &&
+      install?.digest === plan.view.digest && install.status === 'running' &&
       !['closed','archived'].includes(task.organization?.state) && !busy()
   }
 
@@ -508,7 +557,7 @@ export class WorkspaceDependencies {
       const latest = this.store.get('tasks',id)
       if (!this.installEligible(latest,waiter)) continue
       let current
-      try { current = await this.installPlan(latest,waiter.signal) }
+      try { current = await this.installPlan(latest,waiter.signal,waiter.plan.independent) }
       catch { continue }
       if (current.view.digest === waiter.plan.view.digest && this.installEligible(current.task,waiter)) return current
     }
@@ -536,7 +585,7 @@ export class WorkspaceDependencies {
           await delay(200,undefined,{signal})
         }
       }
-      if (hasVerifiedInstallation(directory,target)) {
+      if (hasVerifiedInstallation(directory,target,plan.independent)) {
         await this.revalidateInstallation(job)
         signal.throwIfAborted()
         return
@@ -557,8 +606,8 @@ export class WorkspaceDependencies {
       for (const name of ['.home','.cache']) rmSync(join(staging,name),{recursive:true,force:true})
       for (const [path,bytes] of target.files) assert(lstatSync(safePath(staging,path)).isFile() && readFileSync(safePath(staging,path)).equals(bytes),'Frozen dependency input changed.')
       assert(lstatSync(join(staging,'node_modules')).isDirectory(),'Package manager did not prepare node_modules.')
-      const artifacts = installedArtifacts(staging,target.members)
-      writeJson(join(staging,'.complete.json'),{inventory:target.key,lockfileDigest:target.lock.sha256,runtime,variant,artifacts})
+      const artifacts = installedArtifacts(staging,target.members,plan.independent)
+      writeJson(join(staging,'.complete.json'),{inventory:target.key,lockfileDigest:target.lock.sha256,runtime,variant,artifacts,...(plan.independent && {independent:true})})
       assert(this.cacheRoot(plan.task) === cacheRoot,'Private installation location changed.')
       rmSync(directory,{recursive:true,force:true})
       renameSync(staging,directory)
@@ -578,7 +627,8 @@ export class WorkspaceDependencies {
     const controller = this.approvals.get(id)
     if (!controller) return false
     controller.abort()
-    const pending = this.store.get('tasks',id).workspaceInstall
+    const {workspaceInstall:pending,verificationPreparation}=this.store.get('tasks',id)
+    if(verificationPreparation?.status==='running')this.recordInstall(id,verificationPreparation.digest,'interrupted',undefined,true)
     if (pending?.status === 'running') this.recordInstall(id,pending.digest,'interrupted')
     return true
   }

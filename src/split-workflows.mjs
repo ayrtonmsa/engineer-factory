@@ -1,3 +1,4 @@
+import {aggregateEvidence} from '../factory/independent-checks.mjs'
 import { lstatSync, existsSync, readFileSync } from 'node:fs'
 import { assert, digest, git, workspaceDigest, safePath, textFile, now } from './files.mjs'
 import { validateFeatureAnalysis } from './feature-analysis.mjs'
@@ -67,7 +68,9 @@ export class SplitWorkflows{
       }
       assert(sourceFiles.every(item=>state.get(item.path)===item.content),'Reconstructed extraction does not preserve the intended source content.')
     }
-    const packet={taskId:task.id,projectId:project.id,kind,source:task.cwd,sourceFingerprint:fingerprint,head,baseSha,baseBranch:task.baseBranch,instructionDigest:frozen.digest,snapshotId:task.snapshotId,projectDigest:digest(project),integrationBranch,nodes,sourceFiles,
+    const maxParallel=input.maxParallel ?? 2
+    assert(Number.isInteger(maxParallel) && maxParallel>=1 && maxParallel<=20,'Choose a split concurrency between 1 and 20.')
+    const packet={taskId:task.id,projectId:project.id,kind,maxParallel,childLimits:task.limits,source:task.cwd,sourceFingerprint:fingerprint,head,baseSha,baseBranch:task.baseBranch,instructionDigest:frozen.digest,snapshotId:task.snapshotId,projectDigest:digest(project),integrationBranch,nodes,sourceFiles,
       baseFreshness:task.reviewProvenance?'Recorded Git snapshot; no new remote refresh':'Pinned local ref; remote freshness unverified'}
     packet.digest=digest(packet);return packet
   }
@@ -90,15 +93,27 @@ export class SplitWorkflows{
     try{
       if(!node.workspaceId){const workspace=this.projects.workspace(record.projectId,sha,project.worktree?null:source,node.branch);node.workspaceId=workspace.id;node.startSha=sha;this.store.put('splits',record)}
       const workspace=this.projects.assertWorkspace(record.projectId,node.workspaceId)
-      if(!node.taskId){const task=this.workflows.create({projectId:record.projectId,workspaceId:workspace.id,profile:'feature',goal:`${node.title}\nParent objective: ${parent.goal}\nAcceptance: ${node.acceptanceCriteria.join('; ')}\nApproved ownership: ${node.paths.join(', ')}\n${record.kind==='feature-split-prs'?'Review the extracted implementation; do not reimplement it.':''}`,title:node.title,splitPolicy:false,splitParentId:parent.id,parentTaskId:parent.id})
+      if(!node.taskId){const task=this.workflows.create({projectId:record.projectId,workspaceId:workspace.id,profile:'feature',goal:`${node.title}\nParent objective: ${parent.goal}\nAcceptance: ${node.acceptanceCriteria.join('; ')}\nApproved ownership: ${node.paths.join(', ')}\n${record.kind==='feature-split-prs'?'Review the extracted implementation; do not reimplement it.':''}`,title:node.title,risk:parent.risk,autoConduct:false,limits:record.childLimits,splitPolicy:false,splitParentId:parent.id,parentTaskId:parent.id})
+        if(node.aggregate)task.splitAggregate=true
+        task.splitMaxParallel=record.maxParallel ?? 2
         task.stages=task.stages.filter(stage=>stage!=='intake');task.stageIndex=0;task.stage=task.stages[0];task.snapshotId=parent.snapshotId;task.project=parent.project;task.baseBranch=node.prTarget;task.splitOwnedPaths=node.paths;task.splitSliceId=node.id;task.splitTopology={startSha:sha,prTarget:node.prTarget,targetSha:node.prTarget===record.baseBranch?record.baseSha:sha,includesPrerequisites:node.dependsOn.length>0&&node.prTarget===record.baseBranch}
         this.store.put('tasks',task);node.taskId=task.id;node.state='prepared';this.store.put('splits',record)
       }
       let task=this.store.get('tasks',node.taskId)
       if((record.kind==='feature-split-prs'||node.aggregate)&&!node.applied){
         assert(node.edits.every(edit=>textFile(safePath(task.cwd,edit.path))===edit.before||textFile(safePath(task.cwd,edit.path))===edit.after),'Destination does not match approved extraction prerequisites.')
-        for(let index=0;index<node.edits.length;index+=50){const changes=node.edits.slice(index,index+50).filter(edit=>textFile(safePath(task.cwd,edit.path))!==edit.after).map(edit=>({path:edit.path,content:edit.after}));if(!changes.length)continue;const proposal=prepareProposal(this.store,task,task.project,task.cwd,{title:'Approved split extraction',reason:note,evidence:[record.sourceFingerprint],changes},node.paths);decideProposal(this.store,proposal,'approve',proposal.digest,note);task.proposalIds.push(proposal.id);this.store.put('tasks',task)}
-        node.applied=true;this.reviewTask(task,node.paths,record.approval)
+        for(let index=0;index<node.edits.length;index+=50){
+          const changes=node.edits.slice(index,index+50)
+            .filter(edit=>textFile(safePath(task.cwd,edit.path))!==edit.after)
+            .map(edit=>({path:edit.path,content:edit.after}))
+          if(!changes.length)continue
+          const proposal=prepareProposal(this.store,task,task.project,task.cwd,
+            {title:'Approved split extraction',reason:note,evidence:[record.sourceFingerprint],changes},node.paths)
+          const applied=decideProposal(this.store,proposal,'approve',proposal.digest,note)
+          task.proposalIds.push(proposal.id)
+          this.workflows.save(task,'proposal_decided',{proposalId:proposal.id,decision:applied.decision})
+        }
+        node.applied=true;this.reviewTask(task,node.paths,node.approval || record.approval)
       }
       node.state='created';node.error=null;this.store.put('splits',record)
       if(task.status==='draft')this.workflows.enqueue(task.id)
@@ -113,12 +128,21 @@ export class SplitWorkflows{
   reviewed(node){
     if(!node?.taskId)return null
     const task=this.store.get('tasks',node.taskId)
-    if(this.workflows.active.has(task.id)||this.workflows.reserved.has(task.cwd)||['closed','archived'].includes(task.organization?.state))return null
+    if(this.workflows.active.has(task.id)||this.workflows.reserved.has(task.cwd)||task.organization?.state==='archived')return null
+    // A successful human-approved delivery closes the child. Ordinary closure
+    // carries no commit receipt and cannot satisfy a dependency.
+    if(task.organization?.state==='closed'){
+      if(!task.organization.deliveryId)return null
+      const receipt=this.store.get('deliveries',task.organization.deliveryId)
+      if(receipt.taskId!==task.id || receipt.status!=='completed' || !receipt.approval?.digest ||
+        receipt.approval.digest!==receipt.digest || receipt.completed?.at(-1)?.sha!==git(task.cwd,['rev-parse','HEAD']))return null
+    }
     if(task.status!=='ready_for_manual_review'||git(task.cwd,['status','--porcelain']))return null
     assert(task.finalDigest===workspaceDigest(task.cwd),'Reviewed child changed.')
     const head=git(task.cwd,['rev-parse','HEAD'])
     if(head===node.startSha)return null
-    return {taskId:task.id,head,cwd:task.cwd,baseline:task.finalDigest}
+    const evidence=aggregateEvidence(this.store,task)
+    return {taskId:task.id,head,cwd:task.cwd,baseline:task.finalDigest,...(evidence && {evidence})}
   }
   closure(record,keys){const wanted=new Set();const visit=key=>{if(wanted.has(key))return;const node=record.nodes.find(item=>item.id===key);node.dependsOn.forEach(visit);wanted.add(key)};keys.forEach(visit);return record.nodes.filter(node=>wanted.has(node.id))}
   compose(record,nodes,predecessors){
@@ -180,7 +204,7 @@ export class SplitWorkflows{
     const record=this.store.get('splits',input.taskId),release=this.workflows.resourceLock(record.source)
     try{
       const owner=this.store.get('tasks',record.taskId);if(owner.splitId!==record.id){owner.splitId=record.id;owner.status='awaiting_parts';this.workflows.save(owner,'split_ownership_recovered')}
-      for(const item of packet.aggregates){if(item.forSlice)record.joins.push(item);else record.integration=item;this.store.put('splits',record);this.materialize(record,item,record.baseSha,record.source,input.note)}
+      for(const item of packet.aggregates){item.approval={digest:packet.digest,note:input.note,at:now()};if(item.forSlice)record.joins.push(item);else record.integration=item;this.store.put('splits',record);this.materialize(record,item,record.baseSha,record.source,input.note)}
       for(const item of [...record.joins,record.integration].filter(item=>item?.state==='blocked'))this.materialize(record,item,record.baseSha,record.source,input.note)
       for(const item of packet.ready){const node=record.nodes.find(node=>node.id===item.id);node.heads=item.heads;this.materialize(record,node,item.sha,item.source,input.note)}
       if(packet.integration){this.verifyAggregate(record,packet.integration);assert(Object.entries(record.integration.heads).every(([key,head])=>packet.predecessors[key]?.head===head),'A part changed after integration; reconcile the aggregate.')

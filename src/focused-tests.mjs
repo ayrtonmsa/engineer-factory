@@ -578,11 +578,11 @@ function testFailure(raw, stdout, stderr) {
   return {failureKind:'unknown', reason:'cause_not_recorded'}
 }
 
-async function executeIsolated(cwd, command, args, timeoutMs, signal, projectRepo = null, prepared = null) {
+export async function executeIsolated(cwd, command, args, timeoutMs, signal, projectRepo = null, prepared = null) {
   const nodeDir = dirname(realpathSync(process.execPath))
   const extraDeps = projectRepo && projectRepo !== cwd ? [join(projectRepo, 'node_modules')] : []
   const mounts = [...new Set(['/usr', '/bin', '/lib', '/lib64', nodeDir, cwd, ...extraDeps].filter(existsSync))]
-  const bwrapArgs = prepared ? [...validationSandbox(cwd,prepared.modules),command,...args] : [
+  const bwrapArgs = prepared ? [...validationSandbox(cwd,prepared.modules,{precreatedMounts:prepared.precreatedMounts}),command,...args] : [
     '--die-with-parent', '--unshare-all', '--new-session', '--clearenv',
     '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
     ...mounts.flatMap(dir => ['--ro-bind', dir, dir]),

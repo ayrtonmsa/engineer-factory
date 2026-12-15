@@ -23,7 +23,10 @@ async function application(command,input){
   if(!res.ok)throw Error(value.error)
   return value
 }
-if(command==='factory.providers'){
+if(command?.startsWith('factory.archive-')){
+  const {archiveCommand}=await import('./recovery-archive.mjs')
+  print(await archiveCommand(root,command,JSON.parse(readFileSync(arg))))
+}else if(command==='factory.providers'){
   print(await Promise.all(['codex','gemini','claude'].map(provider=>readiness(provider,tmpdir(),controller.signal))))
 }else if(command==='factory.cases')print(cases.map(({id,path})=>({id,path})))
 else if(command==='factory.review'){
