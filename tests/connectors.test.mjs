@@ -358,6 +358,12 @@ test('multi-link import combines a PR and related Jira once and persists partial
   const github = sut.connectors.save({kind:'github'})
   const read = sut.connectors.resolve.bind(sut.connectors), calls=[]
   sut.connectors.resolve = async (id,url) => { calls.push(url); return id === github.id ? {provider:'github',kind:'pull',url,title:'PR',body:'https://fixture.atlassian.net/browse/TEST-42 https://unknown.atlassian.net/browse/ERR-1'} : read(id,url) }
+  const only = {projectId:'project',links:['https://github.com/org/repo/pull/1'],followRelated:false}
+  const scoped = await sut.connectors.importLinks(only)
+  assert.deepEqual(calls,only.links)
+  assert.equal(scoped.errors.length,0)
+  assert.equal(scoped.followRelated,false)
+  await assert.rejects(sut.connectors.importLinks({...only,followRelated:'false'}),/Invalid link scope/)
   const result = await sut.connectors.importLinks({projectId:'project',links:['https://github.com/org/repo/pull/1','https://fixture.atlassian.net/browse/TEST-42']})
   assert.equal(result.items.length,2);assert.equal(result.errors.length,1)
   assert.match(result.errors[0].message,/Nenhuma conexão/)

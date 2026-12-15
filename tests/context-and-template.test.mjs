@@ -162,4 +162,6 @@ test('review stagePrompt compacts large prior quality coverage while keeping fin
   assert.doesNotMatch(prompt,/Detailed behavior explanation 0/)
   assert.match(prompt,/Missing integration test/)
   assert.match(prompt,/Quality summary/)
+  assert.match(prompt,/protected path, requires objectiveGate=partial and verdict=blocked/)
+  assert.match(prompt,/completed static inspection return remainingChecks=\[\]/)
 })

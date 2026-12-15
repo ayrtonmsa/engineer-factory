@@ -1611,3 +1611,52 @@ test('private rename verification rejects changed SQL, values, public names and 
   for (const changed of [after.replace('8','12'),after.replace('SELECT','DELETE'),after.replace('list','all'),after.replace('this.readBlock','this.block')])
     assert.equal(privateRenameEvidence('repo.ts',before,changed),null)
 })
+
+test('a rejected plan preserves evidence and names the failing step without retrying or expanding scope',async t=>{
+  const planDetails={acceptanceCriteria:['Check result'],risks:[],stopConditions:[],assumptions:[],exclusions:[],
+    rollbackPlan:'Revert scoped changes',evidence:['file.txt'],patternChecks:[{path:'file.txt',precedentPath:'file.txt',
+      classification:'existing_pattern',reason:'Use established pattern',evidence:['file.txt']}],
+    steps:[{description:'Check prerequisite',validation:'Read evidence',paths:[]},
+      {description:'Update scoped file',validation:'Inspect changes',paths:['file.txt','other.txt']}]}
+  const sut=makeSut(t,[result({paths:['file.txt'],planDetails})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',goal:'Scoped fixture',limits:{autoRepair:false}})
+  sut.workflows.enqueue(task.id)
+  const failed=await settled(sut,task.id,'failed')
+  assert.match(failed.error,/Plan step 2 .*outside the candidate list at position 2/)
+  assert.deepEqual(failed.invalidOutputs[0].result.planDetails.steps,planDetails.steps)
+  assert.equal(failed.invalidOutputs[0].validationError,failed.error)
+  assert.equal(failed.plan,null)
+  assert.equal(sut.prompts.length,1)
+  assert.equal(sut.store.events(task.id).filter(event=>event.type==='invalid_plan_output').length,1)
+})
+
+test('failed plan retry binds the runner and budget and stays a draft until explicit start', async t=>{
+  const sut=makeSut(t,[result({paths:['file.txt'],planDetails:null}),result({paths:['file.txt']})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',
+    goal:'Scoped fixture',limits:{maxAttempts:1,maxCallsPerProvider:1,autoRepair:false}})
+  sut.workflows.enqueue(task.id)
+  await settled(sut,task.id,'failed')
+  const recovery=new TaskRecovery(sut.store,sut.workflows)
+  const input={taskId:task.id,projectId:sut.project.id,tokens:3000000}
+  const initial=recovery.planRetryPreview(input)
+  sut.workflows.runtime={...sut.workflows.runtime,digest:'updated'}
+  const decision={...input,digest:initial.digest,confirm:true,acceptRuntime:true,note:'Review only'}
+  assert.throws(()=>recovery.preparePlanRetry(decision),/exact/)
+  const packet=recovery.planRetryPreview(input)
+  decision.digest=packet.digest
+  assert.throws(()=>recovery.preparePlanRetry({...decision,acceptRuntime:false}),/exact/)
+  assert.throws(()=>recovery.preparePlanRetry({...decision,tokens:4000000}),/exact/)
+  writeFileSync(join(task.cwd,'file.txt'),'changed')
+  assert.throws(()=>recovery.preparePlanRetry(decision),/changed/)
+  writeFileSync(join(task.cwd,'file.txt'),'before')
+  assert.equal(recovery.preparePlanRetry(decision).status,'draft')
+  assert.throws(()=>recovery.preparePlanRetry(decision),/failed feature/)
+  assert.equal(sut.prompts.length,1)
+  sut.workflows.enqueue(task.id)
+  const ready=await settled(sut,task.id,'awaiting_plan_approval')
+  assert.equal(sut.prompts.length,2)
+  assert.equal(ready.attempts,2)
+  assert.equal(ready.limits.maxCallsPerProvider,2)
+  assert.equal(ready.plan.approval,undefined)
+  assert.equal(ready.invalidOutputs.length,1)
+})

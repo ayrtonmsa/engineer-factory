@@ -1,4 +1,6 @@
-import { taskUsage } from './usage.mjs'
+import {activityReplay} from './activity-replay.mjs'
+import {stagePolicy} from './model-policy.mjs'
+import { taskUsage, budgetStop, stageCalls } from './usage.mjs'
 import { unlinkSync } from 'node:fs'
 import { assert, digest, now, safePath, workspaceDigest } from './files.mjs'
 import { assertProposalPath, buildProposal, proposalDigest } from './proposals.mjs'
@@ -34,15 +36,21 @@ export function remediationEstimate(task) {
 }
 export function budgetView(task, events = []) {
   const usage = taskUsage(task, events)
-  return { usage, limits: task.limits, tokens: usage.total, attempts: task.attempts,
-    exhausted: task.attempts >= task.limits.maxAttempts, tokenPolicy: 'warning_only', remediationEstimate:remediationEstimate(task),
-    digest: digest([task.id, task.status, task.stage, task.limits, task.tokens, task.attempts, task.runtime, usage]) }
+  const stopReason = budgetStop(task,events)
+  const calls = task.limits.maxCallsPerProvider ? {callsByProvider:stageCalls(events),blockedProvider:task.budgetProvider} : {}
+  return { usage, ...calls, limits: task.limits, tokens: usage.total, attempts: task.attempts,
+    exhausted: Boolean(stopReason), stopReason, tokenPolicy: usage.tokenPolicy, remediationEstimate:remediationEstimate(task),
+    digest: digest([task.id, task.status, task.stage, task.limits, task.tokens, task.attempts, task.runtime, usage, calls]) }
 }
 function increasedLimits(task, input) {
-  assert(input && Object.keys(input).every(key => ['tokens','maxAttempts','maxRemediationRounds','minutes','tokenBasis'].includes(key)), 'Select supported budget limits.')
+  assert(input && Object.keys(input).every(key => ['tokens','maxAttempts','maxRemediationRounds','minutes','tokenBasis','maxCallsPerProvider'].includes(key)), 'Select supported budget limits.')
   const limits = { ...task.limits, ...input }
   for (const [key, max] of [['tokens',10000000],['maxAttempts',50],['minutes',180]]) {
     assert(Number.isInteger(limits[key]) && limits[key] >= task.limits[key] && limits[key] <= max, 'Budget limits may only increase within supported bounds.')
+  }
+  if (Object.hasOwn(input,'maxCallsPerProvider')) {
+    assert(Number.isInteger(input.maxCallsPerProvider) && input.maxCallsPerProvider >= task.limits.maxCallsPerProvider &&
+      input.maxCallsPerProvider <= 50, 'Provider call limit may only increase within supported bounds.')
   }
   if (input.maxRemediationRounds !== undefined) {
     assert(Number.isInteger(input.maxRemediationRounds) && limits.maxRemediationRounds >= task.limits.maxRemediationRounds &&
@@ -68,6 +76,52 @@ export class TaskRecovery {
     assert(!['running','queued','completed','ready_for_manual_review'].includes(task.status) && !['closed','archived'].includes(task.organization?.state), 'Select a paused active task.')
     assert(!this.workflows.active.has(key) && !this.workflows.reserved.has(task.cwd), 'The workspace is active.')
     return task
+  }
+  planRetryPreview(input) {
+    const task=this.paused(input.taskId)
+    assert(task.projectId===input.projectId && task.profile==='feature' && task.target==='workspace' &&
+      task.contractVersion===2 && task.status==='failed' && task.stage==='plan' && task.stages[task.stageIndex]==='plan' &&
+      !task.plan && !task.pendingOutput && !task.proposalIds.length && !task.autoConduct && !task.delegateLintFixes &&
+      !task.delegateProposals && !task.currentResearch && !task.questions?.length && !task.splitId && !task.splitParentId &&
+      task.results.every(row=>row.stage==='intake' && row.baseline===task.baseline) &&
+      !task.questionCheckpoints?.some(q=>q.status==='open'),'Select a failed feature plan without unresolved decisions or writes.')
+    const workspace=this.workflows.projects.assertWorkspace(task.projectId,task.workspaceId)
+    const frozen=this.store.get('snapshots',task.snapshotId)
+    assert(workspace.path===task.cwd && workspaceDigest(task.cwd)===task.baseline &&
+      digest(frozen.files)===frozen.digest && !this.workflows.instructionStatus(task).changed,'Planning evidence changed.')
+    const replay=activityReplay(this.store,task)
+    const last=replay.attempts.at(-1)
+    const provider=stagePolicy(task.project,'plan',task.risk,{},task).provider
+    assert(replay.consistent && !replay.applied.length && last?.stage==='plan' && last.provider===provider &&
+      ['codex','claude','gemini'].includes(provider) && !this.store.forTasks('proposals',new Set([task.id])).length,
+      'Check the planning history and provider.')
+    const events=this.store.stageUsageEvents(task.id)
+    const calls=stageCalls(events)[provider]
+    const usage=taskUsage(task,events)
+    const tokens=input.tokens ?? task.limits.tokens
+    assert(Number.isInteger(calls) && calls<50 && task.attempts<50 && Number.isSafeInteger(tokens) &&
+      tokens>=task.limits.tokens && tokens>usage.budgetTokens && tokens<=10000000,'Choose an available planning budget.')
+    const limits={...task.limits,maxAttempts:task.attempts+1,maxCallsPerProvider:calls+1,
+      tokens,tokenPolicy:'pause_before_call',autoRepair:false}
+    const packet={taskId:task.id,projectId:task.projectId,stage:'plan',provider,revision:task.baseSha,baseline:task.baseline,
+      instructionDigest:frozen.digest,previousRuntime:task.runtime,currentRuntime:this.workflows.runtime,
+      previousLimits:task.limits,limits,recordedTokens:usage.budgetTokens,stateDigest:digest(task),history:replay.integrity?.hash}
+    return {...packet,digest:digest(packet)}
+  }
+  preparePlanRetry(input) {
+    const packet=this.planRetryPreview(input)
+    assert(input.digest===packet.digest && input.acceptRuntime===true && input.confirm===true && input.note?.trim(),
+      'Confirm the planning runner and exact limits.')
+    const task=this.store.get('tasks',packet.taskId)
+    task.budgetDecisions ||= []
+    task.budgetDecisions.push({at:now(),before:task.limits,after:packet.limits,note:input.note,digest:packet.digest})
+    task.runtime=packet.currentRuntime
+    task.limits=packet.limits
+    task.status='draft'
+    task.error=null
+    delete task.budgetProvider
+    this.workflows.save(task,'plan_retry_prepared',packet)
+    return {id:task.id,status:task.status,stage:task.stage}
   }
   budget(input) {
     const task=this.paused(input.taskId)

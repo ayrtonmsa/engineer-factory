@@ -21,7 +21,7 @@ export function installFixtureCli(t,provider,root) {
     fs.appendFileSync(${JSON.stringify(record)},JSON.stringify(args)+'\\n')
     if(args.includes('--version'))console.log('test cli 1')
     else if(args.includes('status'))console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}))
-    else if(args.includes('usage'))console.log(JSON.stringify({status:'SUCCESS',command:{name:'usage'},response:'Gemini Models: Limit Remaining'}))
+    else if(args.includes('usage'))console.log(JSON.stringify({status:'SUCCESS',command:{name:'usage'},response:fs.existsSync(${JSON.stringify(join(root,'quota.txt'))})?fs.readFileSync(${JSON.stringify(join(root,'quota.txt'))},'utf8'):'Gemini Models\\tWeekly Limit Remaining\\t70%\\nGemini Models\\tFive Hour Limit Remaining\\t80%'}))
     else {
       const input=fs.readFileSync(0,'utf8')
       const answerPath=${JSON.stringify(join(root,'reply.json'))}

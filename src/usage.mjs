@@ -91,8 +91,60 @@ export function taskUsage(task, events = []) {
   const total=Math.max(task.tokens||0,recorded)
   const counted=task.limits?.tokenBasis==='uncached_output'?total-cached:total
   const warningMilestone=Math.floor(counted/1000000)
-  return {warningMilestone,warningInterval:1000000,tokenPolicy:'warning_only',stages,input:sum('input'),uncached:sum('uncached'),cached,output:sum('output'),total,unattributed,unknownCacheInput,
+  return {warningMilestone,warningInterval:1000000,tokenPolicy:task.limits?.tokenPolicy || 'warning_only',stages,input:sum('input'),uncached:sum('uncached'),cached,output:sum('output'),total,unattributed,unknownCacheInput,
     budgetTokens:counted,
     tokenBasis:task.limits?.tokenBasis||'total'}
 }
 export const budgetTokens=task=>taskUsage(task).budgetTokens
+
+// A provider may report usage only after the call. Never estimate missing tokens or money.
+export function stageCalls(events) {
+  const reservations = new Map()
+  for (const {type,data} of events) {
+    if (type === 'runtime_selected' && data?.attemptId) reservations.set(data.attemptId,data.provider)
+  }
+  const counts = {}
+  for (const provider of reservations.values()) counts[provider] = (counts[provider] || 0) + 1
+  return counts
+}
+
+export function budgetStop(task, events = [], provider = task.budgetProvider) {
+  if (task.limits.maxCallsPerProvider && provider && stageCalls(events)[provider] >= task.limits.maxCallsPerProvider) return 'provider_calls'
+  if (task.attempts >= task.limits.maxAttempts) return 'attempts'
+  if (task.limits.tokenPolicy==='pause_before_call' && taskUsage(task,events).budgetTokens>=task.limits.tokens) return 'tokens'
+  return null
+}
+
+// Aggregate only measured activity volumes. No prompt, path, account or cost data.
+export function usageDistribution(tasks) {
+  const groups=new Map()
+  for(const {profile,usage} of tasks){
+    if(!usage.total)continue
+    for(const name of ['all',profile]){
+      if(!groups.has(name))groups.set(name,[])
+      groups.get(name).push(usage)
+    }
+  }
+  return [...groups].map(([profile,rows])=>{
+    const distribution=fn=>{
+      const values=rows.map(fn).sort((a,b)=>a-b)
+      const percentile=q=>values[Math.ceil(q*values.length)-1]
+      return {median:percentile(.5),p90:percentile(.9),atLeastMillion:values.filter(n=>n>=1_000_000).length}
+    }
+    const sum=key=>rows.reduce((n,row)=>n+row[key],0)
+    const stages=new Map()
+    for(const row of rows)for(const {stage,usage} of row.stages){
+      if(!usage)continue
+      const item=stages.get(stage) || {stage,measurements:0,total:0,cached:0,uncachedAndOutput:0}
+      item.measurements++
+      item.total+=usage.total
+      item.cached+=usage.cached??0
+      item.uncachedAndOutput=item.total-item.cached
+      stages.set(stage,item)
+    }
+    const topStages=[...stages.values()].sort((a,b)=>b.uncachedAndOutput-a.uncachedAndOutput).slice(0,5)
+    return {profile,activities:rows.length,topStages,total:distribution(row=>row.total),
+      uncachedAndOutput:distribution(row=>row.total-row.cached),cacheShare:sum('cached')/sum('total'),
+      unknownCacheInput:sum('unknownCacheInput'),unattributed:sum('unattributed')}
+  })
+}

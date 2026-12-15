@@ -82,6 +82,7 @@ export class Decisions {
     } catch { return { ...record, reason: signal?.aborted ? 'interrupted' : 'request_failed' } }
   }
   async assess(task, operation, state, criteria, signal) {
+    if (task.limits?.maxCallsPerProvider) return null
     if (stageProvider(task.project, state.stage || task.stage, task) !== 'codex') return null
     const config = this.config()
     if (!config.enabled || !config.operations.includes(operation)) return null

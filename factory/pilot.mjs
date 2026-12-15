@@ -1,3 +1,5 @@
+import {executorEnvironment} from '../src/executor-environment.mjs'
+import {checkCodexAllowance} from '../src/codex-allowance.mjs'
 import {parseFinalAnswer} from '../src/review-output.mjs'
 import {createInterface} from 'node:readline'
 import {execFile,spawn} from 'node:child_process'
@@ -69,13 +71,34 @@ function openaiCompatibleConfig(root){
   return {...saved,apiKey}
 }
 const claudeSettings=hooks=>['--setting-sources','','--settings',JSON.stringify({disableAllHooks:!hooks,forceLoginMethod:'claudeai',disableClaudeAiConnectors:true,...(hooks && {hooks})})]
-const personalEnv=()=>Object.fromEntries(['HOME','PATH','LANG','LC_ALL','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','DISPLAY'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]))
+const personalEnv=()=>executorEnvironment(process.env,process.env.HOME)
 function nativeExecutable(provider){
   return provider==='gemini'?'agy':'claude'
 }
 function runCli(provider,args,options){
   if(provider==='codex')return exec(process.execPath,[providerRuntimes.codexCli(),...args],options)
   return exec(nativeExecutable(provider),args,options)
+}
+// Only the graphical operator launches these fixed login commands. No MCP operation.
+export async function desktopLogin(provider,run=runCli) {
+  const modes=new Map([
+    ['codex',['login']],
+    ['claude',[...claudeSettings(),'auth','login','--claudeai']],
+    ['gemini',['login']],
+  ])
+  if(!modes.has(provider))throw Error('Unknown login provider.')
+  const cwd=mkdtempSync(join(tmpdir(),'factory-signin-'))
+  try{
+    const env=personalEnv()
+    for(const key of ['WAYLAND_DISPLAY','XAUTHORITY'])if(process.env[key])env[key]=process.env[key]
+    const child=run(provider,modes.get(provider),{cwd,env,timeout:300000,killSignal:'SIGKILL'})
+    child.child?.stdin?.end()
+    await child
+    if(provider==='claude')resetClaudeAllowanceCache()
+    return {status:'completed'}
+  }catch(error){
+    return {status:'blocked',reason:error.code==='ENOENT'?'cli_missing':'login_incomplete'}
+  }finally{rmSync(cwd,{recursive:true,force:true})}
 }
 // Claude Code exits non-zero with a JSON result carrying the API status when the plan limit is hit.
 export function claudeLimitReached(stdout) {
@@ -192,10 +215,15 @@ export async function checkClaudeAllowance(home, signal, request = fetch, clock 
     if (confirmed !== undefined && clock() - confirmed < claudeAllowanceTtlMs) return 'cached'
     throw Error('Paid usage status unavailable or enabled.')
   }
-  const disabled = response.ok && (await response.json()).extra_usage?.is_enabled === false
+  const usage = response.ok ? await response.json() : null
+  const disabled = usage?.extra_usage?.is_enabled === false
   if (!disabled) {
     claudeAllowance.delete(key)
     throw Error('Paid usage status unavailable or enabled.')
+  }
+  if ([usage.five_hour,usage.seven_day].some(window=>window?.utilization>=100)) {
+    claudeAllowance.delete(key)
+    throw Object.assign(Error('Included usage exhausted.'),{allowanceReason:'included_usage_exhausted'})
   }
   claudeAllowance.set(key, clock())
   return 'verified'
@@ -206,6 +234,30 @@ export function claudeReportedModel(out) {
   if (!entries.length) return 'unknown'
   return entries.sort(([,a],[,b]) => (b?.outputTokens || 0) - (a?.outputTokens || 0))[0][0]
 }
+// agy reports independent windows and other model families in the same table.
+// Never use a positive short window to override an exhausted weekly allowance.
+export function geminiAllowance(quota) {
+  const unknown={reason:'included_usage_unverified'}
+  if(quota?.status!=='SUCCESS'||quota.command?.name!=='usage'||typeof quota.response!=='string')return unknown
+  const windows=new Map()
+  let ambiguous=false
+  for(const row of quota.response.split(/\r?\n/)){
+    const [family,label,value,reset]=row.split('\t').map(field=>field.trim())
+    if(family!=='Gemini Models')continue
+    if(!['Weekly Limit Remaining','Five Hour Limit Remaining'].includes(label) ||
+      windows.has(label) || !/^\d+(?:\.\d+)?%$/.test(value)){ambiguous=true;continue}
+    const remaining=Number(value.slice(0,-1))
+    if(remaining>100){ambiguous=true;continue}
+    windows.set(label,{remaining,reset})
+  }
+  const exhausted=[...windows.values()].filter(entry=>entry.remaining===0)
+  if(exhausted.length){
+    const resets=exhausted.map(entry=>Date.parse(entry.reset))
+    return {reason:'included_usage_exhausted',...(resets.every(Number.isFinite) && {resetsAt:new Date(Math.max(...resets)).toISOString()})}
+  }
+  return !ambiguous && windows.size===2?{}:unknown
+}
+
 export async function readiness(provider,cwd,signal,home,root,codexConnection){
   if(!providers.includes(provider))throw Error('Unknown provider.')
   if(provider==='openai-compatible'){
@@ -230,19 +282,21 @@ export async function readiness(provider,cwd,signal,home,root,codexConnection){
     if(provider==='codex'){
       const settings=codexConnection?.fileAuth?['-c','cli_auth_credentials_store="file"']:[]
       const {stdout,stderr}=await runCli(provider,[...settings,'login','status'],{env,cwd,signal,timeout:10000})
-      if(!/logged in using chatgpt/i.test(stdout+stderr))throw Error('authentication')
+      if(!/logged in using chatgpt/i.test(stdout+stderr))throw Object.assign(Error('authentication'),{allowanceReason:'login_required'})
+      await checkCodexAllowance(env,cwd,signal,codexConnection?.fileAuth)
     }else if(provider==='claude'){
       const status=JSON.parse(await invoke(provider,[...claudeSettings(),'auth','status','--json'],env,cwd,signal))
       if(status.loggedIn!==true || status.authMethod!=='claude.ai' || status.apiProvider!=='firstParty')throw Error('authentication')
       await checkClaudeAllowance(env.HOME, signal)
     }else{
       const quota=JSON.parse(await invoke(provider,['usage','--json'],env,cwd,signal))
-      if(quota.status!=='SUCCESS' || quota.command?.name!=='usage' || !/Gemini Models.*Limit Remaining/i.test(quota.response||''))throw Error('authentication')
+      const allowance=geminiAllowance(quota)
+      if(allowance.reason)return {provider,status:'blocked',...allowance}
     }
     return {provider,status:'ready',version:version.slice(0,100)}
   }catch(error){
     if(signal?.aborted)throw error
-    return {provider,status:'blocked',reason:error.code==='ENOENT'?'cli_missing':'personal_login_or_quota_unverified'}
+    return {provider,status:'blocked',reason:error.allowanceReason || (error.code==='ENOENT'?'cli_missing':'personal_login_or_quota_unverified')}
   }
 }
 export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,serviceTier,endpointIdentity,mcpRead=null,onEvent=null}={}){
@@ -258,10 +312,11 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         const auth=join(homedir(),'.codex','auth.json')
         if(!existsSync(auth))throw Error('Isolated login unavailable')
         symlinkSync(auth,join(sessionHome,'auth.json'))
-        const env={...personalEnv(),CODEX_HOME:sessionHome}
+        const env=executorEnvironment(process.env,sessionHome,{codex:true})
         const login=await runCli('codex',['login','status'],{env,cwd,signal,timeout:10000})
         if(!/logged in using chatgpt/i.test(login.stdout+login.stderr))throw Error('Personal login unavailable')
-        const sdk=new Codex({env,config:{cli_auth_credentials_store:'file',project_doc_max_bytes:0,features:{shell_tool:false,memories:false},...(serviceTier && {service_tier:serviceTier})}})
+        await checkCodexAllowance(env,cwd,signal,true)
+        const sdk=new Codex({env,config:{cli_auth_credentials_store:'file',project_doc_max_bytes:0,features:{shell_tool:false,memories:false,unified_exec:false,apps:false,plugins:false,browser_use:false,computer_use:false,multi_agent:false,multi_agent_v2:false},...(serviceTier && {service_tier:serviceTier})}})
         if(model)record.requestedModel=model
         const thread=sdk.startThread({workingDirectory:cwd,sandboxMode:'read-only',approvalPolicy:'never',skipGitRepoCheck:true,networkAccessEnabled:false,webSearchMode:'disabled',...(model && {model}),...(effort && {modelReasoningEffort:effort})})
         let result
@@ -351,7 +406,11 @@ export async function reviewCase(provider,id,root,signal){
       record.status=['matched','mismatch'].includes(record.outcome)?'completed':'incomplete'
       record.answer=answer
     }
-  }catch(error){record.status=signal?.aborted?'interrupted':'failed';record.reason='provider_or_contract_failure'}
+  }catch(error){
+    const limited = !signal?.aborted && provider==='gemini' && geminiLimitReached.test(error.message)
+    record.status=signal?.aborted?'interrupted':limited?'blocked':'failed'
+    record.reason=limited?'included_usage_exhausted':'provider_or_contract_failure'
+  }
   finally{rmSync(cwd,{recursive:true,force:true})}
   record.elapsedMs=Date.now()-start
   const path=join(root,'factory-pilot');mkdirSync(path,{recursive:true,mode:0o700})

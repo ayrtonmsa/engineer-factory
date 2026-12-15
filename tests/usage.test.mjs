@@ -231,3 +231,13 @@ test('clarity and fixture checks reach simplify execution and independent design
   }
   assert.doesNotMatch(prompt('feature','plan'),/names at their call sites/)
 })
+
+test('usage distribution excludes only verified cache and counts measured activities',async()=>{
+  const {usageDistribution}=await import('../src/usage.mjs')
+  const usage=taskUsage(makeSut({tokens:1250000,results:[{stage:'review',usage:{input_tokens:1200000,cached_input_tokens:1100000,output_tokens:50000}}]}))
+  const [overall,review]=usageDistribution([{profile:'review',usage},{profile:'other',usage:{total:0}}])
+  assert.equal(overall.activities,1)
+  assert.equal(review.total.atLeastMillion,1)
+  assert.equal(review.uncachedAndOutput.atLeastMillion,0)
+  assert.equal(review.uncachedAndOutput.median,150000)
+})

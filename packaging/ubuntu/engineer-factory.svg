@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Engineer Factory</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0.7" y2="1">
+      <stop stop-color="#243f62"/>
+      <stop offset="1" stop-color="#0d1930"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="12" width="112" height="112" rx="26" fill="#080f20"/>
+  <rect x="8" y="6" width="112" height="112" rx="26" fill="url(#tile)"/>
+  <path d="M24 96V54l29-17v17l29-17v17h4l3-28h12l3 70Z" fill="#51e5c6"/>
+  <path d="M49 61 35 74l14 13m30-26 14 13-14 13M69 60 59 88" stroke="#10243d" stroke-width="7" stroke-linejoin="round" fill="none"/>
+</svg>

@@ -19,7 +19,7 @@ function makeSut(t, { codexCli = () => '/fixture/sdk/node_modules/@openai/codex/
   const store=new Store(join(root,'data')),calls=[]
   let busy=false,account='fixture-user',fail=false
   let servers=[{name:'jira',enabled:true,transport:{url:'https://mcp.atlassian.com/v2/mcp',bearer_token_env_var:'JIRA_TOKEN',http_headers:{Authorization:'fixture-secret'}}}]
-  const environment={HOME:home,PATH:process.env.PATH,JIRA_TOKEN:'jira-secret',GH_TOKEN:'gh-secret',OPENAI_DECISIONS_API_KEY:'decision-secret',CODEX_API_KEY:'separate-key'}
+  const environment={HOME:home,PATH:process.env.PATH,JIRA_TOKEN:'jira-secret',GH_TOKEN:'gh-secret',SSH_AUTH_SOCK:'/fixture/ssh',GIT_ASKPASS:'fixture',GIT_SSH_COMMAND:'fixture',OPENAI_DECISIONS_API_KEY:'decision-secret',CODEX_API_KEY:'separate-key'}
   const local=new LocalIntegrations(store,{environment,codexCli,idle:()=>!busy,run:async(command,args,options)=>{
     calls.push({command,args,options})
     if(fail)throw new Error('Never expose fixture-secret '+environment.JIRA_TOKEN)
@@ -148,6 +148,11 @@ test('local Codex execution retains read-only controls and removes its temporary
   const model=new Model(sut.store.root,sut.local,options=>{
     assert.equal(options.config.cli_auth_credentials_store,'file');assert.equal(options.config.project_doc_max_bytes,0)
     assert.equal(options.config.features.memories,false)
+    for(const flag of ['shell_tool','unified_exec','apps','plugins','browser_use','computer_use','multi_agent_v2'])assert.equal(options.config.features[flag],false)
+    assert.equal(options.env.HOME,options.env.CODEX_HOME)
+    assert.notEqual(options.env.HOME,sut.home)
+    assert.equal(options.env.GIT_CONFIG_GLOBAL,'/dev/null')
+    for(const key of ['SSH_AUTH_SOCK','GH_TOKEN','GITHUB_TOKEN','JIRA_TOKEN','OPENAI_API_KEY'])assert.equal(options.env[key],undefined)
     tiers.push(options.config.service_tier)
     assert.deepEqual(readdirSync(options.env.CODEX_HOME),['auth.json'])
     return {startThread(settings){
@@ -227,4 +232,62 @@ test('mixed workspace transport binds seven anchored edits and one new file to t
   assert.deepEqual(delivered.map(c=>c.path).sort(),paths.sort())
   assert.equal(delivered.filter(c=>c.edits).length,7)
   assert.deepEqual(delivered.find(c=>c.content),{path:'dto.ts',content:'new DTO'})
+})
+
+test('a Codex-only preview never probes or authorizes another connection',async t=>{
+  const {local,calls}=makeSut(t)
+  const preview=await local.inspectCodex()
+  assert.equal(preview.ready,true)
+  assert.equal(calls.length,1)
+  assert.ok(calls[0].args.includes('login'))
+  assert.deepEqual(Object.keys(preview).sort(),['account','digest','ready'])
+  await assert.rejects(local.select({service:'github',mode:'local',digest:preview.digest}),/selected service/)
+  assert.equal(calls.length,1)
+  const result=await local.select({service:'codex',mode:'local',digest:preview.digest})
+  assert.equal(result.codex.mode,'local')
+  assert.equal(result.github.mode,'isolated')
+})
+
+test('Codex receives a filtered inline review diff even if the MCP client denies reads',async t=>{
+  const {makeSut:makeCheckout}=await import('./parity-fixture.mjs')
+  const {repository}=makeCheckout(t)
+  const {git}=await import('../src/files.mjs')
+  const baseSha=git(repository,['rev-parse','HEAD'])
+  writeFileSync(join(repository,'file.txt'),'inline fixture change')
+  writeFileSync(join(repository,'.env'),'UNRELATED=private-value')
+  const sut=makeSut(t)
+  const {digest}=await sut.local.inspect()
+  await sut.local.select({service:'codex',mode:'local',digest})
+  const events=[]
+  const model=new Model(sut.store.root,sut.local,options=>{
+    assert.equal(options.config.mcp_servers.factory_read.required,true)
+    return {startThread(settings){
+      assert.equal(settings.approvalPolicy,'never')
+      return {id:'fixture',async runStreamed(input){
+        assert.match(input,/inline fixture change/)
+        assert.doesNotMatch(input,/private-value/)
+        return {events:(async function*(){
+          yield {type:'item.completed',item:{type:'mcp_tool_call',status:'failed',error:{message:'MCP tool call requires approval, private-value'}}}
+          yield {type:'item.completed',item:{type:'agent_message',text:'{"summary":"Fixture"}'}}
+        })()}
+      }}
+    }}
+  })
+  await model.run({project:{instructionPaths:['AGENTS.md']},cwd:repository,prompt:'Review',
+    evidence:{baseSha,paths:['file.txt','.env'],reviewOnly:true},onEvent:event=>events.push(event)})
+  assert.equal(events.find(event=>event.type==='activity').reason,'read_approval_required')
+  assert.doesNotMatch(JSON.stringify(events),/private-value/)
+})
+
+test('native model subprocesses cannot use Git transport or inherited publication settings',async t=>{
+  const {executorEnvironment}=await import('../src/executor-environment.mjs')
+  const {execFileSync}=await import('node:child_process')
+  const {root}=makeSut(t)
+  for(const codex of [false,true]){
+    const env=executorEnvironment({PATH:'/usr/bin:/bin',SSH_AUTH_SOCK:'private',GH_TOKEN:'private',GITHUB_TOKEN:'private',
+      GIT_CONFIG_GLOBAL:'private',GIT_SSH_COMMAND:'private',GH_CONFIG_DIR:'private',ANTHROPIC_API_KEY:'private'},root,{codex})
+    assert.doesNotMatch(JSON.stringify(env),/private/)
+    assert.equal(env.GH_CONFIG_DIR,'/dev/null')
+    assert.throws(()=>execFileSync('git',['ls-remote','file://'+root],{env,stdio:'pipe'}),/transport .*not allowed/)
+  }
 })

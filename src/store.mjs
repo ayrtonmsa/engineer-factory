@@ -1,7 +1,8 @@
+import {activityFrame,journalLink} from './activity-replay.mjs'
 import { isStageUsageEvent } from './usage.mjs'
 import { join } from 'node:path'
-import { mkdirSync, appendFileSync, openSync, closeSync, unlinkSync, readFileSync, existsSync, readdirSync } from 'node:fs'
-import { writeJson, readJson, listJson, assert, now, id } from './files.mjs'
+import { lstatSync, linkSync, mkdirSync, appendFileSync, openSync, closeSync, unlinkSync, readFileSync, existsSync, readdirSync } from 'node:fs'
+import { digest, writeJson, readJson, listJson, assert, now, id } from './files.mjs'
 
 import { timingTransition, progressTransition } from './activity-progress.mjs'
 
@@ -12,11 +13,12 @@ function taskRow(task) {
   return Object.freeze({ stage:task.stage, attempts:task.attempts, organization:task.organization?.state, id, projectId, workspaceId, objectiveId, repeatedReviewId, parentTaskId, status, title, cwd, updatedAt,
     resource:task.target === 'instructions' ? task.project?.instructionsRoot : cwd,
     goal:typeof task.goal === 'string' ? task.goal.toLowerCase() : null,
-    research:Boolean(task.currentResearch), installing:task.workspaceInstall?.status === 'running',
+    research:Boolean(task.currentResearch), installing:task.workspaceInstall?.status === 'running' || task.verificationPreparation?.status === 'running',
     autoConduct:task.autoConduct, runtimeDigest:task.runtime?.digest })
 }
 
-function appendSummary(summary, event) {
+function appendSummary(summary, event, integrity=journalLink(summary.integrity,event)) {
+  summary.integrity=integrity
   summary.last = event
   if (isStageUsageEvent(event)) summary.usage.push(event)
   const transition = timingTransition(event)
@@ -49,6 +51,12 @@ export class Store {
     const observe = collection === 'tasks' && this.onTaskSaved
     const previousRow = collection === 'tasks' ? this.rows?.get(value.id) : undefined
     const previous = observe && existsSync(path) ? readJson(path) : null
+    // Any later write invalidates the last restorable state, even if no
+    // corresponding journal event was emitted. Task records use atomic rename.
+    if (collection==='tasks') for (const name of ['task-archives','task-checkpoints']) {
+      const backup=this.path(name,value.id)
+      if (lstatSync(backup,{throwIfNoEntry:false})) unlinkSync(backup)
+    }
     writeJson(path, value)
     if (collection === 'tasks') {
       const row = taskRow(value)
@@ -100,17 +108,40 @@ export class Store {
     }
     return result
   }
-  event(task, type, data = {}) {
-    const record = { id: id(), at: now(), taskId: task.id, type, data }
+  event(task, type, data = {}, checkpoint = false) {
+    const record = { id: id(), at: now(), taskId: task.id, type, data, anchored:true }
+    if (checkpoint) record.frame=activityFrame(task)
+    if (checkpoint && ['interrupted','completed','ready_for_manual_review'].includes(task.status) &&
+        !task.autoConduct && !task.delegateProposals && !task.delegateLintFixes && !task.currentResearch) {
+      const source=this.path('tasks',task.id)
+      const backup=this.path('task-checkpoints',task.id)
+      if (existsSync(source) && !existsSync(backup) && digest(this.get('tasks',task.id))===digest(task)) {
+        mkdirSync(join(this.root,'task-checkpoints'),{recursive:true,mode:0o700})
+        try {
+          linkSync(source,backup)
+        } catch(error) {
+          // Unsupported links must not prevent the primary workflow from saving.
+          if (!['EPERM','ENOTSUP','EOPNOTSUPP','EXDEV','EMLINK'].includes(error.code)) throw error
+        }
+        // An independent inode survives loss of both names of the original file.
+        writeJson(this.path('task-archives',task.id),task)
+        record.checkpointDigest=digest(task)
+      }
+    }
     if (type !== 'model' && task.status) {
       record.status = task.status
       record.organization = task.organization?.state
     }
     mkdirSync(join(this.root, 'events'), { recursive: true, mode: 0o700 })
+    const summary=this.journal(task.id)
+    const integrity=journalLink(summary.integrity,record,true)
+    record.chain={sequence:integrity.sequence,hash:integrity.hash}
     const line = JSON.stringify(record)
     appendFileSync(join(this.root, 'events', task.id + '.jsonl'), line + '\n', { mode: 0o600 })
-    const summary = this.journals.get(task.id)
-    if (summary) appendSummary(summary, JSON.parse(line))
+    appendSummary(summary, JSON.parse(line),integrity)
+    // Keep the last sequence outside the stream so a lost suffix is detectable.
+    // Never move the anchor past a known inconsistency.
+    if (integrity.intact) writeJson(this.path('journal-heads',task.id),record.chain)
     return record
   }
   events(key) {
@@ -118,10 +149,39 @@ export class Store {
     try { return readFileSync(join(this.root, 'events', key + '.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) }
     catch (error) { if (error.code === 'ENOENT') return []; throw error }
   }
-  journal(key) {
-    if (!this.journals.has(key)) {
+  checkpoint(key) {
+    // Prefer the independent snapshot. Never silently fall back on corruption.
+    const archive=this.path('task-archives',key)
+    const path=lstatSync(archive,{throwIfNoEntry:false}) ? archive : this.path('task-checkpoints',key)
+    assert(lstatSync(path,{throwIfNoEntry:false})?.isFile(),'Invalid checkpoint.')
+    return readJson(path)
+  }
+  restoreCheckpoint(task) {
+    // Exclusive creation. A concurrent writer always wins over recovery.
+    mkdirSync(join(this.root,'tasks'),{recursive:true,mode:0o700})
+    const destination=this.path('tasks',task.id)
+    const temporary=destination+'.'+id()+'.restore'
+    writeJson(temporary,task)
+    try {linkSync(temporary,destination)} finally {unlinkSync(temporary)}
+    this.rows?.set(task.id,taskRow(task))
+    this.journals.delete(task.id)
+    this.onRecordSaved?.('tasks',task)
+  }
+  matchesJournalHead(key, integrity, anchored) {
+    const path=this.path('journal-heads',key)
+    if (!existsSync(path)) return !anchored
+    try {
+      const head=readJson(path)
+      return head.sequence===integrity?.sequence && head.hash===integrity?.hash && Boolean(integrity)
+    } catch { return false }
+  }
+  journal(key, refresh=false) {
+    if (refresh || !this.journals.has(key)) {
       const summary = {last:null, progress:null, usage:[], timing:[]}
       for (const event of this.events(key)) appendSummary(summary, event)
+      if (!this.matchesJournalHead(key,summary.integrity,summary.last?.anchored)) {
+        summary.integrity={...summary.integrity,intact:false}
+      }
       this.journals.set(key, summary)
     }
     return this.journals.get(key)

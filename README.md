@@ -1,6 +1,6 @@
 # Engineer Factory
 
-Engineer Factory is a local dashboard that turns a pull request or issue into a reviewable engineering activity. Connect a Git checkout, bring in the context, and review the evidence before anything ships. Each developer uses their own accounts. The local dashboard supports **Portuguese (`PT-BR`)** and **English (`EN`)** via a sidebar language toggle.
+Engineer Factory is a local service that turns a pull request or issue into a reviewable engineering activity. Connect a Git checkout, bring in the context, and review the evidence before anything ships. Each developer uses their own accounts. The local dashboard supports **Portuguese (`PT-BR`)** and **English (`EN`)** via a sidebar language toggle.
 
 **Project-owned workflows.** The Factory itself runs on Node.js, but your project does not have to. Each repository owns its architecture, commands, tests, skills, and hooks. A workflow still needs the project-specific setup and tools it uses.
 
@@ -9,6 +9,110 @@ Choose **Codex**, **Gemini through Google Antigravity (`agy`)**, **Claude Code**
 ![Engineer Factory animated architecture flow showing feature delivery with digest-bound human approvals and read-only GitHub PR review.](docs/assets/engineer-factory-flow.gif)
 
 *Engineer Factory at a glance: feature delivery flows from Jira/Linear issues or local Git checkouts through frozen instructions, isolated worktrees, Bubblewrap (`bwrap`) sandboxes, digest-bound human approvals, and selectable subscription and local workers; read-only PR reviews (`Revisar`) run Quality and independent Code Review on a pinned snapshot without modifying files or posting to GitHub. Also available as a [static SVG diagram](docs/assets/engineer-factory-architecture.svg) and [MP4 video](docs/assets/engineer-factory-flow.mp4).*
+
+## Local desktop and MCP pilot
+
+**PT-BR** — O [piloto local](docs/LOCAL_PILOT.md) oferece um pacote experimental para Ubuntu amd64, um plugin local do Claude Code e um servidor MCP por projeto. No atalho, selecione **Conectar ou verificar assinatura** e escolha o projeto ou um exemplo privado, confira os provedores e selecione uma revisão ou implementação. Reabra a atividade para decidir sobre o plano e as alterações. O pacote foi instalado em um contêiner limpo do Ubuntu 24.04. Na VM Ubuntu 24.04.5, o GDebi instalou o pacote e o atalho abriu a seleção de projetos. Os testes isolados passaram após ativar o perfil AppArmor opcional da Factory na VM. O primeiro login gráfico continua pendente.
+
+**EN** — The [local pilot](docs/LOCAL_PILOT.md) includes an experimental Ubuntu amd64 package, a local Claude Code plugin and a project-scoped MCP server. In the launcher select **Connect or check subscription**, choose a project or a private example, check providers and select review or implementation. Reopen the activity for plan and change decisions. Package installation passed in a clean Ubuntu 24.04 container. In an Ubuntu 24.04.5 VM, GDebi installed the package and the launcher opened project selection. Offline checks passed after enabling the optional Factory AppArmor profile in the VM. First graphical sign-in remains unverified.
+
+### Instalar e configurar pelo chat · Install and set up in chat
+
+**PT-BR** — Abra **Engineer Factory** e escolha **Conectar assistente**. Se já passou dessa tela, use **Conectar ou gerenciar assistentes**. Selecione Codex, Claude Code ou Gemini (agy), confira o perfil e autorize o cadastro de MCP. Reabra o cliente. Para o OpenBot, adicione um servidor local stdio com o nome e o comando exibidos, sem argumentos. A conexão começa sem projetos compartilhados.
+
+> Use factory_onboard e me ajude a configurar a Factory. Quero escolher um projeto existente, conferir as skills e verificar minha assinatura. Não inicie atividades.
+
+O cliente de conversa e o provedor de cada etapa são independentes. Para testar sem projeto real, peça um exemplo privado. Confira as permissões nas janelas da Factory. Para uma esteira completa, combine o limite de chamadas por provedor antes de iniciar. O padrão do assistente é uma chamada por provedor. Uma revisão com um único provedor precisa de duas. Para corrigir uma conexão, selecione o nome dela e **Testar e reparar**. Para bloquear pedidos futuros, use **Revogar acesso**.
+
+**EN** — Open **Engineer Factory** and choose **Connect assistant** on first use or **Connect or manage assistants** later. Select an installed Codex, Claude Code or agy CLI, review the profile and approve MCP registration. Reopen the client. For OpenBot add a local stdio server using the displayed name and command with no arguments. No projects are shared initially.
+
+> Use factory_onboard to help me set up the Factory. Let me select an existing project, check its skills and verify my subscription. Do not start activities.
+
+Choose workers independently of the chat client. Ask for a private example to try setup. Review permissions in the local Factory windows. Agree on the call cap per worker before starting. The assistant defaults to one call per worker. A single-worker review needs two. Select a connection to **Test and repair** or **Revoke access**. See [tools and validation](docs/ORCHESTRATOR_CHECKLIST.md).
+
+### Escolha como começar · Choose your entry point
+
+| Caminho / Entry point | PT-BR | EN |
+| --- | --- | --- |
+| Ubuntu amd64 | Baixe o pacote e o SHA-256 de [Releases](https://github.com/ayrtonmsa/engineer-factory/releases) quando disponíveis. Siga o [guia do Ubuntu](#ubuntu-desktop). | Download the package and SHA-256 from [Releases](https://github.com/ayrtonmsa/engineer-factory/releases) when available. Follow the [Ubuntu guide](#ubuntu-desktop). |
+| Código-fonte / Source | Use [o checkout local](#start-the-dashboard-yourself) para desenvolvimento. O padrão usa a porta 4328 e `.data`. | Use the [source checkout](#start-the-dashboard-yourself) for development. It defaults to port 4328 and `.data`. |
+| MCP por projeto / Project MCP | Selecione o projeto → **Conexão MCP deste projeto**. No cliente stdio, use o comando, argumentos e variáveis exibidos. | Select a project → **MCP connection for this project**. Copy the displayed command, arguments and environment into your stdio client. |
+| Claude Code | Use o [plugin local](docs/LOCAL_PILOT.md#local-connections) com o mesmo diretório de dados e ID do projeto. | Load the [local plugin](docs/LOCAL_PILOT.md#local-connections) with the same data directory and project ID. |
+
+**PT-BR** — No atalho, verifique as skills e a assinatura. Cadastre a pasta Git e indique a fonte de instruções. Para uma revisão, selecione **GitHub PR** e confira os provedores. Para uma melhoria local, selecione **Implementação em ambiente isolado**, informe a base e escolha uma branch nova, por exemplo `feature/FACTORY-1-diagnostic`. A revisão não publica comentários por padrão. O pacote usa a porta 14328 e o diretório privado `~/.local/share/engineer-factory/desktop`. Um piloto local com o mesmo diretório precisa estar parado antes de iniciar o serviço do pacote. O histórico de `.data` permanece separado.
+
+**EN** — Check the skills and subscription in the launcher. Register a Git folder and choose its instruction source. For a review select **GitHub PR** and check both providers. For a local improvement select **Implementation in an isolated workspace**, enter the base and choose a fresh branch such as `feature/FACTORY-1-diagnostic`. The packaged service uses port 14328 and `~/.local/share/engineer-factory/desktop`. Stop any pilot using that directory before starting the package. The source checkout's `.data` history stays separate.
+
+**Project-scoped MCP** — Start the service first. Test with `factory_activities`, then `factory_progress` and `factory_report` using a returned activity ID. Omit `--interactive` for read-only access. With a trusted local display, interactive mode adds `factory_request_review`, `factory_request_feature`, `factory_request_action` and `factory_request_settings`. The operator completes the local dialogs. Do not share session files or add an entire private workspace as an MCP resource.
+
+### Ubuntu Desktop
+
+**PT-BR · Instalar pela primeira vez**
+
+1. Confira a origem, a versão e o SHA-256 do arquivo. Seu agente local pode calcular o hash e comparar com o valor publicado. Se faltar a referência ou houver diferença, pare. O Ubuntu pode precisar de internet para instalar dependências.
+2. Em **Arquivos**, clique com o botão direito no `.deb` e escolha **Abrir com → App Center**. O duplo clique pode abrir o gerenciador de compactados. Confira o aviso de pacote de terceiros, escolha **Instalar** e digite a senha somente na janela do Ubuntu. O App Center pode mostrar editor ou licença desconhecidos. Confira a [licença do projeto](LICENSE).
+3. Pressione **Super**, procure **Engineer Factory** e escolha **Conectar assistente**. No OpenBot, use o nome e o comando exibidos para MCP stdio, sem argumentos. Peça `factory_onboard` e confira quais projetos estão compartilhados antes de iniciar atividades.
+
+**EN · First installation**
+
+1. Verify the source, version and SHA-256 of the downloaded file against the published checksum. A local assistant can compare the hashes. Stop if the checksum is missing or differs. Ubuntu may need internet access for dependencies.
+2. In **Files**, right-click the `.deb` and choose **Open With → App Center**. Double-clicking may open Archive Manager. Review the third-party warning, select **Install** and enter the password only in the Ubuntu prompt. App Center may show an unknown publisher or license. Check the [project license](LICENSE).
+3. Press **Super**, find **Engineer Factory** and choose **Connect assistant**. In OpenBot, enter the displayed MCP stdio name and command with no arguments. Ask for `factory_onboard` and check shared projects before starting work.
+
+### Atualizações · Updates
+
+**PT-BR** — Não há atualização automática. Uma mudança na `main` só fica disponível para instalação após a publicação do pacote.
+
+1. Conclua as atividades, desative as políticas automáticas e feche os clientes MCP. Pare o serviço antes de atualizar a 0.1.3. No GNOME, pressione **Alt+F2** e execute `systemctl --user stop engineer-factory-desktop.service`. Em **Arquivos**, use **Ctrl+L** para abrir `~/.local/share/engineer-factory/desktop` e faça uma cópia privada da pasta.
+2. Confira o novo SHA-256. Se o App Center indicar **Instalado** sem oferecer a atualização, abra o arquivo com **GDebi**. Se necessário, instale **GDebi Package Installer** pelos repositórios do Ubuntu. Selecione **Instalar pacote** e autentique localmente. Mantenha a instalação anterior e seus dados durante a atualização.
+3. Peça ao agente local que confira a versão instalada com `dpkg-query -W engineer-factory`. O App Center pode mostrar a versão do arquivo mesmo com a versão anterior instalada. Reabra o atalho e confira projetos, skills, provedores por etapa e `factory_onboard`. Use **Testar e reparar** se necessário. Se aparecer `updateAvailable`, revise as diferenças antes de atualizar a cópia privada do código.
+
+**EN** — Updates are manual. A merge to `main` still requires a published package.
+
+1. Finish activities, disable automatic policies and close MCP clients. Stop the service before upgrading 0.1.3. In GNOME, press **Alt+F2** and run `systemctl --user stop engineer-factory-desktop.service`. In **Files**, use **Ctrl+L** to open `~/.local/share/engineer-factory/desktop` and make a private backup of the directory.
+2. Check the new SHA-256. If App Center says **Installed** without offering an upgrade, open the file with **GDebi**. Install **GDebi Package Installer** from Ubuntu repositories if needed. Choose **Install Package** and authenticate locally. Keep the previous installation and its data in place during the upgrade.
+3. Ask your local assistant to check the installed version with `dpkg-query -W engineer-factory`. App Center can display the file version while the old package is still installed. Relaunch and check projects, skills, stage routing and `factory_onboard`. Use **Test and repair** if needed. Review any `updateAvailable` differences before changing the private source checkout.
+
+[Validação do piloto · Pilot validation](docs/LOCAL_PILOT.md#packaging-and-validation)
+
+**Maintainers** — Use a reviewed branch and a passing CI run. Assign a new version in the package manifest, npm lockfile and plugin manifest. Both MCP servers and generated plugin directories read the package version. From the reviewed clean revision, build and [test the package](docs/LOCAL_PILOT.md#packaging-and-validation). Match the Git tag to that version, for example `v0.2.0`. Publish the tested `.deb`, its checksum, release notes and migration instructions together. Never attach private data, session files or local reports. The current validation workflow does not publish releases.
+
+### Espaço em disco · Disk space
+
+**PT-BR** — Mover uma worktree para recuperação mantém seus arquivos no disco. Para reduzir o espaço ocupado, abra as configurações do projeto e selecione **Compactar ou restaurar dependências recuperadas**. Confira a prévia. Após a confirmação, a Factory compara a cópia compactada com a pasta original antes de substituí-la. A restauração cria uma cópia separada. Dependências compartilhadas ou alteradas após a recuperação ficam protegidas.
+
+**EN** — Moving worktrees to recovery retains the files on disk. In project settings select **Compress or restore recovered dependencies**. Review the preview and approve the exact selection. The Factory compares each archive against the original before replacing it. Restoration creates a separate copy. Shared or subsequently changed trees stay protected. See [local maintenance](docs/LOCAL_PILOT.md).
+
+## Troubleshooting and improving the Factory
+
+**PT-BR** — No primeiro início pelo pacote Ubuntu, a Factory registra uma cópia privada do seu código e verifica as dez skills. Abra **Verificar instalação e skills da Factory**. Se aparecer um erro durante o uso, selecione **Engineer Factory → Implementação em ambiente isolado** e crie uma atividade com o passo a passo, resultado esperado, erro observado e versão. Use a branch local `main` do projeto instalado. Você também pode pedir ao agente que investigue. Remova dados privados, tokens e código de clientes antes de compartilhar o diagnóstico. Se o serviço não iniciar, use um agente externo para investigar a instalação.
+
+**EN** — The Ubuntu package registers a private source checkout on first user-service startup. A default source installation started with npm or pnpm registers its own checkout. Select **Check Factory installation and skills** to inspect the ten repository skills. To report a bug locally, choose **Engineer Factory → Implementation in an isolated workspace**, describe how to reproduce it, what you expected, what happened and the version. Use the installed project's local `main` branch. You can also ask your agent to investigate. Remove credentials, customer code and private paths first. If the service cannot start, ask an external agent to inspect the installation.
+
+| Symptom | What to check |
+| --- | --- |
+| Factory project missing | Select **Check Factory installation and skills** or run `node factory/cli.mjs factory.self-register` against the intended local service. Look for `ready` and an empty `missing` list. |
+| Skill missing or installation changed | Inspect the configured instruction source and the named SKILL.md file. Preserve local edits. Package upgrades retain the project checkout and flag changed package sources with `updateAvailable`. |
+| Provider unavailable | Check the account from the launcher and verify included usage. A signed-in chat client alone does not establish worker access. |
+| Activity paused by a limit | Inspect the stage, token basis and call counts. Review any change and explicitly resume. A running call can exceed the token threshold. |
+| No Jira activity appeared | Check the selected site, exact Jira account ID, project key, To Do category and active policy. For queue search reselect the Jira site if the connector now offers JQL. Inspect existing runs before starting anything manually. |
+| Independent verification unavailable | Use **Check test isolation** and review the local administrator prompt if needed. Prepare verifier dependencies separately. Keep publication blocked until checks pass. |
+
+## Optional Jira automation
+
+**PT-BR** — Para conectar o GitHub ou o Jira, abra **Configuração local → Conectar GitHub ou Jira** ou peça ao assistente `factory_configure` com `section=connections`. Confirme a conta e o site na janela local. Para uma fila, confira a disponibilidade de busca JQL. Nunca envie códigos de acesso no chat. Se uma remoção falhar, use **Recuperar movimentação interrompida**. Se o serviço anterior impedir a atualização, conclua as atividades e interrompa o serviço anterior antes de reabrir.
+
+**EN** — Open **Local settings → Connect GitHub or Jira**, or request `factory_configure` with `section=connections`. Confirm the account and site locally. Check JQL availability before selecting a queue. Keep sign-in codes out of chat. Use **Recover interrupted moves** if worktree removal failed. Finish active work and stop the earlier service before upgrading.
+
+**PT-BR** — Em **Configuração local → Automação do Jira**, escolha um link ou uma fila por responsável. Confira projeto, arquivos permitidos, provedor, limites e destino. A política aprovada pode conduzir até **revisão humana** ou até **PR em rascunho**. O segundo modo autoriza também hooks, commit e push. A Factory confere no GitHub se o PR está aberto em rascunho e corresponde ao repositório, às branches, ao commit, ao título e à descrição aprovados. Consulte o link verificado ou o motivo da pausa com `factory_policies` no MCP administrativo. Não há merge automático. A automação fica desligada até a confirmação local.
+
+**EN** — In **Local settings → Jira automation**, select one issue or the assignee's To Do queue. Review the allowed files, provider, limits and destination. A confirmed policy can finish at **human review** or authorize hooks, a local commit, push and **draft GitHub PR**. The Factory checks the open draft against the approved repository, branches, commit, title and body on GitHub. Use `factory_policies` on the administrative MCP connection for the verified link or stop reason. There is no automatic merge. The default is off. See [scope and stop conditions](docs/LOCAL_PILOT.md#jira-automation).
+
+## Token accounting
+
+**PT-BR** — O limite padrão de novas atividades considera entrada sem cache confirmado e saída. O total processado continua visível. Em **Configuração local → Uso de tokens e cache por fluxo**, compare os dois valores e as etapas de maior consumo. Nenhum dos dois valores informa o saldo da assinatura.
+
+**EN** — New default budgets count input minus verified cache reads, plus output. Cache creation and unknown input still count. Historical activities keep their chosen basis. Use **Local settings → Token usage and cache by workflow** to compare processed volume, adjusted volume and high-volume stages. Neither figure measures remaining subscription allowance.
 
 ## Two ways to use it
 
@@ -121,8 +225,8 @@ Engineer Factory shines most when you treat it as a **parallel engineering contr
 
 | Worker | CLI / SDK / Endpoint | Validation status | Notes |
 | --- | --- | --- | --- |
-| **Codex** | Optional OpenAI Codex SDK and its CLI | **Validated** | Initial selection on an unconfigured installation. Installed with `npm ci` / `pnpm install`. Supports native hooks and optional model selection. |
-| **Gemini (Antigravity)** | `agy` CLI | **Validated** | Sign in interactively with `agy`. Runs headless with an explicit model or the native `agy` default (`useG1Credits: false`), text-only streaming input (attached images are omitted with an explicit notice and validation gap rather than blocking the flow), and workspace hooks. |
+| **Codex** | Optional OpenAI Codex SDK and its CLI | **Validated** | Initial selection on an unconfigured installation. Installed with `npm ci` / `pnpm install`. Supports native hooks and optional model selection. The live preflight requires explicit personal included usage and no available credits. Check automatic reload separately. |
+| **Gemini (Antigravity)** | `agy` CLI | **Native sessions with synthetic data. Clean Gemini-only onboarding pending.** | Sign in interactively with `agy`. Runs headless with an explicit model or the native `agy` default (`useG1Credits: false`), text-only streaming input (attached images are omitted with an explicit notice and validation gap rather than blocking the flow), and workspace hooks. |
 | **Claude Code** | `claude` CLI | **Validated** | Validated live across all activity profiles, delivery planning, test triage and Factory Reviews. Requires `claude auth login` with extra usage disabled on Linux file-backed OAuth sessions, supports approved PNG/JPEG/WebP attachments, and uses native hook settings. |
 | **OpenAI-compatible** | Ollama / vLLM / HTTP | **Partially validated (Ollama)** | Live-validated on local Ollama (`qwen2.5-coder:7b`) for `readiness`, structured `test-triage`, and read-only `question`; full multi-stage `plan`/`execute`/`code-review` flows require larger context windows than Ollama's 4096-token default and stronger models than 7B (recommended for lightweight stages while keeping Codex/Gemini as primary). Configure in **Connections → Local / OpenAI-compatible endpoint** (or via `ENGINEER_FACTORY_OPENAI_BASE_URL`, `ENGINEER_FACTORY_OPENAI_MODEL`, and optional `ENGINEER_FACTORY_OPENAI_API_KEY`). Requires HTTPS or loopback HTTP, runs read-only with tools disabled. |
 

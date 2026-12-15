@@ -86,7 +86,15 @@ export function validateStageContract(task, result, priorClaims = []) {
     assert(strings(deletionPaths) && deletionPaths.every(path => result.paths.includes(path)), 'Planned deletions require exact approved paths.')
     assert(Array.isArray(plan.patternChecks) && plan.patternChecks.length === new Set(result.paths).size && result.paths.every(path=>plan.patternChecks.filter(item=>item.path===path).length===1), 'Assess repository patterns for every candidate write path.')
     assert(plan.patternChecks.every(item=>['boundary_change','existing_pattern'].includes(item.classification)&&item.reason?.trim()&&strings(item.evidence)&&item.evidence.length), 'Pattern checks require source-backed applicability and precedents under project policy.')
-    assert(Array.isArray(plan.steps) && plan.steps.length && plan.steps.every(step => step.description?.trim() && step.validation?.trim() && strings(step.paths) && step.paths.every(path => result.paths.includes(path))), 'Plan steps must reference approved candidate paths and validation.')
+    assert(Array.isArray(plan.steps) && plan.steps.length, 'Planning requires at least one step.')
+    for (const [index,step] of plan.steps.entries()) {
+      const label='Plan step '+(index+1)
+      assert(typeof step?.description==='string' && step.description.trim(),label+' requires a description.')
+      assert(typeof step.validation==='string' && step.validation.trim(),label+' requires validation.')
+      assert(strings(step.paths),label+' requires a list of nonempty path strings.')
+      const unknown=step.paths.findIndex(path=>!result.paths.includes(path))
+      assert(unknown===-1,label+' references a path outside the candidate list at position '+(unknown+1)+'.')
+    }
   }
   if (task.stage === 'answer') {
     const answer = result.answerDetails

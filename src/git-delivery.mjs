@@ -1,3 +1,4 @@
+import {aggregateEvidence,verifyCommitTree} from '../factory/independent-checks.mjs'
 import { hookInspectionKey } from './commit-preparation.mjs'
 import { focusedTestRecipeDigest, hasMatchingRecipeFiles, recipeModes, validationScope } from './focused-tests.mjs'
 import { hookEvidence, hookGit } from './git-hooks.mjs'
@@ -15,6 +16,16 @@ function remoteUrl(value) {
   const url = new URL(value)
   assert(url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash, 'Use a credential-free HTTPS or SSH remote.')
   return value
+}
+export function verifyRemoteTarget(task,value,config,env,read=git){
+  const evidence=value.verified
+  assert(value.remote===evidence.remote && value.branch===evidence.branch && evidence.base!==value.branch,'Unapproved remote target.')
+  assert(read(task.project.repository,[...config,'remote','get-url','--push','--all','origin'],env)===evidence.origin &&
+    read(task.cwd,[...config,'-c','remote.factory-approved.url='+value.remote,'remote','get-url','--push','--all','factory-approved'],env)===value.remote &&
+    read(task.cwd,[...config,'ls-remote','--get-url',value.remote],env)===value.remote,'Git destination changed.')
+  const base='refs/heads/'+branch(evidence.base)
+  assert(read(task.cwd,[...config,'ls-remote','--refs','--',value.remote,base,'refs/heads/'+value.branch],env)===evidence.baseSha+'\t'+base,
+    'Remote base changed or delivery branch already exists.')
 }
 function normalizeCommitMessage(message) {
   return message.replace(/[ \t\r\f\v]+(?=\n|$)/g, '').replace(/\n+$/, '')
@@ -131,6 +142,8 @@ export class GitDelivery {
     const inventory=[...paths,...excluded.map(item=>item.path)]
     assert(new Set(inventory).size===inventory.length&&JSON.stringify(inventory.sort())===JSON.stringify(changed),'Every changed file must belong to exactly one commit group or explicit exclusion.')
     const record = { id: id(), taskId: task.id, groups: input.groups, excluded, summary:input.summary||'', baseline: task.finalDigest, head: git(task.cwd, ['rev-parse','HEAD']), tree: git(task.cwd, ['diff','--no-ext-diff','HEAD']), hooks: hookEvidence(task.project.repository), expectedFiles: Object.fromEntries(changed.map(path => [path, digest(textFile(safePath(task.cwd,path)))])), status: 'pending', completed: [], at: now() }
+    const evidence=aggregateEvidence(this.store,task)
+    if(evidence)record.aggregateEvidence=evidence
     if (preparation) {
       record.hookInspectionKey = preparation.hookKey
       record.instructionDigest = preparation.instructionDigest
@@ -152,6 +165,7 @@ export class GitDelivery {
     const release = this.workflows.resourceLock(task.cwd)
     try {
       const baseline = workspaceDigest(task.cwd)
+      assert(digest(aggregateEvidence(this.store,task))===digest(record.aggregateEvidence??null),'Aggregate verification changed. Prepare a new commit plan.')
       assert(baseline === (record.retryBaseline || record.baseline), 'Commit workspace changed; prepare a new plan.')
       if (record.hookInspectionKey) assert(hookInspectionKey(task,record.instructionDigest,Object.keys(record.expectedFiles).sort())===record.hookInspectionKey,'Commit hook inputs changed. Prepare a new plan.')
       assert(!record.hooks.missingSetup && digest(hookEvidence(task.project.repository)) === digest(record.hooks), 'Project hooks are unconfigured or changed. Prepare a new commit plan after hook setup.')
@@ -286,19 +300,32 @@ export class GitDelivery {
     const record = this.store.get('deliveries', input.deliveryId), task = this.store.get('tasks', record.taskId)
     assert(record.status === 'completed' && task.finalDigest === workspaceDigest(task.cwd), 'Publication requires unchanged committed work.')
     const remote = remoteUrl(input.remote), target = branch(input.branch)
-    const value = { id: id(), taskId: task.id, deliveryId: record.id, remote, branch: target, hooks:hookEvidence(task.project.repository,'push'), head: git(task.cwd, ['rev-parse','HEAD']), baseline: task.finalDigest, status: 'pending', at: now() }
+    const value = { id: id(), taskId: task.id, deliveryId: record.id, remote, branch: target, ...(input.verified && {verified:input.verified}), hooks:hookEvidence(task.project.repository,'push'), head: git(task.cwd, ['rev-parse','HEAD']), baseline: task.finalDigest, status: 'pending', at: now() }
     value.digest = digest(value); return this.store.put('publications', value)
   }
   publish(input) {
     const value = this.store.get('publications', input.id), task = this.store.get('tasks', value.taskId)
-    assert(value.status === 'pending' && input.digest === value.digest && input.note?.trim(), 'Approve the exact remote, branch and commit before publishing.')
+    assert(value.status === 'pending' && input.digest === value.digest && digest({...value,digest:undefined})===value.digest && input.note?.trim(), 'Approve the exact remote, branch and commit before publishing.')
     const release = this.workflows.resourceLock(task.cwd)
     try {
       assert(!this.workflows.active.has(task.id) && workspaceDigest(task.cwd) === value.baseline && git(task.cwd,['rev-parse','HEAD']) === value.head, 'Publication source changed.')
       // No force push, no remote configuration mutation and no implicit PR creation.
       const hooks = hookEvidence(task.project.repository,'push')
       assert(value.hooks && !hooks.missingSetup && digest(hooks)===digest(value.hooks),'Review the current principal pre-push hook before publishing.')
-      hookGit(task.cwd, hooks, ['-c','protocol.ext.allow=never','push','--',value.remote,`${value.head}:refs/heads/${value.branch}`], this.local?.githubEnvironment() || { GH_CONFIG_DIR: join(this.store.root,'github') })
+      const env=this.local?.githubEnvironment() || { GH_CONFIG_DIR: join(this.store.root,'github') }
+      const config=['-c','protocol.ext.allow=never','-c','push.followTags=false','-c','push.recurseSubmodules=no']
+      if(value.verified){
+        const evidence=value.verified
+        const report=this.store.get('independent-reports',evidence.reportId)
+        assert(report.taskId===task.id && digest(report)===evidence.reportDigest && report.preview.revision===evidence.baseSha &&
+          report.results.length && report.results.every(r=>r.status==='passed'),'Invalid publication evidence.')
+        verifyCommitTree(task.cwd,value.head,report.preview)
+        assert(/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\.git$/.test(value.remote) &&
+          value.branch===task.branch && value.branch!==evidence.base,'Unexpected delivery target.')
+        config.push('-c','credential.helper=','-c','credential.helper=!/usr/bin/gh auth git-credential','-c','http.followRedirects=false')
+        verifyRemoteTarget(task,value,config,env)
+      }
+      hookGit(task.cwd,hooks,[...config,'push','--',value.remote,`${value.head}:refs/heads/${value.branch}`],env)
       value.status = 'published'; value.approval = { note: input.note, at: now(), digest: input.digest }; this.store.put('publications', value)
       return value
     } finally { release() }

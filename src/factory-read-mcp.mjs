@@ -29,9 +29,14 @@ function isInsideRoot(rootReal, targetReal) {
   return targetReal === rootReal || targetReal.startsWith(rootReal + sep)
 }
 
+// Reads never need the user's Git config, helpers, agent sockets or provider tokens.
+const readEnv = {PATH:'/usr/bin:/bin',HOME:'/nonexistent',GIT_CONFIG_GLOBAL:'/dev/null',
+  GIT_CONFIG_NOSYSTEM:'1',GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'none'}
+const readConfig = ['-c','core.quotePath=false','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','credential.helper=']
+
 function runGitReadOnly(cwd, args, { allowExit1 = false } = {}) {
   try {
-    return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
+    return execFileSync('git', [...readConfig, ...args], {env:readEnv,
       cwd,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
@@ -45,7 +50,7 @@ function runGitReadOnly(cwd, args, { allowExit1 = false } = {}) {
 }
 
 function runGitBuffer(cwd, args) {
-  return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
+  return execFileSync('git', [...readConfig, ...args], {env:readEnv,
     cwd,
     maxBuffer: 8 * 1024 * 1024,
     timeout: 30_000,
@@ -172,6 +177,19 @@ export function createReadOnlyTools(config) {
       },
     },
   ]
+
+  const frozen = new Map((config.frozenFiles || []).map(file=>[file.path,file.content]))
+  if(frozen.size)tools.push({
+    name:'read_instruction',
+    description:'Read an exact path from the frozen instruction bundle. No checkout fallback.',
+    inputSchema:{type:'object',additionalProperties:false,required:['path'],properties:{
+      path:{type:'string'},startLine:{type:'integer',minimum:1},endLine:{type:'integer',minimum:1}
+    }}
+  })
+
+  for (const tool of tools) {
+    tool.annotations = {readOnlyHint:true,destructiveHint:false,openWorldHint:false}
+  }
 
   function listChangedFiles(args = {}) {
     const prefix = typeof args.prefix === 'string' && args.prefix.trim() ? args.prefix.trim().replace(/^\/+/, '') : ''
@@ -314,6 +332,15 @@ export function createReadOnlyTools(config) {
   }
 
   function call(name, args) {
+    if (name==='read_instruction' && frozen.size) {
+      const path=normalizeRelPath(args?.path)
+      const text=frozen.get(path)
+      assert(typeof text==='string' && !secret.test(text),'Unavailable frozen instruction.')
+      const result=sliceLinesWithByteBudget(text.split('\n'),args.startLine,args.endLine)
+      assert(Buffer.byteLength(result.content)<=MAX_RESPONSE_BYTES,'Instruction exceeds response limit.')
+      audit(name,{path})
+      return {path,...result}
+    }
     if (name === 'list_changed_files') return listChangedFiles(args)
     if (name === 'get_file_diff') return getFileDiff(args)
     if (name === 'read_file') return readFile(args)
@@ -347,8 +374,8 @@ export function createReadOnlyMcpServer(config) {
 
 const mcpEntrypoint = fileURLToPath(import.meta.url)
 
-export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null } = {}) {
-  if (!['gemini', 'claude'].includes(provider) || !cwd) return null
+export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null, frozenFiles = [] } = {}) {
+  if (!['gemini', 'claude', 'codex'].includes(provider) || !cwd) return null
   if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return null
   const dir = mkdtempSync(join(tmpdir(), 'factory-read-mcp-'))
   const ownWorkspace = !workspace
@@ -368,6 +395,7 @@ export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [
       paths: Array.isArray(paths) ? paths : [],
       instructionPaths: Array.isArray(instructionPaths) ? instructionPaths : [],
       auditPath,
+      ...(provider==='codex' && {frozenFiles:frozenFiles.map(({path,content})=>({path,content}))}),
     }), { mode: 0o600 })
     const serverEntry = { command: process.execPath, args: [mcpEntrypoint, configPath] }
     let claudeMcpConfigPath = null
@@ -376,7 +404,7 @@ export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [
       mkdirSync(pluginDir, { recursive: true, mode: 0o700 })
       writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'factory' }), { mode: 0o600 })
       writeFileSync(join(pluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: { read: serverEntry } }), { mode: 0o600 })
-    } else {
+    } else if(provider==='claude') {
       claudeMcpConfigPath = join(dir, 'claude-mcp-config.json')
       writeFileSync(claudeMcpConfigPath, JSON.stringify({ mcpServers: { factory_read: serverEntry } }), { mode: 0o600 })
     }
@@ -384,7 +412,7 @@ export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [
       if (!existsSync(auditPath)) return []
       return readFileSync(auditPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
     }
-    return { workspace: activeWorkspace, claudeMcpConfigPath, configPath, auditPath, readAudit, cleanup }
+    return { workspace: activeWorkspace, serverEntry, claudeMcpConfigPath, configPath, auditPath, readAudit, cleanup }
   } catch (error) {
     cleanup()
     throw error

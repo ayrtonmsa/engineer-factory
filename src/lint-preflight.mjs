@@ -263,7 +263,7 @@ export function resolveValidationExecutable(cwd, command, { modules = [], integr
   return { reason:permissionDenied ? 'permission_denied' : 'binary_not_found' }
 }
 
-export function validationSandbox(cwd, modules, {additionalReadOnlyPaths = [], overlays = []} = {}) {
+export function validationSandbox(cwd, modules, {additionalReadOnlyPaths = [], overlays = [], precreatedMounts = false} = {}) {
   const { dirs, path } = validationSystem()
   const mounts = []
   for (const { target,source } of modules) {
@@ -276,7 +276,7 @@ export function validationSandbox(cwd, modules, {additionalReadOnlyPaths = [], o
   }
   return ['--die-with-parent','--unshare-all','--new-session','--clearenv','--dev','/dev','--proc','/proc','--tmpfs','/tmp',
     ...[...new Set([...dirs,...additionalReadOnlyPaths])].flatMap(path=>['--ro-bind',path,path]),
-    ...(mounts.length ? ['--overlay-src',cwd,'--tmp-overlay',cwd,...mounts] : ['--ro-bind',cwd,cwd]),
+    ...(mounts.length && !precreatedMounts ? ['--overlay-src',cwd,'--tmp-overlay',cwd,...mounts] : ['--ro-bind',cwd,cwd,...mounts]),
     '--setenv','PATH',[join(cwd,'node_modules/.bin'),...path].join(':'),'--setenv','HOME','/tmp',
     '--setenv','NODE_PATH',join(cwd,'node_modules'),'--chdir',cwd,
     ...overlays,'--remount-ro',cwd,'--']

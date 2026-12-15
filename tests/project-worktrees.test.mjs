@@ -175,6 +175,7 @@ for(const failure of ['preservation','git'])test(`cleanup isolates a synthetic $
   mkdirSync(join(first,'local'));mkdirSync(join(first,'node_modules'))
   writeFileSync(join(first,'local','original'),'private fixture')
   writeFileSync(join(first,'node_modules','unique'),'dependency fixture')
+  const originalInode=statSync(join(first,'node_modules'),{bigint:true}).ino
   writeFileSync(join(first,'pr-description.md'),'draft fixture')
   const view=await sut.preview(),items=[first,second].map(path=>view.candidates.find(item=>item.path===path))
   assert.ok(items.every(item=>item.status==='eligible'))
@@ -218,7 +219,12 @@ for(const failure of ['preservation','git'])test(`cleanup isolates a synthetic $
   assert.equal(readFileSync(join(first,'local','original'),'utf8'),'private fixture')
   assert.equal(readFileSync(join(first,'pr-description.md'),'utf8'),'draft fixture')
   assert.equal(readFileSync(join(first,'file.txt'),'utf8'),'before')
-  assert.deepEqual(sut.app.store.list('worktree-removals').map(record=>record.id),[result.results[1].recoveryId])
+  const [failed,success]=result.results
+  const history=sut.app.store.list('worktree-removals')
+  assert.equal(history.length,failure==='git'?2:1)
+  const completed=history.find(record=>record.id===success.recoveryId)
+  assert.equal(completed.projectId,sut.project.id)
+  assert.ok(completed.manifestDigest && !completed.pending)
   if(failure==='preservation'){
     assert.equal(result.results[0].recoveryId,undefined)
     assert.equal(readFileSync(join(first,'node_modules','unique'),'utf8'),'dependency fixture')
@@ -229,8 +235,16 @@ for(const failure of ['preservation','git'])test(`cleanup isolates a synthetic $
     assert.equal(JSON.parse(readFileSync(join(recovery,'manifest.json'),'utf8')).item.id,items[0].id)
     assert.equal(readFileSync(join(recovery,'files','local','original'),'utf8'),'private fixture')
     assert.equal(readFileSync(join(recovery,'files','pr-description.md'),'utf8'),'draft fixture')
-    assert.equal(readFileSync(join(recovery,'files','node_modules','unique'),'utf8'),'dependency fixture')
-    assert.equal(existsSync(join(first,'node_modules')),false)
+    const restored=history.find(record=>record.id===failed.recoveryId)
+    assert.equal(failed.dependencies,'restored')
+    assert.equal(restored.pending.restored,true)
+    assert.equal(restored.pending.path,first)
+    assert.equal(restored.projectId,sut.project.id)
+    assert.equal(restored.manifestDigest,digest(JSON.parse(readFileSync(join(recovery,'manifest.json'),'utf8'))))
+    assert.deepEqual(statSync(join(first,'node_modules'),{bigint:true}).ino,originalInode)
+    assert.equal(readFileSync(join(first,'node_modules','unique'),'utf8'),'dependency fixture')
+    assert.equal(existsSync(join(recovery,'files','node_modules')),false)
+    assert.deepEqual(await sut.app.command('workspace.moves-list',{projectId:sut.project.id}),[])
   }
 })
 
@@ -1144,4 +1158,252 @@ test('transfer binds the reviewed content and destination, rejects conflicts and
   const replay = await app.command('proposal.transfer-preview',input)
   assert.equal((await app.command('proposal.transfer',{...input,digest:replay.digest,note:'Checked'})).status,'already_applied')
   assert.equal(app.store.list('transfers').length,1)
+})
+
+test('cleanup preserves edited dependencies, shared pnpm inodes, Python source and caches without claiming freed bytes',async t=>{
+  const sut=cleanupSut(t),path=sut.add('space-check')
+  const other=sut.add('other-branch')
+  writeFileSync(join(sut.repository,'.git/info/exclude'),'node_modules/\n__pycache__/\n*.py\n')
+  const modules=join(path,'node_modules')
+  mkdirSync(modules)
+  mkdirSync(join(other,'node_modules'))
+  const store=join(sut.root,'.pnpm-store')
+  mkdirSync(store)
+  const shared=join(store,'shared')
+  writeFileSync(shared,Buffer.alloc(8192,2))
+  for(const target of [join(modules,'first'),join(modules,'second'),join(other,'node_modules','same')])
+    fs.linkSync(shared,target)
+  const edited=join(modules,'edited.js')
+  writeFileSync(edited,'manual change')
+  mkdirSync(join(path,'__pycache__'))
+  writeFileSync(join(path,'__pycache__','module.pyc'),'bytecode')
+  writeFileSync(join(path,'__pycache__','source.py'),'keep me')
+  const view=await sut.preview()
+  const item=view.candidates.find(entry=>entry.path===path)
+  assert.equal(item.status,'eligible')
+  assert.equal(item.space.pythonSources,1)
+  assert.equal(item.space.pythonCaches,1)
+  assert.deepEqual(item.space.dependencies,[{path:'node_modules',logicalBytes:16384+statSync(edited).size,
+    singleLinkAllocatedBytes:statSync(edited).blocks*512,multiLinkAllocatedBytes:statSync(shared).blocks*512}])
+  const [result]=(await sut.apply(view,[item])).results
+  assert.equal(result.status,'removed')
+  assert.equal(result.space.dependencyBytesReleased,0)
+  assert.equal(result.space.filesystemBytesReleased,null)
+  const preserved=join(sut.app.store.root,'worktree-recovery-'+result.recoveryId,'files')
+  assert.equal(statSync(join(preserved,'node_modules','first')).ino,statSync(shared).ino)
+  assert.equal(statSync(join(other,'node_modules','same')).ino,statSync(shared).ino)
+  assert.equal(readFileSync(join(preserved,'node_modules','edited.js'),'utf8'),'manual change')
+  assert.equal(readFileSync(join(preserved,'__pycache__','source.py'),'utf8'),'keep me')
+  assert.equal(readFileSync(join(preserved,'__pycache__','module.pyc'),'utf8'),'bytecode')
+  assert.ok(git(sut.repository,['rev-parse','refs/heads/space-check']))
+})
+
+test('cleanup never moves a local pnpm store with an ignored workspace',async t=>{
+  const sut=cleanupSut(t),path=sut.add('protected-store')
+  writeFileSync(join(sut.repository,'.git/info/exclude'),'.pnpm-store/\n')
+  mkdirSync(join(path,'.pnpm-store'))
+  writeFileSync(join(path,'.pnpm-store','shared'),'keep')
+  const view=await sut.preview()
+  const item=view.candidates.find(entry=>entry.path===path)
+  assert.equal(item.status,'blocked')
+  await assert.rejects(sut.apply(view,[item]),/blocked/)
+  assert.equal(readFileSync(join(path,'.pnpm-store','shared'),'utf8'),'keep')
+})
+
+test('a visible process in a worktree invalidates a cleanup selection', {skip:process.platform!=='linux'},async t=>{
+  const sut=cleanupSut(t),path=sut.add('busy-process')
+  const before=await sut.preview()
+  const item=before.candidates.find(entry=>entry.path===path)
+  assert.equal(item.status,'eligible')
+  const child=childProcess.spawn(process.execPath,['-e','process.stdout.write("ready");setTimeout(()=>{},30000)'],{cwd:path})
+  t.after(()=>child.kill())
+  await new Promise((resolve,reject)=>{child.once('error',reject);child.stdout.once('data',resolve)})
+  const after=await sut.preview()
+  assert.ok(after.candidates.find(entry=>entry.path===path).blockers.includes('active'))
+  await assert.rejects(sut.apply(before,[item]),/expired/)
+  assert.ok(existsSync(path))
+})
+
+test('recovery moves dependency bytes and only the last link releases allocated blocks',async t=>{
+  const sut=cleanupSut(t), path=sut.add('allocation-probe')
+  const modules=join(path,'node_modules')
+  mkdirSync(modules)
+  writeFileSync(join(sut.repository,'.git/info/exclude'),'node_modules/\n')
+  const store=join(sut.root,'.pnpm-store')
+  mkdirSync(store)
+  const shared=join(store,'fixture')
+  const bytes=4*1024*1024
+  writeFileSync(shared,Buffer.alloc(bytes,7))
+  fs.linkSync(shared,join(modules,'shared'))
+  const exclusive=join(modules,'exclusive')
+  writeFileSync(exclusive,Buffer.alloc(bytes,9))
+  const original=statSync(exclusive)
+  const view=await sut.preview()
+  const candidate=view.candidates.find(item=>item.path===path)
+  const [result]=(await sut.apply(view,[candidate])).results
+  assert.equal(result.status,'removed')
+  assert.equal(result.space.dependencyBytesReleased,0)
+  const saved=join(sut.app.store.root,'worktree-recovery-'+result.recoveryId,'files','node_modules')
+  assert.equal(statSync(join(saved,'exclusive')).ino,original.ino)
+  assert.equal(statSync(shared).nlink,2)
+  const available=()=>{
+    const {bsize,bavail}=fs.statfsSync(saved)
+    return bsize*bavail
+  }
+  // Only this synthetic fixture discards its own generated data. The product preserves it.
+  const before=available()
+  fs.unlinkSync(join(saved,'shared'))
+  const afterShared=available()
+  fs.unlinkSync(join(saved,'exclusive'))
+  const afterExclusive=available()
+  assert.equal(statSync(shared).nlink,1)
+  assert.deepEqual(readFileSync(shared),Buffer.alloc(bytes,7))
+  if(process.env.FACTORY_PRIVATE_TMPFS==='1'){
+    assert.equal(fs.statfsSync(saved).type,0x01021994)
+    assert.equal(afterShared-before,0)
+    assert.equal(afterExclusive-afterShared,bytes)
+    t.diagnostic(JSON.stringify({recovery:0,shared:afterShared-before,exclusive:afterExclusive-afterShared}))
+  }
+})
+
+test('only one confirmed unchanged Python cache can leave a completed project recovery',async t=>{
+  const sut=cleanupSut(t),path=sut.add('recovered-caches')
+  const dir=join(path,'__pycache__')
+  mkdirSync(dir)
+  writeFileSync(join(sut.repository,'.git/info/exclude'),'__pycache__/\nnode_modules/\n')
+  const pyc=Buffer.alloc(4096)
+  pyc.set([203,13,13,10])
+  for(const name of ['first.cpython-312.pyc','second.cpython-312.pyc','source.py'])writeFileSync(join(dir,name),pyc)
+  writeFileSync(join(dir,'other.cpython-312.pyc'),'not a cache')
+  const modules=join(path,'node_modules','__pycache__')
+  mkdirSync(modules,{recursive:true})
+  writeFileSync(join(modules,'edited.cpython-312.pyc'),pyc)
+  const view=await sut.preview()
+  const [result]=(await sut.apply(view,[view.candidates.find(item=>item.path===path)])).results
+  const input={projectId:sut.project.id,recoveryId:result.recoveryId}
+  const preview=()=>sut.app.command('workspace.cache-preview',input)
+  const remove=fields=>sut.app.command('workspace.cache-remove',{...input,...fields})
+  const [{id}]=await sut.app.command('workspace.cache-list',{projectId:input.projectId})
+  assert.equal(id,result.recoveryId)
+  const {candidates}=await preview()
+  assert.equal(candidates.length,2)
+  const [first,second]=candidates
+  await assert.rejects(remove(first),/Confirm/)
+  await assert.rejects(remove({...first,path:second.path,confirm:true}),/Confirm/)
+  await assert.rejects(remove({...first,projectId:'wrong',confirm:true}))
+  const approved={path:first.path,digest:first.digest,confirm:true}
+  assert.equal((await remove(approved)).status,'removed')
+  await assert.rejects(remove(approved),/Confirm/)
+  await assert.rejects(remove({...second,confirm:true}),/Confirm/)
+  const root=join(sut.app.store.root,'worktree-recovery-'+id,'files')
+  assert.equal(existsSync(join(root,first.path)),false)
+  assert.deepEqual(readFileSync(join(root,'__pycache__','source.py')),pyc)
+  assert.deepEqual(readFileSync(join(root,'node_modules','__pycache__','edited.cpython-312.pyc')),pyc)
+  const next=(await preview()).candidates[0]
+  writeFileSync(join(root,next.path),'manual change')
+  await assert.rejects(remove({...next,confirm:true}),/changed/)
+  assert.equal(readFileSync(join(root,next.path),'utf8'),'manual change')
+})
+
+test('verified dependency packing preserves edits, mixed projects, hardlinks and independently restores an old recovery',async t=>{
+  const {archivePreview,archiveApply,archiveRestore}=await import('../factory/recovery-archive.mjs')
+  const {repository,app,project,add,preview,apply,root}=cleanupSut(t)
+  const projectId=project.id
+  const work=add('pack-safe')
+  writeFileSync(join(repository,'.git/info/exclude'),'node_modules/\n')
+  const modules=join(work,'node_modules')
+  const shared=join(work,'shared/node_modules')
+  mkdirSync(modules)
+  mkdirSync(shared,{recursive:true})
+  writeFileSync(join(modules,'edited.js'),'local change')
+  writeFileSync(join(modules,'large'),Buffer.alloc(1200000,42))
+  symlinkSync('edited.js',join(modules,'link'))
+  const external=join(root,'store')
+  writeFileSync(external,Buffer.alloc(1200000,1))
+  fs.linkSync(external,join(shared,'data'))
+  const view=await preview()
+  const [result]=(await apply(view,[view.candidates.find(item=>item.path===work)])).results
+  const {recoveryId}=result
+  const store=app.store
+  const record=store.get('worktree-removals',recoveryId)
+  const dir=join(store.root,'worktree-recovery-'+recoveryId)
+  const manifest=JSON.parse(readFileSync(join(dir,'manifest.json')))
+  for(const file of manifest.item.files)if(file.tree)delete file.tree.allocation
+  writeFileSync(join(dir,'manifest.json'),JSON.stringify(manifest))
+  delete record.manifestDigest
+  store.put('worktree-removals',record)
+  const packet=archivePreview(store,{projectId})
+  assert.equal(packet.candidates.length,1)
+  assert.equal(packet.candidates[0].legacy,true)
+  assert.equal(packet.skipped.length,1)
+  assert.throws(()=>archiveApply(store,packet))
+  assert.throws(()=>archiveApply(store,{...packet,confirm:true,projectId:'other'}))
+  assert.throws(()=>archiveApply(store,{...packet,confirm:true,digest:'wrong'}))
+  const outcome=archiveApply(store,{...packet,confirm:true})
+  assert.deepEqual(outcome.blocked,[])
+  assert.equal(outcome.packed.length,1)
+  assert(!existsSync(join(dir,'files/node_modules')))
+  assert.equal(statSync(external).nlink,2)
+  const restore=archiveRestore(store,{projectId,recoveryId,path:'node_modules'})
+  assert.throws(()=>archiveRestore(store,{...restore,sha256:'wrong',confirm:true}))
+  const {destination}=archiveRestore(store,{...restore,confirm:true})
+  assert.equal(readFileSync(join(destination,'node_modules/edited.js'),'utf8'),'local change')
+  assert.equal(readlinkSync(join(destination,'node_modules/link')),'edited.js')
+  assert.equal(archivePreview(store,{projectId}).archives.length,1)
+  assert.equal(archiveApply(store,{...packet,confirm:true}).blocked.length,1)
+  const archive=join(dir,readdirSync(dir).find(name=>name.endsWith('.zst')))
+  fs.appendFileSync(archive,'corrupt')
+  assert.throws(()=>archiveRestore(store,{...restore,confirm:true}),/Invalid archive/)
+})
+
+test('a changed recovery is blocked and a failed comparison keeps the original tree',async t=>{
+  const {archivePreview,archiveApply}=await import('../factory/recovery-archive.mjs')
+  const {repository,app,project,add,preview,apply}=cleanupSut(t)
+  const work=add('pack-abort')
+  writeFileSync(join(repository,'.git/info/exclude'),'node_modules/\n')
+  mkdirSync(join(work,'node_modules'))
+  writeFileSync(join(work,'node_modules','manual'),Buffer.alloc(1200000,7))
+  const view=await preview()
+  const [removed]=(await apply(view,[view.candidates.find(x=>x.path===work)])).results
+  const args={projectId:project.id,recoveryId:removed.recoveryId}
+  const packet={...archivePreview(app.store,args),confirm:true}
+  assert.equal(packet.candidates.length,1)
+  const dir=join(app.store.root,'worktree-recovery-'+removed.recoveryId)
+  const file=join(dir,'files/node_modules/manual')
+  await withBuiltinMocks(t,[[childProcess,'execFileSync',original=>(bin,args,options)=>{
+    if(bin==='/usr/bin/tar' && args.includes('--compare'))throw Error('comparison failed')
+    return original(bin,args,options)
+  }]],async()=>{
+    assert.equal(archiveApply(app.store,packet).blocked[0].reason,'comparison failed')
+  })
+  assert.equal(readFileSync(file).length,1200000)
+  assert(!readdirSync(dir).some(name=>name.startsWith('dependency-')))
+  writeFileSync(file,'new edit')
+  assert.equal(archiveApply(app.store,packet).blocked.length,1)
+  assert.equal(readFileSync(file,'utf8'),'new edit')
+  assert.equal(archivePreview(app.store,args).candidates.length,0)
+})
+
+test('recovered dependency compression is a separate local decision after maintenance',async()=>{
+  const {operatorActions}=await import('../factory/operator-actions.mjs')
+  const calls=[]
+  const item={id:'task',path:'checkout',status:'eligible'}
+  const candidate={recoveryId:'example',bytes:2097152,path:'node_modules'}
+  const packet={projectId:'project',digest:'selection',candidates:[candidate],archives:[]}
+  const command=async(name,input)=>{
+    if(name==='workspace.cleanup-preview')return {projectId:'project',digest:'cleanup',candidates:[item]}
+    if(name==='workspace.cleanup-apply')return {results:[{id:'task',status:'removed',recoveryId:'example',space:{dependencies:[candidate]}}]}
+    if(name==='factory.archive-preview'){
+      assert.deepEqual(input,{projectId:'project',recoveryId:'example'})
+      return packet
+    }
+    calls.push([name,input])
+  }
+  for(const approved of [false,true]){
+    const choices=['maintenance','task','inspect','pack']
+    const actions=operatorActions(command,{tr:(_,en)=>en,show(){},choose:()=>choices.shift(),confirm:(_,p)=>p.digest==='cleanup'||approved})
+    await actions.settings('project')
+    assert.equal(calls.length,Number(approved))
+  }
+  assert.deepEqual(calls,[['factory.archive-apply',{...packet,confirm:true}]])
 })

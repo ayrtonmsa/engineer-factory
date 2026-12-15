@@ -8,7 +8,7 @@ import { factoryApplication } from '../factory/application.mjs'
 import { git, workspaceDigest } from '../src/files.mjs'
 import { withContract } from './contract-fixture.mjs'
 
-export function makeSut(t, results = []) {
+export function makeSut(t, results = [], providerReadiness = null) {
   const root = mkdtempSync(join(tmpdir(),'engineer-parity-')); t.after(()=>rmSync(root,{recursive:true,force:true}))
   const repository=join(root,'repository');mkdirSync(repository)
   execFileSync('git',['init','-b','develop',repository],{stdio:'ignore'})
@@ -18,7 +18,7 @@ export function makeSut(t, results = []) {
   git(repository,['add','.']);git(repository,['commit','-m','Fixture baseline'])
   const calls=[]
   const model={async run(input){calls.push(input);assert.ok(results.length,'Unexpected model request');return {result:withContract(input,results.shift()),usage:{input_tokens:1,output_tokens:1}}}}
-  const app=application({root:join(root,'data'),origin:'http://127.0.0.1:4338',model});t.after(()=>app.close())
+  const app=application({root:join(root,'data'),origin:'http://127.0.0.1:4338',model,providerReadiness});t.after(()=>app.close())
   const project=app.projects.save({repository,instructionsRoot:repository,instructionPaths:['AGENTS.md'],model:''})
   const workspace=app.projects.workspace(project.id,'HEAD')
   git(workspace.path,['config','user.name','Fixture']);git(workspace.path,['config','user.email','fixture@example.invalid'])

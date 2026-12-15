@@ -93,3 +93,119 @@ test('extraction preserves UTF-8 BOM, trailing newlines and deletions through re
   s.save([s.slice('remove',['shared.txt']),s.slice('add',['new.txt'])]);let record=await s.approve();s.reviewed(record.nodes[0]);s.reviewed(record.nodes[1]);record=await s.advance();const final=s.reviewed(record.integration);record=await s.advance()
   assert.equal(record.state,'completed');assert.deepEqual(readFileSync(join(final.cwd,'new.txt')),Buffer.from(content));assert.equal(git(final.cwd,['ls-files','shared.txt']),'')
 })
+
+test('split concurrency is approval-bound and a failed stage releases its slot',async t=>{
+  const s=makeSut(t,'feature-decompose')
+  s.task.limits.tokenPolicy='pause_before_call'
+  s.save(['a','b','c'].map(key=>s.slice(key,[key+'.txt'])))
+  const {workflows,store}=s.app
+  const input={taskId:s.task.id}
+  await assert.rejects(s.app.command('split.preview',{...input,maxParallel:0}),/concurrency/)
+  const packet=await s.preview()
+  assert.equal(packet.maxParallel,2)
+  await assert.rejects(s.app.command('split.approve',{...input,maxParallel:3,digest:packet.digest,note:'Changed concurrency'}),/exact/)
+  const record=await s.approve()
+  const tasks=record.nodes.map(item=>store.get('tasks',item.taskId))
+  assert.equal(new Set(tasks.map(task=>task.cwd)).size,3)
+  assert.ok(tasks.every(task=>task.limits.tokenPolicy==='pause_before_call' && !task.autoConduct && !task.delegateProposals))
+  const started=[],release=[]
+  workflows.concurrency=null
+  workflows.perform=async task=>{
+    started.push(task.id)
+    await new Promise((resolve,reject)=>release.push({resolve,reject}))
+    task.status='awaiting_plan_approval'
+    store.put('tasks',task)
+  }
+  delete workflows.pump
+  workflows.pump()
+  assert.equal(started.length,2)
+  assert.equal(workflows.active.size,2)
+  release[0].reject(new Error('Fixture interruption'))
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(store.get('tasks',started[0]).status,'failed')
+  assert.equal(started.length,3)
+  assert.equal(workflows.active.size,2)
+  release[1].resolve()
+  release[2].resolve()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(workflows.activeSplits.size,0)
+  assert.equal(workflows.active.size,0)
+})
+
+test('aggregate review retains the exact approved integration digest',async t=>{
+  const s=makeSut(t,'feature-decompose')
+  s.save([s.slice('a',['a.txt']),s.slice('b',['b.txt'])])
+  const record=await s.approve()
+  s.reviewed(record.nodes[0],{'a.txt':'first'})
+  s.reviewed(record.nodes[1],{'b.txt':'second'})
+  const taskId=s.task.id
+  const preview=await s.app.command('split.advance-preview',{taskId})
+  const updated=await s.app.command('split.advance',{taskId,digest:preview.digest,note:'Reviewed exact aggregate'})
+  const integrated=s.app.store.get('tasks',updated.integration.taskId)
+  assert.equal(integrated.plan.approval.sourceSplitDigest,preview.digest)
+  assert.notEqual(preview.digest,record.approval.digest)
+  assert.equal(integrated.lintBeforeReview,true)
+  assert.ok(integrated.stages.includes('review'))
+})
+
+test('a real approved fixture delivery closes the child and still satisfies its dependent',async t=>{
+  const s=makeSut(t,'feature-decompose')
+  s.save([s.slice('first',['a.txt']),s.slice('second',['b.txt'],['first'])])
+  const record=await s.approve()
+  const task=s.app.store.get('tasks',record.nodes[0].taskId)
+  writeFileSync(join(task.cwd,'a.txt'),'fixture')
+  git(task.cwd,['config','user.name','Fixture'])
+  git(task.cwd,['config','user.email','fixture@example.invalid'])
+  task.status='ready_for_manual_review'
+  task.stage='done'
+  task.baseline=task.finalDigest=workspaceDigest(task.cwd)
+  s.app.store.put('tasks',task)
+  const plan=await s.app.command('git.plan',{taskId:task.id,groups:[{message:'Fixture part',paths:['a.txt']}]})
+  const receipt=await s.app.command('git.commit',{id:plan.id,digest:plan.digest,note:'Synthetic test only',hooksAuthorized:true})
+  assert.equal(receipt.status,'completed')
+  assert.equal(s.app.store.get('tasks',task.id).organization.state,'closed')
+  const preview=()=>s.app.command('split.advance-preview',{taskId:s.task.id})
+  assert.equal((await preview()).ready[0].sha,receipt.completed[0].sha)
+  s.app.store.put('deliveries',{...receipt,taskId:'another'})
+  assert.equal((await preview()).ready.length,0)
+  s.app.store.put('deliveries',receipt)
+  const updated=await s.advance()
+  assert.equal(updated.nodes[1].startSha,receipt.completed[0].sha)
+})
+
+test('two isolated slices integrate and pass a real offline check before the coordinator accepts the delivery',async t=>{
+  const {verificationPreview,verifyIndependently}=await import('../factory/independent-checks.mjs')
+  const s=makeSut(t,'feature-decompose')
+  const {app,task}=s
+  await app.command('project.test-recipes',{id:task.projectId,recipes:{isolated:{command:'node',args:['check.mjs']}}})
+  s.save([s.slice('value',['value.mjs']),s.slice('consumer',['check.mjs'])])
+  let split=await s.approve()
+  const first=s.reviewed(split.nodes[0],{'value.mjs':'export const value=42'})
+  const second=s.reviewed(split.nodes[1],{'check.mjs':"import {value} from './value.mjs'; if(value!==42)process.exit(1)"})
+  assert.notEqual(first.cwd,second.cwd)
+  split=await s.advance()
+  const aggregate=app.store.get('tasks',split.integration.taskId)
+  assert.equal(aggregate.splitAggregate,true)
+  const baseline=workspaceDigest(aggregate.cwd)
+  app.store.put('tasks',{...aggregate,status:'ready_for_manual_review',stage:'done',baseline,finalDigest:baseline,
+    results:[{stage:'review',baseline,result:{summary:'Synthetic review'}}]})
+  const input={id:aggregate.id,projectId:task.projectId}
+  const plan=()=>app.command('git.plan',{taskId:aggregate.id,groups:[{message:'Fixture combined check',paths:['value.mjs','check.mjs']}]})
+  await assert.rejects(plan(),/independent verification/)
+  const {digest}=verificationPreview(app,input)
+  const report=await verifyIndependently(app,{...input,digest,confirm:true},new AbortController().signal)
+  if(report.results[0].reason==='sandbox_unavailable'){
+    await assert.rejects(plan(),/did not pass/)
+    return
+  }
+  assert.equal(report.results[0].status,'passed',JSON.stringify(report.results))
+  git(aggregate.cwd,['config','user.name','Fixture'])
+  git(aggregate.cwd,['config','user.email','fixture@example.invalid'])
+  const packet=await plan()
+  const receipt=await app.command('git.commit',{id:packet.id,digest:packet.digest,note:'Isolated fixture only',hooksAuthorized:true})
+  assert.equal(receipt.status,'completed',receipt.failureReason)
+  const ready=await app.command('split.advance-preview',{taskId:task.id})
+  assert.equal(ready.integration.evidence.reportId,report.id)
+  t.diagnostic("Offline combined check passed and verified receipt matched the committed aggregate.")
+  assert.equal((await s.advance()).state,'completed')
+})
