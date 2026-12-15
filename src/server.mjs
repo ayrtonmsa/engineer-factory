@@ -45,8 +45,17 @@ const server = createServer(async (request, response) => {
     if (request.headers.origin) assert(request.headers.origin === origin, 'Untrusted origin.')
     const url = new URL(request.url, origin)
     if (request.method === 'GET' && url.pathname.startsWith('/oauth/callback/')) {
-      await app.connectors.callback(url.pathname.split('/').at(-1), url.searchParams.get('state'), url.searchParams.get('code'))
-      response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); response.end('Conexão autorizada. Volte ao Engineer Factory e verifique a conexão.'); return
+      let result
+      try {
+        result=await app.connectors.callback(url.pathname.split('/').at(-1),url.searchParams.get('state'),url.searchParams.get('code'),url.searchParams.has('error'))
+      } catch {
+        response.writeHead(400,{'Content-Type':'text/plain; charset=utf-8'})
+        response.end('Autorização inválida, expirada ou já utilizada. Volte à Factory e confira a conexão.\nInvalid, expired or used authorization. Return to Factory and check the connection.')
+        return
+      }
+      response.writeHead(200, {'Content-Type':'text/plain; charset=utf-8'})
+      response.end(result?.status==='cancelled'?'Autorização cancelada. / Authorization cancelled.':'Conexão autorizada. Volte à Factory. / Connection authorized. Return to Factory.')
+      return
     }
     if (request.method === 'GET' && assets[url.pathname]) {
       const [file, type] = assets[url.pathname]

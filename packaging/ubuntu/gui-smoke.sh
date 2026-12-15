@@ -2,7 +2,7 @@
 # Exercise real Zenity dialogs in a disposable guest. No host display, home or session.
 set -euo pipefail
 test -f "$1"
-docker run --rm -i --platform linux/amd64 ubuntu:24.04 bash -euc '
+docker run --rm -i --platform "linux/$(dpkg --print-architecture)" ubuntu:24.04 bash -euc '
   cat >/tmp/engineer-factory.deb
   export DEBIAN_FRONTEND=noninteractive
   apt-get -qq update
@@ -40,6 +40,7 @@ docker run --rm -i --platform linux/amd64 ubuntu:24.04 bash -euc '
     choose_window \"Conectar assistente\" End Return
     choose_window \"Permitir solicitações\" Tab space Tab Tab Return
     choose_window \"--height=490\" Escape
+    choose_window \"Configuração\" Home Return
     wait \$desktop
     node scripts/assistant-gui-smoke.mjs &
     client=\$!
@@ -48,7 +49,7 @@ docker run --rm -i --platform linux/amd64 ubuntu:24.04 bash -euc '
     for provider in Codex Claude Gemini; do
       node factory/desktop.mjs &
       desktop=\$!
-      choose_window \"Escolha o projeto\" Home Down Down Return
+      choose_window \"Escolha o projeto\" Home Down Down Down Down Return
       case \$provider in
         Codex) choose_window \"Verificar assinatura\" Home Return ;;
         Claude) choose_window \"Verificar assinatura\" Home Down Return ;;

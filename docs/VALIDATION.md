@@ -1,5 +1,9 @@
 # Validation
 
+## Guided operation acceptance
+
+Use synthetic accounts, repositories and responses for automated checks. Verify the initial checklist and cancel one account. Reopen setup, complete the other account and confirm its status independently. Reject a stale Jira return. Select external instructions for one folder in a batch. Check that a second review request reuses the matching activity. Edit a selected comment after planning and confirm the activity stops. Exercise automatic conduct through human review and reopen the inbox after restart. Verify a changed revision is unread. Compare both guest source manifests and confirm the stable installation remains separate. Real provider sign-in and native host behavior require separate acceptance.
+
 ## Automated checks
 
 The full Factory suite requires Node.js 24+, Git, and a Linux host where Bubblewrap (`bwrap`) can create the required namespaces. The cases in `tests/host-sandbox.test.mjs` start Bubblewrap themselves. Run the full suite from the host outside the Factory's isolated test sandbox.
@@ -46,6 +50,8 @@ For changes affecting onboarding or the interface, check:
 Real Codex, Gemini (`agy`), Claude Code, GitHub and MCP authentication require each operator's account and permissions. **Codex, Gemini (`agy`) and Claude Code have been validated in real usage.** Claude Code was exercised live on a disposable repository across question (including an image), discovery, feature with documentation, review-fix, code-review, audit, understanding, simplify, onboarding, feature-decompose, feature-split-prs, pr-draft, commit planning, test triage, finding Q&A and Factory Reviews, with project hooks observed on every stage. Validate provider behavior separately, using a bounded authorized activity. Simulated responses, generated prompts, HTTP health and static review are not evidence of successful provider execution, project CI or production behavior.
 
 ## Platform setup
+
+For the packaged 0.2.0 alpha, see the [multiplatform preview](MULTIPLATFORM.md). The following instructions cover running from source.
 
 The standalone suite and local HTTP checks have passed on Linux. Windows with WSL 2 and macOS with a Linux VM have documented setup procedures and await testing on Windows and Mac hardware, respectively.
 

@@ -274,6 +274,8 @@ export class Projects {
     const project = { id: input.id || id(), name: String(input.name || repository.split('/').at(-1)).slice(0, 100), repository, instructionsRoot, instructionPaths, requiredInstructionPaths, entryInstruction,
       skills, instructionsRef:input.instructionsRef||null, stageModels, riskModel: input.riskModel || '', model: String(input.model || ''), reasoning: input.reasoning ?? (input.id ? previous.reasoning || 'medium' : 'auto'), createdAt: previous?.createdAt ?? now(), contractVersion: 1 }
     if (Object.values(stageModels).some(value => Object.hasOwn(value, 'serviceTier'))) project.stageServiceTierConfigured = true
+    if(previous?.conductMode && (input.autoConduct===undefined || input.autoConduct===previous.autoConduct)) project.conductMode=previous.conductMode
+    else if(input.autoConduct!==undefined) project.conductMode=input.autoConduct?'automatic':'manual'
     project.autoConduct = input.autoConduct ?? (input.id ? previous.autoConduct ?? false : false)
     assert(typeof project.autoConduct === 'boolean', 'Invalid automatic activity setting.')
     project.automaticRouting = input.automaticRouting ?? (input.id ? previous.automaticRouting ?? false : !input.model)

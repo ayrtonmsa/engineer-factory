@@ -3,7 +3,15 @@ set -euo pipefail
 umask 022
 : "${EF_LOCAL_CANDIDATE:=0}" "${EF_OFFLINE_013:=0}"
 cd "$(dirname "$0")/../.."
-test "$(dpkg --print-architecture)" = amd64
+arch=$(dpkg --print-architecture)
+case "$arch:$(node -p process.arch)" in
+  amd64:x64|arm64:arm64) ;;
+  *) echo 'Use a native Linux x64 or arm64 Node runtime.' >&2; exit 1 ;;
+esac
+if [[ $arch != amd64 && $EF_OFFLINE_013 == 1 ]]; then
+  echo 'The offline 0.1.3 dependency set is amd64 only.' >&2
+  exit 1
+fi
 test "$(node -p 'process.versions.node.split(".")[0]')" = 24
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -21,7 +29,7 @@ if [[ -n $(git --no-optional-locks status --porcelain) ]]; then
   [[ $EF_LOCAL_CANDIDATE == 1 ]] || { echo 'Use a clean revision or explicitly enable a local candidate.' >&2; exit 1; }
   dirty=true
 fi
-git ls-files --cached --others --exclude-standard -z -- .claude/skills/install-factory/SKILL.md AGENTS.md .gitignore .codex/skills README.md CHANGELOG.md docs tests scripts pnpm-lock.yaml pnpm-workspace.yaml src factory public skills package.json package-lock.json LICENSE packaging/ubuntu plugins/engineer-factory |
+git ls-files --cached --others --exclude-standard -z -- .claude/skills/install-factory/SKILL.md AGENTS.md .gitignore .codex/skills README.md CHANGELOG.md docs tests scripts pnpm-lock.yaml pnpm-workspace.yaml src factory public skills package.json package-lock.json LICENSE packaging/ubuntu packaging/macos/transfer.sh plugins/engineer-factory |
 node --input-type=module -e '
 import {readFileSync,writeFileSync,lstatSync,mkdirSync,realpathSync} from "node:fs"
 import {dirname,join,resolve} from "node:path"
@@ -79,13 +87,13 @@ install -m644 packaging/ubuntu/engineer-factory-desktop.service "$root/usr/lib/s
 version=$(node -p 'require("./package.json").version')
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: engineer-factory
-Version: $version
-Architecture: amd64
+Version: ${version/-/\~}
+Architecture: $arch
 Section: devel
 Priority: optional
 Maintainer: Engineer Factory contributors <ayrtonmsa@users.noreply.github.com>
 Homepage: https://github.com/ayrtonmsa/engineer-factory
-Depends: git, gh, xdg-utils, zstd, bubblewrap, pkexec, zenity, systemd, libc6 (>= 2.35), libstdc++6, ca-certificates
+Depends: python3, git, gh, xdg-utils, zstd, bubblewrap, pkexec, zenity, systemd, libc6 (>= 2.35), libstdc++6, ca-certificates
 Description: Plan and review software changes with local workflows
  Connect coding assistants to projects through MCP, configure providers
  for each stage and inspect reports before approving changes.
@@ -95,7 +103,7 @@ chmod -R go-w "$root"
 chmod 755 "$root"
 output=${EF_OUTPUT_DIR:-dist}
 mkdir -p "$output"
-target="$output/engineer-factory_${version}_amd64.deb"
+target="$output/engineer-factory_${version}_${arch}.deb"
 test ! -e "$target" || { echo "Package already exists: $target" >&2; exit 1; }
 if [[ $candidate == false ]]; then
   test "$(git rev-parse HEAD)" = "$base"

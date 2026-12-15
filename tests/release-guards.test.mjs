@@ -104,6 +104,7 @@ test('Jira setup shows the site and search capability and keeps authorization lo
     if(name==='connector.save')return {id:'link'}
     if(name==='connector.connect')return ++count===1?{status:'authorization_required',authorizationUrl:'https://auth.atlassian.com/authorize'}:
       {jira:{supported:true,sites:[site]},tools:[{name:'searchJiraIssuesUsingJql'}]}
+    if(name==='connector.jira.progress'){assert.equal(count,1);return {status:'authorized'}}
     assert.equal(name,'connector.jira.configure')
     assert.deepEqual(input,{id:'link',siteId:'site',siteUrl:site.url,search:true})
     return {jiraSite:site,readTools:['searchJiraIssuesUsingJql']}
@@ -217,10 +218,10 @@ test('a fresh administrative MCP launcher verifies on loopback and respects revo
   writeFileSync(join(root,'session.json'),JSON.stringify({origin:'http://127.0.0.1:'+server.address().port,token:'temporary-test-only'}))
   const name=createClient(root,'manual')
   const {launcher}=await connectClient(root,name,{})
-  assert.deepEqual(requests,['factory.projects','factory.selection'])
+  assert.deepEqual(requests,['factory.projects','factory.setup-status','factory.selection'])
   revokeClient(root,name,{})
   await assert.rejects(probe(launcher))
-  assert.equal(requests.length,2)
+  assert.equal(requests.length,3)
 })
 
 test('upgrade readiness refuses a running policy and exposes no policy details',async t=>{

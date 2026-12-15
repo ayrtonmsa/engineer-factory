@@ -2,7 +2,7 @@
 # Disposable offline OS boundaries. No host paths, accounts or publishing.
 set -euo pipefail
 test -s "$1"
-docker run --rm --network none -i --platform linux/amd64 ubuntu:24.04 bash -euc '
+docker run --rm --network none -i --platform "linux/$(dpkg --print-architecture)" ubuntu:24.04 bash -euc '
   cat >/tmp/package.deb
   dpkg-deb -x /tmp/package.deb /
   cd /opt/engineer-factory

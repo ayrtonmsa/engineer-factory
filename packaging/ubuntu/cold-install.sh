@@ -2,7 +2,7 @@
 # The container receives only the deb. No host mounts, provider login or privileged mode.
 set -euo pipefail
 test -f "$1"
-docker run --rm -i --platform linux/amd64 ubuntu:24.04 bash -euc '
+docker run --rm -i --platform "linux/$(dpkg --print-architecture)" ubuntu:24.04 bash -euc '
   cat >/tmp/engineer-factory.deb
   export DEBIAN_FRONTEND=noninteractive
   apt-get -qq update

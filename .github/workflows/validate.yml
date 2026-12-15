@@ -18,20 +18,84 @@ jobs:
       - run: pnpm test
   ubuntu-package:
     needs: standalone
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Install desktop metadata validators
-        run: sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils nsis 7zip python3-gi python3-pil gir1.2-rsvg-2.0
       - name: Build and check the Ubuntu candidate
         run: |
           set -euo pipefail
+          test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
           bash packaging/ubuntu/build.sh
-          deb="dist/engineer-factory_$(node -p 'require("./package.json").version')_amd64.deb"
+          deb="dist/engineer-factory_$(node -p 'require("./package.json").version')_${{ matrix.arch }}.deb"
           bash packaging/ubuntu/check-package.sh "$deb"
           bash packaging/ubuntu/smoke.sh "$deb"
           bash packaging/ubuntu/cold-install.sh "$deb"
           sha256sum "$deb"
+      - name: Cross-build verified local assistant
+        run: |
+          set -euo pipefail
+          deb=$(echo dist/*.deb)
+          sha=$(sha256sum "$deb" | cut -d' ' -f1)
+          mkdir -p dist/host
+          if [[ "$(dpkg --print-architecture)" == amd64 ]]; then
+            bash packaging/windows/test.sh
+            bash packaging/windows/build.sh "$deb" "$sha" dist/host/Factory.exe
+          else
+            /usr/bin/python3 packaging/macos/build.py "$deb" "$sha" dist/host/Factory.zip
+          fi
+          (cd dist/host && sha256sum Factory.* > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.arch }}
+          path: dist/host/
+          retention-days: 1
+          if-no-files-found: error
+  host:
+    needs: ubuntu-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-latest, arch: amd64}
+          - {runner: macos-latest, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: host-${{ matrix.arch }}
+          path: dist/host
+      - run: node --test tests/host-native.test.mjs
+      - name: Check Windows refusal of unattended installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $file = Resolve-Path dist/host/Factory.exe
+          $expected = (Get-Content dist/host/SHA256SUMS).Split(' ')[0]
+          if ((Get-FileHash $file).Hash -ne $expected) { throw 'Wrong executable' }
+          $process = Start-Process $file -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 2) { throw 'Silent mode must be rejected' }
+      - name: Verify Mac disk image and compile dialog scripts
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          sha=$(cut -d' ' -f1 dist/host/SHA256SUMS)
+          bash packaging/macos/dmg.sh dist/host/Factory.zip "$sha" dist/host/Factory.dmg
+          awk '/<<.APPLESCRIPT./{n++; f="dist/dialog" n ".applescript"; next} /^APPLESCRIPT$/{close(f); f=""; next} f!=""{print > f}' packaging/macos/Factory
+          for script in dist/dialog*.applescript; do osacompile -o "$script.scpt" "$script"; done

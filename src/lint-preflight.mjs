@@ -148,8 +148,10 @@ export function dependencyInventory(root) {
   for (const member of members.slice(1)) {
     for (const name of ['pnpm-workspace.yaml',...Object.keys(locks)]) read(join(member,name))
   }
-  const requested = /^(npm|pnpm|yarn)@(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\+sha(?:224|256|384|512)\.[a-f\d]+)?$/i.exec(pkg.packageManager || '')
-  const selected = requested ? rootLocks.filter(path=>locks[path]===requested[1]) : rootLocks
+  const npmMajor = typeof pkg.packageManager === 'string' && /^(npm)@(0|[1-9]\d*)$/.exec(pkg.packageManager)
+  const requested = npmMajor || /^(npm|pnpm|yarn)@(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:\+sha(?:224|256|384|512)\.[a-f\d]+)?$/i.exec(pkg.packageManager || '')
+  const selected = npmMajor && rootLocks.length !== 1 ? []
+    : requested ? rootLocks.filter(path=>locks[path]===requested[1]) : rootLocks
   const lockPath = selected.length === 2 && selected.includes('npm-shrinkwrap.json') && selected.includes('package-lock.json')
     ? 'npm-shrinkwrap.json' : selected.length === 1 ? selected[0] : null
   const lock = lockPath && { path:lockPath, manager:locks[lockPath], version:requested?.[2] || null, sha256:digest(files.get(lockPath)) }

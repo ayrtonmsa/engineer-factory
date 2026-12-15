@@ -5,7 +5,7 @@ import {join,resolve} from 'node:path'
 
 export class Closed extends Error {}
 const data = process.env.ENGINEER_FACTORY_DATA || process.env.ENGINEER_LOOP_DATA || resolve(import.meta.dirname,'../.data')
-const en = /^en/i.test(process.env.LANG || '')
+let en = false
 const tr = (pt, english) => en ? english : pt
 function dialog(args, input) {
   try {
@@ -57,6 +57,9 @@ export function confirmDialog(label,packet,signal,launch=spawn){
 const ui = {
     open:url=>execFileSync('/usr/bin/xdg-open',[url],{stdio:'ignore',timeout:15000}),
     tr,choose,info,login:desktopLogin,
+    language:locale=>{en=locale==='en'},
+    multi:(text,rows)=>dialog(['--list','--checklist','--width=840','--height=520','--text='+text,'--column=','--column=ID','--column='+tr('Item','Item'),'--column='+tr('Detalhes','Details'),'--hide-column=2','--print-column=2','--separator=|','--',...rows.flatMap(row=>['FALSE',...row])]).split('|').filter(Boolean),
+    folder:()=>dialog(['--file-selection','--directory']),
     edit:value=>dialog(['--text-info','--editable','--width=860','--height=640'],value),
     text:value=>dialog(['--text-info','--width=820','--height=490'],value),
     show:value=>dialog(['--text-info','--width=900','--height=680'],JSON.stringify(value,null,2)),

@@ -59,31 +59,92 @@ function corepackDistribution(name, version, home) {
   } catch { return null }
 }
 
-// Node distributions (including NVM) keep npm outside the mounted bin directory.
-// Bind only that distribution, never the global package tree or the user's home.
-function bundledNpm() {
-  const bin = dirname(realpathSync(process.execPath))
-  const distribution = resolve(bin,'../lib/node_modules/npm')
+function matchesManagerVersion(name, requested, observed) {
+  if (typeof observed !== 'string' || !managerVersionPattern.test(observed)) return false
+  if (!requested) return true
+  if (name !== 'npm' || !/^(0|[1-9]\d*)$/.test(requested)) return requested === observed
+  const stable = /^(0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.exec(observed)
+  return stable?.[1] === requested
+}
+
+// Prefer the running Node installation, then fixed system layouts. Never search
+// the project, an ambient PATH or a package-manager download cache for npm.
+// Only inspect canonical, owner-controlled NVM prefixes under the local home.
+export function nvmPrefixes(home = homedir()) {
+  const root = join(home,'.nvm/versions/node')
+  const owned = path => {
+    const stat = lstatSync(path)
+    return stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o002)
+  }
+  try {
+    if (realpathSync(root) !== root || (lstatSync(home).mode & 0o027) || ![home,join(home,'.nvm'),dirname(root),root].every(owned)) return []
+    return readdirSync(root).filter(v=>/^v\d+\.\d+\.\d+$/.test(v))
+      .sort((a,b)=>b.localeCompare(a,'en',{numeric:true})).map(v=>join(root,v))
+      .filter(prefix=>owned(prefix)).slice(0,32)
+  } catch { return [] }
+}
+function npmLocations() {
+  const prefix = dirname(dirname(realpathSync(process.execPath)))
+  return [...new Set([prefix,'/usr/local','/usr'])].map(root=>[root,'lib/node_modules/npm'])
+    .concat([['/usr','share/nodejs/npm']],nvmPrefixes().filter(root=>root!==prefix).map(root=>[root,'lib/node_modules/npm']))
+}
+
+function npmDistribution(root, layout, requested) {
   const entry = 'bin/npm-cli.js'
-  if (!existsSync(join(bin,'npm')) || !existsSync(join(distribution,entry))) return null
-  if (realpathSync(join(bin,'npm')) !== join(distribution,entry)) return null
-  const fingerprint = artifactTreeDigest(distribution,[distribution],[],true)
-  return {distribution,launcherArgs:[join(managerMount,entry)],fingerprint}
+  if (!isAbsolute(root) || realpathSync(root) !== root) return null
+  const distribution = safePath(root,layout)
+  if (!lstatSync(distribution).isDirectory()) return null
+  const launcher = safePath(distribution,entry)
+  const manifest = safePath(distribution,'package.json')
+  if (!lstatSync(launcher).isFile() || !lstatSync(manifest).isFile()) return null
+  if (realpathSync(join(root,'bin/npm')) !== launcher) return null
+  const pkg = readJson(manifest)
+  if (pkg.name !== 'npm' || ![entry,'./'+entry].includes(pkg.bin?.npm) ||
+      !matchesManagerVersion('npm',requested,pkg.version)) return null
+  const fingerprint = artifactTreeDigest(distribution,[distribution],null,true)
+  return {distribution,launcherArgs:[join(managerMount,entry)],fingerprint,version:pkg.version}
+}
+
+async function npmIdentity(requested, signal, locations, probeVersion) {
+  const executable = realpathSync(process.execPath)
+  for (const [root,layout] of locations) {
+    signal?.throwIfAborted()
+    try {
+      const candidate = npmDistribution(root,layout,requested)
+      if (!candidate) continue
+      const {distribution,launcherArgs,fingerprint,version} = candidate
+      const {stdout} = await probeVersion(executable,launcherArgs,distribution)
+      signal?.throwIfAborted()
+      if (stdout.trim() !== version) continue
+      // Reject changes during the probe as well as changes between approvals.
+      if (npmDistribution(root,layout,requested)?.fingerprint !== fingerprint) continue
+      return {executable,...candidate}
+    } catch (error) {
+      if (signal?.aborted) throw error
+      // An absent or unverifiable installation cannot authorize another path.
+    }
+  }
+  throw new Error('Cannot verify a matching local npm installation. Check the declared version and Bubblewrap.')
 }
 
 export async function managerIdentity(name, signal, requestedVersion, {
   corepackHome = process.env.COREPACK_HOME ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(),'.cache'),'node','corepack'),
   probe = exec,
+  npmRoots,
 } = {}) {
   const { path } = validationSystem()
-  const cached = name === 'npm' ? bundledNpm() : corepackDistribution(name,requestedVersion,corepackHome)
+  const env = { PATH:path.join(':'), HOME:'/tmp', COREPACK_ENABLE_NETWORK:'0', COREPACK_ENABLE_AUTO_PIN:'0', COREPACK_DEFAULT_TO_LATEST:'0' }
+  const probeVersion = (executable,launcherArgs,distribution) =>
+    probe('bwrap',[...managerSandbox(env,null,distribution),executable,...launcherArgs,'--version'],
+      {signal,timeout:10_000,maxBuffer:4096})
+  if (name === 'npm') return npmIdentity(requestedVersion,signal,npmRoots ?? npmLocations(),probeVersion)
+  const cached = corepackDistribution(name,requestedVersion,corepackHome)
   const tool = cached ? null : resolveValidationExecutable('/tmp',name,{path})
   assert(cached || tool.command,'Install the matching package manager on the Factory host.')
-  const env = { PATH:path.join(':'), HOME:'/tmp', COREPACK_ENABLE_NETWORK:'0', COREPACK_ENABLE_AUTO_PIN:'0', COREPACK_DEFAULT_TO_LATEST:'0' }
   try {
     const executable = cached ? realpathSync(process.execPath) : tool.command
     const launcherArgs = cached?.launcherArgs || []
-    const { stdout } = await probe('bwrap',[...managerSandbox(env,null,cached?.distribution),executable,...launcherArgs,'--version'],{signal,timeout:10_000,maxBuffer:4096})
+    const { stdout } = await probeVersion(executable,launcherArgs,cached?.distribution)
     const fingerprint = cached?.fingerprint ?? digest([tool.fingerprint,digest(readFileSync(tool.physical))])
     return { executable, launcherArgs, distribution:cached?.distribution, fingerprint, version:stdout.trim() }
   } catch (error) {
@@ -213,6 +274,10 @@ function artifactTreeDigest(root,pending,modules,strong) {
   while (pending.length) {
     const path = pending.pop()
     const stat = lstatSync(path)
+    // Manager trees must be self-contained and writable only by a trusted owner.
+    if (modules === null && !stat.isSymbolicLink()) {
+      assert((stat.uid === 0 || stat.uid === process.getuid()) && !(stat.mode & 0o022),'Unsafe package manager ownership or permissions.')
+    }
     const entry = [relative(root,path),stat.mode]
     if (stat.isDirectory()) {
       for (const name of readdirSync(path).sort().reverse()) pending.push(join(path,name))
@@ -222,7 +287,7 @@ function artifactTreeDigest(root,pending,modules,strong) {
       try {
         assert(inside(root,realpathSync(path)),'Installed dependency link escapes its installation.')
       } catch (error) {
-        if (error.code !== 'ENOENT') throw error
+        if (error.code !== 'ENOENT' || modules === null) throw error
         // A member's source executable can exist only in the target checkout.
         const destination = resolveWorkspaceModulePath(root,path,modules)
         assert(destination && !destination.inModules,'Installed dependency link is incomplete.')
@@ -343,7 +408,7 @@ export class WorkspaceDependencies {
     try {
       inputs = compareDependencies(task.cwd,task.project.repository)
       if (inputs.target.pkg) {
-        if (!inputs.differences.length) {
+        if (!inputs.differences.length && !variant) {
           root = task.project.repository
           origin = 'principal'
         } else {
@@ -411,7 +476,8 @@ export class WorkspaceDependencies {
         Object.hasOwn(readinessActions,reason) ? [[name,readinessActions[reason]]] : []))
       const report = {version:1,status:'checked',baseline:observedBaseline,identity:digest([context.identity,checks]),checkedAt:now(),
         packages:context.inputs?.target.pkg ? 'declared' : context.inputs ? 'not_declared' : 'unavailable',
-        dependencyOrigin:context.origin,differences,canInstall:Boolean(differences.length && context.inputs?.target.lock),
+        dependencyOrigin:context.origin,differences,canInstall:Boolean(context.inputs?.target.lock && (differences.length || this.needsPrivateLint(task,context.inputs))),
+        manager:context.inputs?.target.lock?.manager ?? null,requestedVersion:context.inputs?.target.lock?.version ?? null,
         checks,actions,recipeDigests:context.recipeDigests}
       if (persist) {
         this.store.put('tasks',{...latest,workspaceValidation:report})
@@ -433,18 +499,23 @@ export class WorkspaceDependencies {
     return {root,artifacts:receipt.artifacts}
   }
 
+  needsPrivateLint(task,inputs) {
+    if (!task.lintBeforeReview || !inputs?.target.lock || inputs.differences.length) return false
+    return lintPreflight(task.cwd,task.project.repository,{inputs}).status==='no_verified_installation'
+  }
+
   async installPlan(task, signal, independent=false) {
     this.verify(task)
     const { target,differences } = compareDependencies(task.cwd,task.project.repository)
     if(independent)assert(task.status==='ready_for_manual_review' && task.finalDigest===task.baseline &&
       task.baseline===workspaceDigest(task.cwd),'Select an unchanged reviewed implementation.')
-    assert(independent || differences.length,'Private installation requires different dependency inputs.')
+    assert(independent || differences.length || this.needsPrivateLint(task,compareDependencies(task.cwd,task.project.repository)),'Private installation requires different dependency inputs or an unverified principal ESLint installation.')
     assertInstallInputs(task.cwd,target)
     const observedBaseline = workspaceDigest(task.cwd)
     const cacheRoot = this.cacheRoot(task)
     const manager = await this.resolveManager(target.lock.manager,signal,target.lock.version)
     signal?.throwIfAborted()
-    assert(managerVersionPattern.test(manager.version) && (!target.lock.version || target.lock.version === manager.version), 'Install the package manager version declared by packageManager.')
+    assert(matchesManagerVersion(target.lock.manager,target.lock.version,manager.version), 'Install the package manager version declared by packageManager.')
     const modernYarn = target.lock.manager === 'yarn' && Number(manager.version.split('.')[0]) >= 2
     if (target.lock.manager === 'yarn') {
       const modernLock = /^__metadata:\s*$/m.test(target.files.get(target.lock.path).toString())
@@ -461,7 +532,7 @@ export class WorkspaceDependencies {
     this.verify(latest)
     const current = compareDependencies(latest.cwd,latest.project.repository)
     assert(latest.cwd === task.cwd && latest.workspaceId === task.workspaceId && workspaceDigest(latest.cwd) === observedBaseline &&
-      (independent || current.differences.length) && current.target.key === target.key && this.cacheRoot(latest) === cacheRoot,
+      (independent || current.differences.length || this.needsPrivateLint(latest,current)) && current.target.key === target.key && this.cacheRoot(latest) === cacheRoot,
     'Workspace changed while preparing the installation preview.')
     assertInstallInputs(latest.cwd,current.target)
     return {task:latest,target,manager,policy,variant,cacheRoot,observedBaseline,independent,

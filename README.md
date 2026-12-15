@@ -1,5 +1,9 @@
 # Engineer Factory
 
+**0.2.0-alpha.4** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). The candidate includes the previous desktop and cross-platform previews. Keep the stable installer until acceptance is complete.
+
+**0.2.0 alpha** · [Windows and macOS preview](docs/MULTIPLATFORM.md) · The Windows wizard targets WSL 2. The Mac assistant transfers the package to a Linux VM. Both offer Codex and Claude Code setup and manual OpenBot details. The Ubuntu shortcut offers [updates and offline backups](docs/MULTIPLATFORM.md#updates-and-recovery-in-ubuntu). Automatic checks require opt-in. Windows and macOS host acceptance tests remain pending.
+
 Engineer Factory is a local service that turns a pull request or issue into a reviewable engineering activity. Connect a Git checkout, bring in the context, and review the evidence before anything ships. Each developer uses their own accounts. The local dashboard supports **Portuguese (`PT-BR`)** and **English (`EN`)** via a sidebar language toggle.
 
 **Project-owned workflows.** The Factory itself runs on Node.js, but your project does not have to. Each repository owns its architecture, commands, tests, skills, and hooks. A workflow still needs the project-specific setup and tools it uses.

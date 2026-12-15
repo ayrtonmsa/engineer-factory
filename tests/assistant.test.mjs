@@ -65,7 +65,9 @@ test('templates are saved only with local consent and exact revision',async t=>{
   assert.equal((await app.command('factory.templates'))[0].id,result.factoryTemplateId)
 })
 
-test('real stdio handshake, scope isolation, server checks and revocation on an open session',async t=>{
+for(const kind of ['manual','wsl','mac'])test('real guest stdio handshake, scope and live revocation for '+kind,{
+  skip:kind!=='manual' && process.getuid()===0
+},async t=>{
   const {root,app,project}=fixture(t)
   const token='private-fixture-token'
   const server=createServer(async(req,res)=>{
@@ -79,12 +81,33 @@ test('real stdio handshake, scope isolation, server checks and revocation on an 
   await once(server,'listening')
   t.after(()=>server.close())
   writeJson(join(root,'session.json'),{token,origin:'http://127.0.0.1:'+server.address().port})
-  const name=createClient(root,'manual')
-  const {launcher}=await connectClient(root,name)
+  const name=createClient(root,kind,kind==='wsl'?'Ubuntu-24.04':'2222')
+  const {launcher,host}=await connectClient(root,name,{})
+  // Simulate host transport only. The guest launcher and protocol run for real.
+  const command=kind==='manual'?launcher:host.mcpServers[name].args.at(-1)
+  assert.equal(command,launcher)
+  if(host){
+    assert.deepEqual((await connectClient(root,name,{})).host,host)
+    assert(!JSON.stringify(host).includes(token))
+    const exported=join(root,name+'.json')
+    const exportConnection=async()=>{
+      const selections=[name,'repair','export']
+      const messages=[]
+      await clientMenu(root,{tr:(_,en)=>en,choose:()=>selections.shift(),confirm:()=>true,
+        folder:()=>root,info:message=>messages.push(message)})
+      return messages.at(-1)
+    }
+    assert.match(await exportConnection(),/factory_onboard/)
+    assert.deepEqual(JSON.parse(readFileSync(exported)),host)
+    assert.equal(statSync(exported).mode & 0o777,0o600)
+    writeJson(exported,{preserve:true})
+    assert.match(await exportConnection(),/existing file/)
+    assert.deepEqual(JSON.parse(readFileSync(exported)),{preserve:true})
+  }
   assert.equal(statSync(launcher).mode & 0o777,0o700)
   assert(!readFileSync(launcher,'utf8').includes(token))
   const client=new Client({name:'test',version:'1'})
-  await client.connect(new StdioClientTransport({command:launcher}))
+  await client.connect(new StdioClientTransport({command}))
   t.after(()=>client.close())
   const call=(name,args={})=>client.callTool({name:'factory_'+name,arguments:args})
   assert((await client.listTools()).tools.every(t=>t.inputSchema.additionalProperties===false))

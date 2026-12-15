@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { application } from '../src/application.mjs'
 import { compareDependencies } from '../src/lint-preflight.mjs'
-import { digest, git } from '../src/files.mjs'
+import { digest, git, workspaceDigest } from '../src/files.mjs'
 import { managerIdentity } from '../src/workspace-dependencies.mjs'
 
 async function makeSut(t, {manager='npm',version='10.0.0',runner,resolveManager,focusedSandboxProbe} = {}) {
@@ -153,6 +153,213 @@ test('approval rebuilds a private cache with a missing executable and an intact 
   assert.equal(sut.calls.length,2)
   assert.equal(repaired.validation.dependencyOrigin,'private_cache')
   assert.equal(repaired.validation.checks.isolated.status,'ready')
+})
+
+async function makeNpmSut(t, {requested='10',versions=['10.8.1'],observe} = {}) {
+  const npmRoots = [], probes = []
+  const probe = async (command,args,options)=>{
+    const distribution = args[args.indexOf('/factory-manager')-1]
+    const version = JSON.parse(readFileSync(join(distribution,'package.json'),'utf8')).version
+    probes.push({command,args,options,distribution})
+    return {stdout:(observe ? observe(version,distribution) : version)+'\n'}
+  }
+  const sut = await makeSut(t,{version:requested,resolveManager:(name,signal,version)=>
+    managerIdentity(name,signal,version,{npmRoots,probe})})
+  const distributions = versions.map((version,index)=>{
+    const root = join(sut.root,'node-'+index), layout = 'lib/node_modules/npm'
+    const distribution = join(root,layout)
+    npmRoots.push([root,layout])
+    mkdirSync(join(root,'bin'),{recursive:true,mode:0o755})
+    mkdirSync(join(distribution,'bin'),{recursive:true,mode:0o755})
+    mkdirSync(join(distribution,'lib'),{mode:0o755})
+    writeFileSync(join(distribution,'package.json'),JSON.stringify({name:'npm',version,bin:{npm:'bin/npm-cli.js'}}),{mode:0o644})
+    writeFileSync(join(distribution,'bin/npm-cli.js'),'// Synthetic npm launcher\n',{mode:0o644})
+    writeFileSync(join(distribution,'lib/npm.js'),'// Synthetic implementation\n',{mode:0o644})
+    symlinkSync('../lib/node_modules/npm/bin/npm-cli.js',join(root,'bin/npm'))
+    return distribution
+  })
+  return {sut,npmRoots,distributions,probes}
+}
+
+test('npm major preserves the declaration and selects the bundled stable version first',async t=>{
+  const {sut,distributions,probes} = await makeNpmSut(t,{versions:['10.8.1','10.9.0']})
+  const task = sut.activity()
+  const {target,differences} = compareDependencies(task.cwd,sut.repo)
+  assert.equal(target.lock.version,'10')
+  assert.equal(target.lock.manager,'npm')
+  assert.deepEqual(differences,[{path:'package.json',change:'changed'}])
+  const view = await preview(sut.app,task)
+  assert.equal(view.version,'10.8.1')
+  assert.equal(view.command,'npm')
+  assert.deepEqual(view.args,['ci','--ignore-scripts','--no-audit','--no-fund'])
+  assert.equal(view.scripts,'disabled')
+  assert.match(view.destination,/^factory-private:\/validation-dependencies\//)
+  assert.ok(!JSON.stringify(view).includes(sut.root))
+  assert.equal(sut.calls.length,0)
+  assert.equal(probes.length,1)
+  const {command,args,options,distribution} = probes[0]
+  assert.equal(command,'bwrap')
+  assert.equal(distribution,distributions[0])
+  assert.ok(args.includes('--unshare-all') && args.includes('--clearenv'))
+  assert.ok(!args.includes('--share-net'))
+  assert.deepEqual(args.filter(arg=>arg === sut.root || arg.startsWith(sut.root+'/')),[distribution])
+  assert.ok(!args.includes(task.cwd))
+  assert.deepEqual(args.slice(args.indexOf(distribution)-1,args.indexOf(distribution)+2),['--ro-bind',distribution,'/factory-manager'])
+  assert.deepEqual(args.slice(-3),[fs.realpathSync(process.execPath),'/factory-manager/bin/npm-cli.js','--version'])
+  assert.equal(options.timeout,10_000)
+  assert.equal(options.maxBuffer,4096)
+  assert.equal((await approve(sut.app,task,view)).status,'completed')
+  assert.equal(sut.calls.length,1)
+  assert.equal(sut.calls[0].distribution,distributions[0])
+  assert.deepEqual(sut.calls[0].launcherArgs,['/factory-manager/bin/npm-cli.js'])
+})
+
+for (const requested of ['10','10.8.1']) {
+  test(`npm@${requested} falls back to a verified local distribution and binds its full tree`,async t=>{
+    const {sut,distributions,probes} = await makeNpmSut(t,{requested,versions:['11.0.0','10.8.1']})
+    const task = sut.activity(), app = sut.app
+    const original = await preview(app,task)
+    assert.equal(original.version,'10.8.1')
+    assert.equal(probes[0].distribution,distributions[1])
+    assert.ok(!JSON.stringify(original).includes(sut.root))
+    writeFileSync(join(distributions[1],'lib/npm.js'),'// Replacement implementation\n')
+    await assert.rejects(approve(app,task,original),/expired/)
+    assert.equal(sut.calls.length,0)
+    const current = await preview(app,task)
+    assert.notEqual(current.digest,original.digest)
+    assert.notEqual(current.destination,original.destination)
+    assert.equal((await approve(app,task,current)).status,'completed')
+    assert.equal(sut.calls[0].distribution,distributions[1])
+  })
+}
+
+test('npm major and exact pins reject incompatible observed versions at the plan boundary',async t=>{
+  let observed = '11.0.0'
+  const sut = await makeSut(t,{version:'10',resolveManager:async()=>({version:observed,executable:'/fixture/npm',fingerprint:'fixture'})})
+  const task = sut.activity()
+  for (const [requested,version] of [['10','11.0.0'],['1','10.8.1'],['10','10.8.1-beta.1'],['10','10.08.1'],['10.8.1','10.8.2']]) {
+    observed = version
+    writeFileSync(join(task.cwd,'package.json'),JSON.stringify({private:true,packageManager:'npm@'+requested}))
+    await assert.rejects(preview(sut.app,task),/version declared by packageManager/)
+  }
+  assert.equal(sut.calls.length,0)
+})
+
+test('npm major requires one npm lock and does not extend other manager syntax',async t=>{
+  const {sut,probes} = await makeNpmSut(t)
+  const task = sut.activity(), app = sut.app
+  const declare = packageManager=>writeFileSync(join(task.cwd,'package.json'),JSON.stringify({private:true,packageManager}))
+  for (const value of ['npm@^10','npm@~10.8.1','npm@10.x','npm@10.8','npm@010','npm@>=10','npm@10+sha512.abc',['npm@10']]) {
+    declare(value)
+    await assert.rejects(preview(app,task),/supported lockfile/)
+  }
+  declare('npm@10')
+  for (const name of ['yarn.lock','pnpm-lock.yaml','npm-shrinkwrap.json']) {
+    const path = join(task.cwd,name)
+    writeFileSync(path,'fixture lock\n')
+    assert.equal(compareDependencies(task.cwd,sut.repo).target.lock,null)
+    await assert.rejects(preview(app,task),/supported lockfile/)
+    rmSync(path)
+  }
+  rmSync(join(task.cwd,sut.lock))
+  await assert.rejects(preview(app,task),/supported lockfile/)
+  for (const [manager,lock] of [['pnpm','pnpm-lock.yaml'],['yarn','yarn.lock']]) {
+    writeFileSync(join(task.cwd,lock),'fixture lock\n')
+    declare('npm@10')
+    await assert.rejects(preview(app,task),/supported lockfile/)
+    declare(manager+'@10')
+    await assert.rejects(preview(app,task),/supported lockfile/)
+    rmSync(join(task.cwd,lock))
+  }
+  assert.equal(probes.length,0)
+  declare('npm@10')
+  writeFileSync(join(task.cwd,'npm-shrinkwrap.json'),'fixture lock\n')
+  assert.equal((await preview(app,task)).lockfile,'npm-shrinkwrap.json')
+  declare('npm@10.8.1')
+  writeFileSync(join(task.cwd,sut.lock),sut.bytes)
+  assert.equal((await preview(app,task)).lockfile,'npm-shrinkwrap.json')
+  assert.equal(sut.calls.length,0)
+})
+
+test('npm selection rejects unverifiable identities without executing arbitrary launchers',async t=>{
+  const {sut,npmRoots,distributions,probes} = await makeNpmSut(t,{versions:['11.0.0','10.8.1-beta.1','10.8.1','10.8.1','10.8.1','10.8.1','10.8.1']})
+  const manifest = (index,fields)=>writeFileSync(join(distributions[index],'package.json'),JSON.stringify({name:'npm',version:'10.8.1',bin:{npm:'bin/npm-cli.js'},...fields}))
+  manifest(2,{name:'other'})
+  manifest(3,{bin:{npm:'lib/npm.js'}})
+  const link = join(npmRoots[4][0],'bin/npm')
+  rmSync(link)
+  symlinkSync(join(distributions[4],'lib/npm.js'),link)
+  symlinkSync(sut.repo,join(distributions[5],'lib/external'))
+  const launcher = join(distributions[6],'bin/npm-cli.js')
+  rmSync(launcher)
+  symlinkSync(join(distributions[6],'lib/npm.js'),launcher)
+  const task = sut.activity()
+  await assert.rejects(preview(sut.app,task),error=>/matching local npm/.test(error.message) && !error.message.includes(sut.root))
+  assert.equal(probes.length,0)
+  assert.equal(sut.calls.length,0)
+})
+
+test('npm rejects group-writable files and world-writable directories before probing',async t=>{
+  const {sut,distributions,probes} = await makeNpmSut(t,{versions:['11.0.0','10.8.1','10.8.1']})
+  chmodSync(join(distributions[1],'lib/npm.js'),0o664)
+  chmodSync(join(distributions[2],'lib'),0o757)
+  const task = sut.activity()
+  await assert.rejects(preview(sut.app,task),/matching local npm/)
+  assert.equal(probes.length,0)
+  assert.equal(sut.calls.length,0)
+})
+
+test('npm rejects a probe that disagrees with its manifest or changes the distribution',async t=>{
+  let mutate = false
+  const {sut,probes} = await makeNpmSut(t,{observe:(version,distribution)=>{
+    if (!mutate) return '10.9.0'
+    writeFileSync(join(distribution,'lib/npm.js'),'// Changed during probe\n')
+    return version
+  }})
+  const task = sut.activity()
+  await assert.rejects(preview(sut.app,task),/matching local npm/)
+  mutate = true
+  await assert.rejects(preview(sut.app,task),/matching local npm/)
+  assert.equal(probes.length,2)
+  assert.equal(sut.calls.length,0)
+})
+
+test('npm rechecks the fallback tree under the lock before reusing a completed cache',async t=>{
+  const {sut,distributions} = await makeNpmSut(t,{versions:['11.0.0','10.8.1']})
+  const task = sut.activity(), app = sut.app
+  const view = await preview(app,task)
+  await approve(app,task,view)
+  const lock = join(sut.data,view.destination.slice('factory-private:/'.length))+'.lock'
+  writeFileSync(lock,JSON.stringify({pid:process.pid,origin:'fixture'}))
+  t.after(()=>rmSync(lock,{force:true}))
+  const pending = assert.rejects(approve(app,task,view),/expired/)
+  await waitFor(()=>app.store.get('tasks',task.id).workspaceInstall?.status === 'running')
+  writeFileSync(join(distributions[1],'lib/npm.js'),'// Changed while waiting\n')
+  rmSync(lock)
+  await pending
+  assert.equal(sut.calls.length,1)
+})
+
+test('independent npm approval binds the selected distribution location',async t=>{
+  const {sut,distributions,npmRoots} = await makeNpmSut(t,{versions:['10.8.1','10.8.1']})
+  const task = sut.activity(), app = sut.app
+  await idle(app)
+  const baseline = workspaceDigest(task.cwd)
+  app.store.put('tasks',{...app.store.get('tasks',task.id),status:'ready_for_manual_review',baseline,finalDigest:baseline})
+  const input = {id:task.id,independent:true}
+  const original = await app.command('task.install-preview',input)
+  assert.equal(original.version,'10.8.1')
+  assert.equal(original.independent,true)
+  assert.equal(sut.calls.length,0)
+  npmRoots.shift()
+  const approveIndependent = view=>app.command('task.install-approve',{...input,digest:view.digest,note:'Approve synthetic npm'})
+  await assert.rejects(approveIndependent(original),/expired/)
+  assert.equal(sut.calls.length,0)
+  const current = await app.command('task.install-preview',input)
+  assert.notEqual(current.digest,original.digest)
+  assert.equal((await approveIndependent(current)).status,'completed')
+  assert.equal(sut.calls[0].distribution,distributions[1])
+  assert.equal(app.store.get('tasks',task.id).workspaceInstall,undefined)
 })
 
 for (const [manager,version,entry,bin] of [
@@ -749,4 +956,18 @@ test('activity reports a non-executable recipe without running it',async t=>{
   assert.equal(report.checks.eslint.status,'not_declared')
   assert.deepEqual((await sut.app.command('task.inspect',{id:task.id})).task.workspaceValidation,report)
   assert.equal(sut.calls.length,0)
+})
+
+test('equal manifests with missing declared ESLint can use a private cache without changing the principal',async t=>{
+  const sut=await makeSut(t)
+  const task=sut.activity()
+  const pkg=JSON.stringify({name:'fixture',packageManager:'npm@10.0.0',devDependencies:{eslint:'9.0.0'}})
+  for(const root of [sut.repo,task.cwd])writeFileSync(join(root,'package.json'),pkg)
+  const status=await sut.app.command('task.validation-check',{id:task.id})
+  assert.equal(status.canInstall,true)
+  const view=await preview(sut.app,task)
+  await approve(sut.app,task,view)
+  await idle(sut.app)
+  assert.equal(sut.calls.length,1)
+  assert.equal(existsSync(join(sut.repo,'node_modules')),false)
 })

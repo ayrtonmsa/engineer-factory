@@ -1026,3 +1026,62 @@ test('MCP issue uses supplied fields, local plan and proposal decisions and stop
   await settled(id,'ready_for_manual_review')
   assert.equal(app.store.list('publications').length,0)
 })
+
+for(const conduct of ['automatic','assisted'])test(conduct+' implementation waits for the plan, applies its proposal and stops for human review',async t=>{
+  const {operator,projectId,settled,app,received}=makeOperator(t)
+  const {id}=await operator().create(projectId,'feature',{selection:{provider:'gemini'},goal:'Update fixture',
+    revision:'develop',workspaceBranch:'feature/DEMO-2',conduct})
+  const plan=await settled(id,'awaiting_plan_approval')
+  assert.equal(!!plan.autoConduct,false)
+  assert.equal(plan.limits.maxCallsPerProvider,18)
+  assert.equal(plan.limits.maxRemediationRounds,3)
+  const inbox=()=>app.command('factory.inbox',{projectId})
+  const [row]=await inbox()
+  assert.ok(row.unread)
+  const receipt={id,projectId,revision:row.revision}
+  await app.command('factory.acknowledge',receipt)
+  assert.equal((await inbox())[0].unread,false)
+  await operator().manage(projectId,id)
+  assert.equal(received.at(-1).packet.conduct,conduct)
+  const done=await settled(id,'ready_for_manual_review')
+  assert.equal(done.plan.approval.conduct,conduct)
+  assert.equal(done.autoConduct,conduct==='automatic')
+  assert.equal(readFileSync(join(done.cwd,'file.txt'),'utf8'),'after')
+  assert.equal((await inbox())[0].unread,true)
+  await assert.rejects(app.command('factory.acknowledge',receipt),/Refresh/)
+  assert.equal(app.store.list('publications').length,0)
+})
+
+test('PR fix pins a selected comment, rejects duplicate work and stops when feedback changes',async t=>{
+  const {root,app,projectId,repository,ui,settled}=makeOperator(t)
+  const url='https://github.com/example/fixture/pull/7'
+  const remote='https://github.com/example/fixture.git'
+  git(repository,['remote','add','origin',remote])
+  const directory=join(root,'pull')
+  git(root,['clone','--no-hardlinks',repository,directory])
+  const baseSha=git(directory,['rev-parse','HEAD'])
+  writeFileSync(join(directory,'file.txt'),'pending')
+  git(directory,['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-am','Synthetic'])
+  const headSha=git(directory,['rev-parse','HEAD'])
+  let body='Review line'
+  app.connectors.resolve=async()=>({provider:'github',kind:'pull',url,pull:{state:'open',head:{sha:headSha}},
+    reviews:[{id:1,kind:'comment',body},{id:2,kind:'comment',body:'Other comment'}]})
+  const command=async(name,input)=>{
+    if(name!=='git.prepare-imported-pr')return app.command(name,input)
+    const snapshot={id:input.sourceImportId,projectId,remote,directory,sourceImportId:input.sourceImportId,pullUrl:url,
+      baseSha,headSha,mergeBase:baseSha,baseBranch:'develop',headBranch:'feature'}
+    return app.store.put('git-snapshots',{...snapshot,digest:digest(snapshot)})
+  }
+  const operator=operatorActions(command,ui)
+  const create=()=>operator.create(projectId,'pr-fix',{selection:{provider:'gemini'},goal:'Check feedback',url,commentIds:['1']})
+  const {id}=await create()
+  const plan=await settled(id,'awaiting_plan_approval')
+  assert.equal(plan.source.items[0].reviews.length,1)
+  assert.equal(plan.source.feedback.headSha,headSha)
+  assert.equal((await create()).status,'existing_activity')
+  body='Edited feedback'
+  await operator.manage(projectId,id)
+  const blocked=await settled(id,'blocked')
+  assert.match(blocked.error,/feedback or HEAD changed/)
+  assert.equal(blocked.attempts,1)
+})

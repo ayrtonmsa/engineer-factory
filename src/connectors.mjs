@@ -1,3 +1,4 @@
+import {annotateThreads} from './pull-feedback.mjs'
 import { importedCard } from './imported-card.mjs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -10,6 +11,19 @@ import { Readable } from 'node:stream'
 import { boundVariable, endpointUrl, fields, isConnectionVariableName } from './connection-profiles.mjs'
 import { LocalConnections, discover, invokeRead, publicTools, validReadSelection } from './local-connections.mjs'
 import { join } from 'node:path'
+
+export function importReason(error) {
+  const detail=String(error?.stderr || error?.message || '')
+  if (/Refresh feedback|Incomplete thread/.test(detail)) return 'feedback_changed'
+  if (/HTTP 401|sessão local do gh mudou|gh auth login|not logged in|authentication required|Autorize a conexão/i.test(detail)) return 'authentication_required'
+  if (/rate limit|HTTP 429/i.test(detail)) return 'rate_limited'
+  if (/HTTP (403|404)/i.test(detail)) return 'access_or_resource_unavailable'
+  if (/ENOTFOUND|ECONN|ETIMEDOUT|EAI_AGAIN|network|timed out/i.test(detail) || error?.killed) return 'network_unavailable'
+  if (error?.code==='ENOENT') return 'cli_missing'
+  if (/Mais de uma/.test(detail)) return 'ambiguous_connection'
+  if (/Nenhuma conexão/.test(detail)) return 'connection_missing'
+  return 'import_failed'
+}
 
 const execute = promisify(execFile)
 
@@ -348,9 +362,21 @@ export class Connectors {
     this.provider(connector).invalidateCredentials('all')
     return this.store.put('connectors', { ...connector, endpoint:'https://mcp.atlassian.com/v2/mcp', connection:{status:'not_verified'} })
   }
+  jiraProgress(key) {
+    const item = this.record(key)
+    assert(item.kind==='jira','Select a Jira account.')
+    if (this.connecting.has(key)) return {status:'connecting'}
+    let secret
+    try { secret=this.store.get('credentials',key) } catch(error) { if(error.code!=='ENOENT') throw error }
+    if (secret?.state && secret.authorizationUrl)
+      return {status:Date.now()-secret.stateAt < 600000 ? 'pending' : 'expired'}
+    return {status:item.connection?.status || 'not_verified'}
+  }
   async connect(key, revision) {
     const connector = this.record(key)
     if (connector.kind === 'mcp') return this.manual('connect', { id: key, revision })
+    if (connector.kind==='jira' && this.jiraProgress(key).status==='pending')
+      return {status:'authorization_required',authorizationUrl:this.store.get('credentials',key).authorizationUrl}
     try {
       if(connector.kind === 'jira' && new URL(connector.endpoint).hostname.endsWith('.atlassian.net')) throw new Error('O endereço informado é um site Jira. Corrija para o endpoint MCP da Atlassian antes de autorizar.')
       const result = await this.probe(key)
@@ -397,7 +423,7 @@ export class Connectors {
     connector.taskArguments = { cloudId: site.id, issueIdOrKey: '$key' }
     return this.store.put('connectors', connector)
   }
-  async callback(key, state, code) {
+  async callback(key, state, code, denied=false) {
     assert(!this.connecting.has(key), 'Connector is busy.')
     const connector = this.record(key)
     let secret
@@ -419,12 +445,24 @@ export class Connectors {
         finally { await transport?.close().catch(() => {}) }
       })
     }
-    assert(secret.state === state && state && Date.now() - secret.stateAt < 600_000 && code, 'OAuth state is invalid or expired.')
+    assert(secret.state === state && state && Date.now() - secret.stateAt < 600_000 && (code || denied), 'OAuth state is invalid or expired.')
+    if (denied) {
+      delete secret.state; delete secret.authorizationUrl; delete secret.verifier
+      this.store.put('credentials',secret)
+      this.store.put('connectors',{...connector,connection:{status:'cancelled',checkedAt:now()}})
+      return {status:'cancelled'}
+    }
     delete secret.state; delete secret.authorizationUrl
     this.store.put('credentials', secret)
     const transport = this.transport(this.store.get('connectors', key))
     this.connecting.add(key)
-    try { await transport.finishAuth(code) } catch { throw new Error('OAuth authorization failed. Reconnect and try again.') } finally { try { await transport.close().catch(() => {}) } finally { this.connecting.delete(key) } }
+    try {
+      await transport.finishAuth(code)
+      this.store.put('connectors',{...connector,connection:{status:'authorized',checkedAt:now()}})
+    } catch {
+      this.store.put('connectors',{...connector,connection:{status:'unavailable',checkedAt:now()}})
+      throw new Error('OAuth authorization failed. Reconnect and try again.')
+    } finally { try { await transport.close().catch(() => {}) } finally { this.connecting.delete(key) } }
     return { status: 'authorized' }
   }
   async read(key, input) {
@@ -435,6 +473,7 @@ export class Connectors {
       const match = url.pathname.match(/^\/([\w.-]+)\/([\w.-]+)\/(issues|pull)\/(\d+)\/?$/)
       assert(match, 'Invalid GitHub item URL.')
       const [, owner, repo, kind, number] = match
+      if(this.local?.connectionStatus?.().github.status==='login_required')throw new Error('Authentication required.')
       const endpoint = `repos/${owner}/${repo}/issues/${number}`
       const { stdout } = await this.run('gh', ['api', endpoint], { timeout: 30_000, maxBuffer: 2_000_000, env: this.local?.githubEnvironment() || githubEnvironment(this.store.root) })
       const item = JSON.parse(stdout)
@@ -509,6 +548,9 @@ export class Connectors {
           this.store.put('connectors', { ...connector, readTools: [...new Set([...connector.readTools, tool.name])], taskTool: tool.name, taskArguments: { id: '$url' } })
           source = await this.read(connector.id, { url: entry.url, tool: tool.name, arguments: { id: entry.url } })
         } else source = await this.resolve(connector.id, entry.url)
+        if(input.reviewThreads===true && source.provider==='github' && source.kind==='pull'){
+          await annotateThreads(source,(...args)=>this.run(...args),this.local?.githubEnvironment() || githubEnvironment(this.store.root))
+        }
         assert(source.status !== 'authorization_required', 'Autorize a conexão antes de importar.')
         const card = importedCard(source)
         items.push({ ...source, ...(card ? {card, title:source.title || card.title} : {}), connectorId: connector.id, connectorName: connector.name })
@@ -525,7 +567,8 @@ export class Connectors {
           }
         }
       } catch (error) {
-        errors.push({ url: entry.url, message: /^(Informe|Use |Mais de|Nenhuma|Configure|Autorize|O link)/.test(error.message) ? error.message : 'Não foi possível ler este link. Verifique a conexão e sua permissão de acesso.' })
+        const reason = importReason(error)
+        errors.push({ url: entry.url, reason, message: /^(Informe|Use |Mais de|Nenhuma|Configure|Autorize|O link)/.test(error.message) ? error.message : 'Não foi possível ler este link. Verifique a conexão e sua permissão de acesso.' })
       }
     }
     const record = { id: id(), projectId: input.projectId, items, errors, ...(input.followRelated === false && {followRelated:false}), links: input.links.map(link => typeof link === 'string' ? link : link.url), fetchedAt: now() }

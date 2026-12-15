@@ -1,3 +1,4 @@
+import {setup} from './guided-setup.mjs'
 import {Closed,data,ui,command,dialog,tr,choose,info} from './local-dialog.mjs'
 import {clientMenu} from './client-setup.mjs'
 import {operatorActions} from './operator-actions.mjs'
@@ -8,11 +9,23 @@ import {setTimeout as delay} from 'node:timers/promises'
 
 async function main() {
   const requested = process.argv[2]
-  if (!requested && !existsSync(join(data,'clients','seen.json')) && await clientMenu(data,ui,true)) return
+  ui.language((await command('factory.setup-status')).locale)
+  if (!requested && !existsSync(join(data,'clients','seen.json'))) {
+    // Closing the read-only connection summary finishes this step. Cancelling
+    // the picker or a consent dialog still exits without any further prompts.
+    const firstUse={...ui,text(value){
+      try { ui.text(value) }
+      catch(error){ if(!(error instanceof Closed))throw error }
+    }}
+    await clientMenu(data,firstUse,true)
+    return setup(command,ui,operatorActions(command,ui))
+  }
   const projects = await command('factory.projects',requested?{projectId:process.env.ENGINEER_FACTORY_PROJECT}:{})
   const actions = operatorActions(command,ui)
   if(requested && !projects.some(project => project.id === process.env.ENGINEER_FACTORY_PROJECT)) throw Error()
   let projectId = requested ? process.env.ENGINEER_FACTORY_PROJECT : choose(tr('Escolha o projeto','Choose a project'),[
+    ['setup',tr('Configuração inicial, contas, projetos e avisos','Setup, accounts, projects and alerts')],
+    ['inbox',tr('Pendências e resultados','Inbox and results')],
     ['isolation',tr('Verificar isolamento dos testes','Check test isolation')],
     ['receipts',tr('Resultados de testes sintéticos anteriores','Past synthetic test results')],
     ['connect',tr('Conectar ou verificar assinatura','Connect or check subscription')],
@@ -22,6 +35,19 @@ async function main() {
     ['clients',tr('Conectar ou gerenciar assistentes','Connect or manage assistants')],
     ...projects.map(p=>[p.id,p.name+' · '+p.repository]),
   ])
+  if(!requested && projectId==='setup')return setup(command,ui,actions)
+  if(!requested && projectId==='inbox'){
+    const rows=[]
+    for(const project of projects)for(const row of await command('factory.inbox',{projectId:project.id}))rows.push({...row,project:project.name})
+    if(!rows.length)return info(tr('Nenhuma pendência ou entrega.','No pending actions or results.'))
+    rows.sort((a,b)=>Number(b.unread)-Number(a.unread)||b.updatedAt.localeCompare(a.updatedAt))
+    const id=choose(tr('Pendências e resultados','Inbox and results'),rows.map(r=>[r.id,(r.unread?'● ':'')+r.project+' · '+r.title+' · '+r.next]))
+    const row=rows.find(r=>r.id===id)
+    ui.show(row)
+    await command('factory.acknowledge',{projectId:row.projectId,id,revision:row.revision})
+    if(row.url)ui.open(row.url)
+    return
+  }
   if(!requested && projectId==='clients')return clientMenu(data,ui)
   if(!requested && projectId==='self')return ui.show(await command('factory.self-register'))
   if(!requested && projectId==='isolation'){
@@ -86,7 +112,7 @@ async function main() {
     ui.confirm(tr('Criar repositório privado com um commit local e alterações de exemplo','Create private example repository with one local commit and sample changes'),preview)
     projectId=(await command('project.example-create',{confirm:true,digest:preview.digest})).id
   }
-  const activities=await command('factory.activities',{projectId})
+  const activities=await command('factory.activities',{projectId,detail:true})
   if (requested) {
     let id
     if (requested === '--settings') {
@@ -109,10 +135,11 @@ async function main() {
   const choice=choose(tr('Atividade','Activity'),[
     ['new',tr('Revisão somente leitura · Quality + Code Review','Read-only review · Quality + Code Review')],
     ['pr','GitHub PR · Quality + Code Review'],['issue','Jira / Linear · '+tr('Implementação','Implementation')],
+    ['pr-fix',tr('Resolver comentários de PR','Address PR feedback')],
     ['feature',tr('Implementação em ambiente isolado','Implementation in an isolated workspace')],
     ['settings',tr('Provedores, skills, fluxos e manutenção','Providers, skills, flows and maintenance')],
     ['mcp',tr('Conexão MCP deste projeto','MCP connection for this project')],
-    ...activities.map(row=>[row.id,row.status+' · '+row.id]),
+    ...activities.map(row=>[row.id,row.status+' · '+row.title+' · '+row.id]),
   ])
   if(choice==='settings') return actions.settings(projectId)
   if(choice==='mcp'){
@@ -122,7 +149,7 @@ async function main() {
     return
   }
   let id = choice
-  if (['new','feature','issue','pr'].includes(choice)) {
+  if (['new','feature','issue','pr','pr-fix'].includes(choice)) {
     id = await actions.create(projectId,choice==='new'?'code-review':choice)
     if (!id) return
   } else {

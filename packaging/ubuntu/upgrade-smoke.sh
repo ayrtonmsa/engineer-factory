@@ -38,7 +38,7 @@ if(existsSync(marker)){
   }finally{await client.close()}
 }
 JS
-tar -C "$temp" -cf - old.deb new.deb check.mjs | docker run --rm -i --platform linux/amd64 ubuntu:24.04 bash -euc '
+tar -C "$temp" -cf - old.deb new.deb check.mjs | docker run --rm -i --platform "linux/$(dpkg --print-architecture)" ubuntu:24.04 bash -euc '
   cd /tmp
   tar -xf -
   export DEBIAN_FRONTEND=noninteractive

@@ -5,8 +5,9 @@ umask 077
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 deb=$1
-test "$(dpkg-deb -f "$deb" Architecture)" = amd64
-test "$(dpkg-deb -f "$deb" Version)" = "$(node -p 'require("./package.json").version')"
+test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+version=$(node -p 'require("./package.json").version')
+test "$(dpkg-deb -f "$deb" Version)" = "${version/-/\~}"
 dpkg-deb -f "$deb" Depends | grep -qw gh
 dpkg-deb -R "$deb" "$root"
 app="$root/opt/engineer-factory"
@@ -28,6 +29,13 @@ cmp "$root/usr/share/doc/engineer-factory/copyright" LICENSE
 grep -Fxq 'Icon=engineer-factory' "$desktop"
 test "$(dpkg-deb -f "$deb" Homepage)" = https://github.com/ayrtonmsa/engineer-factory
 desktop-file-validate "$desktop"
+grep -Fxq "Exec=/opt/engineer-factory/bin/launch --updates" "$desktop"
+"$app/bin/node" --check "$app/factory/desktop-update.mjs"
+bash -n "$app/scripts/install-guest.sh"
+test "$("$app/bin/node" -p process.arch)" = "$(node -p process.arch)"
+for module in state-backup release-updates; do
+  "$app/bin/node" --check "$app/factory/$module.mjs"
+done
 appstreamcli validate --no-net "$root/usr/share/metainfo/$meta"
 python3 - "$root" "$meta" <<'PY'
 import json, pathlib, sys, xml.etree.ElementTree as ET

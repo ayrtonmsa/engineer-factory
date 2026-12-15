@@ -14,7 +14,7 @@ function taskRow(task) {
     resource:task.target === 'instructions' ? task.project?.instructionsRoot : cwd,
     goal:typeof task.goal === 'string' ? task.goal.toLowerCase() : null,
     research:Boolean(task.currentResearch), installing:task.workspaceInstall?.status === 'running' || task.verificationPreparation?.status === 'running',
-    autoConduct:task.autoConduct, runtimeDigest:task.runtime?.digest })
+    autoConduct:task.autoConduct, assistedConduct:task.assistedConduct, runtimeDigest:task.runtime?.digest })
 }
 
 function appendSummary(summary, event, integrity=journalLink(summary.integrity,event)) {

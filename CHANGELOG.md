@@ -1,6 +1,33 @@
 # Engineer Factory changelog
 
-## 0.1.4 · Local candidate
+## 0.2.0-alpha.4 · Local preview
+
+- Guide account setup, project discovery and instruction selection. Reuse pending Jira authorization and report import blockers without exposing credentials.
+- Group pull request reviews, select open feedback on a pinned revision and check freshness again before handoff.
+- Review conduct and budgets locally. Track decisions, results, timing, remaining calls and unread changes. Page through complete reports.
+- Check ESLint readiness before starting guided implementations. Support private dependency preparation for matching manifests with an unverified principal installation and verify local npm major declarations.
+- Keep the earlier Linux, Windows and macOS preview work in this candidate.
+
+## 0.2.0-alpha.3 · Local preview
+
+- Check stable GitHub releases on demand or opt into a daily notification. Require confirmation before downloading and verify the guest package digest.
+- Back up and restore offline desktop state with digest checks and preservation of the previous tree.
+- Export a dedicated host configuration directly to a new file from the guest.
+- Prepare native Ubuntu ARM64 packaging and cross-platform validation jobs. Host and ARM64 acceptance remain pending.
+
+## 0.2.0-alpha.2 · Local preview
+
+- Check local Ubuntu upgrades from the desktop shortcut. Compare the package checksum, installed version and APT preview again before handing off to the system installer.
+- Add host client selectors to both assistants. Support user-scoped Claude Code registration and display manual OpenBot fields alongside the Codex option.
+
+## 0.2.0-alpha.1 · Local preview
+
+- Build an unsigned Windows x64 preview wizard with optional WSL preparation, package preview and explicit installation approval.
+- Package a Mac assistant for verified transfer to an existing VM. Offer opt-in Codex registration with a host dialog and configuration readback.
+- Generate separate revocable MCP configurations for Windows with WSL 2 and macOS with a local Linux VM.
+- Preview a verified Ubuntu package in the guest before explicitly installing it. Host testing remains pending.
+
+## 0.1.4
 
 - Bind unattended delivery to the verified file contents, executable bits, parent commit, remote branch, GitHub repository and publisher. Stop on a mismatch.
 - Configure GitHub and Jira in the local UI through the administrative MCP. Confirmations can be cancelled while the window is open.

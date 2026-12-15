@@ -9,3 +9,9 @@ Comment=Plan and review software changes with local workflows
 Comment[pt_BR]=Planeje e revise alterações de software com fluxos locais
 Keywords=Development;Git;Review;MCP;
 Keywords[pt_BR]=Desenvolvimento;Git;Revisão;MCP;
+Actions=Update;
+
+[Desktop Action Update]
+Name=Updates and backup
+Name[pt_BR]=Atualizações e backup
+Exec=/opt/engineer-factory/bin/launch --updates

@@ -155,7 +155,7 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
         changed,fixable:Boolean(message.fix),message:safeLintMessage(message.message)})
     }
     if (!allowed.includes(path) || !source.length || Buffer.byteLength(source)>1024*1024) continue
-    const candidate = {path,content:source,ranges}
+    const candidate = {path,content:source,ranges,original:source}
     if (applyReportedFixes(candidate,file.messages)) candidates.set(path,candidate)
   }
   assert(seen.size === paths.length,'ESLint omitted changed files.')
@@ -177,7 +177,8 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
       if (!updated.some(Boolean)) {
         const introduced = verified.some(file=>{
           const original = report.find(item=>item.filePath===file.filePath)
-          return hasNewDiagnostics(original.messages,file.messages)
+          const candidate=candidates.get(relative(task.cwd,file.filePath))
+          return hasNewDiagnostics(original.messages,file.messages,candidate.original,candidate.content)
         })
         evidence.preview = {status:introduced?'new_diagnostics':'verified',errors:verified.reduce((n,f)=>n+f.errorCount,0),warnings:verified.reduce((n,f)=>n+f.warningCount,0)}
         return {evidence:{...evidence,status},changes:introduced?[]:changes}
@@ -192,12 +193,19 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
 }
 
 // Allow remaining original diagnostics, including duplicates and shifted line numbers.
-function hasNewDiagnostics(original, current) {
+export function hasNewDiagnostics(original, current, before, after) {
   const counts = new Map()
-  const key = message=>JSON.stringify([message.ruleId,message.severity,message.message])
-  for (const message of original) counts.set(key(message),(counts.get(key(message)) || 0)+1)
+  // Reformatting shifts line numbers. Match diagnostics against the actual line
+  // rather than accepting a new error elsewhere with identical wording.
+  const key = (message,lines)=>JSON.stringify([message.ruleId,message.severity,message.message,
+    lines[message.line-1]?.trim() ?? null])
+  const previous=before.split('\n'), next=after.split('\n')
+  for (const message of original) {
+    const id=key(message,previous)
+    counts.set(id,(counts.get(id) || 0)+1)
+  }
   for (const message of current) {
-    const id = key(message)
+    const id = key(message,next)
     if (!counts.get(id)) return true
     counts.set(id,counts.get(id)-1)
   }

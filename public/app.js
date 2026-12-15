@@ -1134,6 +1134,18 @@ function tasksPage(){
   const chooser=el('section',undefined,'activity-chooser');chooser.setAttribute('aria-labelledby','activity-choice-heading')
   const heading=el('h2','Escolha o que você quer fazer','visually-hidden');heading.id='activity-choice-heading'
   append(chooser,heading,button('Nova atividade',activityChooser,'primary-action'))
+  chooser.append(button(connectionText('Caixa de entrada','Inbox'),async()=>{
+    const projectId=selected
+    const body=modal(connectionText('Caixa de entrada','Inbox'))
+    const rows=await api('factory.inbox',{projectId})
+    if(!rows.length)body.append(el('p',connectionText('Nenhuma pendência ou conclusão.','No decisions or results yet.')))
+    for(const {id,title,next,unread,revision,updatedAt} of rows){
+      body.append(button((unread?'● ':'')+title+' · '+next+' · '+new Date(updatedAt).toLocaleString(),async()=>{
+        await api('factory.acknowledge',{projectId,id,revision})
+        await inspect(id)
+      }))
+    }
+  },'quiet'))
   const readinessButton=button('Ver o que falta configurar',()=>readinessForm(selected),'quiet')
   const addChoices=(parent,items)=>{const grid=el('div',undefined,'activity-options');for(const item of items){const action=button('',()=>taskForm({profile:item.id}),'activity-option');action.setAttribute('aria-label',item.id==='code-review'?tr('Nova atividade')+' · '+tr(item.label):tr(item.label));action.dataset.profile=item.id;const readiness=project().readiness?.activities.find(value=>value.id===item.id);if(readiness&&!readiness.available){action.disabled=true;action.title=[...readiness.configuration,...readiness.missing.map(value=>value.message)].join(' ')}append(action,el('strong',item.label),el('span',item.description));grid.append(action)}parent.append(grid)}
   addChoices(advanced(chooser,'Ver todos os tipos de atividade'),[...activityPriority.map(id=>data.profiles.find(item=>item.id===id)).filter(Boolean),...data.profiles.filter(item=>!activityPriority.includes(item.id))])
@@ -2057,6 +2069,10 @@ async function taskForm(prefill={}){
   const autoConduct=autoConductField(workflow,p)
   const delegateProposals=field(workflow,'Delegar ao agente a aprovação de propostas dentro do plano até a revisão humana','delegateProposals','','checkbox')
   const delegateLintFixes=field(workflow,'Aplicar automaticamente correções determinísticas do ESLint nas linhas alteradas do plano','delegateLintFixes','','checkbox')
+  const conduct=p.conductMode ?? (p.autoConduct?'automatic':data.settings.conductMode || 'manual')
+  autoConduct.checked=conduct==='automatic'
+  delegateProposals.checked=conduct==='assisted'
+  delegateLintFixes.checked=conduct!=='manual'
   const custom=el('div');custom.dataset.profileFields='custom'
   const quality=el('input');quality.type='checkbox';quality.checked=true;const review=el('input');review.type='checkbox';review.checked=true
   append(custom,append(el('label','Incluir Quality'),quality),append(el('label','Incluir Code Review'),review));workflow.append(custom)
@@ -2080,20 +2096,22 @@ async function taskForm(prefill={}){
   }
   updateCommentFields()
   sourceUrl.oninput=()=>{invalidateSources();updateCommentFields()};connector.onchange=invalidateSources
-  sourcePanel.append(el('p','Importe o card e o PR juntos. Links de Jira ou Linear na descrição do PR também serão consultados quando houver conexão compatível.','muted'),button('Importar informações dos links',async()=>{
+  const related=field(sourcePanel,connectionText('Ler também cards vinculados ao PR','Also read linked issues'),'followRelated','','checkbox')
+  related.onchange=invalidateSources
+  sourcePanel.append(button('Importar informações dos links',async()=>{
     const excerpts = new Map([...commentExcerpts.querySelectorAll('textarea')].map(node => [node.dataset.url, node.value.trim()]))
     const links=sourceUrl.value.split(/\s+/).map(value=>value.trim()).filter(Boolean).map(url => excerpts.has(url) ? {url, excerpt: excerpts.get(url)} : url)
     if(!links.length)invalid('Informe ao menos um link para importar.',sourceUrl)
     const version=++sourceVersion
     invalidateBase()
-    const result=await api('source.import',{projectId:p.id,links,connectorId:connector.value||null})
+    const result=await api('source.import',{projectId:p.id,links,connectorId:connector.value||null,followRelated:related.checked})
     if(version!==sourceVersion)return
     sourceImport=result;invalidateBase();imported.replaceChildren()
     const cards=result.items.filter(item=>item.card)
     cardSelect.replaceChildren(Object.assign(el('option','Selecione o card principal'),{value:''}),...cards.map(item=>Object.assign(el('option',item.card.key+' · '+item.card.title),{value:item.url})))
     cardSelect.value=cards.length===1?cards[0].url:'';syncCard();updateSummary()
     for(const item of result.items){const card=el('article',undefined,'card section');append(card,el('h3',item.title||item.url),el('p',item.connectorName||item.provider),el('p',item.body||'Conteúdo da integração disponível nos detalhes.','message'));renderImportedReviews(card,item);code(card,'Conteúdo importado',item);imported.append(card)}
-    for(const error of result.errors)imported.append(el('p',error.url+' — '+error.message,'callout'))
+    for(const error of result.errors)imported.append(el('p',error.url+' — '+[error.reason,error.message].filter(Boolean).join(' · '),'callout'))
     if(!result.errors.length&&result.items.length){
       if(profileSelect.value==='backlog-triage' && !title.value.trim())title.value='Triagem · '+cards.map(item=>item.card.key).join(', ')
       if(!title.value.trim()){title.value=result.items.find(item=>item.title)?.title||'';lastCardTitle=title.value}
@@ -2177,7 +2195,8 @@ async function taskForm(prefill={}){
   const delegation=el('section');branchPicker.after(delegation)
   let preparedGit=null,baseChoice=null,overrideNote=null,baseRequest=0,selectedPull=null
   const pullNeedsConfirmation=()=>profileSelect.value==='hotfix'
-  const delegationInput=()=>({autoConduct:autoConduct.checked,delegateProposals:delegateProposals.checked,delegateLintFixes:delegateLintFixes.checked,lintBeforeReview:lintBeforeReview.checked})
+  const delegationInput=()=>({...(profileSelect.value==='feature' && conduct==='assisted' &&
+    !autoConduct.checked && delegateProposals.checked && delegateLintFixes.checked && {requestedConduct:'assisted'}),autoConduct:autoConduct.checked,delegateProposals:delegateProposals.checked,delegateLintFixes:delegateLintFixes.checked,lintBeforeReview:lintBeforeReview.checked})
   const updateDelegation=()=>{
     delegation.hidden=resolveSpec(profileSelect.value).target!=='workspace'
     const settings=delegationInput()
@@ -2303,9 +2322,9 @@ async function taskForm(prefill={}){
     }
     if(entry)entry.fields.forEach(item=>{const node=item.type==='select'?select(fields,item.label,item.options.map(option=>({id:option.value,label:option.label}))):item.type==='boolean'?select(fields,item.label,[{id:'',label:'Selecione'},{id:'true',label:'Sim'},{id:'false',label:'Não'}]):field(fields,item.label,item.name,'',item.type==='number'?'number':'textarea');node.dataset.skillType=item.type||'textarea';node.name=item.name;skillInputs[item.name]=node})}});skillPanel.append(loadSkills)
   const dependencies=choices(extra,'Atividades predecessoras',data.tasks.filter(item=>item.projectId===p.id).map(item=>({id:item.id,label:item.title})),prefill.dependencies||[])
-  extra.append(el('p','Tokens não bloqueiam a execução: um aviso aparece a cada 1 milhão na contagem escolhida.','muted'))
+  extra.append(el('p',connectionText('Com limite de chamadas, a Factory verifica o saldo de tokens antes de cada chamada. Uma chamada pode exceder o saldo.','With a call limit, token usage is checked before each call. One call may exceed the remaining balance.'),'muted'))
   const tokenBasis=select(extra,'Contagem dos avisos de tokens',[{id:'total',label:'Total processado (inclui cache)'},{id:'uncached_output',label:'Entrada sem cache + saída'}],'uncached_output');tokenBasis.name='tokenBasis'
-  const limits={};for(const [key,label,min,max] of [['maxAttempts','Máximo de etapas',1,50],['maxRemediationRounds','Rodadas de ajustes',0,5],['minutes','Tempo por etapa (minutos)',1,180]]){const node=field(extra,label+' (opcional)',key,'','number');node.min=min;node.max=max;node.step=1;limits[key]=node}
+  const limits={};for(const [key,label,min,max] of [['maxCallsPerProvider',connectionText('Chamadas por provedor','Calls per provider'),1,50],['maxAttempts','Máximo de etapas',1,50],['maxRemediationRounds','Rodadas de ajustes',0,5],['minutes','Tempo por etapa (minutos)',1,180]]){const node=field(extra,label+' (opcional)',key,'','number');node.min=min;node.max=max;node.step=1;limits[key]=node}
   function updateSummary(){const spec=resolveSpec(profileSelect.value);baseSummary.textContent=spec.id==='backlog-triage'?'Base da triagem: origin/'+(p.baseBranch||'develop')+' será buscada e fixada na criação.':spec.target==='instructions'?'Código consultado: '+checkoutLabel(p.currentCheckout)+'. Destino das propostas: instruções do projeto.':workspace.value?'Ambiente: '+(workspaces.find(item=>item.id===workspace.value)?.path||workspace.value)+' · '+checkoutLabel(workspaces.find(item=>item.id===workspace.value)?.currentCheckout):baseMode.value==='remote'?'Base remota: '+remoteHead.value+' → '+remoteBase.value+(preparedGit?' · SHAs conferidos.':' · confira os SHAs antes de criar.'):spec.target==='read'?analysisWorktree.value.trim()?'Worktree selecionado: '+analysisWorktree.value.trim()+' · branch e commit serão registrados na criação.':'Código local (somente de leitura): '+checkoutLabel(p.currentCheckout)+' · sem atualizar o remoto.':(p.worktree?'Worktree em '+p.repository+'/.worktrees/'+(branchName.value?branchName.value.replaceAll('/','-'):'activity-<id>')+' a partir de ':'Ambiente separado a partir de ')+revision.value+' local · sem atualizar o remoto.'}
   revision.oninput=invalidateBase;analysisWorktree.oninput=updateSummary
   const baseChanged=updateBase;workspace.onchange=()=>{baseChanged();syncCard();updateSummary()};baseMode.onchange=workspace.onchange
@@ -2362,6 +2381,12 @@ async function taskForm(prefill={}){
     wrapperOption.hidden=hookOption.hidden=item.id!=='onboarding'
     preparationMode.parentElement.hidden=item.id!=='onboarding'
     limits.maxRemediationRounds.max=item.id==='hotfix'?'1':'5'
+    for(const [key,value] of Object.entries({maxCallsPerProvider:item.id==='feature'?18:item.id==='code-review'?3:'',
+      maxAttempts:item.id==='feature'?18:'',maxRemediationRounds:item.id==='feature'?3:item.id==='code-review'?0:''})){
+      const input=limits[key]
+      if(!input.dataset.edited)input.value=value
+      input.oninput=()=>{input.dataset.edited='true'}
+    }
     selectedName.textContent=prefill.factoryTemplate?.value.name||(isCustom?item.label:tr(item.label))
     if(item.id==='backlog-triage'||prefill.sourceUrl)sourcePanel.open=true
     if(item.id==='workspace'&&!prefill.factoryTemplate)workflow.open=true
@@ -2632,7 +2657,7 @@ function budgetFields(body,task){
   const basis=select(body,'Contagem dos avisos de tokens',[{id:'total',label:'Total processado (inclui cache)'},{id:'uncached_output',label:'Entrada sem cache + saída'}],task.limits.tokenBasis||'total');basis.name='tokenBasis'
   body.append(el('p','Mudar a contagem não apaga consumo nem estima preço. Apenas cache confirmado pode ser descontado; limites de etapas e tempo continuam valendo.','muted'))
   const fields={}
-  for(const [name,label,max] of [['maxAttempts','Limite total de etapas',50],['minutes','Minutos por etapa',180],...(task.remediationRounds >= task.limits.maxRemediationRounds && task.profile!=='hotfix' ? [['maxRemediationRounds','Rodadas de correção',5]] : [])]){
+  for(const [name,label,max] of [...(task.limits.maxCallsPerProvider?[['maxCallsPerProvider',connectionText('Chamadas por provedor','Calls per provider'),50]]:[]),['maxAttempts','Limite total de etapas',50],['minutes','Minutos por etapa',180],...(task.remediationRounds >= task.limits.maxRemediationRounds && task.profile!=='hotfix' ? [['maxRemediationRounds','Rodadas de correção',5]] : [])]){
     const node=field(body,label,name,task.limits[name],'number');node.min=task.limits[name];node.max=max;node.step=1;fields[name]=node
   }
   return ()=>{const limits=Object.fromEntries(Object.entries(fields).map(([key,node])=>[key,Number(node.value)]));for(const [key,node] of Object.entries(fields))if(!Number.isInteger(limits[key])||limits[key]<Number(node.min)||limits[key]>Number(node.max))invalid('Informe um limite inteiro entre '+node.min+' e '+node.max+'.',node);limits.tokenBasis=basis.value;if(limits.maxAttempts<=task.attempts)invalid('O limite deve superar as etapas já executadas.',fields.maxAttempts);return limits}
@@ -2754,6 +2779,11 @@ function renderPlanDecision(parent,task){
     }
     parent.append(box)
   }
+  if(task.requestedConduct && task.requestedConduct!=='manual'){
+    parent.append(el('p',task.requestedConduct==='automatic'
+      ? connectionText('A aprovação permite aplicar propostas, lint e correções obrigatórias no plano até a revisão humana.','Approval allows proposals, lint and mandatory fixes in the plan through human review.')
+      : connectionText('A aprovação permite aplicar propostas e lint no plano. Você decide os achados.','Approval allows in-plan proposals and lint. You decide findings.'),'callout'))
+  }
   const note=field(parent,'Observação da aprovação','planApprovalNote','Aprovo o plano exibido.','textarea')
   parent.append(button('Aprovar este plano',async()=>{
     if(!note.value.trim())invalid('Registre sua decisão.',note)
@@ -2763,7 +2793,7 @@ function renderPlanDecision(parent,task){
       if(!selectedStages.length)invalid('Selecione ao menos uma etapa de verificação após a implementação.',stageCheckboxes[0])
       stagePayload={selectedStages,lintBeforeReview:Boolean(lintCheck?.checked),...(testCheck?{testBeforeReview:Boolean(testCheck.checked)}:{})}
     }
-    await api('task.approve-plan',{id:task.id,digest:plan.digest,note:note.value,...stagePayload})
+    await api('task.approve-plan',{id:task.id,digest:plan.digest,note:note.value,...(task.requestedConduct && {conduct:task.requestedConduct}),...stagePayload})
     await inspect(task.id)
   }))
 }
@@ -3034,7 +3064,18 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
     }))
   }
   if(task.stage==='documentation-check'&&(task.status==='failed'||result.canReuseDocumentationAssessment))actions.append(button('Retomar análise documental nesta atividade',()=>retryDocumentationForm(next,task)))
-  else if(['draft','failed','blocked','interrupted'].includes(task.status))actions.append(button(task.status==='draft'?(task.stage==='plan'?'Iniciar planejamento':'Iniciar atividade'):task.error?.includes('hook verification failed')?'Retomar validação na etapa '+(stageLabels[task.stage]||task.stage):'Iniciar / retomar',async()=>{await api('task.start',{id:key});await inspect(key)}))
+  else if(['draft','failed','blocked','interrupted'].includes(task.status))actions.append(button(task.status==='draft'?(task.stage==='plan'?'Iniciar planejamento':'Iniciar atividade'):task.error?.includes('hook verification failed')?'Retomar validação na etapa '+(stageLabels[task.stage]||task.stage):'Iniciar / retomar',async()=>{
+    if(task.status==='draft' && task.workspaceValidation && task.lintBeforeReview){
+      const report=await api('task.validation-check',{id:key})
+      const lint=report.checks?.eslint
+      if(lint && !['ready','not_declared','inconclusive'].includes(lint.status)){
+        await inspect(key)
+        notice(connectionText('Confira as dependências antes de iniciar','Check dependencies before starting')+' · '+(lint.reason||lint.status))
+        return
+      }
+    }
+    await api('task.start',{id:key});await inspect(key)
+  }))
   if(['running','queued'].includes(task.status))actions.append(button('Interromper',async()=>{await api('task.stop',{id:key});await inspect(key)},'danger'))
   options.append(button('Atualizar',()=>inspect(key),'quiet'));options.append(button('Anexar evidência',()=>evidenceForm(task),'quiet'));code(history,'Evidências de validação',task.validationEvidence||[]);const currentProgress=progressFromInspection(result)
   if(task.progress===undefined&&currentProgress)previousServerProgress.set(key,{key:previousServerProgressKey(task),progress:currentProgress})
@@ -4095,6 +4136,7 @@ function renderModels(parent,records,stages){
 }
 
 async function configureConnection(connector){
+  const t=connectionText
   const body=modal('Conexão · '+connector.name)
   if(connector.kind==='jira'&&connector.endpoint&&new URL(connector.endpoint).hostname.endsWith('.atlassian.net')){
     body.append(el('p','Este endereço é o site Jira, não o servidor MCP. Use o endpoint oficial: https://mcp.atlassian.com/v2/mcp. A autorização anterior deste conector será reiniciada.'))
@@ -4104,7 +4146,23 @@ async function configureConnection(connector){
   let result
   try{result=await api('connector.connect',{id:connector.id})}catch(error){if(generation===modalGeneration){pending.textContent=error.message;body.append(button('Tentar novamente',()=>configureConnection(connector)))}await refresh(false);return}
   await refresh(false);if(generation!==modalGeneration||!dialog.open)return;pending.remove()
-  if(showAuthorization(body,result)){body.append(button('Já autorizei · verificar conexão',()=>configureConnection(connector)));return}
+  if(showAuthorization(body,result)){
+    if(connector.kind!=='jira'){body.append(button('Já autorizei · verificar conexão',()=>configureConnection(connector)));return}
+    const waiting=el('p',t('Aguardando autorização no navegador…','Waiting for browser authorization…'))
+    body.append(waiting)
+    const poll=async()=>{
+      if(generation!==modalGeneration||!dialog.open)return
+      let status
+      try {({status}=await api('connector.jira.progress',{id:connector.id}))}catch{status='unavailable'}
+      if(generation!==modalGeneration||!dialog.open)return
+      if(status==='authorized')return configureConnection(connector)
+      if(['connecting','pending'].includes(status)){setTimeout(poll,1500);return}
+      waiting.textContent=t('Conexão pendente','Connection pending')+' · '+status
+      body.append(button(t('Tentar novamente','Retry'),()=>configureConnection(connector)))
+    }
+    setTimeout(poll,1500)
+    return
+  }
   body.append(el('p',connectionLabel({status:result.status})))
   if(result.jira?.supported){
     append(body,el('p','Selecione o site para ler tarefas. A configuração guiada habilita somente a leitura de issues.'))

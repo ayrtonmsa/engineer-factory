@@ -45,6 +45,8 @@ import { join } from 'node:path'
 import { loginPresentation } from './login-presentation.mjs'
 import { spawn } from 'node:child_process'
 import { Decisions } from './decisions.mjs'
+import {selectedFeedback,feedbackDigest,annotateThreads} from './pull-feedback.mjs'
+import {activitySummary} from './activity-summary.mjs'
 import { activityAlert, sendDesktopAlert } from './desktop-notifications.mjs'
 import { Store } from './store.mjs'
 import { Projects, defaultStageSkills, inspectProjectHooks, diagnose, snapshot, checkoutReference } from './projects.mjs'
@@ -94,12 +96,28 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   try { settings = { locale: 'pt-BR', ...store.get('settings', 'runtime') } } catch (error) { if (error.code !== 'ENOENT') throw error }
   settings.locale = normalizeLocale(settings.locale)
   assert(settings.concurrency === null || Number.isInteger(settings.concurrency) && settings.concurrency >= 1 && settings.concurrency <= 50, 'Invalid saved concurrency setting.')
+  const groupedAlerts=new Map()
   const configureNotifications = () => {
     store.onTaskSaved = settings.desktopNotifications ? (previous, task) => {
       const alert = activityAlert(previous, task, origin, settings.locale)
-      if (alert) void notifyDesktop(alert).catch(() => {
-        store.event(task,'desktop_notification_failed')
-      })
+      if(!alert)return
+      const send=notice=>void notifyDesktop(notice).catch(()=>store.event(task,'desktop_notification_failed'))
+      if(task.batchId && task.status==='completed'){
+        const group=groupedAlerts.get(task.batchId) || []
+        group.push(alert)
+        groupedAlerts.set(task.batchId,group)
+        if(group.length===1)setTimeout(()=>{
+          groupedAlerts.delete(task.batchId)
+          if(!settings.desktopNotifications)return
+          send(group.length===1?alert:{...alert,title:group.length+(settings.locale==='en'?' reviews completed':' revisões concluídas'),
+            body:group.map(a=>a.body).join(' · '),url:new URL('/#tasks',origin).href})
+        },4000).unref()
+      } else if((task.autoConduct || task.assistedConduct) && ['awaiting_findings_decision','awaiting_changes_approval'].includes(task.status)){
+        setTimeout(()=>{
+          if(!settings.desktopNotifications)return
+          try { if(store.get('tasks',task.id).status===task.status)send(alert) } catch { /* Activity removed. */ }
+        },1500).unref()
+      } else send(alert)
     } : null
   }
   configureNotifications()
@@ -170,6 +188,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   function onlyRevokesDelegation(task, input) {
     const permissions = [
       [!!task.delegateProposals,input.enabled],
+      [!!task.assistedConduct,input.assistedConduct ?? false],
       [!!task.autoConduct,input.enabled === false ? false : input.autoConduct ?? !!task.autoConduct],
       [!!task.delegateLintFixes,input.lintFixes ?? !!task.delegateLintFixes]
     ]
@@ -203,6 +222,12 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   const artifacts = new Artifacts(store, workflows, projects)
   workflows.contextProvider = (task, digest) => checkpoints.context(task, digest, unavailableCheckout(task))
   const connectors = new Connectors(store, origin, local)
+  workflows.checkPullFeedback=async task=>{
+    const {url,digest:expected}=task.source.feedback
+    const item=await connectors.resolve(task.source.items[0].connectorId || 'github-account',url)
+    if(item.reviews?.some(row=>row.kind==='inline'))await annotateThreads(item,(...args)=>connectors.run(...args),local.githubEnvironment())
+    return !item.truncated && feedbackDigest(item)===expected
+  }
   function usesNewFeatureOrHotfixWorkspace({ profile, workspaceId }) {
     return !workspaceId && ['feature', 'hotfix'].includes(profile)
   }
@@ -213,6 +238,12 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     const source = store.get('source-imports', result.sourceImportId)
     assert(source.projectId === result.projectId && source.items.length && !source.errors.length, 'Importe todos os links com sucesso antes de criar a atividade.')
     result.source = source
+    if(input.feedbackSelection){
+      const snapshot=store.get('git-snapshots',input.gitSnapshotId)
+      assert(input.profile==='feature' && snapshot.sourceImportId===source.id && snapshot.pullUrl===input.feedbackSelection.url &&
+        snapshot.headSha===input.feedbackSelection.headSha,'Select the displayed PR snapshot.')
+      result.source=selectedFeedback(source,input.feedbackSelection)
+    }
     if (!usesNewFeatureOrHotfixWorkspace(result)) {
       assert(!result.cardUrl, 'Selecione nova funcionalidade ou correção em um novo ambiente para usar a branch do card.')
       return result
@@ -301,7 +332,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       if (name !== 'task.stop') {
         if(name.startsWith('split.'))workflows.assertRuntime(current)
         assert(!workflows.instructionStatus(current).changed, 'Instructions changed. Review a new activity.')
-        assert(!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes, 'Delegated activity requires separate review.')
+        assert(name==='task.answer' || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
       }
       if (name === 'task.approve-plan') {
         const {digest:recorded,...plan} = current.plan || {}
@@ -459,6 +490,37 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         }
         return usageDistribution(measurements())
       }
+      case 'factory.setup-status': {
+        const {codex,github}=local.connectionStatus()
+        const jira=store.list('connectors').filter(c=>c.kind==='jira')
+        const project=input.projectId?store.get('projects',input.projectId):null
+        return {locale:settings.locale,notifications:settings.desktopNotifications===true,
+          codex:codex.status,github:github.status,
+          jira:jira.some(c=>c.jiraSite && c.connection?.status==='connected')?'connected':
+            jira.length?(jira.at(-1).connection?.status==='connected'?'select_site':jira.at(-1).connection?.status || 'not_verified'):'not_configured',
+          conduct:project?.conductMode ?? (project?.autoConduct?'automatic':settings.conductMode || 'manual')}
+      }
+      case 'settings.conduct': {
+        assert(['manual','assisted','automatic'].includes(input.mode),'Select a conduct mode.')
+        if(input.projectId){
+          const project=store.get('projects',input.projectId)
+          store.put('projects',{...project,conductMode:input.mode,autoConduct:input.mode==='automatic'})
+        } else settings=store.put('settings',{...settings,conductMode:input.mode})
+        return {conduct:input.mode}
+      }
+      case 'factory.inbox': {
+        const seen=store.list('activity-receipts')
+        const rows=store.taskRows().filter(row=>row.projectId===input.projectId &&
+          !['draft','running','queued'].includes(row.status) && !['archived','closed'].includes(row.organization))
+        return rows.map(row=>activitySummary(store,store.get('tasks',row.id),settings.locale)).map(row=>({...row,
+          unread:!seen.some(receipt=>receipt.id===row.id && receipt.revision===row.revision)}))
+      }
+      case 'factory.acknowledge': {
+        const task=store.get('tasks',input.id)
+        assert(task.projectId===input.projectId && activitySummary(store,task).revision===input.revision,'Refresh this activity.')
+        store.put('activity-receipts',{id:task.id,revision:input.revision})
+        return {read:true}
+      }
       case 'factory.projects':
         return store.list('projects').filter(item=>input.projectId===undefined || item.id===input.projectId)
           .map(({id,name,repository})=>({id,name,repository}))
@@ -470,10 +532,16 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const routing = factoryRouting(store)
         return {defaultProvider:routing?.defaultProvider ?? factoryProvider(store), routed:Boolean(routing)}
       }
+      case 'factory.match-pr': {
+        const match=store.tasksWhere(row=>row.projectId===input.projectId && !['archived','closed'].includes(row.organization))
+          .find(task=>task.profile===input.profile && task.reviewProvenance?.pullUrl===input.url &&
+            task.reviewProvenance.headSha===input.headSha)
+        return match?{id:match.id,activityStatus:match.status}:null
+      }
       case 'factory.activities': {
         const project = store.get('projects', input.projectId)
         return store.taskRows().filter(row => row.projectId === project.id)
-          .map(({id,status,stage}) => ({id,status,stage}))
+          .map(row => input.detail ? activitySummary(store,store.get('tasks',row.id),settings.locale) : {id:row.id,status:row.status,stage:row.stage})
       }
       case 'factory.provider':
         if (Object.hasOwn(input, 'onlyIfUnrouted')) {
@@ -674,6 +742,10 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'skill.resolve': return resolveSkill(store, projects, input)
       case 'skill.context-build': return buildAgentContext(store,projects,input)
       case 'skill.calculate': return calculateSkill(store,projects,input)
+      case 'project.instruction-source': {
+        const {instructionsRoot,instructionsRef}=store.get('projects',input.id)
+        return {instructionsRoot,instructionsRef}
+      }
       case 'project.operator-catalog': {
         const project = store.get('projects',input.id)
         const frozen = snapshot(project)
@@ -683,7 +755,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           const skill = bindings[stage] || defaultStageSkills[stage]
           return frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,skill) && file.content.trim()) ? [] : [{stage,skill}]
         })
-        return {skills,bindings,missing,digest:digest([project.id,frozen.digest,bindings])}
+        return {skills,bindings,missing,profiles:projectReadiness(project).activities.map(({id,available})=>({id,available})),digest:digest([project.id,frozen.digest,bindings])}
       }
       case 'project.skills': return skillCatalog(snapshot(store.get('projects', input.id)))
       case 'project.custom-activities': {
@@ -915,6 +987,12 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         input = activitySource(input)
         if (input.gitSnapshotId) {
           const snapshot = store.get('git-snapshots', input.gitSnapshotId)
+          if(input.uniquePull){
+            assert(snapshot.projectId===input.projectId && snapshot.pullUrl && !store.tasksWhere(row=>
+              row.projectId===input.projectId && !['archived','closed'].includes(row.organization)).some(existing=>
+              existing.profile===input.profile && existing.reviewProvenance?.pullUrl===snapshot.pullUrl &&
+              existing.reviewProvenance.headSha===snapshot.headSha),'Check existing pull request activities.')
+          }
           assert(!snapshot.sourceImportId || snapshot.sourceImportId === input.sourceImportId, 'O código preparado pertence a outra importação. Importe e prepare o PR novamente.')
         }
         if (input.profile === 'backlog-triage') {
@@ -945,7 +1023,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         else {
           assert(task.projectId === input.projectId && (review || (task.target === 'workspace' && task.profile === 'feature')) &&
             ['draft','interrupted','failed','blocked'].includes(task.status), 'Select a resumable activity in this project.')
-          assert(!task.autoConduct && !task.delegateProposals && !task.delegateLintFixes, 'Delegated activity requires separate review.')
+          assert(input.reviewDelegation===true || (!task.autoConduct && !task.delegateProposals && !task.delegateLintFixes), 'Delegated activity requires separate review.')
         }
         workflows.assertRuntime(task)
         const instructions = workflows.instructionStatus(task)
@@ -960,7 +1038,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           baseline:task.baseline,instructionDigest:instructions.digest,stages,
           ...(!legacyReview && {profile:task.profile,status:task.status,sourceLinks:task.source?.items?.map(item=>item.url),
             comparisonBase:task.reviewProvenance?.baseSha,reviewHead:task.reviewProvenance?.headSha,branch:task.branch,attempts:task.attempts,
-            lintBeforeReview:Boolean(task.lintBeforeReview),testBeforeReview:Boolean(task.testBeforeReview),limits:task.limits,stateDigest:digest(task)})}
+            lintBeforeReview:Boolean(task.lintBeforeReview),testBeforeReview:Boolean(task.testBeforeReview),limits:task.limits,stateDigest:digest(task),conduct:task.requestedConduct||'manual',delegation:{automatic:!!task.autoConduct,assisted:!!task.assistedConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes}})}
         const key = legacyReview ? 'reviewDigest' : 'startDigest'
         const expected = digest(selection)
         if (name === 'task.start') assert(input[key] === expected, 'Review selection changed. Confirm the updated preview.')
@@ -1019,13 +1097,13 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           progress = progressFor(task)
           if (task.status === 'awaiting_findings_decision') checkpoint = {findings:task.results.at(-1).result.findings.map(({id,title,severity,rootCauseKey}) => ({id,title,severity,rootCauseKey}))}
         }
-        return { activityRevision:updates.current(task.id), status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent,
+        return { lintBeforeReview:task.lintBeforeReview,activityRevision:updates.current(task.id), status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent,
           ...(task.workspaceValidation ? {workspaceValidation:task.workspaceValidation,workspaceInstall:task.workspaceInstall ?? null} : {}) }
       }
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
         (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
           ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, testBeforeReview: input.testBeforeReview, useRecommended: input.useRecommended }
-          : undefined,policyDigest)
+          : undefined,policyDigest,input.conduct)
       case 'task.answer': return workflows.answer(input.id, input.text)
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
       case 'task.integrate': return workflows.integrate(input.id, input.note)
@@ -1046,6 +1124,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'connector.disconnect': return connectors.manual('disconnect', input)
       case 'connector.rebind': return connectors.manual('rebind', input)
       case 'connector.save': return connectors.save(input)
+      case 'connector.jira.progress': return connectors.jiraProgress(input.id)
       case 'connector.connect': {
         connectionFields(input, ['id', 'revision'])
         if (typeof input.id === 'string' && input.id.startsWith('local_')) return connectors.manual('connect', input)
