@@ -7,6 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check outgoing history and distribution sources
+        run: python3 -B scripts/privacy/check.py ci
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
@@ -37,7 +42,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
+          python3 -B scripts/privacy/check.py clean "${{ matrix.arch }}"
           bash packaging/ubuntu/build.sh
+          python3 -B scripts/privacy/check.py record-deb "${{ matrix.arch }}"
           deb="dist/engineer-factory_$(node -p 'require("./package.json").version')_${{ matrix.arch }}.deb"
           bash packaging/ubuntu/check-package.sh "$deb"
           bash packaging/ubuntu/smoke.sh "$deb"
@@ -46,16 +53,20 @@ jobs:
       - name: Cross-build verified local assistant
         run: |
           set -euo pipefail
-          deb=$(echo dist/*.deb)
-          sha=$(sha256sum "$deb" | cut -d' ' -f1)
+          deb="dist/engineer-factory_$(node -p 'require("./package.json").version')_${{ matrix.arch }}.deb"
+          sha=$(python3 -B scripts/privacy/check.py guest "${{ matrix.arch }}")
           mkdir -p dist/host
           if [[ "$(dpkg --print-architecture)" == amd64 ]]; then
             bash packaging/windows/test.sh
             bash packaging/windows/build.sh "$deb" "$sha" dist/host/Factory.exe
+            python3 -B scripts/privacy/check.py record-host amd64
           else
             /usr/bin/python3 packaging/macos/build.py "$deb" "$sha" dist/host/Factory.zip
+            python3 -B scripts/privacy/check.py record-host arm64
           fi
           (cd dist/host && sha256sum Factory.* > SHA256SUMS)
+      - name: Verify guest contents, producer receipts and upload inventory
+        run: python3 -B scripts/privacy/check.py verify "${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: host-${{ matrix.arch }}

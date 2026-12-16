@@ -1,0 +1,17 @@
+{
+  "docs/assets/dashboard-activities.png": "a816d973999cfe248810e002b2b52201c54309c897f3360897edefbcdd685799",
+  "docs/assets/dashboard-digest-gate.png": "42600e9e2f86b6578589aa7dbb7f3b1a5eeff3480bbf332c103f591545ff552e",
+  "docs/assets/dashboard-pr-review.png": "f709f7844919026671028f1243c335bd3bcee753da88da4beead2132e17bc756",
+  "docs/assets/engineer-factory-architecture.svg": "dde474a44fa56e9b63128bce071c6bdb4af8fd8d4bec36be5e14509e929526f4",
+  "docs/assets/engineer-factory-flow.gif": "1393856ff3ffb708ba16a8bd362d59b9f8aefb98cac131260e5e1971546dd58a",
+  "docs/assets/engineer-factory-flow.mp4": "3f7f0b2c419b88f9262be63aeb6bf4f76f6b8e9ec5af6d4d0d2f936bc925d939",
+  "docs/assets/feature-delivery-flow.svg": "bd5a02be7432d8fd6c26d899d44e65e6fa5cbc62aeb1eaa62edaec35683f243c",
+  "docs/assets/pr-review-flow.svg": "92b623dd36e770f8e58533fa10afe47e1e9d1e5fabfd4608ad33837d0fc3b5cf",
+  "packaging/ubuntu/engineer-factory.svg": "83bde991ddc8d8dd9d069dc25ee5d095b587a818684544ece8bbe4a1a48ecf47",
+  "public/room-assembly-active.webp": "c1d2b3167c1f71635dd2b0d65441b6e058d64b80181a294f4f9f535c89351c82",
+  "public/room-assembly.webp": "b2ce9f7113fc18e17c2ad1d0ef2b3db5404a045afe2d2c7d79a49066fedd0cb3",
+  "public/room-inspection-active.webp": "eaa2dcc3830aa0fbb27f0b73f2fa4b4f08048d0e18a55b0df3bdcf4db40bdbcb",
+  "public/room-inspection.webp": "8ee06b03bc44ff3dafdc01540705af20373402bf5697c60673c7674e5393ca26",
+  "public/room-welding-active.webp": "78ea9058fc42b541c6750c6918fb5cdbd07163ee072b4ce1524437e68b181a5e",
+  "public/room-welding.webp": "e0ae026a5a9d3ea6e3c545a87d00e4bbf7ca2ca0971a394b4e515b7c52020019"
+}

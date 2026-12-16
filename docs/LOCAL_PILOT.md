@@ -123,6 +123,96 @@ Three synthetic single-provider reviews completed both Quality and Code Review u
 
 No mobile, marketplace, remote access, Windows or Docker support is asserted here. End-to-end live issue implementation, a novice desktop journey, separate OS accounts for publication, live parallel delivery, full state restoration and cost enforcement still require dedicated validation. See [LICENSE](../LICENSE) for FSL-1.1-MIT terms.
 
+### Distribution privacy checks
+
+Run these checks from the Engineer Factory repository root. They apply only to Factory distribution. They require no registered project, service account, Git hook or Git configuration change.
+
+#### Before pushing
+
+Use Python 3 and Git with a complete local history. For an existing branch, confirm that the base is the actual previous remote tip and that the selected head is the commit you intend to send. For example, when `origin/main` is current and is the destination branch, run:
+
+```sh
+python3 scripts/privacy/check.py source origin/main HEAD
+```
+
+The syntax is `source BASE [HEAD]`. The head defaults to `HEAD`. The check visits commits reachable from the head but absent from the base, including merged history. It examines commit metadata, changed names and both sides of each change, including content subsequently deleted. It also checks the complete final tree. Uncommitted work is outside this Git range. Repeat the check for each outgoing ref and after changing the commits.
+
+When `HEAD` is attached to a branch, the check also inspects its full local name under `refs/heads/`. A detached `HEAD` or an explicit commit ID supplies no branch name. To check another local branch, pass its full ref as the head argument, for example `refs/heads/main`.
+
+The local command cannot infer a different destination name from a push refspec. Review the full destination ref against the privacy rules and local deny terms before pushing. If a local branch with that exact name points to the outgoing commit, also run `source` with its full ref as the head argument and the verified previous tip of the destination as the base. Repeat the review if the destination changes.
+
+For a new ref or when no previous tip can be established, check the entire reachable history:
+
+```sh
+python3 scripts/privacy/check.py source - HEAD
+```
+
+For each outgoing tag, pass its full local ref as the second argument to `source`. For example, check a new tag named `release-example` with the following command.
+
+```sh
+python3 scripts/privacy/check.py source - refs/tags/release-example
+```
+
+For an existing tag, replace `-` with its verified previous remote tip. Selecting `HEAD` or the target commit alone skips the tag name and annotation. The checker inspects the supplied ref name and follows up to 16 annotated tag objects, checking each annotation and tagger identity before scanning the commit history and final tree. Lightweight tags have no annotation. A chain deeper than 16 levels or a target that does not resolve to a commit causes refusal. Repeat the check if the tag changes, even when it still points to the same commit.
+
+The checker validates email addresses in Git author, committer and tagger headers. It accepts `git@github.com`, `noreply@github.com` and addresses under `users.noreply.github.com`, `example.invalid`, `example.com`, `example.org` or `example.test`. Address comparisons are case-insensitive. Personal addresses and machine-local addresses with a single-label hostname cause a `private-identifier` refusal.
+
+A new ref can fail even when its final tree is clean. Earlier commits may contain personal email addresses in their metadata or older media versions whose hashes no longer match the current policy. For an existing ref, use its verified previous remote tip as the base.
+
+Shallow or grafted history, unavailable objects, unsupported entries and exceeded limits cause refusal. A range can contain at most 10,000 commits. Individual source blobs are limited to 64 MiB. Do not shorten the range to bypass a refusal. Resolve the missing evidence or review the affected history before pushing.
+
+The scanner looks for sensitive filenames, recognizable credentials, personal paths, private endpoints and identifiers. It detects HTTP Basic credentials in `Authorization` and `Proxy-Authorization` headers in scanned files and commit messages. A reference to the authentication scheme alone is allowed. The scanner also checks assignments to known authentication variables such as `JIRA_TOKEN`, `CODEX_API_KEY` and `OPENAI_API_KEY`. In plain text assignments and JSON fields, it looks for opaque values of at least 12 characters in recognized authentication fields such as `refresh_token`, `idToken` and `authToken`. Quoted values can include punctuation. Unquoted values must match the recognized character set and delimiters. For a `credential` refusal, inspect assignments, authentication headers, copied commands and URLs locally.
+
+For a `private-reference` refusal, inspect connection URLs for embedded user information, recognized private IP addresses and internal hostnames. The destination check applies across URL schemes, including PostgreSQL and Redis, even when the URL contains no credentials. Also check personal paths and private identifiers.
+
+The rule for credential options such as `--token` and `--password` and URL parameters such as `key` and `auth` requires a value beginning with at least eight consecutive characters from the recognized character set after an optional opening quote. It covers options separated from their values by spaces, tabs, `=` or `:` and parameters introduced by `?`, `&` or `#`. Shorter values or values in other formats can escape this rule. Use `FACTORY_PRIVACY_DENY_FILE` as described below to supplement the built-in checks with known private terms.
+
+Pattern matching can miss unfamiliar or encoded values and can flag legitimate examples. Review the changes manually as well. A successful check covers the selected Git objects only. The local command is opt-in and does not intercept a push.
+
+#### Private terms and media review
+
+Optionally set `FACTORY_PRIVACY_DENY_FILE` in the local process environment to the canonical absolute path of a regular UTF-8 file outside the checkout. Keep it private and out of Git, build inputs and CI logs. Use one literal term per line. Blank lines are ignored, surrounding whitespace is removed and matching is case-insensitive. The file must contain 1–512 terms of 2–256 characters after normalization and occupy at most 65,536 bytes. Unset the variable to use only the built-in rules. Never include actual deny terms in shared examples or failure reports.
+
+`scripts/privacy/reviewed-media.json` maps repository-relative paths to SHA-256 hashes for PNG, WebP, GIF, MP4 and SVG files. The policy in the checkout must match `HEAD`. A new path or a change to the bytes requires review. Inspect the visual content, including animation frames, and examine metadata for private information. Remove sensitive material, calculate the SHA-256 of the final bytes and submit the exact path and hash for human review with the asset. Never regenerate the entire list merely to make a check pass.
+
+For MP4 files, the checker reads supported metadata containers and checks decoded text against the privacy rules, including short local deny terms. It accepts UTF-8 and UTF-16 text in supported `ilst` data fields and UTF-8 in supported QuickTime user data and handler names. Each text value is limited to 1 MiB. The parser visits at most 100,000 boxes. Unsupported metadata representations or invalid text encodings can cause `unsupported-media-metadata` even when the file matches its approved hash.
+
+The checker applies format-specific metadata checks and scans SVG text. It does not perform OCR or interpret every frame. The initial 15-entry inventory includes sampled animations and still requires human review. Historical versions must also satisfy the current policy. A single path can have only one approved hash, so a range containing different versions at that path can fail even after the final version has been reviewed. Stop for review in that case.
+
+#### Source archives
+
+Check a source tarball against the exact Git revision and archive prefix used to produce it. For an existing archive made with `git archive --format=tar --prefix=source/ HEAD`, run:
+
+```sh
+python3 scripts/privacy/check.py tar HEAD source.tar source/
+```
+
+Omit the last argument for an archive without a prefix. A supplied prefix must end in `/`. The tar bytes must match Git's output exactly, including headers and padding. Each exported regular file must also retain the exact bytes of its corresponding Git blob. The checker compares their SHA-256 hashes after removing the archive prefix from the member path. An `export-subst` expansion that changes file content fails this check even when the archive matches a fresh `git archive` of the same revision. A single gzip stream with no optional header flags is also accepted. The input and decoded tar are each limited to 512 MiB. Repacked archives, extra members, trailing data and incompatible compression metadata can cause refusal. Check the outgoing history separately.
+
+#### CI and installer provenance
+
+GitHub Actions checks occur after Git has received the commits. Run the local check before sharing sensitive work. For distribution, require the following sequence in `.github/workflows/validate.yml` and confirm it for both architectures before authorizing an upload.
+
+1. Use a full-history checkout and run `python3 scripts/privacy/check.py ci` before dependency installation and tests. The command reads the GitHub push or pull request event and checks its identity against the checkout. A new push ref uses the full reachable history.
+2. On a clean hosted Ubuntu runner, set `ARCH` to `amd64` or `arm64` for the job. Require `GITHUB_SHA` to match `HEAD` and a canonical, absolute `RUNNER_TEMP` directory outside the checkout. Run `python3 scripts/privacy/check.py clean "$ARCH"` before building. Start without `dist` or previous receipts. Use the packaging prerequisites above, `dpkg-deb` and the platform producer tools.
+3. Immediately after the Ubuntu producer succeeds, run `python3 scripts/privacy/check.py record-deb "$ARCH"` in the same step. Keep the existing `check-package.sh`, smoke and cold-install checks. Obtain the verified Debian SHA-256 with `python3 scripts/privacy/check.py guest "$ARCH"` and pass it to the appropriate host producer.
+4. Immediately after the host producer succeeds, run `python3 scripts/privacy/check.py record-host "$ARCH"` in the same step. Generate `SHA256SUMS` in `dist/host` for the single expected installer. Keep both receipts in `RUNNER_TEMP` and outside the upload directory.
+5. Run `python3 scripts/privacy/check.py verify "$ARCH"` immediately before upload. Require success and upload only `dist/host/`. Its complete contents must be `Factory.exe` on amd64 or `Factory.zip` on arm64, plus `SHA256SUMS` containing the lowercase SHA-256, two spaces, the installer filename and a final newline. Stop on any missing check, failed command, changed input or receipt mismatch.
+
+Verification matches the Debian identity, control files, build metadata, selected Git sources, `self-source.json` and actual package members. It checks the nine expected macOS ZIP entries and the embedded Debian digest. Windows verification relies on `packaging/windows/build.sh` extracting and comparing the NSIS payload before returning successfully. The final gate checks the executable signature prefix and recorded digest. It does not independently extract NSIS again. The receipts bind the revision, architecture, version and artifact hashes so that replacing an artifact and recalculating `SHA256SUMS` alone cannot satisfy the check.
+
+This procedure assumes clean trusted runners, official Node setup, fresh locked `npm ci --ignore-scripts` dependencies, trusted packaging tools and reviewed producer scripts. Known runtime and vendor components and generated host resources rely on that provenance. The checks do not authenticate a publisher, establish reproducible builds, independently audit third-party binaries or protect against a compromised runner or producer.
+
+#### Handling refusals
+
+A nonzero exit blocks distribution. Use the reported category to investigate locally.
+
+For `sensitive-file`, inspect each component of the source path. Protected names are matched case-insensitively at any directory depth, even when the file contents are harmless. These include names beginning with `.env`, the `credential`, `credentials`, `secret` and `secrets` families with an optional leading dot and optional extensions, and exact names such as `config.toml`, `hosts.yml`, `auth.json` and `session.json`. Keep private configuration out of the distribution. For a genuinely public template, review its contents and use a descriptive name such as `config.toml.example` or `hosts.yml.example`. Recheck the full outgoing range. Renaming a file in the final tree does not remove its earlier versions from history.
+
+For `private-identifier`, inspect the outgoing commit and tag identities as well as the scanned text locally. Verify that each address is permitted before retrying. For `unsupported-media-metadata`, inspect the MP4 metadata locally and remove or convert unsupported fields. Review the resulting file and submit its new hash for human approval if its bytes change. For `media-policy-drift`, check the policy against `HEAD`. For `archive-mismatch`, confirm the revision, prefix and original Git archive bytes. For `archive-content`, compare the exported files with their original Git blobs locally and inspect `.gitattributes` for `export-subst`. Resolve any content transformation before regenerating and checking the archive. For receipt or inventory failures, investigate the producer outputs and restart from a clean trusted build. Do not create replacement receipts for unexplained artifacts. Share only the refusal category and safe revision evidence. Keep matched values, private filenames and raw tool output out of reports. If a credential has already been exposed, follow the applicable incident response procedure.
+
+Run `node --test tests/distribution-privacy.test.mjs` for the synthetic regression cases in an authorized validation environment. Confirm real clean builds and refusal before upload on both architectures separately.
+
 ## Pilot acceptance sequence
 
 1. Run the standalone suite and the optional npm fixture. Confirm the combined offline check ran, since a blocked sandbox can pass a refusal test without executing the gate. Compare the generated operation inventory with the checked-in document.
