@@ -1,24 +1,31 @@
 import {PullRequests} from '../src/pull-requests.mjs'
 import {dispatch} from '../factory/assistant-actions.mjs'
+import {Closed} from '../factory/local-dialog.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs'
+import {mkdirSync,readFileSync,symlinkSync,unlinkSync,writeFileSync} from 'node:fs'
 import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
-import {git,digest} from '../src/files.mjs'
+import {git,digest,workspaceDigest} from '../src/files.mjs'
 import {operatorActions} from '../factory/operator-actions.mjs'
 import {makeSut} from './parity-fixture.mjs'
 
-function makeOperator(t) {
+import {LocalIntegrations} from '../src/local-integrations.mjs'
+
+function makeOperator(t,providerDialog,onProbe,path='file.txt') {
   const impact = {status:'not_applicable',reason:'No affected contract',paths:[],targets:[],evidence:['file.txt']}
-  const output = extra=>({summary:'Fixture',paths:['file.txt'],questions:[],proposals:[],findings:[],validationGaps:[],
+  const output = extra=>({summary:'Fixture',paths:[path],questions:[],proposals:[],findings:[],validationGaps:[],
     documentation:{openApi:impact,other:impact},...extra})
-  const change = {title:'Update fixture',reason:'Approved content',changes:[{path:'file.txt',content:'after'}]}
+  const change = {title:'Update fixture',reason:'Approved content',changes:[{path,content:'after'}]}
   const understanding = {objective:'Replace content',changes:'Updated file.txt',decisions:'Only file.txt',flow:'Read file.txt',
     troubleshooting:'Compare file.txt',validation:'Fixture only',risks:'Production unverified',questions:'What changed in file.txt?'}
   const probes=[]
   const sut=makeSut(t,[output(),output({proposals:[change]}),output(),output(),output(),output(),output({understanding})],
-    async provider=>{probes.push(provider);return {status:'ready'}})
+    async provider=>{
+      probes.push(provider)
+      const observed=onProbe && await onProbe(provider)
+      return observed ?? {status:'ready',...(providerDialog && {version:'codex 1.0.0'})}
+    },providerDialog)
   const instructionsRoot=join(sut.root,'external')
   mkdirSync(instructionsRoot)
   writeFileSync(join(instructionsRoot,'AGENTS.md'),'External fixture instructions')
@@ -55,6 +62,376 @@ function makeOperator(t) {
   return {...sut,instructionsRoot,entries,choices,probes,ui,received,projectId,task,settled,operator}
 }
 
+test('external validation after handoff offers a digest-bound correction budget without reopening the review',async t=>{
+  const sut=makeOperator(t)
+  const {app,projectId,operator,settled,ui}=sut
+  const {id}=await operator().create(projectId,'feature',{selection:{provider:'gemini'},goal:'Update fixture',
+    revision:'develop',workspaceBranch:'feature/DEMO-3',conduct:'assisted',maxRemediationRounds:1,maxCallsPerProvider:12})
+  await settled(id,'awaiting_plan_approval')
+  await operator().manage(projectId,id)
+  const done=await settled(id,'ready_for_manual_review')
+  assert.equal(done.stage,'done')
+  done.remediationRounds=1
+  app.store.put('tasks',done)
+  const inspect=()=>app.command('task.inspect',{id})
+  const reviewed=await inspect()
+  assert.ok(reviewed.reviewStatus)
+  await app.command('validation.failure',{taskId:id,digest:done.baseline,reference:'ci/fixture-1',
+    failures:[{title:'Contract failed',recommendation:'Correct fixture',paths:['file.txt']}]})
+  const before=await inspect()
+  assert.equal(before.task.status,'awaiting_findings_decision')
+  assert.equal(before.task.stage,'done')
+  assert.deepEqual(before.reviewStatus,reviewed.reviewStatus)
+  const expected=['remediate','simplify','documentation-check','quality','review','understanding']
+  assert.deepEqual(before.budget.remediationEstimate.stages,expected)
+  assert.deepEqual(before.budget.projection.rows.map(row=>row.stage),expected)
+  assert.equal(before.budget.projection.minimumAttempts,done.attempts+expected.length)
+  assert.equal(before.budget.projection.risks.rounds,true)
+  const calls=sut.calls.length
+  const stored=sut.task(id)
+  let packet
+  ui.confirm=(_,value)=>{packet=value;return false}
+  await operator().manage(projectId,id)
+  assert.equal(packet.budgetDigest,before.budget.digest)
+  assert.equal(packet.limits.maxRemediationRounds,2)
+  assert.equal(packet.limits.maxAttempts,Math.max(done.limits.maxAttempts,done.attempts+expected.length))
+  assert.deepEqual(sut.task(id),stored)
+  await assert.rejects(app.command('task.budget',{taskId:id,digest:reviewed.budget.digest,limits:packet.limits,note:'Expired selection'}),/Budget changed/)
+  assert.deepEqual(sut.task(id),stored)
+  ui.confirm=(_,value)=>{assert.equal(value.budgetDigest,packet.budgetDigest);return true}
+  await operator().manage(projectId,id)
+  const after=await inspect()
+  assert.deepEqual(after.task.limits,{...stored.limits,...packet.limits})
+  assert.equal(after.task.budgetDecisions.at(-1).digest,packet.budgetDigest)
+  assert.equal(after.task.remediationRounds,1)
+  assert.equal(after.task.status,'awaiting_findings_decision')
+  assert.equal(after.task.stage,'done')
+  assert.deepEqual(after.reviewStatus,reviewed.reviewStatus)
+  assert.deepEqual(after.task.results,stored.results)
+  assert.equal(sut.calls.length,calls)
+})
+
+test('delegated Markdown at the round cap reserves the manual route and selects it only on a later decision',async t=>{
+  const sut=makeOperator(t)
+  const {app,projectId,operator,settled,ui}=sut
+  const id=await operator().create(projectId,'feature')
+  const task=await settled(id,'awaiting_plan_approval')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const {digest:previous,approval,...plan}=task.plan
+  plan.paths=['README.md','file.txt']
+  const key=digest(plan)
+  task.plan={...plan,digest:key,approval:{digest:key,note:'Approve Markdown as implementation'}}
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'gemini',documentation:'claude',openapi:'openai-compatible'}}
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),status:'awaiting_findings_decision',
+    autoConduct:true,delegateProposals:true,documentation:structuredClone(plan.documentation),remediationRounds:1})
+  Object.assign(task.limits,{maxRemediationRounds:1,maxAttempts:task.attempts+1,maxCallsPerProvider:1})
+  const finding={id:'manual',rootCauseKey:'manual',title:'Correct the approved Markdown',severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:'repo-execute',repairPaths:['README.md'],evidence:['README.md']}
+  task.results.push({stage:'quality',baseline:task.baseline,result:{summary:'Required correction',questions:[],validationGaps:[],findings:[finding]}})
+  app.store.put('tasks',task)
+  const before=sut.task(id)
+  let packet
+  ui.confirm=(_,value)=>{packet=value;return false}
+  await operator().manage(projectId,id)
+  assert.equal(packet.projection.rows[0].stage,'remediate')
+  assert.equal(packet.projection.rows[0].provider,'gemini')
+  assert.equal(packet.projection.calls.claude,undefined)
+  assert.equal(packet.limits.maxCallsPerProvider,Math.max(1,...Object.entries(packet.projection.calls).map(([provider,count])=>(packet.projection.used[provider]||0)+count)))
+  assert.deepEqual(sut.task(id),before)
+  await assert.rejects(app.command('task.budget',{taskId:id,digest:packet.budgetDigest,limits:{...packet.limits,maxAttempts:51},note:'Invalid increase'}),/supported bounds/)
+  assert.deepEqual(sut.task(id),before)
+  ui.confirm=()=>true
+  await operator().manage(projectId,id)
+  const increased=await app.command('task.inspect',{id})
+  assert.equal(increased.task.status,'awaiting_findings_decision')
+  assert.equal(increased.task.remediationRounds,1)
+  assert.deepEqual(increased.budget.projection.rows,packet.projection.rows)
+  await assert.rejects(app.command('task.budget',{taskId:id,digest:packet.budgetDigest,limits:packet.limits,note:'Replay increase'}),/Budget changed/)
+  const commands=[]
+  const manage=()=>operatorActions((name,input)=>{commands.push({name,input});return app.command(name,input)},ui).manage(projectId,id)
+  const stored=sut.task(id)
+  ui.confirm=(_,value)=>{
+    assert.deepEqual(value.projection,increased.budget.projection)
+    assert.deepEqual(value.required.map(item=>item.id),['manual'])
+    return false
+  }
+  assert.equal(await manage(),undefined)
+  assert.deepEqual(commands.map(item=>item.name),['task.inspect'])
+  assert.deepEqual(sut.task(id),stored)
+  commands.length=0
+  ui.confirm=(_,value)=>{assert.deepEqual(value.projection,increased.budget.projection);return true}
+  assert.equal(await manage(),id)
+  assert.deepEqual(commands.map(item=>item.name),['task.inspect','task.inspect','findings.select'])
+  assert.deepEqual(commands.at(-1).input,{taskId:id,ids:['manual'],decision:'remediate',note:'Operator selected required in-plan findings.'})
+  const selected=await app.command('task.inspect',{id})
+  assert.equal(selected.task.status,'queued')
+  assert.equal(selected.task.stage,'remediate')
+  assert.equal(selected.task.remediationRounds,2)
+  assert.equal(selected.task.findingBatches,undefined)
+  assert.deepEqual(selected.task.selectedFindings.map(item=>item.id),['manual'])
+  assert.deepEqual(selected.budget.projection.rows,packet.projection.rows)
+  assert.equal(sut.calls.length,1)
+})
+
+test('partial triage invalidates an open capacity confirmation and reserves the remaining manual route',async t=>{
+  const sut=makeOperator(t)
+  const {app,projectId,operator,settled,ui}=sut
+  const id=await operator().create(projectId,'feature')
+  const task=await settled(id,'awaiting_plan_approval')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const {digest:prior,approval,...plan}=task.plan
+  plan.paths=['README.md','api.yaml']
+  const key=digest(plan)
+  task.plan={...plan,digest:key,approval:{digest:key,note:'Approve implementation paths'}}
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'gemini',openapi:'claude',documentation:'openai-compatible'}}
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),status:'awaiting_findings_decision',
+    attempts:5,remediationRounds:0,autoConduct:false,delegateProposals:false,documentation:structuredClone(plan.documentation)})
+  Object.assign(task.limits,{maxRemediationRounds:0,maxAttempts:10,maxCallsPerProvider:1})
+  const findings=plan.paths.map((path,index)=>({id:index?'api':'guide',rootCauseKey:path,title:'Correct '+path,
+    severity:'required',disposition:'must_fix_in_scope',remediationSkill:index?'repo-openapi-docs':'repo-execute',repairPaths:[path],evidence:[path]}))
+  task.results.push({stage:'quality',baseline:task.baseline,result:{summary:'Required corrections',questions:[],validationGaps:[],findings}})
+  app.store.put('tasks',task)
+  const commands=[],shown=[]
+  const manage=()=>operatorActions((name,input)=>{commands.push({name,input});return app.command(name,input)},ui).manage(projectId,id)
+  ui.show=packet=>shown.push(packet)
+  ui.confirm=async(_,packet)=>{
+    assert.equal(packet.projection.rows[0].stage,'openapi')
+    await app.command('findings.select',{taskId:id,ids:['api'],decision:'false_positive',note:'Schema already matches'})
+    return true
+  }
+  assert.equal(await manage(),undefined)
+  assert.match(shown[0].action,/activity changed/i)
+  assert.deepEqual(commands.map(item=>item.name),['task.inspect','task.inspect'])
+  const triaged=sut.task(id)
+  assert.deepEqual(triaged.limits,task.limits)
+  assert.equal(triaged.findingDecisions.at(-1).decision,'false_positive')
+  let packet
+  ui.confirm=(_,value)=>{packet=value;return false}
+  await manage()
+  assert.deepEqual(sut.task(id),triaged)
+  assert.equal(packet.projection.rows[0].stage,'remediate')
+  assert.equal(packet.projection.rows[0].provider,'gemini')
+  assert.equal(packet.projection.calls.claude,undefined)
+  assert.equal(packet.limits.maxAttempts,11)
+  assert.equal(packet.limits.maxRemediationRounds,1)
+  ui.confirm=(_,value)=>{assert.equal(value.budgetDigest,packet.budgetDigest);return true}
+  assert.equal(await manage(),id)
+  const increased=sut.task(id)
+  assert.equal(increased.limits.maxAttempts,11)
+  assert.equal(increased.remediationRounds,0)
+  assert.equal(increased.status,'awaiting_findings_decision')
+  assert.deepEqual(increased.findingDecisions,triaged.findingDecisions)
+  assert.deepEqual(increased.plan,triaged.plan)
+  assert.equal(commands.filter(item=>item.name==='task.budget').length,1)
+  assert.equal(commands.some(item=>item.name==='findings.select'),false)
+  ui.confirm=(_,value)=>{assert.deepEqual(value.required.map(item=>item.id),['guide']);return false}
+  await manage()
+  assert.deepEqual(sut.task(id),increased)
+  ui.confirm=(_,value)=>{assert.deepEqual(value.projection.rows,packet.projection.rows);return true}
+  assert.equal(await manage(),id)
+  assert.deepEqual(commands.at(-1).input.ids,['guide'])
+  assert.equal(commands.at(-1).name,'findings.select')
+  assert.equal(commands.some(item=>item.name.startsWith('findings.scope-')),false)
+  const selected=sut.task(id)
+  assert.equal(selected.stage,'remediate')
+  assert.equal(selected.remediationRounds,1)
+  assert.deepEqual(selected.selectedFindings.map(item=>item.id),['guide'])
+  assert.deepEqual(selected.findingDecisions.slice(0,-1),triaged.findingDecisions)
+  assert.deepEqual(selected.results,triaged.results)
+  assert.equal(sut.calls.length,1)
+})
+
+for(const stage of ['quality','review','done'])test('external validation retains manual dashboard decisions at '+stage,async t=>{
+  const sut=makeOperator(t)
+  const {app,projectId,operator,settled,ui}=sut
+  const id=await operator().create(projectId,'feature')
+  const task=await settled(id,'awaiting_plan_approval')
+  const {digest:previous,approval,...plan}=task.plan
+  plan.paths=['file.txt','guide.md']
+  plan.documentation.other={status:'required',reason:'Fixture guide',paths:['guide.md'],targets:['Fixture'],evidence:['file.txt']}
+  const key=digest(plan)
+  Object.assign(task,{stage,stageIndex:stage==='done'?task.stages.length:task.stages.indexOf(stage),
+    plan:{...plan,digest:key,approval:{digest:key,note:'Approve fixture ownership'}},
+    status:'failed',autoConduct:true,delegateProposals:true,remediationRounds:0})
+  task.limits.maxRemediationRounds=2
+  app.store.put('tasks',task)
+  const failed=await app.command('validation.failure',{taskId:id,digest:task.baseline,reference:'ci/external',
+    failures:[{title:'External failure',recommendation:'Correct approved files',paths:plan.paths}]})
+  const commands=[],shown=[]
+  ui.show=value=>shown.push(value)
+  ui.confirm=()=>assert.fail('External evidence requires manual triage')
+  const actions=operatorActions((name,input)=>{commands.push(name);return app.command(name,input)},ui)
+  assert.equal(await actions.manage(projectId,id),undefined)
+  assert.deepEqual(commands,['task.inspect'])
+  assert.equal(shown.length,1)
+  assert.match(shown[0].action,/pending action.*dashboard/i)
+  assert.doesNotMatch(shown[0].action,/correction scope/i)
+  assert.deepEqual(shown[0].projection.rows.slice(0,2).map(row=>row.stage),['remediate','documentation'])
+  assert.deepEqual(sut.task(id),failed)
+})
+
+test('an unheld OpenAPI promotion reserves capacity separately and opens the scope dashboard',async t=>{
+  const sut=makeOperator(t)
+  const {app,projectId,operator,settled,ui,instructionsRoot}=sut
+  const skill=join(instructionsRoot,'skills','repo-openapi-docs')
+  mkdirSync(skill,{recursive:true})
+  writeFileSync(join(skill,'SKILL.md'),'Fixture OpenAPI procedure')
+  const id=await operator().create(projectId,'feature')
+  const task=await settled(id,'awaiting_plan_approval')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const {digest:prior,approval,...plan}=task.plan
+  plan.paths=['file.txt','api.yaml']
+  const key=digest(plan)
+  task.plan={...plan,digest:key,approval:{digest:key,note:'Approve implementation paths'}}
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'gemini',openapi:'claude'}}
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),status:'awaiting_findings_decision',
+    autoConduct:true,delegateProposals:true,documentation:structuredClone(plan.documentation),remediationRounds:1})
+  Object.assign(task.limits,{maxRemediationRounds:1,maxAttempts:task.attempts+1,maxCallsPerProvider:1})
+  const finding={id:'api',rootCauseKey:'api',title:'Correct API schema',severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:'repo-openapi-docs',repairPaths:['api.yaml'],evidence:['api.yaml']}
+  task.results.push({stage:'quality',baseline:task.baseline,result:{summary:'Required correction',questions:[],validationGaps:[],findings:[finding]}})
+  app.store.put('tasks',task)
+  const before=sut.task(id)
+  assert.equal(before.automaticHoldContext,undefined)
+  const commands=[],shown=[]
+  const manage=()=>operatorActions((name,input)=>{commands.push(name);return app.command(name,input)},ui).manage(projectId,id)
+  ui.show=value=>shown.push(value)
+  let packet
+  ui.confirm=(_,value)=>{packet=value;return false}
+  await manage()
+  assert.equal(packet.projection.rows[0].stage,'openapi')
+  assert.equal(packet.projection.rows[0].provider,'claude')
+  assert.equal(packet.projection.calls.gemini,undefined)
+  assert.equal(packet.limits.maxRemediationRounds,2)
+  assert.deepEqual(sut.task(id),before)
+  assert.deepEqual(commands,['task.inspect'])
+  commands.length=0
+  ui.confirm=(_,value)=>{assert.equal(value.budgetDigest,packet.budgetDigest);return true}
+  assert.equal(await manage(),id)
+  assert.deepEqual(commands,['task.inspect','task.inspect','task.budget'])
+  const increased=sut.task(id)
+  assert.equal(increased.limits.maxRemediationRounds,2)
+  assert.equal(increased.remediationRounds,1)
+  assert.equal(increased.status,'awaiting_findings_decision')
+  assert.deepEqual(increased.plan,before.plan)
+  assert.equal(increased.automaticHoldContext,undefined)
+  commands.length=0
+  ui.confirm=()=>assert.fail('An ownership change requires a scope preview')
+  assert.equal(await manage(),undefined)
+  assert.deepEqual(commands,['task.inspect'])
+  assert.equal(shown.length,1)
+  assert.match(shown[0].action,/correction scope.*dashboard/i)
+  assert.deepEqual(shown[0].projection.rows,packet.projection.rows)
+  assert.deepEqual(sut.task(id),increased)
+  assert.equal(sut.calls.length,1)
+})
+
+for(const mode of ['held','reserved','additional','changed'])test('operator preserves the scope decision for '+mode+' Markdown',async t=>{
+  const sut=makeOperator(t)
+  const {app,projectId,operator,settled,ui}=sut
+  const id=await operator().create(projectId,'feature')
+  const task=await settled(id,'awaiting_plan_approval')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const {digest:prior,approval,...plan}=task.plan
+  plan.paths=mode==='additional'?['file.txt']:['file.txt','README.md']
+  if(mode==='reserved')plan.documentation.other={status:'required',reason:'Document the fixture',paths:['README.md'],targets:['Fixture'],evidence:['file.txt']}
+  const key=digest(plan)
+  task.plan={...plan,digest:key,approval:{digest:key,note:'Approve fixture ownership'}}
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'gemini',documentation:'claude'}}
+  const stage=mode==='reserved'?'review':'quality'
+  const delegated=mode==='held'||mode==='changed'
+  Object.assign(task,{stage,stageIndex:task.stages.indexOf(stage),status:'awaiting_findings_decision',
+    autoConduct:delegated,delegateProposals:delegated,documentation:structuredClone(plan.documentation),remediationRounds:0})
+  task.limits.maxRemediationRounds=2
+  const finding={id:'guide',rootCauseKey:'guide',title:'Correct the guide',severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:'repo-execute',repairPaths:['README.md'],evidence:['README.md']}
+  task.results.push({stage,baseline:task.baseline,result:{summary:'Required correction',questions:[],validationGaps:[],findings:[finding]}})
+  app.store.put('tasks',task)
+  if(mode==='held')app.workflows.conduct(task)
+  const before=sut.task(id)
+  const commands=[],shown=[],confirmed=[]
+  ui.show=value=>shown.push(value)
+  ui.confirm=async(_,packet)=>{
+    confirmed.push(packet)
+    assert.equal(mode,'changed')
+    assert.equal(packet.projection.rows[0].stage,'remediate')
+    assert.equal(packet.projection.rows[0].provider,'gemini')
+    await Promise.resolve()
+    app.workflows.conduct(sut.task(id))
+    assert.equal(sut.task(id).automaticHoldContext.kind,'finding_scope')
+    return true
+  }
+  const manage=()=>operatorActions((name,input)=>{commands.push(name);return app.command(name,input)},ui).manage(projectId,id)
+  assert.equal(await manage(),undefined)
+  if(mode==='changed'){
+    assert.equal(confirmed.length,1)
+    assert.deepEqual(commands,['task.inspect','task.inspect'])
+    assert.match(shown[0].action,/activity changed/i)
+    commands.length=0
+    assert.equal(await manage(),undefined)
+    assert.equal(confirmed.length,1)
+  }else{
+    assert.deepEqual(confirmed,[])
+    assert.deepEqual(sut.task(id),before)
+  }
+  assert.deepEqual(commands,['task.inspect'])
+  const scope=shown.at(-1)
+  assert.match(scope.action,/correction scope.*dashboard/i)
+  assert.equal(scope.projection.rows[0].stage,'documentation')
+  assert.equal(scope.projection.rows[0].provider,'claude')
+  const current=sut.task(id)
+  if(delegated){
+    assert.equal(current.automaticHoldContext.kind,'finding_scope')
+    assert.equal(scope.hold,current.automaticHold)
+    const preview=await app.command('findings.scope-preview',{taskId:id,ids:['guide']})
+    assert.equal(preview.digest,current.automaticHoldContext.digest)
+  }
+  assert.equal(current.status,'awaiting_findings_decision')
+  assert.equal(current.remediationRounds,0)
+  assert.equal(current.plan.digest,key)
+  assert.deepEqual(current.plan.approval,before.plan.approval)
+  assert.equal(current.findingBatches,undefined)
+  assert.equal(sut.calls.length,1)
+})
+
+for(const stage of ['quality','simplify','understanding'])test(stage+' correction budget requires explicit confirmation and preserves the paused decision',async t=>{
+  const sut=makeOperator(t)
+  const {projectId,operator,settled,ui,app}=sut
+  const id=await operator().create(projectId,'feature')
+  const task=await settled(id,'awaiting_plan_approval')
+  task.plan.approval={digest:task.plan.digest,note:'Approved fixture plan'}
+  task.status='awaiting_findings_decision'
+  task.stage=stage
+  task.stageIndex=task.stages.indexOf(stage)
+  task.attempts=task.limits.maxAttempts-1
+  task.remediationRounds=task.limits.maxRemediationRounds
+  task.results.push({stage,baseline:task.baseline,result:{summary:'Required correction',questions:[],validationGaps:[],findings:[{id:'fixture',title:'Correct fixture',severity:'required',disposition:'must_fix_in_scope',repairPaths:['file.txt'],evidence:['file.txt']}]}})
+  app.store.put('tasks',task)
+  const before=structuredClone(app.store.get('tasks',id))
+  let decision
+  ui.confirm=(_,packet)=>{decision=packet;return false}
+  await operator().manage(projectId,id)
+  assert.ok(decision.projection.risks.rounds)
+  assert.equal(decision.limits.maxAttempts,Math.max(task.limits.maxAttempts,decision.projection.projectedAttempts))
+  assert.deepEqual(app.store.get('tasks',id),before)
+  assert.equal(decision.limits.maxRemediationRounds,task.remediationRounds+1)
+  assert.equal(decision.projection.rows[0].stage,'remediate')
+  assert.ok(decision.projection.rows.some(row=>row.stage==='understanding'))
+  const {budget}=await app.command('task.inspect',{id})
+  await assert.rejects(app.command('task.budget',{taskId:id,digest:'stale',limits:decision.limits,note:'Stale approval'}),/Budget changed/)
+  assert.deepEqual(app.store.get('tasks',id),before)
+  ui.confirm=(_,packet)=>{assert.deepEqual(packet.limits,decision.limits);return true}
+  await operator().manage(projectId,id)
+  const updated=sut.task(id)
+  assert.deepEqual(updated.limits,{...before.limits,...decision.limits})
+  assert.equal(updated.budgetDecisions.at(-1).digest,budget.digest)
+  assert.equal(updated.status,'awaiting_findings_decision')
+  assert.equal(updated.stage,stage)
+  assert.equal(updated.remediationRounds,before.remediationRounds)
+  assert.equal(updated.plan.digest,before.plan.digest)
+  assert.equal(sut.calls.length,1)
+})
+
 for(const tracker of ['jira','linear'])test(tracker+' waits for separate plan and file decisions and stops at human review',async t=>{
   const sut=makeOperator(t)
   const {projectId,settled,received,operator}=sut
@@ -83,6 +460,11 @@ for(const tracker of ['jira','linear'])test(tracker+' waits for separate plan an
   await operator().manage(projectId,id)
   const pending=await settled(id,'awaiting_changes_approval')
   assert.equal(received.at(-1).packet.plan.digest,planned.plan.digest)
+  const forecast=received.at(-1).packet.projection
+  assert.deepEqual(forecast.rows.map(row=>row.stage),planned.stages.slice(planned.stageIndex+1))
+  assert.equal(forecast.projectedAttempts,planned.attempts+forecast.rows.length)
+  assert.ok(forecast.tokens.unknownStages>0)
+  assert.deepEqual(pending.limits,planned.limits)
   assert.equal(readFileSync(join(pending.cwd,'file.txt'),'utf8'),'before')
   await operator().manage(projectId,id)
   const done=await settled(id,'ready_for_manual_review')
@@ -104,6 +486,171 @@ for(const tracker of ['jira','linear'])test(tracker+' waits for separate plan an
   const mismatch=await sut.app.command('task.replay',{id})
   assert.deepEqual(mismatch.applied,[])
   assert.equal(mismatch.next,'inspect_records')
+})
+
+for(const route of ['direct','keep_together','split'])for(const mode of ['automatic','assisted','manual'])test('revised plans confirm the effective '+mode+' permissions exactly once after '+route,async t=>{
+  const sut=makeOperator(t)
+  const {app,operator,projectId,settled,received,ui}=sut
+  if(route!=='direct'){
+    const dir=join(sut.instructionsRoot,'skills','repo-feature-decompose')
+    mkdirSync(dir,{recursive:true})
+    writeFileSync(join(dir,'SKILL.md'),'Read-only fixture decomposition')
+  }
+  const id=await operator().create(projectId,'feature')
+  const initial=await settled(id,'awaiting_plan_approval')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const approved=await app.command('task.approve-plan',{id,digest:initial.plan.digest,note:'Approve initial scope'})
+  const existing={...approved,status:'revision_required',requestedConduct:'automatic',autoConduct:mode==='automatic',
+    assistedConduct:mode==='assisted',delegateProposals:mode!=='manual',delegateLintFixes:false}
+  app.store.put('tasks',existing)
+  await app.command('task.revise-plan',{taskId:id,digest:existing.plan.digest,note:'Review the corrected scope'})
+  const revised=structuredClone(initial.results.at(-1).result)
+  revised.summary='Revised fixture scope'
+  const outputs=[revised]
+  if(route!=='direct'){
+    revised.splitAssessment={recommended:true,reason:'Assess independent fixture changes',evidence:['file.txt']}
+    const slices=route==='split'?['first','second'].map(key=>({id:key,parentFeature:id,title:key,paths:['file.txt'],
+      dependsOn:[],branch:'feature/'+key,startRef:'proposed',worktree:'proposed',prTarget:'develop',
+      acceptanceCriteria:['Observable '+key],validation:['Fixture inspection'],edits:[]})):[]
+    outputs.push({summary:'Fixture analysis',paths:['file.txt'],questions:[],findings:[],proposals:[],validationGaps:[],
+      featureAnalysis:{decision:route,reason:'Fixture assessment',baseRole:'Shared fixture',evidence:['file.txt'],slices,
+        waves:slices.map(item=>[item.id]),integrationOrder:slices.map(item=>item.id),risks:[],openQuestions:[]}})
+  }
+  t.mock.method(app.workflows.model,'run',async()=>({result:outputs.shift(),usage:{input_tokens:1,output_tokens:1}}))
+  await app.workflows.perform(app.workflows.enqueue(id),new AbortController())
+  if(route!=='direct'){
+    const analysis=sut.task(id)
+    assert.equal(analysis.stage,'feature-decompose')
+    assert.equal(analysis.splitReturn,'plan')
+    await app.workflows.perform(analysis,new AbortController())
+    if(route==='split'){
+      const split=sut.task(id)
+      assert.equal(split.status,'awaiting_split_decision')
+      const input={taskId:id,digest:digest(split.featureAnalysis),note:'Keep this fixture together'}
+      await assert.rejects(app.command('split.keep',{...input,digest:'stale'}),/displayed split decision/)
+      assert.equal(sut.task(id).plan.approval,undefined)
+      await app.command('split.keep',input)
+    }
+  }
+  const pending=sut.task(id)
+  assert.equal(pending.status,'awaiting_plan_approval')
+  assert.equal(pending.stage,route==='direct'?'plan':'feature-decompose')
+  assert.equal(outputs.length,0)
+  if(route!=='direct'){
+    const confirm=ui.confirm
+    ui.confirm=()=>false
+    assert.equal(await operator().manage(projectId,id),undefined)
+    assert.equal(sut.task(id).plan.approval,undefined)
+    ui.confirm=()=>{
+      app.store.put('tasks',{...pending,delegateLintFixes:true})
+      return true
+    }
+    await assert.rejects(operator().manage(projectId,id),/Activity changed/)
+    assert.equal(sut.task(id).plan.approval,undefined)
+    ui.confirm=confirm
+    const invalid=structuredClone(pending)
+    if(route==='split')invalid.splitDecisions.at(-1).digest='stale'
+    else invalid.featureAnalysis.openQuestions=['Unresolved fixture question']
+    app.store.put('tasks',invalid)
+    await assert.rejects(operator().manage(projectId,id),/current revised plan/)
+    const inspected=await app.command('task.inspect',{id})
+    await assert.rejects(app.command('task.approve-plan',{id,projectId,operatorTaskId:id,operatorDigest:inspected.operatorDigest,
+      digest:invalid.plan.digest,note:'Reject an unverified return'}),/Delegated activity|current revised plan/)
+    assert.equal(sut.task(id).plan.approval,undefined)
+    app.store.put('tasks',pending)
+  }
+  assert.notEqual(pending.plan.digest,initial.plan.digest)
+  const before=received.length
+  assert.equal(await operator().manage(projectId,id),id)
+  assert.equal(received.length,before+1)
+  const {packet,label}=received.at(-1)
+  assert.match(label,/revised plan/)
+  assert.deepEqual(packet.plan,pending.plan)
+  assert.deepEqual(packet.limits,pending.limits)
+  assert.equal(packet.stages.length,pending.stages.length)
+  assert.equal(packet.conduct,mode)
+  assert.equal(packet.delegation.delegateLintFixes,false)
+  const saved=sut.task(id)
+  assert.equal(saved.plan.approval.digest,pending.plan.digest)
+  assert.equal(saved.plan.approval.conduct,mode)
+  assert.equal(saved.autoConduct,mode==='automatic')
+  assert.equal(saved.delegateProposals,mode!=='manual')
+  assert.equal(saved.delegateLintFixes,false)
+  assert.equal(saved.stage,'execute')
+  assert.equal(saved.status,'queued')
+})
+
+test('a delegated revised plan confirms each repeated custom step with its own model and provider',async t=>{
+  const sut=makeOperator(t)
+  const {app,operator,projectId,ui}=sut
+  const id=await operator().create(projectId,'feature')
+  const pending=await sut.settled(id,'awaiting_plan_approval')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const previous={...pending.plan,approval:{digest:pending.plan.digest,note:'Original approval'}}
+  const customSteps=pending.stages.map(stage=>({stage,label:stage}))
+  customSteps.splice(2,0,
+    {stage:'skill:verify',label:'Verify behavior',provider:'gemini',model:'gemini-2.5-pro'},
+    {stage:'skill:verify',label:'Verify boundaries',provider:'claude',model:'claude-sonnet-4-5'})
+  Object.assign(pending,{profile:'custom',customSteps,stages:customSteps.map(step=>step.stage),
+    planRevisions:[{plan:previous,note:'Revise scope'}],autoConduct:true,delegateProposals:true})
+  app.store.put('tasks',pending)
+  const {modelPreview}=await app.command('task.inspect',{id})
+  const expected=modelPreview.filter(item=>item.stage==='skill:verify')
+  assert.deepEqual(expected.map(({stageIndex,label,provider,model})=>({stageIndex,label,provider,model})),[
+    {stageIndex:2,label:'Verify behavior',provider:'gemini',model:'gemini-2.5-pro'},
+    {stageIndex:3,label:'Verify boundaries',provider:'claude',model:'claude-sonnet-4-5'},
+  ])
+  const packets=[]
+  let confirm=false
+  ui.confirm=(label,packet)=>{
+    assert.match(label,/revised plan/)
+    packets.push(packet)
+    assert.deepEqual(packet.stages.map(item=>item.stage),pending.stages)
+    assert.deepEqual(packet.stages.slice(2,4),expected)
+    assert.equal(packet.plan.digest,pending.plan.digest)
+    return confirm
+  }
+  assert.equal(await operator().manage(projectId,id),undefined)
+  assert.equal(packets.length,1)
+  assert.equal(sut.task(id).plan.approval,undefined)
+  assert.equal(sut.task(id).status,'awaiting_plan_approval')
+  confirm=true
+  assert.equal(await operator().manage(projectId,id),id)
+  assert.equal(packets.length,2)
+  const saved=sut.task(id)
+  assert.equal(saved.plan.approval.digest,pending.plan.digest)
+  assert.equal(saved.plan.approval.conduct,'automatic')
+  assert.equal(saved.stage,'execute')
+  assert.equal(saved.status,'queued')
+})
+
+test('a delegated revised plan rejects cancellation, changed scope and stale operator state',async t=>{
+  const sut=makeOperator(t)
+  const {app,operator,projectId,ui}=sut
+  const id=await operator().create(projectId,'feature')
+  const pending=await sut.settled(id,'awaiting_plan_approval')
+  const previous={...pending.plan,approval:{digest:pending.plan.digest,note:'Original approval'}}
+  Object.assign(pending,{planRevisions:[{plan:previous,note:'Revise scope'}],autoConduct:true,delegateProposals:true})
+  app.store.put('tasks',pending)
+  ui.confirm=()=>false
+  assert.equal(await operator().manage(projectId,id),undefined)
+  assert.equal(sut.task(id).plan.approval,undefined)
+  ui.confirm=()=>{
+    app.store.put('tasks',{...pending,autoConduct:false,delegateProposals:false})
+    return true
+  }
+  await assert.rejects(operator().manage(projectId,id),/Activity changed/)
+  const changed=structuredClone(pending)
+  changed.plan.paths.push('unapproved.js')
+  app.store.put('tasks',changed)
+  await assert.rejects(operator().manage(projectId,id),/current revised plan/)
+  const inspected=await app.command('task.inspect',{id})
+  await assert.rejects(app.command('task.approve-plan',{id,projectId,operatorTaskId:id,operatorDigest:inspected.operatorDigest,
+    digest:changed.plan.digest,note:'Confirm stale scope'}),/Plan contents changed/)
+  app.store.put('tasks',pending)
+  ui.confirm=()=>{writeFileSync(join(sut.instructionsRoot,'AGENTS.md'),'Changed requirements');return true}
+  await assert.rejects(operator().manage(projectId,id),/Instructions changed/)
+  assert.equal(sut.task(id).plan.approval,undefined)
 })
 
 test('local cancellation, stale state and changed instructions never confirm a new plan',async t=>{
@@ -1025,6 +1572,526 @@ test('MCP issue uses supplied fields, local plan and proposal decisions and stop
   await dispatch(ctx,'factory_decision',{projectId,id})
   await settled(id,'ready_for_manual_review')
   assert.equal(app.store.list('publications').length,0)
+})
+
+for (const scenario of ['resume','revoke','account changed','cancel','race','ordinary',
+  'evidence before send','evidence during send','locale during send','context during send',
+  'workspace unavailable during send',
+  'locale after failure','context after failure','feedback after failure',
+  'locale during decision','context during decision','locale during final probe',
+  'disconnect during preview','disconnect during decision','disconnect during final probe',
+  'revoke during preview','revoke during final probe',
+  'parallel preview','parallel during decision','parallel during final probe',
+  'ordinary start','queued model','queued tier','queued account','queued stop',
+  'original version stable','original version restored','original version missing','original version empty',
+  'original version blocked','original version error','original version stop','original version revoke',
+  'original version expiry','original version account','original version evidence',
+  'queued version stable','queued version changed','queued version missing','queued version blocked',
+  'queued version stop','queued version revoke',
+  'queued lint autofix','queued lint repair','parallel validation','parallel manage',
+  'parallel late preview','blocked preview',
+  'unchanged limit','higher limit after failure','removed limit after failure','added limit after failure',
+  'queued limit','limit during final probe','limited reservation during final probe',
+  'parallel reservation during final probe','reservation during blocked preview',
+  'parallel limited reservation during blocked preview',
+  'before expiry','expiry after failure','expiry during decision','queued expiry',
+  'preparation evidence','routing evidence','provider exhausted','one call left',
+  'budget changed']) test('local Quality decision: '+scenario,async t=>{
+  const timed=scenario.includes('expiry')
+  let time=Date.now()
+  const decisionTime=time+30_000
+  const expiry=decisionTime+30*60_000
+  if(timed)t.mock.method(Date,'now',()=>time)
+  let account='synthetic-account'
+  t.mock.method(LocalIntegrations.prototype,'consentIdentity',()=>account)
+  t.mock.method(LocalIntegrations.prototype,'prepareCodex',()=>({env:{},cleanup(){}}))
+  const windows=[]
+  const opened=Promise.withResolvers(),release=Promise.withResolvers()
+  const lintRace=scenario.startsWith('queued lint ')
+  const holdDialog=scenario==='race' || scenario==='parallel manage' || scenario.endsWith('during decision')
+  let queuedProbe
+  const originalScenario=scenario.startsWith('original version ')
+  const holdOriginalProbe=['original version stop','original version revoke','original version expiry',
+    'original version account','original version evidence'].includes(scenario)
+  let executorVersion='codex 1.0.0'
+  let observeOriginal=false
+  const originalProbes=[],sentVersions=[]
+  let blockedProbe=false
+  let probeCountdown=0
+  const pause=()=>{opened.resolve();return release.promise}
+  const sut=makeOperator(t,async ({mode})=>{
+    windows.push(mode)
+    if(mode==='offer'){
+      if(timed)time=decisionTime
+      return scenario==='ordinary'?'send':'allow'
+    }
+    if(mode==='resume' && holdDialog)return pause()
+    if(mode==='resume')return scenario==='cancel'?'cancel':'resume'
+    return 'cancel'
+  },async()=>{
+    // The final probe takes another 30 seconds after the operator's decision.
+    if(timed && windows.length===1 && time===decisionTime)time+=30_000
+    if(probeCountdown>0 && --probeCountdown===0 && await pause()==='blocked')throw new Error('Late fixture failure')
+    if(blockedProbe)throw new Error('Unavailable fixture provider')
+    if(observeOriginal && sut.task(id).stage==='quality' && sut.task(id).status==='running'){
+      originalProbes.push(executorVersion)
+      if(holdOriginalProbe)await pause()
+      if(scenario==='original version error')throw new Error('Synthetic version failure')
+      if(scenario==='original version missing')return {status:'ready'}
+      if(scenario==='original version empty')return {status:'ready',version:'   '}
+      return {status:scenario==='original version blocked'?'blocked':'ready',version:executorVersion}
+    }
+    return queuedProbe?.()
+  },lintRace?'retry.js':undefined)
+  const {app,projectId,settled,ui}=sut
+  async function setDailyLimit(limit) {
+    const {digest}=await app.command('settings.daily-preview',{limit})
+    await app.command('settings.daily-apply',{limit,digest,confirm:true})
+  }
+  const capped=['unchanged limit','higher limit after failure','removed limit after failure','queued limit'].includes(scenario) ||
+    scenario.includes('limited reservation')
+  if(capped)await setDailyLimit(20)
+  if(lintRace){
+    mkdirSync(join(sut.instructionsRoot,'.codex'),{recursive:true})
+    writeFileSync(join(sut.instructionsRoot,'.codex','review-policy.json'),JSON.stringify({version:1,lintRepairRules:['no-shadow']}))
+  }
+  const operator=operatorActions((name,input)=>app.command(name,input),ui,{foreground:true})
+  const original=app.workflows.model.run.bind(app.workflows.model)
+  const stages=[]
+  let failed=false
+  t.mock.method(app.workflows.model,'run',async input=>{
+    if(input.cwd===sut.workspace.path)throw new Error('Independent fixture call')
+    const stage=JSON.parse(input.prompt.split('\n\nTASK\n')[1].split('\n')[0]).stage
+    stages.push(stage)
+    if(stage==='quality')sentVersions.push(executorVersion)
+    if(stage==='quality' && !failed && scenario==='evidence before send')await recordEvidence('during-preparation')
+    input.localAttempt?.beforeSend({prompt:input.prompt,schema:input.schema,project:input.project,evidence:input.evidence})
+    if(stage==='quality' && !failed){
+      failed=true
+      if(scenario==='evidence during send')await recordEvidence('during-quality')
+      if(scenario==='locale during send')await app.command('factory.locale',{locale:'en'})
+      if(scenario==='context during send'){
+        // Promotion requires an idle activity. Simulate a concurrent context record in this fixture.
+        const task=sut.task(id)
+        app.store.put('context',{id:'concurrent-context',projectId,workspaceId:task.workspaceId,taskId:id,
+          kind:'knowledge',statement:'Concurrent fixture context',evidence:[{path:'file.txt',digest:digest('after')}],
+          instructionDigest:app.store.get('snapshots',task.snapshotId).digest})
+      }
+      if(scenario==='workspace unavailable during send')symlinkSync('file.txt',join(input.cwd,'quality-link'))
+      const error=new Error('Selected model is at capacity')
+      input.localAttempt?.capacity(error)
+      throw error
+    }
+    return original(input)
+  })
+  const feedback=scenario==='feedback after failure'
+    ?await app.command('feedback.save',{projectId,origin:'manual',status:'accepted',text:'Original fixture feedback'}):null
+  const maxCallsPerProvider=scenario==='provider exhausted'?5:scenario==='one call left'?6:undefined
+  const {id}=await operator.create(projectId,'feature',{maxCallsPerProvider,selection:{provider:'codex',activityModel:{model:'gpt-5'},
+    ...(feedback && {feedbackIds:[feedback.id]})},
+    goal:'Review the synthetic fixture',revision:'develop',workspaceBranch:'feature/DEMO-42',conduct:'automatic'})
+  await settled(id,'awaiting_plan_approval')
+  assert.deepEqual(windows,['offer'])
+  if(timed)assert.equal(time,decisionTime+30_000)
+  function recordEvidence(reference) {
+    return app.command('task.evidence',{id,digest:sut.task(id).baseline,category:'unit',status:'pending',reference})
+  }
+  if(scenario.startsWith('evidence '))await recordEvidence('initial-history')
+  if(scenario==='original version restored')executorVersion='codex 1.1.0'
+  observeOriginal=originalScenario
+  await operator.manage(projectId,id)
+  if(holdOriginalProbe){
+    await Promise.race([opened.promise,settled(id,'failed').then(()=>assert.fail('Missing original version probe'))])
+    const before=app.store.events(id).filter(event=>event.type==='runtime_selected').length
+    const used=(await app.command('settings.daily-preview',{})).current.used
+    try {
+      if(scenario==='original version stop')await app.command('task.stop',{id})
+      if(scenario==='original version revoke')await app.command('task.local-revoke',{id,projectId})
+      if(scenario==='original version expiry')time=expiry
+      if(scenario==='original version account')account='another-account'
+      if(scenario==='original version evidence')await recordEvidence('during-original-probe')
+    } finally { release.resolve() }
+    if(scenario==='original version stop'){
+      const interrupted=await settled(id,'interrupted')
+      assert.equal(interrupted.stage,'quality')
+      assert.deepEqual(originalProbes,['codex 1.0.0'])
+      assert.deepEqual(sentVersions,[])
+      assert.equal(app.store.events(id).filter(event=>event.type==='runtime_selected').length,before)
+      assert.equal((await app.command('settings.daily-preview',{})).current.used,used)
+      assert.ok(!app.store.events(id).some(event=>event.type==='local_provider_consent' &&
+        ['capacity','resumed','dispatched'].includes(event.data.action)))
+      return
+    }
+  }
+  const failure=await settled(id,'failed')
+  observeOriginal=false
+  if(originalScenario){
+    assert.deepEqual(originalProbes,[executorVersion])
+    assert.deepEqual(sentVersions,[executorVersion])
+    executorVersion='codex 1.0.0'
+    account='synthetic-account'
+  }
+  assert.equal(failure.stage,'quality')
+  assert.equal(failure.error,'Selected model is at capacity')
+  if(scenario==='resume')assert.equal(failure.validationEvidence,undefined)
+  const consentEvents=()=>app.store.events(id).filter(item=>item.type==='local_provider_consent')
+  const actions=()=>consentEvents().map(item=>item.data.action)
+  const qualityAttemptIds=()=>app.store.events(id).filter(item=>item.type==='runtime_selected' && item.data.stage==='quality')
+    .map(item=>item.data.attemptId)
+  const initialAttempts=qualityAttemptIds()
+  assert.equal(initialAttempts.length,1)
+  assert.ok(initialAttempts[0])
+  if(originalScenario){
+    if(scenario==='original version stable'){
+      assert.deepEqual(actions(),['allowed','capacity'])
+      assert.equal(consentEvents().at(-1).data.attemptId,initialAttempts[0])
+    }else{
+      assert.equal(actions().includes('capacity'),false)
+      assert.equal(actions().includes('resumed'),false)
+    }
+  }
+  if(scenario.startsWith('evidence ')){
+    assert.deepEqual(failure.validationEvidence.map(item=>item.reference),[
+      'initial-history',scenario==='evidence before send'?'during-preparation':'during-quality'])
+    assert.deepEqual(actions(),['allowed','invalidated'])
+  }
+  if(['locale during send','context during send'].includes(scenario))assert.deepEqual(actions(),['allowed','invalidated'])
+  const dailyUsed=async()=> (await app.command('settings.daily-preview',{})).current.used
+  const dailyBefore=await dailyUsed()
+  let independentCalls=0
+  async function reserveElsewhere() {
+    const other=await app.command('task.create',{projectId,profile:'feature',workspaceId:sut.workspace.id,
+      goal:'Reserve a call in an independent workspace'})
+    assert.notEqual(other.cwd,failure.cwd)
+    await app.command('task.start',{id:other.id})
+    const stopped=await settled(other.id,'failed')
+    assert.equal(stopped.error,'Independent fixture call')
+    assert.equal(stopped.attempts,1)
+    independentCalls++
+    assert.equal(await dailyUsed(),dailyBefore+independentCalls)
+  }
+  if(scenario==='workspace unavailable during send'){
+    try {
+      assert.throws(()=>workspaceDigest(failure.cwd),/Symbolic links are not supported/)
+      assert.deepEqual(actions(),['allowed','invalidated'])
+      assert.equal(consentEvents().at(-1).data.attemptId,initialAttempts[0])
+      await reserveElsewhere()
+    } finally { unlinkSync(join(failure.cwd,'quality-link')) }
+    assert.equal(workspaceDigest(failure.cwd),failure.baseline)
+    assert.equal(sut.task(id).error,'Selected model is at capacity')
+  }
+  const confirmationsBeforeRetry=sut.received.length
+  const reservationsNow=()=>app.store.events(id).filter(item=>item.type==='runtime_selected').length
+  const reservations=reservationsNow()
+  assert.equal(stages.filter(stage=>stage==='quality').length,1)
+  const preview=await app.command('task.start-preview',{id,projectId,reviewDelegation:true})
+  const input={id,projectId,startDigest:preview.startDigest}
+  await assert.rejects(app.command('task.local-start',{...input,allow:true}),/Invalid local/)
+  await assert.rejects(app.command('task.local-start',{...input,startDigest:'stale'}),/changed/)
+  assert.equal(preview.selection.dailyStageCalls?.limit ?? null,capped?20:null)
+  if(capped)assert.equal(preview.selection.dailyStageCalls.used,dailyBefore)
+  else assert.equal(Object.hasOwn(preview.selection,'dailyStageCalls'),false)
+  if(scenario==='higher limit after failure')await setDailyLimit(21)
+  if(scenario==='removed limit after failure')await setDailyLimit(null)
+  if(scenario==='added limit after failure')await setDailyLimit(20)
+  if(timed)time=scenario==='expiry after failure'?expiry:expiry-1
+  if(scenario==='revoke')await app.command('task.local-revoke',{id,projectId})
+  if(scenario==='account changed')account='another-account'
+  const changeLocale=()=>app.command('factory.locale',{locale:'en'})
+  const promote=()=>app.command('context.promote',{taskId:id,kind:'decision',note:'Use the fixture source',paths:['file.txt']})
+  if(scenario==='locale after failure')await changeLocale()
+  if(scenario==='context after failure')await promote()
+  if(feedback)await app.command('feedback.save',{...feedback,text:'Changed fixture feedback'})
+  async function assertUncharged() {
+    assert.equal(sut.task(id).attempts,failure.attempts)
+    assert.equal(await dailyUsed(),dailyBefore+independentCalls)
+    assert.equal(reservationsNow(),reservations)
+    assert.equal(stages.filter(stage=>stage==='quality').length,1)
+    assert.equal(actions().includes('dispatched'),false)
+  }
+  if(scenario==='ordinary start'){
+    await app.command('task.start',{...input,reviewDelegation:true})
+    await settled(id,'ready_for_manual_review')
+    assert.deepEqual(actions(),['allowed','capacity','ordinary_start'])
+    assert.deepEqual(stages.slice(-4),['quality','quality','review','understanding'])
+    return
+  }
+  if(scenario==='provider exhausted' || scenario==='budget changed'){
+    const {budget}=await app.command('task.inspect',{id})
+    if(scenario==='provider exhausted'){
+      assert.equal(budget.callsByProvider.codex,failure.limits.maxCallsPerProvider)
+      assert.ok(failure.attempts<failure.limits.maxAttempts)
+      await assert.rejects(app.command('task.start',{...input,reviewDelegation:true}),/budget exhausted/)
+      assert.deepEqual(actions(),['allowed','capacity'])
+      assert.deepEqual(await app.command('task.local-start',input),{started:false})
+      assert.deepEqual(windows,['offer','ordinary'])
+      await assertUncharged()
+    }
+    const increase={taskId:id,digest:budget.digest,limits:{maxCallsPerProvider:failure.limits.maxCallsPerProvider+1},note:'Approve one more fixture call'}
+    await app.command('task.budget',increase)
+    await assert.rejects(app.command('task.budget',increase),/Budget changed/)
+    await assert.rejects(app.command('task.local-start',input),/changed/)
+    await operator.manage(projectId,id)
+    assert.equal(windows.at(-1),'ordinary')
+    assert.equal(actions().includes('resumed'),false)
+    await assertUncharged()
+    return
+  }
+  if(scenario==='one call left'){
+    assert.equal(reservations+1,failure.limits.maxCallsPerProvider)
+    assert.deepEqual(await app.command('task.local-start',input),{started:true,id})
+    const blocked=await settled(id,'blocked')
+    assert.equal(blocked.stage,'review')
+    assert.equal(blocked.budgetProvider,'codex')
+    assert.equal(blocked.attempts,failure.attempts+1)
+    assert.equal(await dailyUsed(),dailyBefore+1)
+    assert.equal(reservationsNow(),reservations+1)
+    assert.deepEqual(windows,['offer','resume'])
+    assert.deepEqual(actions(),['allowed','capacity','resumed','dispatched'])
+    assert.deepEqual(stages.slice(-2),['quality','quality'])
+    return
+  }
+  if(scenario.startsWith('queued ') || scenario==='preparation evidence' || scenario==='routing evidence'){
+    const workflows=app.workflows
+    const queued=scenario.startsWith('queued ')
+    let probeStart
+    let lintAssessment
+    if(queued)workflows.reserved.add(failure.cwd)
+    else {
+      const preparing=scenario==='preparation evidence'
+      const target=preparing?workflows.workspaceDependencies:workflows.decisions
+      const method=preparing?'check':'route'
+      const original=target[method].bind(target)
+      t.mock.method(target,method,async(...args)=>{
+        const result=await original(...args)
+        await recordEvidence('during-retry')
+        return result
+      },{times:1})
+    }
+    try {
+      assert.deepEqual(await app.command('task.local-start',input),{started:true,id})
+      if(queued){
+        assert.equal(sut.task(id).status,'queued')
+        if(scenario==='queued model' || scenario==='queued tier'){
+          const activityModel=scenario==='queued model'?{model:'gpt-5.1'}:{model:'gpt-5',serviceTier:'fast'}
+          await app.command('task.model',{id,activityModel})
+          assert.ok(workflows.scheduledModel(id))
+        }
+        if(lintRace){
+          assert.equal(failure.delegateLintFixes,true)
+          assert.equal(failure.lintEvidence.validationIdentity,failure.workspaceValidation.identity)
+          assert.deepEqual(failure.lintEvidence.paths,['retry.js'])
+          const dependencies=workflows.workspaceDependencies
+          const context=dependencies.context.bind(dependencies)
+          t.mock.method(dependencies,'context',(...args)=>{
+            const current=context(...args)
+            return {...current,identity:digest([current.identity,'changed installation'])}
+          })
+          lintAssessment=t.mock.method(workflows,'assessActivityLint',async task=>({
+            evidence:{baseline:task.baseline,status:'errors',paths:['retry.js'],errors:1,warnings:0,onChangedLines:1,
+              diagnostics:[{path:'retry.js',line:1,column:1,severity:2,changed:true,rule:'no-shadow',message:'Shadowed name'}]},
+            changes:scenario==='queued lint autofix'?[{path:'retry.js',content:'fixed'}]:[],
+          }))
+        }
+        if(scenario==='queued limit')await setDailyLimit(21)
+        if(scenario==='queued expiry')time=expiry
+        if(scenario==='queued account')account='another-account'
+        if(scenario.startsWith('queued version ')){
+          probeStart=sut.probes.length
+          queuedProbe=async()=>{
+            if(scenario==='queued version stop')await app.command('task.stop',{id})
+            if(scenario==='queued version revoke')await app.command('task.local-revoke',{id,projectId})
+            if(scenario==='queued version missing')return {status:'ready'}
+            return {status:scenario==='queued version blocked'?'blocked':'ready',
+              version:scenario==='queued version changed'?'codex 1.1.0':'codex 1.0.0'}
+          }
+        }
+        if(scenario==='queued stop'){
+          const {operatorDigest}=await app.command('task.inspect',{id})
+          await app.command('task.stop',{id,projectId,operatorTaskId:id,operatorDigest})
+        }
+      }
+    } finally {
+      if(queued){workflows.reserved.delete(failure.cwd);workflows.pump()}
+    }
+    if(scenario==='queued version stable'){
+      await assertResumed()
+      assert.deepEqual(sut.probes.slice(probeStart),['codex'])
+      return
+    }
+    const interrupted=scenario==='queued stop' || scenario==='queued version stop'
+    const stopped=await settled(id,interrupted?'interrupted':'failed')
+    if(queuedProbe){
+      assert.deepEqual(sut.probes.slice(probeStart),['codex'])
+      queuedProbe=undefined
+    }
+    if(!interrupted)assert.match(stopped.error,/Local authorization changed/)
+    if(!queued)assert.equal(stopped.validationEvidence.at(-1).reference,'during-retry')
+    if(lintRace){
+      assert.notEqual(stopped.workspaceValidation.identity,failure.workspaceValidation.identity)
+      assert.equal(lintAssessment.mock.callCount(),0)
+      assert.equal(stopped.stage,'quality')
+      assert.deepEqual(stopped.proposalIds,failure.proposalIds)
+      assert.deepEqual(stopped.lintEvidence,failure.lintEvidence)
+      assert.equal(stopped.localLintRepair,undefined)
+      assert.equal(readFileSync(join(failure.cwd,'retry.js'),'utf8'),'after')
+      assert.equal(app.store.events(id).some(event=>['lint_fixes_proposed','local_lint_repair_scheduled'].includes(event.type)),false)
+      assert.equal(stages.includes('remediate'),false)
+    }
+    assert.deepEqual(actions(),['allowed','capacity','resumed'])
+    assert.deepEqual(windows,['offer','resume'])
+    await assertUncharged()
+    await operator.manage(projectId,id)
+    assert.deepEqual(windows,['offer','resume','ordinary'])
+    await assertUncharged()
+    return
+  }
+  const parallel=scenario.startsWith('parallel ')
+  const previewInput={id,projectId,reviewDelegation:true}
+  async function assertBlockedPreview() {
+    blockedProbe=true
+    try {
+      const {blocked}=await app.command('task.start-preview',previewInput)
+      assert.ok(blocked.some(item=>item.stage==='quality' && item.provider==='codex' && item.reason==='probe_failed'))
+    } finally { blockedProbe=false }
+  }
+  if(scenario==='parallel validation'){
+    // The check owns its controller through the final report write.
+    const checking=app.command('task.validation-check',{id})
+    assert.ok(app.workflows.workspaceDependencies.checks.has(id))
+    const competing=app.command('task.local-start',input)
+    const repeated=app.command('task.validation-check',{id})
+    await Promise.all([checking,assert.rejects(competing,/validation is active/),assert.rejects(repeated,/validation is active/)])
+    assert.deepEqual(actions(),['allowed','capacity'])
+    await assertUncharged()
+  }
+  if(scenario==='parallel late preview'){
+    probeCountdown=1
+    const earlier=app.command('task.start-preview',previewInput)
+    await Promise.race([opened.promise,earlier.then(()=>assert.fail('Probe finished before the barrier'))])
+    const newer=await app.command('task.start-preview',previewInput)
+    assert.deepEqual(newer.blocked,[])
+    assert.equal(newer.startDigest,input.startDigest)
+    release.resolve('blocked')
+    assert.ok((await earlier).blocked.length)
+    assert.deepEqual(actions(),['allowed','capacity'])
+    await assertUncharged()
+  }
+  if(scenario.endsWith('reservation during blocked preview')){
+    probeCountdown=1
+    const checking=app.command('task.start-preview',previewInput)
+    await Promise.race([opened.promise,checking.then(()=>assert.fail('Expected a pending provider probe'))])
+    await reserveElsewhere()
+    release.resolve('blocked')
+    const result=await checking
+    assert.ok(result.blocked.some(item=>item.stage==='quality' && item.reason==='probe_failed'))
+    assert.deepEqual(actions(),capped?['allowed','capacity']:['allowed','capacity','unavailable'])
+    await assertUncharged()
+  }
+  if(scenario==='blocked preview'){
+    await assertBlockedPreview()
+    assert.deepEqual(actions(),['allowed','capacity','unavailable'])
+    await assertUncharged()
+  }
+  const previewBarrier=['disconnect during preview','revoke during preview','parallel preview'].includes(scenario)
+  const finalBarrier=scenario.endsWith('during final probe')
+  if(scenario==='parallel manage'){
+    const prompted=Promise.withResolvers(),cancel=Promise.withResolvers()
+    const commands=[]
+    const assistant=dispatch({scope:()=>[projectId],command:(name,data)=>{
+      commands.push(name)
+      return app.command(name,data)
+    },ui:{...ui,confirm:()=>{prompted.resolve();return cancel.promise}}},'factory_decision',{projectId,id})
+    await Promise.race([prompted.promise,assistant.then(()=>assert.fail('Expected ordinary confirmation'))])
+    assert.equal(commands.includes('task.local-revoke'),false)
+    assert.deepEqual(actions(),['allowed','capacity'])
+    const owner=operator.manage(projectId,id)
+    await Promise.race([opened.promise,owner.then(()=>assert.fail('Expected the resume decision'))])
+    const selected=digest(sut.task(id))
+    await assert.rejects(operator.manage(projectId,id),/already active/)
+    await assert.rejects(app.command('task.validation-check',{id}),/already active/)
+    assert.equal(digest(sut.task(id)),selected)
+    cancel.resolve(false)
+    await assert.rejects(assistant,Closed)
+    assert.equal(commands.includes('task.start'),false)
+    assert.equal(commands.includes('task.local-revoke'),false)
+    await assertBlockedPreview()
+    assert.deepEqual(actions(),['allowed','capacity'])
+    await assertUncharged()
+    release.resolve('resume')
+    assert.equal(await owner,id)
+  }else if(holdDialog || previewBarrier || finalBarrier){
+    const request=new AbortController()
+    probeCountdown=previewBarrier?1:finalBarrier?2:0
+    const first=app.command('task.local-start',input,undefined,request.signal)
+    await Promise.race([opened.promise,first.then(()=>assert.fail('Decision finished before the barrier'))])
+    assert.deepEqual(windows,previewBarrier?['offer']:['offer','resume'])
+    await assert.rejects(app.command('task.local-start',input),/already active/)
+    await assert.rejects(app.command('task.local-start',{...input,startDigest:'stale'}),/already active/)
+    if(parallel){
+      const ordinary={...input,reviewDelegation:true}
+      await assert.rejects(app.command('task.start',{...ordinary,startDigest:'stale'}),/selection changed/)
+      await assert.rejects(app.command('task.stop',{id,projectId,operatorTaskId:id,operatorDigest:'stale'}),/Activity changed/)
+      await assert.rejects(app.command('task.start',ordinary),/already active/)
+      await assert.rejects(app.command('task.start',{id}),/already active/)
+      assert.deepEqual(actions(),['allowed','capacity'])
+      await assertUncharged()
+    }
+    if(scenario==='race' || scenario.startsWith('revoke during '))await app.command('task.local-revoke',{id,projectId})
+    if(scenario.startsWith('disconnect '))request.abort()
+    if(scenario.startsWith('locale '))await changeLocale()
+    if(scenario==='context during decision')await promote()
+    if(scenario==='expiry during decision')time=expiry
+    if(scenario==='limit during final probe')await setDailyLimit(20)
+    if(scenario.endsWith('reservation during final probe'))await reserveElsewhere()
+    release.resolve('resume')
+    if(parallel)assert.deepEqual(await first,{started:true,id})
+    else {
+      if(['limit during final probe','limited reservation during final probe'].includes(scenario)){
+        await assert.rejects(first,/Daily budget changed/)
+      }else await assert.rejects(first)
+      assert.deepEqual(windows,previewBarrier?['offer']:['offer','resume'])
+    }
+  }else await operator.manage(projectId,id)
+  async function assertResumed() {
+    const done=await settled(id,'ready_for_manual_review')
+    assert.deepEqual(windows,['offer','resume'])
+    assert.equal(sut.received.length,confirmationsBeforeRetry)
+    assert.deepEqual(stages.slice(-4),['quality','quality','review','understanding'])
+    assert.equal(done.attempts,failure.attempts+3)
+    assert.equal(await dailyUsed(),dailyBefore+independentCalls+3)
+    assert.equal(done.results.filter(record=>record.stage==='review').length,1)
+    const events=consentEvents()
+    assert.deepEqual(events.map(item=>item.data.action),['allowed','capacity','resumed','dispatched'])
+    const attempts=qualityAttemptIds()
+    assert.equal(attempts.length,2)
+    assert.equal(attempts[0],initialAttempts[0])
+    assert.ok(attempts.every(Boolean))
+    assert.notEqual(attempts[0],attempts[1])
+    assert.deepEqual(events.slice(1).map(item=>item.data.attemptId),[attempts[0],attempts[0],attempts[1]])
+    assert.doesNotMatch(JSON.stringify(events),/synthetic-account|auth.json|fixture-secret/)
+    await assert.rejects(app.command('task.local-start',input))
+    assert.equal(app.store.list('publications').length,0)
+  }
+  if(scenario==='resume' || scenario==='original version stable' || scenario==='unchanged limit' || scenario==='before expiry' || parallel)await assertResumed()
+  else{
+    async function assertNoRetry() {
+      assert.equal(sut.task(id).status,'failed')
+      assert.equal(actions().includes('resumed'),false)
+      await assertUncharged()
+    }
+    await assertNoRetry()
+    if(originalScenario || scenario.endsWith('after failure') || scenario.startsWith('evidence ') ||
+        ['locale during send','context during send','workspace unavailable during send'].includes(scenario)){
+      assert.deepEqual(windows,['offer','ordinary'])
+    }
+    if(['revoke','account changed','ordinary','blocked preview','reservation during blocked preview'].includes(scenario))assert.equal(windows.at(-1),'ordinary')
+    if(scenario==='cancel' || holdDialog || previewBarrier || finalBarrier){
+      await operator.manage(projectId,id)
+      assert.equal(windows.at(-1),'ordinary')
+      await assertNoRetry()
+    }
+  }
 })
 
 for(const conduct of ['automatic','assisted'])test(conduct+' implementation waits for the plan, applies its proposal and stops for human review',async t=>{

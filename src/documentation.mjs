@@ -1,4 +1,4 @@
-import { assert, git } from './files.mjs'
+import { assert, digest, git } from './files.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 
 export function documentationImpact(value, allowedPaths, assessing = false) {
@@ -66,11 +66,75 @@ export function isTestPath(path) {
   return /(?:^|\/)(?:__tests__|tests?)\/|[._](?:spec|test)\.[^/]+$/.test(path)
 }
 
-export function remediationTail(task, paths = []) {
-  const short = task.documentationOnlyRemediation || task.documentation && !task.hookRecovery &&
+export function findingOwner(plan, finding, path) {
+  if (plan.documentation?.other?.paths.includes(path)) return 'documentation'
+  if (plan.documentation?.openApi?.paths.includes(path) || finding.remediationSkill === 'repo-openapi-docs') return 'openapi'
+  return /\.md$/i.test(path) ? 'documentation' : 'remediate'
+}
+
+// Restrict reuse to indentation outside multiline literals, comments and continuations.
+export function internalCorrection(task, changes) {
+  const delta = task.reviewDelta
+  if (!delta?.fromBaseline || !task.plan?.approval || task.plan.approval.digest !== task.plan.digest ||
+      !task.plan.instructionDigest || task.risk !== 'green' || task.hookRecovery || task.localLintRepair ||
+      task.continuationReview || task.customSteps?.length || task.documentationDecisions?.length ||
+      task.plan.externalArtifacts?.length || ![1,2].includes(changes.length) || !task.documentation ||
+      !task.stages.includes('simplify') || !task.stages.includes('documentation-check')) return false
+  const paired = changes.length === 2
+  if (paired) {
+    const source = changes.find(change => !isTestPath(change.path))
+    const test = changes.find(change => isTestPath(change.path))
+    if (!source || !test || !['test','spec'].some(kind =>
+        test.path === source.path.replace(/(\.[cm]?[jt]s)$/,`.${kind}$1`)) ||
+        /consent|security|auth|permission|credential|secret|token|policy|access[-_]?control/i.test(source.path) ||
+        task.target !== 'workspace' || task.stage !== 'remediate' || task.project?.agentHookDigest ||
+        task.patternReview || task.projectChangeHooks?.length || task.customActivity || task.factoryTemplateId ||
+        task.pendingDocumentationRemediation || task.findingBatches?.length > 1 || task.remediationSkill ||
+        task.externalArtifacts?.length || task.documentationOnlyRemediation ||
+        delta.proposalIds?.length > 1 || !task.selectedFindings?.length ||
+        task.selectedFindings.some(finding => !finding.repairPaths?.length ||
+          finding.remediationSkill === 'repo-openapi-docs' || /security|consent/i.test(finding.category || '') ||
+          finding.repairPaths.some(path => !changes.some(change => change.path === path))) ||
+        changes.some(({path}) => !task.selectedFindings.some(finding => finding.repairPaths.includes(path)) ||
+          !proposalPaths(task).includes(path) || task.plan.documentation.openApi.paths.includes(path) ||
+          task.plan.documentation.other.paths.includes(path))) return false
+  }
+  let length = 0
+  for (const {path,before,after} of changes) {
+    if (!task.plan.paths.includes(path) || !/(?:^|\/)internal\/[^/]+\.[cm]?[jt]s$/.test(path) ||
+        !task.plan.details?.patternChecks?.some(item => item.path === path && item.classification === 'existing_pattern') ||
+        typeof before !== 'string' || typeof after !== 'string' || before === after ||
+        /[`\\]|\/\*|\*\/|[\r\u2028\u2029]/.test(before + after)) return false
+    length += before.length + after.length
+    if (length > 16000) return false
+    const lines = before.split('\n'), updated = after.split('\n')
+    if (lines.length !== updated.length || !lines.every((line,index) =>
+      line === updated[index] || /^\s*(?:return|const|let|if|else|throw)\b/.test(line) &&
+      line.replace(/^[ \t]+/,'') === updated[index].replace(/^[ \t]+/,''))) return false
+  }
+  const prior = stage => task.results.findLast(record => record.stage === stage)
+  const simplify = prior('simplify'), check = prior('documentation-check')
+  const review = task.results.findLast(record => ['quality','review'].includes(record.stage))
+  if (![simplify,check,review].every(record => record?.baseline === delta.fromBaseline) ||
+      !check.result.documentation || digest(check.result.documentation) !== digest(task.documentation) ||
+      !['openApi','other'].every(kind => task.documentation[kind]?.status === 'not_applicable' &&
+        task.plan.documentation[kind]?.status === 'not_applicable' && task.documentation[kind].evidence?.length) ||
+      [simplify,check].some(record => record.result.questions?.length || record.result.findings?.length ||
+        record.result.uncertainties?.length || record.result.validationGaps?.length || record.result.proposals?.length)) return false
+  const assessment = review.result.reviewAssessment
+  return assessment?.reviewedBaseline === delta.fromBaseline && ['pass','fail'].includes(assessment.objectiveGate) &&
+    assessment.remainingChecks?.length === 0 && changes.every(({path}) =>
+      assessment.coverage?.some(item => item.path === path && item.evidence?.length && item.gaps?.length === 0)) &&
+    ['security','contracts','architecture','reliability'].every(name => assessment.gates?.some(gate =>
+      gate.name === name && ['pass','not_applicable'].includes(gate.status)))
+}
+
+export function remediationTail(task, paths = [], verifiedInternal = false) {
+  const short = verifiedInternal || task.documentationOnlyRemediation || task.documentation && !task.hookRecovery &&
     paths.length > 0 && paths.every(path => isTestPath(path) || task.plan.documentation?.openApi?.paths.includes(path))
+  const reviewBoundary = Math.max(task.stages.indexOf('execute'), task.stages.indexOf('documentation-check'))
   const start = short
-    ? task.stages.findIndex((stage, index) => index > task.stages.indexOf('documentation-check') && ['quality','review'].includes(stage))
+    ? task.stages.findIndex((stage, index) => index > reviewBoundary && ['quality','review'].includes(stage))
     : task.stages.includes('simplify')
       ? task.stages.indexOf('simplify')
       : task.stages.findIndex((stage, index) => index > task.stages.indexOf('execute') && ['documentation-check','quality','review'].includes(stage))

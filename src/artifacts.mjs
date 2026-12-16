@@ -2,6 +2,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { assert, id, now, digest, safePath, textFile, workspaceDigest, git } from './files.mjs'
 import { prepareProposal, decideProposal } from './proposals.mjs'
 import { validationReference, validationText } from './merge-validation.mjs'
+import { externalFailureBatches } from './task-recovery.mjs'
 
 export class Artifacts {
   constructor(store, workflows, projects) { this.store = store; this.workflows = workflows; this.projects = projects }
@@ -86,9 +87,12 @@ export class Artifacts {
       const title = validationText(item.title,1000)
       const recommendation = validationText(item.recommendation)
       assert(title && recommendation && Array.isArray(item.paths) && item.paths.every(path => task.plan.paths.includes(path)), 'Failure correction must be inside the approved scope.')
-      return { id: id(), rootCauseKey: digest([item.title,item.paths]), title, recommendation, evidence: [reference,...item.paths], severity: 'required' }
+      return { id: id(), rootCauseKey: digest([item.title,item.paths]), title, recommendation,
+        ...(item.paths.length ? {repairPaths:[...new Set(item.paths)]} : {}), evidence: [reference,...item.paths], severity: 'required' }
     })
-    task.results.push({ stage: 'quality', at: now(), result: { summary: 'External validation failures', findings, proposals: [], paths: [], questions: [], validationGaps: [] } })
+    externalFailureBatches(task,findings,this.store.get('snapshots',task.snapshotId))
+    // External evidence must not replace the independent Quality assessment.
+    task.results.push({ stage: 'validation.failure', baseline:task.baseline, at: now(), result: { summary: 'External validation failures', findings, proposals: [], paths: [], questions: [], validationGaps: [] } })
     task.validationEvidence ||= []; task.validationEvidence.push({id:id(), status:'failed', category:'external', reference,
       digest:input.digest, at:now(), actor:'local_operator'})
     task.status = 'awaiting_findings_decision'; this.workflows.save(task, 'validation_failed'); return task

@@ -6,6 +6,10 @@ import { profiles } from '../src/profiles.mjs'
 import { defaultInstructionPaths } from '../src/projects.mjs'
 import { modelPreview, stagePolicy } from '../src/model-policy.mjs'
 import { providerPolicy } from '../src/provider-policy.mjs'
+import { budgetView } from '../src/task-recovery.mjs'
+import { makeSut as makeWorkflowSut } from './parity-fixture.mjs'
+import { digest } from '../src/files.mjs'
+import { recommendStageRoute } from '../src/stage-routing.mjs'
 
 async function makeSut(t, overrides = {}) {
   const dom = new JSDOM(readFileSync(new URL('../public/index.html', import.meta.url), 'utf8'), { url: overrides.url || 'http://127.0.0.1:4328/' })
@@ -721,6 +725,80 @@ for (const locale of ['pt-BR','en']) test('search keeps title matches on an olde
 
 for(const locale of ['pt-BR','en']){
   const en=locale==='en'
+  test('revised plan approval preserves current delegation and rejects stale decisions in '+locale,async t=>{
+    const {app,project,task:{id}}=makeWorkflowSut(t)
+    await app.command('task.validation-check',{id})
+    t.mock.method(app.workflows,'pump',()=>{})
+    const read=()=>app.store.get('tasks',id)
+    const initial=read()
+    const impact={status:'not_applicable',reason:'Fixture only',paths:[],targets:[],evidence:['file.txt']}
+    const plan={summary:'Initial fixture plan',paths:['file.txt'],externalArtifacts:[],baseline:initial.baseline,
+      instructionDigest:app.store.get('snapshots',initial.snapshotId).digest,documentation:{openApi:impact,other:impact}}
+    Object.assign(initial,{status:'awaiting_plan_approval',stage:'plan',stageIndex:initial.stages.indexOf('plan'),
+      requestedConduct:'assisted',plan:{...plan,digest:digest(plan)}})
+    initial.recommendedStageRoute=recommendStageRoute(initial)
+    app.store.put('tasks',initial)
+    const sut=await makeSut(t,{state:{projects:[project],tasks:[initial],settings:{locale,concurrency:2}},commands:{
+      'task.inspect':input=>app.command('task.inspect',input),
+      'task.approve-plan':input=>app.command('task.approve-plan',input),
+    }})
+    const open=async()=>{
+      sut.document.querySelector('#dialog').close()
+      sut.state.tasks=[read()]
+      await sut.navigate('tasks')
+      await sut.document.querySelector('[data-activity-id="'+id+'"] [data-card-action="open"]').onclick()
+      return sut.document.querySelector('#dialog [data-next-action]')
+    }
+    const approvals=()=>sut.calls.filter(call=>call.command==='task.approve-plan')
+    await open()
+    await sut.click('Aprovar este plano')
+    assert.equal(approvals()[0].input.conduct,'assisted')
+    assert.equal(read().plan.approval.conduct,'assisted')
+    assert.equal(read().delegateProposals,true)
+    const approved=read()
+    app.store.put('tasks',{...approved,status:'revision_required'})
+    await app.command('task.delegation',{id,planDigest:approved.plan.digest,enabled:false,lintFixes:false})
+    await app.command('task.revise-plan',{taskId:id,digest:approved.plan.digest,note:'Revise the fixture plan'})
+    const revised={...plan,summary:'Revised fixture plan'}
+    const pending={...read(),status:'awaiting_plan_approval',plan:{...revised,digest:digest(revised)}}
+    pending.recommendedStageRoute=recommendStageRoute(pending)
+    app.store.put('tasks',pending)
+    let panel=await open()
+    assert.match(panel.textContent,en?/Current conduct · Manual/:/Condução vigente · Manual/)
+    assert.match(panel.textContent,en?/Delegated proposals · no/:/Propostas delegadas · não/)
+    assert.match(panel.textContent,en?/Automatic ESLint fixes · no/:/Correções automáticas do ESLint · não/)
+    assert.doesNotMatch(panel.textContent,en?/Approval allows in-plan proposals/:/A aprovação permite aplicar propostas/)
+    sut.document.querySelector('#dialog').close()
+    assert.equal(approvals().length,1)
+    await open()
+    app.store.put('tasks',{...pending,delegateLintFixes:true})
+    await sut.click('Aprovar este plano')
+    assert.equal(approvals().length,1)
+    assert.equal(read().plan.approval,undefined)
+    assert.match(sut.document.querySelector('[data-action-error]').textContent,en?/Reopen the plan/:/Reabra o plano/)
+    panel=await open()
+    assert.match(panel.textContent,en?/Automatic ESLint fixes · yes/:/Correções automáticas do ESLint · sim/)
+    panel.querySelector('[name=planApprovalNote]').value='Approve the revised fixture scope'
+    const lint=panel.querySelector('[name=approvedLintBeforeReview]')
+    lint.checked=false
+    await sut.click('Aprovar este plano')
+    assert.equal(approvals().length,2)
+    const input=approvals()[1].input
+    assert.equal(Object.hasOwn(input,'conduct'),false)
+    assert.equal(input.digest,pending.plan.digest)
+    assert.equal(input.note,'Approve the revised fixture scope')
+    assert.equal(input.lintBeforeReview,false)
+    assert.deepEqual(input.selectedStages,pending.recommendedStageRoute.recommendedStages)
+    const saved=read()
+    assert.equal(saved.plan.approval.digest,pending.plan.digest)
+    assert.equal(saved.plan.approval.conduct,'manual')
+    assert.equal(saved.delegateProposals,false)
+    assert.equal(saved.delegateLintFixes,true)
+    assert.equal(saved.lintBeforeReview,false)
+    assert.equal(saved.stage,'execute')
+    assert.equal(saved.status,'queued')
+  })
+
   test('plan approval preserves distinct literal paths and the displayed digest in '+locale,async t=>{
     const paths=['Configurar','Configure']
     const sut=await makeSut(t,{state:{settings:{concurrency:2,locale}},commands:{
@@ -2950,6 +3028,189 @@ test('editing a reviewed project branch clears its old setup approval',async t=>
 })
 
 
+test('activity polling and revision notifications leave the global investigation on demand',async t=>{
+  const wake=Promise.withResolvers()
+  let waits=0
+  const sut=await makeSut(t,{state:{activityRevision:'first'},commands:{
+    'activity.wait':()=>++waits===1?wake.promise:{},
+    'product.improvements':()=>({totalActivities:1,activitiesWithHistory:1,affectedActivities:0,observations:[],limitation:'Local history'})
+  }})
+  Object.defineProperty(sut.document,'hidden',{configurable:true,value:false})
+  Object.assign(sut.task,{status:'running',progress:null})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('improvements')
+  const count=command=>sut.calls.filter(call=>call.command===command).length
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  await flush()
+  const initial=count('overview')
+  await sut.timers[0]()
+  assert.equal(count('product.improvements'),1)
+  assert.equal(waits,1)
+  sut.task.status='queued'
+  sut.state.activityRevision='next'
+  wake.resolve({revision:'next'})
+  await flush()
+  assert.ok(count('overview')>=initial+2)
+  assert.equal(count('product.improvements'),1)
+  await sut.timers[0]()
+  await flush()
+  assert.equal(count('product.improvements'),1)
+  await sut.document.querySelector('#refresh').onclick()
+  await flush()
+  assert.equal(count('product.improvements'),2)
+  assert.equal(sut.calls.filter(call=>call.command==='overview').at(-1).input.fresh,true)
+})
+
+for(const monitorFirst of [true,false])test('explicit investigation survives a concurrent monitor read with monitor first '+monitorFirst,async t=>{
+  const state={projects:[],tasks:[{id:'active',status:'running',stage:'execute'}],settings:{locale:'pt-BR',concurrency:2}}
+  const fresh=Promise.withResolvers(),monitor=Promise.withResolvers()
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  let hold=false,reports=0
+  const sut=await makeSut(t,{url:'http://127.0.0.1:4328/#improvements',commands:{
+    overview:input=>hold?(input.fresh?fresh.promise:monitor.promise):state,
+    'product.improvements':()=>({totalActivities:1,activitiesWithHistory:1,affectedActivities:0,observations:[],limitation:'Report '+(++reports)})
+  }})
+  await flush()
+  assert.equal(reports,1)
+  hold=true
+  const explicit=sut.document.querySelector('#refresh').onclick()
+  await flush()
+  const periodic=sut.timers[0]()
+  await flush()
+  assert.deepEqual(sut.calls.filter(call=>call.command==='overview').slice(-2).map(call=>call.input.fresh),[true,false])
+  if(monitorFirst){
+    monitor.resolve(state);await periodic
+    assert.equal(reports,1)
+    fresh.resolve(state);await explicit
+  }else{
+    fresh.resolve(state);await explicit
+    monitor.resolve(state);await periodic
+  }
+  await flush()
+  assert.equal(reports,2)
+  assert.match(sut.document.querySelector('#view').textContent,/Report 2/)
+  hold=false
+  await sut.timers[0]();await flush()
+  assert.equal(reports,2)
+})
+
+test('navigation cancels an outstanding explicit investigation refresh',async t=>{
+  const pending=Promise.withResolvers()
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  const state={projects:[],tasks:[],workspaces:[],profiles,connectors:[],settings:{locale:'pt-BR',concurrency:2}}
+  let reports=0
+  const sut=await makeSut(t,{url:'http://127.0.0.1:4328/#improvements',commands:{
+    overview:input=>input.fresh?pending.promise:state,
+    'product.improvements':()=>({totalActivities:0,activitiesWithHistory:0,affectedActivities:0,observations:[],limitation:'Report '+(++reports)})
+  }})
+  await flush()
+  const explicit=sut.document.querySelector('#refresh').onclick()
+  await flush()
+  await sut.navigate('projects')
+  pending.resolve(state);await explicit;await flush()
+  assert.equal(reports,1)
+  assert.equal(sut.document.querySelector('#heading').textContent,'Projetos')
+  assert.doesNotMatch(sut.document.querySelector('#view').textContent,/Report 1/)
+})
+
+for(const failure of ['lost','mismatched'])test('returning to a cached locale requires confirmation after a '+failure+' save response',async t=>{
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  const confirmation=Promise.withResolvers()
+  const reports=[],saves=[]
+  let serverLocale='pt-BR'
+  const sut=await makeSut(t,{state:{settings:{locale:'pt-BR',concurrency:2}},commands:{
+    'factory.locale':async({locale})=>{
+      saves.push(locale)
+      if(saves.length===1){
+        serverLocale=locale
+        if(failure==='lost')throw new Error('Response lost after persistence')
+        return {locale:'pt-BR'}
+      }
+      await confirmation.promise
+      serverLocale=locale
+      return {locale}
+    },
+    'product.improvements':()=>{
+      reports.push(serverLocale)
+      return {totalActivities:1,activitiesWithHistory:1,affectedActivities:0,observations:[],
+        limitation:serverLocale==='en'?'English recommendation':'Recomendação confirmada'}
+    }
+  }})
+  const choose=locale=>sut.document.querySelector(`[data-locale="${locale}"]`).onclick()
+  const content=()=>sut.document.querySelector('#view').textContent
+  await sut.navigate('improvements');await flush()
+  assert.deepEqual(reports,['pt-BR'])
+  choose('en');await flush()
+  assert.equal(serverLocale,'en')
+  assert.match(content(),/Could not save the language/)
+  assert.deepEqual(reports,['pt-BR'])
+  choose('pt-BR');await flush()
+  assert.deepEqual(saves,['en','pt-BR'])
+  assert.deepEqual(reports,['pt-BR'])
+  assert.doesNotMatch(content(),/English recommendation/)
+  confirmation.resolve();await flush()
+  assert.equal(serverLocale,'pt-BR')
+  assert.deepEqual(reports,['pt-BR','pt-BR'])
+  assert.match(content(),/Recomendação confirmada/)
+  assert.doesNotMatch(content(),/English recommendation/)
+})
+
+test('localized investigations wait for ordered saves and ignore obsolete reads and navigation',async t=>{
+  const saves=[],reports=[]
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  const report=title=>({totalActivities:1,activitiesWithHistory:1,affectedActivities:1,limitation:'Local history',observations:[
+    {title,affectedActivities:1,occurrences:1,suggestion:title,validation:title,activities:[]}]})
+  const sut=await makeSut(t,{state:{settings:{locale:'pt-BR',concurrency:2}},commands:{
+    'factory.locale':({locale})=>{
+      const pending=Promise.withResolvers()
+      saves.push({locale,...pending})
+      return pending.promise.then(()=>{sut.state.settings.locale=locale;return {locale}})
+    },
+    'product.improvements':()=>{
+      const pending=Promise.withResolvers()
+      reports.push({locale:sut.state.settings.locale,...pending})
+      return pending.promise
+    }
+  }})
+  const choose=locale=>sut.document.querySelector(`[data-locale="${locale}"]`).onclick()
+  const content=()=>sut.document.querySelector('#view').textContent
+  await sut.navigate('improvements');await flush()
+  assert.equal(reports.length,1)
+  choose('en');await flush()
+  assert.deepEqual(saves.map(item=>item.locale),['en'])
+  await sut.document.querySelector('#refresh').onclick();await flush()
+  assert.equal(reports.length,1)
+  assert.equal(saves.length,1)
+  saves[0].resolve();await flush()
+  assert.deepEqual(reports.map(item=>item.locale),['pt-BR','en'])
+  reports[1].resolve(report('English recommendation'));await flush()
+  reports[0].resolve(report('Recomendação antiga'));await flush()
+  assert.match(content(),/English recommendation/)
+  assert.doesNotMatch(content(),/Recomendação antiga/)
+  choose('pt-BR');await flush();choose('en');await flush()
+  assert.equal(saves.length,2)
+  saves[1].resolve();await flush()
+  assert.equal(saves[2].locale,'en')
+  assert.equal(reports.length,2)
+  saves[2].resolve();await flush()
+  assert.equal(reports[2].locale,'en')
+  await sut.navigate('projects')
+  reports[2].resolve(report('Obsolete investigation'));await flush()
+  assert.doesNotMatch(content(),/Obsolete investigation/)
+  choose('pt-BR');await flush()
+  await sut.navigate('improvements');await flush()
+  saves[3].reject(new Error('Preference unavailable'));await flush()
+  assert.equal(reports.length,3)
+  assert.match(content(),/Não foi possível salvar o idioma/)
+  await sut.document.querySelector('#refresh').onclick();await flush()
+  assert.equal(saves[4].locale,'pt-BR')
+  saves[4].resolve();await flush()
+  assert.equal(reports[3].locale,'pt-BR')
+  reports[3].resolve(report('Recomendação confirmada'));await flush()
+  assert.match(content(),/Recomendação confirmada/)
+  assert.doesNotMatch(content(),/English recommendation|Obsolete investigation/)
+})
+
 test('Engineer Factory improvements are global and available without registered projects', async t => {
   const sut = await makeSut(t, { state: { projects: [] }, commands: {
     'product.improvements': () => ({ totalActivities: 0, activitiesWithHistory: 0, affectedActivities: 0, observations: [], limitation: 'Local event history only.' }),
@@ -2962,6 +3223,89 @@ test('Engineer Factory improvements are global and available without registered 
   assert.equal(sut.calls.some(call => ['feedback.list', 'project.metrics', 'task.create'].includes(call.command)), false)
   await sut.navigate('projects')
   assert.equal(sut.document.querySelector('#project').hidden, false)
+})
+
+for(const locale of ['pt-BR','en'])test('operational evidence stays local and localized in '+locale,async t=>{
+  const en=locale==='en'
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'product.improvements':()=>({totalActivities:2,activitiesWithHistory:2,affectedActivities:1,limitation:'Local history',observations:[{
+      title:en?'Repeated stages':'Etapas repetidas',affectedActivities:1,occurrences:2,suggestion:'Compare',validation:'Verify',activities:[],
+      evidence:{calls:3,elapsedSeconds:3600,timedActivities:1,countedTokens:0,measuredActivities:0}}]})}})
+  const timers=sut.timers.length
+  await sut.navigate('improvements')
+  await new Promise(resolve=>setImmediate(resolve))
+  const content=sut.document.querySelector('#view').textContent
+  assert.match(content,en?/Recorded reservations 3/:/Reservas registradas 3/)
+  assert.match(content,en?/Counted tokens unknown/:/Tokens contabilizados desconhecido/)
+  assert.match(content,/3600 s/)
+  assert.equal(sut.calls.filter(call=>call.command==='product.improvements').length,1)
+  assert.equal(sut.timers.length,timers)
+  assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+})
+
+for(const locale of ['pt-BR','en'])for(const status of ['queued','running','interrupted'])test('remaining correction groups in '+locale+' while '+status,async t=>{
+  const en=locale==='en'
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'Fixture'},budget:budgetView(sut.task)})
+  }})
+  const tail=['simplify','documentation-check','quality','review','understanding']
+  Object.assign(sut.task,{status,stage:'openapi',stageIndex:4,stages:['plan','execute',...tail],target:'workspace',
+    attempts:status==='queued'?6:7,remediationRounds:1,proposalIds:[],documentation:{},
+    limits:{maxAttempts:13,maxRemediationRounds:1,tokens:1000},
+    plan:{paths:['file.txt','api.yaml','README.md'],documentation:{openApi:{paths:['api.yaml']},other:{paths:['README.md']}}},
+    reviewDelta:{paths:['file.txt'],proposalIds:['applied']},findingBatches:[{stage:'openapi'},{stage:'documentation'}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const label=en?'Remaining work':'Trabalho restante'
+  const line=[...sut.document.querySelectorAll('[data-next-action] p')].find(node=>node.textContent.startsWith(label))
+  assert.ok(line)
+  const labels=en?['Additional docs','Simplification','Documentation impact','Quality','Code Review','Delivery explanation']
+    :['Documentação complementar','Simplificação','Impacto documental','Qualidade','Code review','Entendimento da entrega']
+  if(status!=='running')labels.unshift('OpenAPI')
+  assert.equal(line.textContent,label+' · '+labels.join(' → '))
+  assert.equal(sut.calls.some(call=>['task.start','task.budget','proposal.decide'].includes(call.command)),false)
+})
+
+test('the approval dialog uses provider bounds across documentation schedules',async t=>{
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,proposals:[sut.proposal],events:[],instructions:{source:'Fixture'},budget:budgetView(sut.task)})}})
+  const stages=['plan','execute','documentation-check','documentation','skill:verify','skill:verify','review']
+  Object.assign(sut.task,{stageIndex:1,stages,customSteps:stages.map((stage,index)=>({stage,provider:index===4?'gemini':index===5?'claude':'codex'})),
+    plan:{paths:['file.txt','README.md'],documentation:{openApi:{status:'not_applicable',paths:[]},other:{status:'required',paths:['README.md']}}},
+    limits:{maxAttempts:20,maxCallsPerProvider:1,maxRemediationRounds:2,tokens:1000}})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.click('Revisar alterações')
+  const panel=sut.document.querySelector('[data-stage-projection]')
+  assert.ok(panel)
+  assert.match(panel.textContent,/gemini 1–2/)
+  assert.match(panel.textContent,/claude 0–1/)
+  assert.match(panel.querySelector('.stop-reason').textContent,/gemini/)
+  assert.equal(sut.calls.some(call=>['task.budget','proposal.decide'].includes(call.command)),false)
+})
+
+for(const locale of ['pt-BR','en'])test('plan projection follows unsaved stage choices in '+locale,async t=>{
+  const en=locale==='en'
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'Fixture'},budget:{projection:{
+    rows:['execute','quality','review'].map(stage=>({stage,provider:'codex',sample:null,conditional:false})),used:{codex:1},rounds:0,countedTokens:12}}})}})
+  Object.assign(sut.task,{status:'awaiting_plan_approval',stage:'plan',attempts:1,limits:{maxAttempts:3,maxCallsPerProvider:3,maxRemediationRounds:2,tokens:100},
+    plan:{digest:'fixture',paths:['file.txt']},recommendedStageRoute:{label:'Plano',labelEn:'Plan',details:['quality','review'].map(stage=>({stage,recommended:true,reason:'Teste',reasonEn:'Test'}))}})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const card=sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]')
+  assert.ok(card)
+  await card.onclick()
+  const panel=sut.document.querySelector('[data-stage-projection]')
+  assert.ok(panel)
+  assert.match(panel.textContent,/codex 3/)
+  assert.match(panel.textContent,en?/Risk of insufficient limits/:/Risco de limite insuficiente/)
+  const checkbox=sut.document.querySelector('input[name=approvedStage][value=quality]')
+  assert.ok(checkbox?.checked)
+  checkbox.checked=false
+  checkbox.dispatchEvent(new sut.dom.window.Event('change',{bubbles:true}))
+  assert.match(panel.textContent,/codex 2/)
+  assert.doesNotMatch(panel.textContent,en?/Risk of insufficient limits/:/Risco de limite insuficiente/)
+  assert.equal(sut.calls.some(call=>['task.approve-plan','task.budget'].includes(call.command)),false)
 })
 
 test('product improvements display recommendations and open existing activity evidence', async t => {
@@ -3137,6 +3481,82 @@ test('transferring displays the selected destination and sends its exact approva
   await sut.click('Aprovar e transferir')
   const input=sut.calls.find(item=>item.command==='proposal.transfer').input
   assert.equal(input.path,target.path);assert.equal(input.digest,'transfer-digest')
+})
+
+for(const locale of ['pt-BR','en'])test('one live progress line follows action, notice and removal in '+locale,async t=>{
+  const en=locale==='en'
+  const at=new Date().toISOString()
+  let progress={startedAt:at,lastAction:{kind:'command_execution',phase:'completed',file:'FirstFixture.js',at}}
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'task.progress':()=>({status:'running',stage:'execute',attempts:2,tokens:10,progress})
+  }})
+  Object.assign(sut.task,{status:'running',progress});sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click(en?'Open activity':'Abrir atividade')
+  const dialog=sut.document.querySelector('#dialog')
+  const line=dialog.querySelector('#live-task-progress')
+  const text=()=>dialog.querySelector('[data-next-action]').textContent
+  assert.equal(text().split('FirstFixture.js').length-1,1)
+  const draft=sut.document.createElement('textarea')
+  line.after(draft);draft.value='Keep this draft';draft.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  progress={...progress,lastAction:{...progress.lastAction,file:'SecondFixture.js'}}
+  await sut.timers[0]()
+  assert.doesNotMatch(text(),/FirstFixture/)
+  assert.equal(text().split('SecondFixture.js').length-1,1)
+  progress={...progress,providerNotice:'capacity'}
+  await sut.timers[0]()
+  assert.match(line.textContent,en?/insufficient capacity/:/falta de capacidade/)
+  assert.doesNotMatch(text(),/Waiting for the worker|Aguardando retorno do executor/)
+  progress=null
+  await sut.timers[0]()
+  assert.equal(line.textContent,'')
+  assert.doesNotMatch(text(),/SecondFixture|insufficient capacity|falta de capacidade/)
+  assert.equal(dialog.querySelectorAll('#live-task-progress').length,1)
+  assert.equal(draft.isConnected,true)
+  assert.equal(draft.value,'Keep this draft')
+})
+
+for(const locale of ['pt-BR','en'])for(const [stage,mode,budget] of [
+  ['execute','absent',undefined],
+  ['remediate','absent',{remediationEstimate:null}],
+  ['remediate','legacy',{remediationEstimate:{projectedAttempts:12}}],
+  ['remediate','modern',{remediationEstimate:{projectedAttempts:12},projection:{
+    rows:[{stage:'review',provider:'codex',conditional:false,sample:null}],used:{},rounds:1,countedTokens:10
+  }}]
+])test(stage+' approval progress keeps one translated file count with '+mode+' estimates in '+locale,async t=>{
+  const en=locale==='en'
+  let progress
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'task.inspect':()=>({task:sut.task,proposals:[sut.proposal],events:[],instructions:{source:'Fixture'},budget}),
+    'task.progress':()=>({status:'awaiting_changes_approval',stage,attempts:2,tokens:10,progress})
+  }})
+  sut.task.stage=stage
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks');await sut.click(en?'Review changes':'Revisar alterações')
+  const panel=sut.document.querySelector('#dialog [data-next-action]')
+  const line=panel.querySelector('#live-task-progress')
+  const draft=panel.querySelector('[name=proposalNote]')
+  draft.value='Keep this decision draft'
+  draft.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}))
+  const legacy=en?'Projected cumulative attempts':'Tentativas acumuladas previstas'
+  const assertProgress=files=>{
+    assert.equal(panel.querySelectorAll('#live-task-progress').length,1)
+    assert.equal(panel.textContent.split(legacy).length-1,mode==='legacy'?1:0)
+    assert.equal(panel.textContent.includes(legacy+' 12'),mode==='legacy')
+    const projection=panel.querySelector('[data-stage-projection]')
+    assert.equal(Boolean(projection),mode==='modern')
+    if(projection)assert.ok(projection.textContent.includes(en?'Cumulative attempts 3 /':'Tentativas acumuladas 3 /'))
+    assert.equal(draft.isConnected,true)
+    assert.equal(draft.value,'Keep this decision draft')
+    assert.equal(line.textContent,(en?'Diff ready for approval · ':'Diff pronto para aprovação · ')+files)
+    assert.equal(panel.textContent.match(/Diff ready for approval|Diff pronto para aprovação/g)?.length,1)
+  }
+  assertProgress(en?'1 file':'1 arquivo')
+  await sut.timers[0]()
+  assertProgress(en?'1 file':'1 arquivo')
+  progress={pendingFiles:2}
+  await sut.timers[0]()
+  assertProgress(en?'2 files':'2 arquivos')
+  assert.equal(sut.calls.some(call=>['proposal.decide','proposal.revise','task.budget','task.start','findings.select'].includes(call.command)),false)
 })
 
 test('running card and dialog distinguish an observed action from time awaiting the executor',async t=>{
@@ -3534,6 +3954,243 @@ test('a question opened from an exported finding waits for submission and displa
   await sut.click('Enviar pergunta ao Q&A')
   assert.deepEqual(sut.calls.find(item=>item.command==='review.ask-finding').input,{id:'reviewed',digest:'snapshot-report',finding:'payload',question:'Qual impacto?'})
   assert.match(panel.textContent,/Resposta contextual/)
+})
+
+for(const locale of ['pt-BR','en'])test('bound ownership holds require the current displayed scope in '+locale,async t=>{
+  const en=locale==='en'
+  const request=en?'Request changes':'Solicitar ajustes'
+  const approve=en?'Approve scope and correct':'Aprovar escopo e corrigir'
+  const message='Review the finding scope and file ownership before continuing.'
+  let digest='stale'
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'findings.scope-preview':()=>({digest,added:[],routes:{remediate:[{title:'Fix implementation',path:'file.txt'}],documentation:[{title:'Fix guide',path:'README.md'}]}}),
+    'findings.scope-approve':()=>({}),
+    'task.findings':()=>({})
+  }})
+  const findings=['file.txt','README.md'].map((path,index)=>({id:'f'+index,title:'Correct '+path,severity:'required',repairPaths:[path],evidence:[path]}))
+  Object.assign(sut.task,{stage:'quality',status:'awaiting_findings_decision',target:'workspace',autoConduct:true,delegateProposals:true,
+    automaticHold:message,automaticHoldContext:{kind:'finding_scope',digest:'bound-scope',message},
+    plan:{digest:'approved',approval:{digest:'approved'},paths:['file.txt','README.md'],documentation:{other:{paths:[]},openApi:{paths:[]}}},
+    results:[{stage:'quality',baseline:sut.task.baseline,result:{findings}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const open=()=>sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const dialog=sut.document.querySelector('dialog')
+  const decisions=()=>sut.calls.filter(call=>['findings.scope-approve','task.findings','findings.select'].includes(call.command))
+  await open()
+  await sut.click(request)
+  assert.deepEqual(sut.calls.find(call=>call.command==='findings.scope-preview').input,{taskId:'task',ids:['f0','f1']})
+  assert.match(dialog.querySelector('[data-action-error]').textContent,en?/scope changed/:/escopo da correção mudou/)
+  assert.equal(dialog.querySelector('[name=reason]'),null)
+  assert.deepEqual(decisions(),[])
+  digest='bound-scope'
+  await sut.click(request)
+  assert.match(dialog.textContent,/bound-scope/)
+  assert.match(dialog.textContent,/README\.md/)
+  assert.match(dialog.textContent,/file\.txt/)
+  dialog.close()
+  assert.deepEqual(decisions(),[])
+  await open()
+  await sut.click(request)
+  dialog.querySelector('[name=reason]').value='Confirm the displayed ownership'
+  await sut.click(approve)
+  assert.deepEqual(decisions(),[{command:'findings.scope-approve',input:{taskId:'task',ids:['f0','f1'],digest:'bound-scope',note:'Confirm the displayed ownership'}}])
+  dialog.close()
+  sut.task.automaticHold='Independent lint hold'
+  await open()
+  const previews=sut.calls.filter(call=>call.command==='findings.scope-preview').length
+  dialog.querySelector('[name=findingNote]').value='Review the implementation separately'
+  await sut.click(request)
+  assert.equal(sut.calls.filter(call=>call.command==='findings.scope-preview').length,previews)
+  assert.equal(decisions().at(-1).command,'task.findings')
+  assert.equal(sut.task.automaticHold,'Independent lint hold')
+})
+
+for(const locale of ['pt-BR','en'])test('ownership recovery keeps optional findings out of the held selection in '+locale,async t=>{
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'findings.scope-preview':()=>({digest:'required-only',routes:{documentation:[{title:'Correct guide',path:'README.md'}]},added:[]})
+  }})
+  const message='Review ownership'
+  const findings=[{id:'required',title:'Correct guide',severity:'required',repairPaths:['README.md'],evidence:['README.md']},
+    {id:'optional',title:'Consider alternatives',severity:'optional',repairPaths:['file.txt'],evidence:['file.txt']}]
+  Object.assign(sut.task,{stage:'review',status:'awaiting_findings_decision',target:'workspace',automaticHold:message,
+    automaticHoldContext:{kind:'finding_scope',digest:'required-only',message},
+    plan:{approval:{digest:'approved'},paths:['README.md','file.txt'],documentation:{other:{paths:[]}}},
+    results:[{stage:'review',result:{findings}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  await sut.click(locale==='en'?'Review required correction scope':'Revisar escopo dos ajustes obrigatórios')
+  assert.deepEqual(sut.calls.find(call=>call.command==='findings.scope-preview').input,{taskId:'task',ids:['required']})
+  assert.equal(sut.calls.some(call=>['findings.scope-approve','task.findings','findings.select'].includes(call.command)),false)
+})
+
+for(const stage of ['quality','review','done'])for(const [owner,path] of [['openApi','api.yaml'],['other','guide.md']])
+  test('external '+owner+' repairs use manual decisions at '+stage,async t=>{
+    const sut=await makeSut(t,{commands:{'task.findings':()=>({}),'findings.select':()=>({})}})
+    const findings=[{id:'mixed',rootCauseKey:'mixed',title:'Correct mixed files',severity:'required',
+      repairPaths:['implementation.md',path],evidence:['ci/fixture','implementation.md',path]},
+      {id:'separate',rootCauseKey:'separate',title:'Independent failure',severity:'required',
+        repairPaths:['implementation.md'],evidence:['ci/fixture','implementation.md']}]
+    const message='Previous review ownership hold'
+    Object.assign(sut.task,{stage,status:'awaiting_findings_decision',target:'workspace',autoConduct:true,delegateProposals:true,
+      automaticHold:message,automaticHoldContext:{kind:'finding_scope',digest:'previous',message},
+      plan:{approval:{digest:'approved'},paths:['implementation.md',path],documentation:{[owner]:{paths:[path]}}},
+      results:[{stage:'validation.failure',baseline:sut.task.baseline,result:{findings}}]})
+    sut.state.tasks=[sut.task]
+    await sut.navigate('tasks')
+    await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+    const dialog=sut.document.querySelector('dialog')
+    const decisions=()=>sut.calls.filter(call=>['task.findings','findings.select','findings.scope-preview','findings.scope-approve'].includes(call.command))
+    assert.deepEqual(decisions(),[])
+    dialog.querySelector('[name=findingNote]').value='Correct all approved files'
+    await sut.click('Solicitar ajustes')
+    assert.deepEqual(decisions(),[{command:'task.findings',input:{id:'task',decision:'remediate',note:'Correct all approved files'}}])
+    dialog.querySelector('input[type=checkbox][value=mixed]').checked=true
+    dialog.querySelector('[name=triage]').value='Correct only the mixed cause'
+    await sut.click('Aplicar decisão aos selecionados')
+    assert.deepEqual(decisions().slice(1),[{command:'findings.select',input:{taskId:'task',ids:['mixed'],decision:'remediate',note:'Correct only the mixed cause'}}])
+    sut.task.findingDecisions=[{baseline:sut.task.baseline,ids:['separate'],decision:'accept'}]
+    dialog.close()
+    await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+    assert.equal(dialog.querySelector('input[type=checkbox][value=separate]'),null)
+    dialog.querySelector('[name=findingNote]').value='Correct remaining files'
+    await sut.click('Solicitar ajustes')
+    assert.deepEqual(decisions().slice(2),[{command:'findings.select',input:{taskId:'task',ids:['mixed'],decision:'remediate',note:'Correct remaining files'}}])
+    assert.equal(sut.task.results.at(-1).result.findings.length,2)
+  })
+
+for(const decision of ['accept','false_positive','out_of_scope'])test('partial '+decision+' keeps history and submits only the remaining cause',async t=>{
+  const sut=await makeSut(t,{commands:{'findings.select':input=>{
+    if(input.decision===decision)sut.task.findingDecisions.push({...input,baseline:sut.task.baseline})
+    return sut.task
+  }}})
+  const findings=[
+    {id:'guide',rootCauseKey:'guide',title:'Correct guide',severity:'required',repairPaths:['README.md'],evidence:['README.md']},
+    {id:'api',rootCauseKey:'schema',title:'Correct schema',severity:'required',remediationSkill:'repo-openapi-docs',repairPaths:['api.yaml'],evidence:['api.yaml']},
+    {id:'api',rootCauseKey:'schema',title:'Correct schema example',severity:'required',remediationSkill:'repo-openapi-docs',repairPaths:['api.yaml'],evidence:['api.yaml']}
+  ]
+  Object.assign(sut.task,{stage:'quality',status:'awaiting_findings_decision',target:'workspace',
+    plan:{approval:{digest:'approved'},paths:['README.md','api.yaml'],documentation:{openApi:{paths:[]},other:{paths:[]}}},
+    findingDecisions:[{baseline:'previous',ids:['guide'],decision:'accept'},{baseline:sut.task.baseline,ids:['guide'],decision:'remediate'}],
+    results:[{stage:'quality',baseline:sut.task.baseline,result:{findings}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const dialog=sut.document.querySelector('dialog')
+  const schema=dialog.querySelector('input[type=checkbox][value=schema]')
+  assert.ok(schema)
+  schema.checked=true
+  schema.closest('details').querySelector('select').value=decision
+  dialog.querySelector('[name=triage]').value='Resolve the schema cause'
+  await sut.click('Aplicar decisão aos selecionados')
+  const selections=()=>sut.calls.filter(call=>call.command==='findings.select').map(call=>call.input)
+  assert.deepEqual(selections(),[{taskId:'task',ids:['api'],decision,note:'Resolve the schema cause'}])
+  assert.equal(dialog.querySelector('input[type=checkbox][value=schema]'),null)
+  assert.ok(dialog.querySelector('input[type=checkbox][value=guide]'))
+  assert.match(dialog.textContent,/Correct schema example/)
+  assert.equal([...dialog.querySelectorAll('button')].some(node=>node.textContent==='Corrigir documentação OpenAPI'),false)
+  dialog.querySelector('[name=findingNote]').value='Correct the remaining guide'
+  await sut.click('Solicitar ajustes')
+  assert.deepEqual(selections().at(-1),{taskId:'task',ids:['guide'],decision:'remediate',note:'Correct the remaining guide'})
+  assert.equal(sut.calls.some(call=>['task.findings','findings.scope-preview','findings.scope-approve'].includes(call.command)),false)
+  assert.equal(sut.task.results[0].result.findings.length,3)
+})
+
+test('partial triage uses a fresh scope digest for the remaining ownership mismatch',async t=>{
+  const sut=await makeSut(t,{commands:{
+    'findings.scope-preview':()=>({digest:'remaining-scope',added:[],routes:{openapi:[{title:'Correct schema',path:'api.yaml'}]}}),
+    'findings.scope-approve':()=>({})
+  }})
+  const findings=[{id:'guide',rootCauseKey:'guide',title:'Guide',severity:'required',repairPaths:['README.md'],evidence:['README.md']},
+    {id:'api',rootCauseKey:'schema',title:'Schema',severity:'required',remediationSkill:'repo-openapi-docs',repairPaths:['api.yaml'],evidence:['api.yaml']}]
+  Object.assign(sut.task,{stage:'review',status:'awaiting_findings_decision',target:'workspace',
+    automaticHold:'Review ownership',automaticHoldContext:{kind:'finding_scope',digest:'original-scope',message:'Review ownership'},
+    plan:{approval:{digest:'approved'},paths:['README.md','api.yaml'],documentation:{openApi:{paths:[]},other:{paths:[]}}},
+    findingDecisions:[{baseline:sut.task.baseline,ids:['guide'],decision:'accept'}],
+    results:[{stage:'review',baseline:sut.task.baseline,result:{findings}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const dialog=sut.document.querySelector('dialog')
+  const open=async()=>{
+    await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+    dialog.querySelector('[name=findingNote]').value='Correct the remaining schema'
+    await sut.click('Corrigir documentação OpenAPI')
+  }
+  await open()
+  assert.match(dialog.textContent,/remaining-scope/)
+  assert.deepEqual(sut.calls.find(call=>call.command==='findings.scope-preview').input,{taskId:'task',ids:['api']})
+  dialog.close()
+  assert.equal(sut.calls.some(call=>['task.findings','findings.select','findings.scope-approve'].includes(call.command)),false)
+  await open()
+  await sut.click('Aprovar escopo e corrigir')
+  assert.deepEqual(sut.calls.find(call=>call.command==='findings.scope-approve').input,
+    {taskId:'task',ids:['api'],digest:'remaining-scope',note:'Correct the remaining schema'})
+  assert.equal(sut.task.automaticHoldContext.digest,'original-scope')
+})
+
+test('a changed triage invalidates the displayed collective decision before submission',async t=>{
+  let operatorDigest='displayed'
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,operatorDigest,proposals:[],events:[],instructions:{source:'fixture',digest:'frozen'}})}})
+  const findings=['first','second'].map(id=>({id,rootCauseKey:id,title:id,severity:'required',repairPaths:['file.txt'],evidence:['file.txt']}))
+  Object.assign(sut.task,{stage:'quality',status:'awaiting_findings_decision',target:'workspace',
+    plan:{approval:{digest:'approved'},paths:['file.txt']},results:[{stage:'quality',baseline:sut.task.baseline,result:{findings}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const dialog=sut.document.querySelector('dialog')
+  dialog.querySelector('[name=findingNote]').value='Review the displayed causes'
+  sut.task.findingDecisions=[{baseline:sut.task.baseline,ids:['first'],decision:'out_of_scope'}]
+  operatorDigest='changed'
+  await sut.click('Solicitar ajustes')
+  assert.match(dialog.querySelector('[data-action-error]').textContent,/atividade mudou/i)
+  assert.equal(sut.calls.some(call=>['task.findings','findings.select','findings.scope-approve'].includes(call.command)),false)
+  assert.equal(dialog.querySelector('[name=findingNote]').value,'Review the displayed causes')
+})
+
+for(const reserved of [false,true])test('OpenAPI selection checks each approved path without a hold, fully reserved='+reserved,async t=>{
+  const paths=['owned.yaml','api.yaml']
+  let digest='initial-scope'
+  const sut=await makeSut(t,{commands:{
+    'findings.scope-preview':()=>({digest,added:[],routes:{openapi:paths.map(path=>({title:'Correct schema',path}))}}),
+    'findings.scope-approve':()=>({}),
+    'findings.select':()=>({})
+  }})
+  const findings=[{id:'api',title:'Correct schema',severity:'required',remediationSkill:'repo-openapi-docs',repairPaths:paths,evidence:paths},
+    {id:'code',title:'Correct implementation',severity:'required',remediationSkill:'repo-execute',repairPaths:['file.txt'],evidence:['file.txt']}]
+  Object.assign(sut.task,{stage:'quality',status:'awaiting_findings_decision',target:'workspace',
+    plan:{digest:'approved',approval:{digest:'approved'},paths:['file.txt',...paths],
+      documentation:{openApi:{status:'required',paths:reserved?paths:[paths[0]]},other:{paths:[]}}},
+    results:[{stage:'quality',baseline:sut.task.baseline,result:{findings}}]})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  const dialog=sut.document.querySelector('dialog')
+  const open=()=>sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const decisions=()=>sut.calls.filter(call=>['findings.scope-approve','task.findings','findings.select'].includes(call.command))
+  const selectApi=async()=>{
+    await open()
+    dialog.querySelector('[name=findingNote]').value='Correct the selected schema'
+    await sut.click('Corrigir documentação OpenAPI')
+  }
+  await selectApi()
+  if(reserved){
+    assert.equal(sut.calls.some(call=>call.command==='findings.scope-preview'),false)
+    assert.deepEqual(decisions(),[{command:'findings.select',input:{taskId:'task',ids:['api'],decision:'remediate',note:'Correct the selected schema'}}])
+    return
+  }
+  assert.deepEqual(sut.calls.find(call=>call.command==='findings.scope-preview').input,{taskId:'task',ids:['api']})
+  assert.match(dialog.textContent,/initial-scope/)
+  assert.match(dialog.textContent,/api\.yaml/)
+  assert.match(dialog.textContent,/owned\.yaml/)
+  dialog.close()
+  assert.deepEqual(decisions(),[])
+  digest='api-scope'
+  await selectApi()
+  assert.match(dialog.textContent,/api-scope/)
+  assert.doesNotMatch(dialog.textContent,/initial-scope/)
+  assert.equal(dialog.querySelector('[name=reason]').value,'Correct the selected schema')
+  await sut.click('Aprovar escopo e corrigir')
+  assert.deepEqual(decisions(),[{command:'findings.scope-approve',input:{taskId:'task',ids:['api'],digest:'api-scope',note:'Correct the selected schema'}}])
 })
 
 test('review scope approval uses the displayed digest for the selected findings',async t=>{

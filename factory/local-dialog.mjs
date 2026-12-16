@@ -33,11 +33,47 @@ async function command(command,input={}) {
   }
   const {origin,token} = JSON.parse(readFileSync(join(data,'session.json')))
   if(!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin)) throw Error()
-  const response = await fetch(origin+'/api/command',{method:'POST',redirect:'error',signal:AbortSignal.timeout(command==='verification.run'?1950000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000),
-    headers:{'Content-Type':'application/json','X-Engineer-Token':token},body:JSON.stringify({command,input})})
+  const response = await fetch(origin+'/api/command',{method:'POST',redirect:'error',signal:AbortSignal.timeout(command==='verification.run'?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000),
+    // A blocking native dialog can outlive the local server's idle connection.
+    headers:{'Content-Type':'application/json','X-Engineer-Token':token,Connection:'close'},body:JSON.stringify({command,input})})
   if (!response.ok) throw Error()
   return response.json()
 }
+export function providerDialog({mode,preview,locale,minutes},signal,launch=spawn) {
+  signal.throwIfAborted()
+  const tr = (pt,en)=>locale==='en'?en:pt
+  const resume = mode === 'resume'
+  const ordinary = tr('Enviar contexto uma vez','Send context once')
+  const extra = mode === 'offer' ? tr('Enviar e autorizar uma retomada','Send and allow one resume')
+    : resume ? tr('Revogar','Revoke') : null
+  const label = resume ? tr('Retomar Quality','Resume Quality') : ordinary
+  const notice = tr('O envio inclui objetivo, instruções, evidências, alterações e arquivos acessíveis na cópia exibida. Os limites são conferidos entre chamadas. Uma chamada em curso pode exceder o limite de tokens. O volume registrado não indica preço.',
+    'Sending includes the goal, instructions, evidence, changes and accessible files in the displayed checkout. Limits are checked between calls. A running call can exceed the token limit. Recorded volume does not indicate price.')
+  const scope = resume ? tr('Retomar agora a mesma etapa Quality após falha de capacidade, consumindo a autorização única. Cancelar encerra a autorização.',
+    'Resume the same Quality stage now after a capacity failure, consuming the one-time authorization. Cancelling ends authorization.')
+    : mode === 'offer' ? tr(`Opcional: após aprovação do plano e da delegação, permitir uma única retomada explícita de Quality nesta atividade durante ${minutes} minutos, nesta sessão, com a mesma conta local Codex, modelo, ambiente, entrada e limites. Sem repetição automática. Revogue no menu da atividade ou encerre o serviço.`,
+      `Optional: after plan and delegation approval, allow one explicit Quality resume for this activity for ${minutes} minutes in this session, with the same local Codex account, model, workspace, input and limits. No automatic retry. Revoke from the activity menu or stop the service.`) : ''
+  const args = ['/usr/bin/zenity','--title=Engineer Factory','--text-info','--width=900','--height=680',
+    '--ok-label='+label,'--cancel-label='+tr('Cancelar','Cancel'),...(extra?['--extra-button='+extra]:[])]
+  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
+    args.unshift('/usr/bin/systemd-run','--user','--quiet','--wait','--collect','--pipe','--property=RuntimeMaxSec=300')
+  return new Promise((resolve,reject)=>{
+    const child=launch(args[0],args.slice(1),{stdio:['pipe','pipe','ignore'],signal})
+    let output=''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data',chunk=>{output=(output+chunk).slice(0,256)})
+    child.once('error',reject)
+    child.stdin.once('error',reject)
+    child.once('close',code=>{
+      if (signal.aborted) return reject(new Closed())
+      if (code===1 && extra && output.trim()===extra) return resolve(resume?'revoke':'allow')
+      if (code===0 && !output.trim()) return resolve(resume?'resume':'send')
+      resolve('cancel')
+    })
+    child.stdin.end([notice,scope,JSON.stringify(preview,null,2)].filter(Boolean).join('\n\n'))
+  })
+}
+
 export function confirmDialog(label,packet,signal,launch=spawn){
   signal.throwIfAborted()
   const args=['/usr/bin/zenity','--title=Engineer Factory','--text-info','--width=900','--height=680','--checkbox='+label]

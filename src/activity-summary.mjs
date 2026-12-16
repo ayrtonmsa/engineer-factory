@@ -1,4 +1,3 @@
-import {stagePolicy} from './model-policy.mjs'
 import {reviewReport} from './review-report.mjs'
 import {budgetView} from './task-recovery.mjs'
 import {activityTiming} from './activity-progress.mjs'
@@ -15,20 +14,15 @@ export function activityLimits(profile, cap, rounds) {
 export function activitySummary(store,task,locale='pt-BR') {
   const {id,status,stage,projectId,profile,createdAt,updatedAt,limits,attempts}=task
   const budget=budgetView(task,store.stageUsageEvents(id))
-  const used=budget.callsByProvider || {}
-  const steps=budget.remediationEstimate?.stages ?? task.stages.slice(task.stageIndex + Number(status==='awaiting_plan_approval'))
+  const {projection}=budget
+  const used=projection.used
   const attemptsLeft=Math.max(0,limits.maxAttempts-attempts)
-  const projected={}
-  for(const stage of steps){
-    const {provider}=stagePolicy(task.project,stage,task.risk,{},task)
-    projected[provider]=(projected[provider]||0)+1
-  }
+  const projected=projection.calls
   const remaining={}
   if(limits.maxCallsPerProvider)for(const key of new Set([...Object.keys(used),...Object.keys(projected)])){
     remaining[key]=Math.max(0,limits.maxCallsPerProvider-(used[key]||0))
   }
-  const warning=budget.exhausted || steps.length>attemptsLeft ||
-    Object.entries(projected).some(([key,count])=>count>remaining[key])
+  const warning=budget.exhausted || projection.warning
   const pull=task.reviewProvenance?.pullUrl
   const pr=pull?.match(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d+)\/?$/)?.[1]
   const history=store.timingEvents(id)
@@ -47,7 +41,7 @@ export function activitySummary(store,task,locale='pt-BR') {
     ...(pr && {pr:Number(pr),head:task.reviewProvenance.headSha}),
     lastEvent:history.at(-1)?.type, ...(report && {report:{complete:report.complete,verdict:report.verdict}}),
     next,reason,assistedConduct:!!task.assistedConduct,autoConduct:!!task.autoConduct,revision,
-    budget:{used,remaining,projected,attemptsLeft,roundsLeft:limits.maxRemediationRounds-task.remediationRounds,
+    budget:{used,remaining,projected,projection,attemptsLeft,roundsLeft:limits.maxRemediationRounds-task.remediationRounds,
       tokens:budget.usage.budgetTokens,tokenLimit:limits.tokens,warning:!done && warning},
     elapsedSeconds:Math.max(0,Math.round((Date.parse(updatedAt)-Date.parse(createdAt))/1000)),
     modelSeconds:budget.usage.stages.reduce((n,s)=>n+(s.seconds||0),0),

@@ -499,11 +499,15 @@ async function dependencyCheckoutSut(t){
 async function automaticDependencySut(t){
   const sut=await dependencyCheckoutSut(t),{app,target}=sut
   const task=await app.command('task.integrate',{id:target.id,note:'Record reviewed prerequisite integration'})
-  const finding={id:'required-fix',rootCauseKey:'fixture-fix',severity:'required',disposition:'must_fix_in_scope',repairPaths:['file.txt']}
+  const finding={id:'required-fix',rootCauseKey:'fixture-fix',title:'Correct the dependent fixture',severity:'required',disposition:'must_fix_in_scope',repairPaths:['file.txt']}
+  const none={status:'not_applicable',reason:'No documentation change',paths:[],targets:[],evidence:['file.txt']}
+  const plan={paths:['file.txt'],baseline:task.baseline,externalArtifacts:[],documentation:{openApi:{...none},other:{...none}},
+    instructionDigest:app.store.get('snapshots',task.snapshotId).digest}
+  const planDigest=digest(plan)
   Object.assign(task,{status:'awaiting_findings_decision',stage:'quality',stageIndex:task.stages.indexOf('quality'),
-    plan:{paths:['file.txt'],digest:'approved-plan',approval:{digest:'approved-plan'}},
+    plan:{...plan,digest:planDigest,approval:{digest:planDigest,note:'Approve the dependent fixture plan'}},
     autoConduct:true,delegateProposals:true,delegateLintFixes:true,remediationRounds:0,findingDecisions:[],
-    results:[{stage:'quality',result:{findings:[finding]}}]})
+    results:[{stage:'quality',baseline:task.baseline,result:{findings:[finding]}}]})
   task.limits.maxRemediationRounds=2
   app.store.put('tasks',task)
   return {...sut,task,finding}

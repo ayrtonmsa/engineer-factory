@@ -187,6 +187,79 @@ test('GitHub selection requires local confirmation and the displayed account dig
   }
 })
 
+test('the native provider window separates send, scoped consent, resume and cancellation',async t=>{
+  makeSut(t)
+  const {providerDialog}=await import('../factory/local-dialog.mjs')
+  const {EventEmitter}=await import('node:events')
+  const {PassThrough}=await import('node:stream')
+  for(const locale of ['pt-BR','en'])for(const [mode,choice] of [
+    ['ordinary','send'],['ordinary','cancel'],['offer','send'],['offer','allow'],
+    ['offer','cancel'],['resume','resume'],['resume','revoke'],['resume','cancel'],
+  ]){
+    const en=locale==='en'
+    const label=mode==='resume' ? (en?'Resume Quality':'Retomar Quality') : (en?'Send context once':'Enviar contexto uma vez')
+    const extraLabel=mode==='offer' ? (en?'Send and allow one resume':'Enviar e autorizar uma retomada')
+      : mode==='resume' ? (en?'Revoke':'Revogar') : null
+    const signal=new AbortController()
+    let launches=0,body=''
+    const result=await providerDialog({mode,locale,minutes:30,preview:{startDigest:'displayed'}},signal.signal,(_,args)=>{
+      launches++
+      const child=new EventEmitter()
+      child.stdin=new PassThrough();child.stdout=new PassThrough()
+      child.stdin.on('data',chunk=>{body+=chunk})
+      assert.ok(args.includes('--ok-label='+label))
+      assert.ok(args.includes('--cancel-label='+(en?'Cancel':'Cancelar')))
+      assert.deepEqual(args.filter(arg=>arg.startsWith('--extra-button=')),extraLabel?['--extra-button='+extraLabel]:[])
+      queueMicrotask(()=>{
+        if(['allow','revoke'].includes(choice))child.stdout.write(extraLabel+'\n')
+        child.emit('close',['send','resume'].includes(choice)?0:1)
+      })
+      return child
+    })
+    assert.equal(result,choice)
+    assert.equal(launches,1)
+    assert.match(body,/displayed/)
+    assert.match(body,en?/Sending includes the goal/:/O envio inclui objetivo/)
+    if(mode==='offer'){
+      assert.match(body,en?/one explicit Quality resume.*30 minutes/:/uma única retomada explícita de Quality.*30 minutos/)
+      assert.match(body,en?/No automatic retry\. Revoke/:/Sem repetição automática\. Revogue/)
+    }
+    if(mode==='resume')assert.match(body,en?/Cancelling ends authorization/:/Cancelar encerra a autorização/)
+    if(mode==='ordinary')assert.doesNotMatch(body,/Quality|Optional:|Opcional:/)
+  }
+})
+
+test('local decisions close idle connections and never retry an ambiguous POST',async t=>{
+  const {root}=makeSut(t)
+  const previous=process.env.ENGINEER_FACTORY_DATA
+  process.env.ENGINEER_FACTORY_DATA=root
+  t.after(()=>{if(previous===undefined)delete process.env.ENGINEER_FACTORY_DATA;else process.env.ENGINEER_FACTORY_DATA=previous})
+  const session={origin:'http://127.0.0.1:4338',token:'synthetic-local-session'}
+  writeFileSync(join(root,'session.json'),JSON.stringify(session))
+  const {command}=await import('../factory/local-dialog.mjs?synthetic-connection-test')
+  let elapsed=0
+  const requests=[]
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    assert.equal(url,session.origin+'/api/command')
+    assert.equal(options.method,'POST')
+    assert.equal(options.redirect,'error')
+    assert.equal(options.headers.Connection,'close')
+    assert.equal(options.headers['X-Engineer-Token'],session.token)
+    assert.ok(options.signal instanceof AbortSignal)
+    const body=JSON.parse(options.body)
+    requests.push({command:body.command,elapsed})
+    if(body.command==='task.approve-plan')throw new Error('Response unavailable')
+    return {ok:true,json:async()=>({status:'awaiting_plan_approval'})}
+  })
+  await command('task.inspect',{id:'fixture'})
+  elapsed+=60000
+  await assert.rejects(command('task.approve-plan',{id:'fixture',digest:'displayed',note:'Confirmed'}),/Response unavailable/)
+  assert.deepEqual(requests,[{command:'task.inspect',elapsed:0},{command:'task.approve-plan',elapsed:60000}])
+  writeFileSync(join(root,'session.json'),JSON.stringify({...session,origin:'https://example.invalid'}))
+  await assert.rejects(command('task.inspect'))
+  assert.equal(requests.length,2)
+})
+
 test('a cancelled asynchronous confirmation cannot return a late approval',async()=>{
   const {confirmDialog}=await import('../factory/local-dialog.mjs')
   const {EventEmitter}=await import('node:events')

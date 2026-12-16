@@ -1,5 +1,11 @@
 # Engineer Factory changelog
 
+## 0.2.0-alpha.5 · Local preview
+
+- With prior local authorization, explicitly resume Quality once after an eligible Codex capacity failure. The Factory rechecks the approved context, account, client version and execution limits.
+- Consolidate review findings only when variants share the same verified cause and correction. Keep independent findings separate.
+- Reuse simplification and documentation assessments for eligible, verified indentation-only corrections to an internal file, optionally with its adjacent test. Configured reviews still run.
+
 ## 0.2.0-alpha.4 · Local preview
 
 - Guide account setup, project discovery and instruction selection. Reuse pending Jira authorization and report import blockers without exposing credentials.

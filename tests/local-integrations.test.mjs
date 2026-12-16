@@ -141,6 +141,46 @@ test('Jira detection distinguishes OAuth from reusable environment references an
   await assert.rejects(()=>sut.local.jiraSelection({digest:result.digest,candidateId:selected.id}),/mudou/)
 })
 
+test('consent requires a stable selected account and never substitutes the access token',async t=>{
+  const {local,auth}=makeSut(t)
+  assert.equal(local.consentIdentity(),null)
+  const select=async()=>{
+    const preview=await local.inspectCodex()
+    await local.select({service:'codex',mode:'local',digest:preview.digest})
+  }
+  await select()
+  const identity=local.consentIdentity()
+  assert.match(identity,/^[a-f0-9]{64}$/)
+  writeFileSync(auth,JSON.stringify({tokens:{access_token:'refreshed',account_id:'account-one'}}))
+  assert.equal(local.consentIdentity(),identity)
+  writeFileSync(auth,JSON.stringify({tokens:{access_token:'refreshed',account_id:'account-two'}}))
+  assert.equal(local.consentIdentity(),null)
+  writeFileSync(auth,JSON.stringify({tokens:{access_token:'refreshed'}}))
+  await select()
+  assert.equal(local.consentIdentity(),null)
+})
+
+for(const variant of ['terminal','notice','partial','generic','timeout'])test('Codex capacity proof requires a clean terminal event: '+variant,async t=>{
+  const sut=makeSut(t)
+  const preview=await sut.local.inspectCodex()
+  await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
+  const message='Selected model is at capacity'
+  const model=new Model(sut.store.root,sut.local,()=>({startThread:()=>({runStreamed:async()=>({events:(async function*(){
+    yield {type:'thread.started',thread_id:'synthetic'}
+    if(variant==='notice')yield {type:'item.completed',item:{type:'error',message}}
+    if(variant==='partial')yield {type:'item.started',item:{type:'reasoning'}}
+    if(variant==='generic')throw new Error(message)
+    yield {type:'turn.failed',error:{message:variant==='timeout'?'Request timeout':message}}
+  })()})})}))
+  let proof,dispatches=0
+  await assert.rejects(model.run({project:{model:'gpt-5'},cwd:'/fixture',prompt:'Synthetic',
+    localAttempt:{beforeSend:()=>dispatches++,capacity:error=>{proof=error}}}),error=>{
+    assert.equal(proof===error,variant==='terminal')
+    return true
+  })
+  assert.equal(dispatches,1)
+})
+
 test('local Codex execution retains read-only controls and removes its temporary auth session on success or failure',async t=>{
   const sut=makeSut(t),preview=await sut.local.inspect();await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
   let failure=false

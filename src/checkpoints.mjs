@@ -30,6 +30,25 @@ export function identifyFindings(task, result) {
     finding.id = digest([task.stage, task.baseline, task.results.length, finding.rootCauseKey])
   }
 }
+export function disposedFindingIds(task) {
+  return new Set((task.findingDecisions || [])
+    .filter(item => item.baseline === task.baseline && item.decision !== 'remediate')
+    .flatMap(item => item.ids || []))
+}
+
+export function planApprovalStage(task) {
+  if (task.stage === 'plan') return true
+  const analysis = task.featureAnalysis
+  const kept = task.splitDecisions?.at(-1)
+  return task.stage === 'feature-decompose' && task.splitReturn === null &&
+    task.stages?.[task.stageIndex] === task.stage && task.stages[task.stageIndex - 1] === 'plan' &&
+    task.splitChecks?.some(check => check.kind === task.stage && check.baseline === task.baseline) &&
+    analysis?.kind === task.stage && analysis.baseline === task.baseline &&
+    analysis.instructionDigest === task.plan?.instructionDigest && analysis.openQuestions?.length === 0 &&
+    (analysis.decision === 'keep_together' || (analysis.decision === 'split' &&
+      kept?.decision === 'keep_together' && kept.digest === digest(analysis)))
+}
+
 export class Checkpoints {
   constructor(store, workflows, model) { this.store = store; this.workflows = workflows; this.model = model; this.active = new Map() }
   task(key) {
@@ -215,14 +234,18 @@ export class Checkpoints {
     const task = this.task(input.taskId)
     assert(task.status === 'awaiting_findings_decision' && input.note?.trim() && Array.isArray(input.ids) && input.ids.length, 'Select current findings and record the decision.')
     const findings = task.results.at(-1).result.findings
+    const disposed = disposedFindingIds(task)
+    assert(!input.ids.some(id => disposed.has(id)), 'A selected finding has already been decided.')
     const selected = findings.filter(item => input.ids.includes(item.id))
     const roots = new Set(selected.map(item=>item.rootCauseKey))
     assert(findings.filter(item=>roots.has(item.rootCauseKey)).every(item=>input.ids.includes(item.id)), 'Select every finding in the same root-cause cluster.')
-    assert(selected.length === new Set(input.ids).size && ['remediate','accept','out_of_scope','false_positive'].includes(input.decision), 'Invalid finding selection or decision.')
+    const selectedIds = new Set(selected.map(item => item.id))
+    assert(input.ids.every(id => typeof id === 'string' && id && selectedIds.has(id)) &&
+      ['remediate','accept','out_of_scope','false_positive'].includes(input.decision), 'Invalid finding selection or decision.')
     if (input.decision === 'remediate') return this.workflows.findings(task.id, 'remediate', input.note, selected)
     task.findingDecisions ||= []
     task.findingDecisions.push({ ids: selected.map(item => item.id), rootCauses: selected.map(item => item.rootCauseKey), decision: input.decision, note: input.note, baseline: task.baseline, at: now() })
-    const disposed = new Set(task.findingDecisions.filter(item => item.baseline === task.baseline && item.decision !== 'remediate').flatMap(item => item.ids))
+    for (const id of selectedIds) disposed.add(id)
     if (findings.filter(item => item.severity === 'required').every(item => disposed.has(item.id))) { if (task.stage === 'simplify') task.simplificationDecision = task.results.length;if(task.profile==='review-fix'&&task.stageIndex===0)task.initialReviewDecision='accept'; this.workflows.next(task) }
     this.workflows.save(task, 'findings_triaged'); this.workflows.pump(); return task
   }

@@ -1,6 +1,7 @@
 import {configureDaily,dailyBudget,exhausted} from './daily-stage-budget.mjs'
 import {activityReplay,restoreActivity} from './activity-replay.mjs'
 import { factoryLocale, normalizeLocale, proseLanguage, validateLocale } from './locale.mjs'
+import { localProviderConsent } from './local-provider-consent.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { builtInCustomStages, customActivityFromSkill, validateCustomActivities, validateCustomActivity } from './custom-activities.mjs'
 import { isDeepStrictEqual } from 'node:util'
@@ -24,7 +25,7 @@ import { ProjectSetup } from './project-setup.mjs'
 import { SplitWorkflows } from './split-workflows.mjs'
 import { DeliveryPlanning } from './delivery-planning.mjs'
 import { taskUsage,usageDistribution } from './usage.mjs'
-import { canReuseDocumentationAssessment, TaskRecovery, budgetView, remediationEstimate } from './task-recovery.mjs'
+import { canReuseDocumentationAssessment, TaskRecovery, budgetView } from './task-recovery.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { handoffSummary, reviewReport, recordReviewResponse } from './review-report.mjs'
 import { organizeTask } from './task-organization.mjs'
@@ -37,7 +38,7 @@ import { providerRuntimes } from './provider-runtimes.mjs'
 import { modelPreview, stagePolicy } from './model-policy.mjs'
 import { PullRequests } from './pull-requests.mjs'
 import { GitDelivery } from './git-delivery.mjs'
-import { Checkpoints } from './checkpoints.mjs'
+import { Checkpoints, planApprovalStage } from './checkpoints.mjs'
 import { Artifacts } from './artifacts.mjs'
 import { imagePaths, skillCatalog } from './inputs.mjs'
 import { existsSync, mkdirSync } from 'node:fs'
@@ -59,7 +60,7 @@ import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
 import { assert, id, now, digest, workspaceDigest } from './files.mjs'
 
-export function application({ root, origin, model, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
+export function application({ root, origin, model, providerDialog, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
   const store = new Store(root)
   const dashboard = new DashboardCache()
   const dashboardBaselines = new Map()
@@ -138,6 +139,14 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
     }
   }
   const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
+  const consent = providerDialog && localProviderConsent({
+    store,workflows,dialog:providerDialog,account:()=>local.consentIdentity(),
+    async probeVersion(signal) {
+      const [client] = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal,required:['codex']})
+      return client?.status === 'ready' && client.version?.trim() ? client.version : null
+    },
+  })
+  workflows.providerConsent = consent
   const workspaceDependencies = workflows.workspaceDependencies
   const mergeValidation = new MergeValidation(store,workflows)
   function completedReceiptFor(task) {
@@ -307,7 +316,23 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   }
   const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
     [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
-  async function command(name, input = {}, policyDigest) {
+  async function command(name, input = {}, policyDigest, requestSignal, authorizeStart) {
+    if (name === 'task.local-revoke' || name === 'task.local-start') {
+      const starting = name === 'task.local-start'
+      const keys = starting ? ['id','projectId','startDigest'] : ['id','projectId']
+      assert(consent && input && typeof input === 'object' && !Array.isArray(input) &&
+        Object.keys(input).length === keys.length && keys.every(key=>typeof input[key] === 'string' && input[key]),
+        'Invalid local decision request.')
+      const task = store.get('tasks',input.id)
+      assert(task.projectId === input.projectId && task.profile === 'feature' && task.target === 'workspace',
+        'Select a feature in this project.')
+      if (!starting) { consent.revoke(task.id); return {revoked:true} }
+      assert(!workspaceDependencies.checks.has(task.id),'Workspace validation is active. Review the activity again.')
+      const selection = {id:task.id,projectId:task.projectId,reviewDelegation:true}
+      return consent.decide(input,requestSignal,
+        async signal=>({preview:await command('task.start-preview',selection,undefined,signal),locale:settings.locale}),
+        (signal,authorize)=>command('task.start',{...selection,startDigest:input.startDigest},undefined,signal,authorize))
+    }
     if (name === 'task.search-goals') {
       assert(input && typeof input === 'object' && !Array.isArray(input) &&
         Object.keys(input).length === 2 && Object.hasOwn(input, 'projectId') && Object.hasOwn(input, 'query'),
@@ -317,7 +342,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         'Provide a nonempty search query of at most 200 UTF-16 code units.')
     }
     if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
-    let affectedTask = input.taskId || input.id
+    let affectedTask = name === 'task.stop' ? input.id : input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : ['pr.publish','pr.reconcile'].includes(name) ? 'pull-requests' : null
     const related = name === 'git.publish-plan' ? store.get('deliveries',input.deliveryId)
       : name === 'pr.plan' ? store.get('publications',input.publicationId)
@@ -332,11 +357,22 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       if (name !== 'task.stop') {
         if(name.startsWith('split.'))workflows.assertRuntime(current)
         assert(!workflows.instructionStatus(current).changed, 'Instructions changed. Review a new activity.')
-        assert(name==='task.answer' || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
+        const revisedPlan = name === 'task.approve-plan' && current.target === 'workspace' &&
+          current.status === 'awaiting_plan_approval' && planApprovalStage(current) &&
+          current.planRevisions?.some(revision => revision.plan?.approval) && !current.plan?.approval &&
+          current.plan?.digest === input.digest && current.plan?.baseline === current.baseline &&
+          current.plan?.instructionDigest === store.get('snapshots',current.snapshotId).digest &&
+          !current.questions?.length && !input.conduct && !input.runnerChange && !input.activityModel &&
+          input.selectedStages === undefined && input.useRecommended === undefined &&
+          input.lintBeforeReview === undefined && input.testBeforeReview === undefined
+        assert(name==='task.answer' || revisedPlan || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
       }
       if (name === 'task.approve-plan') {
         const {digest:recorded,...plan} = current.plan || {}
         assert(digest(plan) === recorded, 'Plan contents changed.')
+        if (current.planRevisions?.some(revision => revision.plan?.approval)) {
+          assert(planApprovalStage(current), 'Review the current revised plan and instructions.')
+        }
       }
     }
     const isReadCommand = ['activity.wait','overview','factory.selection','factory.activities','factory.runtimes','task.inspect','task.progress','task.replay','task.search-goals','task.report','task.review-html',
@@ -624,6 +660,10 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         const task = store.get('tasks',input.id)
         workflows.assertRuntime(task)
         assert(!workflows.active.has(task.id) && !workspaceDependencies.approvals.has(task.id),'Wait until the activity or installation stops.')
+        consent?.assertIdle(task.id)
+        if (consent && task.status === 'failed' && task.stage === 'quality') {
+          assert(!workspaceDependencies.checks.has(task.id),'Workspace validation is active. Review the activity again.')
+        }
         return (await workspaceDependencies.check(task,{useCurrentRecipes:true})).report
       }
       case 'task.install-preview': {
@@ -951,7 +991,7 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       }
       case 'project.readiness': return { ...projectReadiness(store.get('projects', input.id), true), connections: local.connectionStatus(), connectors: store.list('connectors').map(item=>({name:item.name,kind:item.kind,connection:item.connection})) }
       case 'project.diagnose': return diagnose(store.get('projects', input.id))
-      case 'product.improvements': return productImprovements(store)
+      case 'product.improvements': return productImprovements(store,settings.locale)
       case 'project.metrics': return improvementMetrics(store, input.id)
       case 'workspace.create': return projects.workspace(input.projectId, input.revision)
       case 'source.import': {
@@ -1016,7 +1056,9 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
       case 'task.start-preview':
       case 'task.start': {
         const legacyReview = name === 'task.review-preview' || Object.hasOwn(input,'reviewDigest')
-        if (name === 'task.start' && !legacyReview && !Object.hasOwn(input,'startDigest')) return workflows.enqueue(input.id)
+        if (name === 'task.start' && !legacyReview && !Object.hasOwn(input,'startDigest')) {
+          return workflows.enqueue(input.id,false,consent?.ordinaryStart)
+        }
         const task = store.get('tasks',input.id)
         const review = task.profile === 'code-review' && task.target === 'read'
         if (legacyReview) assert(review && task.status === 'draft', 'Select a draft read-only review.')
@@ -1033,30 +1075,53 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
         assert(stages.length && stages.every(item => ['codex','claude','gemini'].includes(item?.provider)),
           'Desktop activities require subscription providers.')
         const daily=dailyBudget(store)
+        const budgetSelection = record => record.limit === null ? {} : {dailyStageCalls:record}
+        const selectedBudget = budgetSelection(daily)
+        const budgetUnchanged = () => digest(budgetSelection(dailyBudget(store))) === digest(selectedBudget)
         const selection = {id:task.id,projectId:task.projectId,goal:task.goal,repository:task.cwd,revision:task.baseSha,
-          ...(daily.limit!==null && {dailyStageCalls:daily}),
+          ...selectedBudget,
           baseline:task.baseline,instructionDigest:instructions.digest,stages,
           ...(!legacyReview && {profile:task.profile,status:task.status,sourceLinks:task.source?.items?.map(item=>item.url),
             comparisonBase:task.reviewProvenance?.baseSha,reviewHead:task.reviewProvenance?.headSha,branch:task.branch,attempts:task.attempts,
             lintBeforeReview:Boolean(task.lintBeforeReview),testBeforeReview:Boolean(task.testBeforeReview),limits:task.limits,stateDigest:digest(task),conduct:task.requestedConduct||'manual',delegation:{automatic:!!task.autoConduct,assisted:!!task.assistedConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes}})}
         const key = legacyReview ? 'reviewDigest' : 'startDigest'
         const expected = digest(selection)
-        if (name === 'task.start') assert(input[key] === expected, 'Review selection changed. Confirm the updated preview.')
-        const providers = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,required:stages.map(item=>item.provider)})
+        if (name === 'task.start') {
+          assert(input[key] === expected, 'Review selection changed. Confirm the updated preview.')
+          if (!authorizeStart) consent?.assertIdle(task.id)
+        }
+        requestSignal?.throwIfAborted()
+        const unavailable = name === 'task.start-preview' && !legacyReview && task.profile === 'feature'
+          ? consent?.watchPreview(task) : undefined
+        const providers = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal:requestSignal,required:stages.map(item=>item.provider)})
+        requestSignal?.throwIfAborted()
         const blocked = stages.filter(item=>!providers.some(entry=>entry.provider===item.provider && entry.status==='ready'))
           .map(({stage,provider})=>{
             const {reason,resetsAt}=providers.find(entry=>entry.provider===provider) || {}
             return {stage,provider,reason,...(resetsAt && {resetsAt})}
           })
         if(exhausted(daily))blocked.push({stage:stages[0].stage,provider:stages[0].provider,reason:'daily_stage_calls'})
-        if (name !== 'task.start') return {selection,[key]:expected,blocked}
+        const localVersion = providers.find(item=>item.provider==='codex')?.version || null
+        if (name !== 'task.start') {
+          if (blocked.length && unavailable && budgetUnchanged()) unavailable()
+          return {selection,[key]:expected,blocked,...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
+        }
         assert(!blocked.length, 'Review provider unavailable. Check login and quota.')
         const current = store.get('tasks',task.id)
         assert(digest(current) === digest(task) && workspaceDigest(task.cwd) === task.baseline &&
           !workflows.instructionStatus(current).changed, 'Review input changed. Create a new draft.')
-        return workflows.enqueue(task.id)
+        requestSignal?.throwIfAborted()
+        if (authorizeStart) {
+          assert(budgetUnchanged(), 'Daily budget changed. Review again.')
+          return workflows.enqueue(task.id,false,latest=>authorizeStart(latest,localVersion))
+        }
+        return workflows.enqueue(task.id,false,consent?.ordinaryStart)
       }
-      case 'task.stop': return mergeValidation.active.has(input.id) ? mergeValidation.stop(input.id) : workflows.stop(input.id)
+      case 'task.stop': {
+        const stopped = mergeValidation.active.has(input.id) ? mergeValidation.stop(input.id) : workflows.stop(input.id)
+        consent?.revoke(input.id)
+        return stopped
+      }
       case 'task.search-goals': {
         const { projectId } = input
         assert(existsSync(store.path('projects', projectId)) && store.get('projects', projectId).id === projectId,
@@ -1097,7 +1162,10 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
           progress = progressFor(task)
           if (task.status === 'awaiting_findings_decision') checkpoint = {findings:task.results.at(-1).result.findings.map(({id,title,severity,rootCauseKey}) => ({id,title,severity,rootCauseKey}))}
         }
-        return { lintBeforeReview:task.lintBeforeReview,activityRevision:updates.current(task.id), status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:remediationEstimate(task), progress, lastEvent,
+        const budget = ['awaiting_plan_approval','awaiting_findings_decision','awaiting_changes_approval'].includes(task.status)
+          ? budgetView(task,store.stageUsageEvents(task.id)) : null
+        return { lintBeforeReview:task.lintBeforeReview,activityRevision:updates.current(task.id), status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:budget?.remediationEstimate ?? null,
+          ...(budget && {projection:budget.projection}), progress, lastEvent,
           ...(task.workspaceValidation ? {workspaceValidation:task.workspaceValidation,workspaceInstall:task.workspaceInstall ?? null} : {}) }
       }
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
@@ -1235,5 +1303,5 @@ export function application({ root, origin, model, notifyDesktop = sendDesktopAl
   for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
   return { store, projects, workflows, connectors, command, publisher:repository=>local.publisher(repository),
     isIdle: () => connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
-    close: () => { updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+    close: () => { consent?.close(); updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
 }

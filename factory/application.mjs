@@ -26,7 +26,7 @@ export function factoryApplication(options){
     if(item.status==='running')app.store.put('factory-reviews',{...item,status:'interrupted',finishedAt:now()})
   }
   return {...app,pollAutomation:automation.poll,isIdle:()=>!automation.busy()&&!jobs.size&&app.isIdle(),close(){automation.close();previews.close();for(const c of jobs.values())c.abort();app.close()},
-    async command(name,input={}){
+    async command(name,input={},requestSignal){
       if(['automation.sites','automation.reconcile','automation.preview','automation.enable','automation.disable','automation.status','automation.tick'].includes(name))return automation.command(name,input)
       if(name==='factory.upgrade-status')return {idle:!automation.busy() && !jobs.size && app.isIdle() &&
         !app.store.list('jira-policies').some(row=>row.enabled)}
@@ -169,6 +169,6 @@ export function factoryApplication(options){
         assert(run.status==='awaiting_human_review'&&input.digest===digest(run.results),'O relatório mudou.')
         run.status='completed';run.decision={digest:input.digest,at:now()};return app.store.put('factory-reviews',run)
       }
-      return app.command(name,input)
+      return app.command(name,input,undefined,requestSignal)
     }}
 }
