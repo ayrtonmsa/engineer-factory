@@ -34,7 +34,19 @@ test('daily checks are opt-in and accept only newer stable releases for the requ
     assert.equal(init.redirect,'manual')
     return Response.json(release)
   }),selected)
-  assert.equal(makeSut(t,'arm64').selected.arch,'arm64')
+  for(const arch of ['amd64','arm64']){
+    const fixture=makeSut(t,arch)
+    for(const installed of ['0.1.4','0.2.0-alpha.5']){
+      const update=selectRelease(fixture.release,installed,arch)
+      assert.equal(update.version,'0.2.0')
+      assert.equal(update.arch,arch)
+      assert.equal(update.name,`engineer-factory_0.2.0_${arch}.deb`)
+      assert.equal(update.sha,fixture.asset.digest.slice(7))
+      assert.equal(update.url,fixture.asset.browser_download_url)
+    }
+    for(const installed of ['0.2.0','0.2.1','0.3.0-alpha.1'])assert.equal(selectRelease(fixture.release,installed,arch),null)
+    assert.throws(()=>selectRelease(fixture.release,'0.1.4',arch==='amd64'?'arm64':'amd64'))
+  }
 })
 
 test('ambiguous metadata, missing hashes, mismatched origins and bad redirects are rejected',async t=>{

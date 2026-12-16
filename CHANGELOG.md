@@ -1,5 +1,13 @@
 # Engineer Factory changelog
 
+## [0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0) · Stable
+
+- Set the stable distribution version to 0.2.0 based on 0.2.0-alpha.5. Release requirements include final package validation, an independent comparison of the release and reviewed trees, and a separate audit of the release revision and its full reachable history.
+- Extend the shared installer and updater preview to native Ubuntu Desktop 24.04 and newer, including 26.04, on amd64 and arm64. Keep the guided Windows guest on Ubuntu-24.04 and retain the existing AppArmor scope.
+- Support stable and alpha versions in distribution checks and Windows and macOS package metadata. Preserve checksum, receipt and human approval requirements.
+- Use `engineer-factory_0.2.0_amd64.deb` or `engineer-factory_0.2.0_arm64.deb` for the matching Ubuntu architecture and verify it against `SHA256SUMS`. `Factory.exe` for Windows and `Factory.zip` for macOS remain optional experimental host assistants.
+- Document the [first manual upgrade](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu) for older clients that require Ubuntu 24.04. Keep a verified private backup and review the dependency preview before installation.
+
 ## 0.2.0-alpha.5 · Local preview
 
 - With prior local authorization, explicitly resume Quality once after an eligible Codex capacity failure. The Factory rechecks the approved context, account, client version and execution limits.

@@ -9,9 +9,22 @@ deb=$(realpath "$1")
 output=$(realpath -m "$3")
 [[ $output == *.exe && ! -e $output && ! -L $output ]] || fail 'Choose a new .exe path.'
 cd "$(dirname "$0")/../.."
-version=$(node -p 'require("./package.json").version')
-[[ $version =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-alpha\.([0-9]+)$ ]] || fail 'Expected an alpha version.'
-fileVersion=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.${BASH_REMATCH[4]}
+version=$(node -e '
+  const version = require("./package.json").version
+  const number = "(?:0|[1-9][0-9]{0,4})"
+  const pattern = new RegExp(String.raw`^${number}\.${number}\.${number}(?:-alpha\.${number})?$`)
+  if (typeof version !== "string" || !pattern.test(version) || /[\r\n]/.test(version)) process.exit(1)
+  process.stdout.write(version)
+') || fail 'Expected a stable or alpha version.'
+release=${version%%-*}
+build=65535
+if [[ $version == *-alpha.* ]]; then
+  build=${version#*-alpha.}
+  (( build < 65535 )) || fail 'Alpha build exceeds the Windows version range.'
+fi
+IFS=. read -r major minor patch <<< "$release"
+(( major <= 65535 && minor <= 65535 && patch <= 65535 )) || fail 'Release exceeds the Windows version range.'
+fileVersion=$release.$build
 mkdir -p "$(dirname "$output")"
 work=$(mktemp -d "$(dirname "$output")/.windows-XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT

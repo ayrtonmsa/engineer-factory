@@ -21,9 +21,15 @@ version=$(dpkg-deb -f "$deb" Version)
 dpkg --validate-version "$version" || fail 'Invalid version.'
 echo "Verified Engineer Factory $version ($arch)"
 if [[ $mode == --verify ]]; then exit 0; fi
+unset ID VERSION_ID
 source /etc/os-release
-[[ $ID == ubuntu && $VERSION_ID == 24.04 && $EUID != 0 ]] ||
-  fail 'Select Ubuntu 24.04 with a regular user.'
+[[ ${ID:-} == ubuntu && $EUID != 0 ]] || fail 'Select Ubuntu with a regular user.'
+if [[ ${4:-} == wsl ]]; then
+  [[ ${VERSION_ID:-} == 24.04 ]] || fail 'Windows preview requires Ubuntu 24.04.'
+else
+  [[ ${VERSION_ID:-} =~ ^([0-9]{2})\.(04|10)$ ]] && (( 10#${BASH_REMATCH[1]} >= 24 )) ||
+    fail 'Select Ubuntu Desktop 24.04 or newer.'
+fi
 [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || fail 'Open a desktop session.'
 if [[ ${4:-} == wsl ]]; then
   [[ -d /mnt/wslg ]] || fail 'Enable WSLg first.'

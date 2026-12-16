@@ -32,6 +32,25 @@ test('the system installer gets the reviewed private copy even if the download c
   assert.equal(readFileSync(packet.file,'utf8'),'synthetic')
 })
 
+for(const from of ['0.1.4','0.2.0~alpha.5'])test(`stable upgrade from ${from} requires a matching preview and confirmation`,async t=>{
+  const {run,state,sha}=makeSut(t)
+  state.current='installed '+from
+  state.plan=`Verified Engineer Factory 0.2.0 (${architecture()})\ninstall deps`
+  const expectedVersion='0.2.0'
+  assert.equal(await run({expectedVersion:'0.2.1',confirm:()=>assert.fail()}),'invalid')
+  assert.equal(await run({expectedVersion,confirm:()=>false}),'cancelled')
+  assert.deepEqual(state.opened,[])
+  let checks=0,reviewed
+  assert.equal(await run({expectedVersion,simulate:()=>{checks++;return state.plan},confirm:packet=>{
+    reviewed=packet.file
+    assert.deepEqual(packet,{from,to:expectedVersion,preview:false,file:reviewed,sha256:sha,plan:state.plan})
+    return true
+  }}),'opened')
+  assert.equal(checks,2)
+  assert.deepEqual(state.opened,[reviewed])
+  assert.equal(readFileSync(reviewed,'utf8'),'synthetic')
+})
+
 test('unsupported, busy, corrupt or cancelled updates leave the download untouched',async t=>{
   const {run,state,dir}=makeSut(t)
   assert.equal(await run({current:()=> 'not-installed'}),'missing')

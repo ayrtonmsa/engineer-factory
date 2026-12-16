@@ -1,20 +1,22 @@
-# Windows and macOS preview
+# Ubuntu updates and experimental Windows and macOS assistants
 
-The 0.2.0 alpha keeps one engine per Linux guest. The host runs an MCP stdio client. The guest owns the repositories, provider CLIs, login sessions, checks, approvals and private state. Host logins do not establish guest login. An existing Ubuntu installation on another machine remains separate.
+[Stable version 0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0) targets native Ubuntu Desktop installation and updates on amd64 and arm64 with Ubuntu 24.04 and newer, including 26.04. The shared helper requires `ID=ubuntu` and a two-digit release year of at least 24 followed by `.04` or `.10`. It checks the graphical session and user systemd manager separately. The optional AppArmor exception remains specific to Ubuntu 24.04. Verify each release package and its platform acceptance evidence separately.
 
-Use only a disposable Ubuntu 24.04 desktop guest matching the package architecture and synthetic repositories. Keep them on its Linux filesystem. The Windows wizard can request WSL setup separately. The Mac assistant stages the guest package and offers Codex and Claude Code registration. Provision the VM separately. Other host clients still use manual registration. The native ARM64 build path requires a matching Linux ARM64 runtime and dependencies. Validation on ARM64, Apple Silicon and Windows on ARM is pending. Windows preview packages accept only amd64 guests.
+The optional experimental host assistants keep one engine per Linux guest. The host runs an MCP stdio client. The guest owns the repositories, provider CLIs, login sessions, checks, approvals and private state. Host logins do not establish guest login. An existing Ubuntu installation on another machine remains separate.
+
+For host assistant testing, use only a disposable Ubuntu 24.04 desktop guest matching the package architecture and synthetic repositories. Keep them on its Linux filesystem. The Windows wizard can request WSL setup separately. The Mac assistant stages the guest package and offers Codex and Claude Code registration. Provision the VM separately. Other host clients still use manual registration. The native ARM64 build path requires a matching Linux ARM64 runtime and dependencies. Validation on ARM64, Apple Silicon and Windows on ARM is pending. Windows preview packages accept only amd64 guests.
 
 ## Prepare the guest
 
 Use a regular Linux account with a graphical session, a user systemd manager and permission to install packages. Use a trusted matching checkout for the scripts and verify the expected SHA-256 independently. Preview checks a private copy and simulates APT dependency resolution. Installation copies and verifies again, requests sudo in the guest and may download dependencies. Each run removes its temporary copy.
 
-For an upgrade, finish activities, disable policies, close clients, back up private state and stop the previous guest service first. The helper checks the current user's units and rejects an equal or older installed package. Use a single-user guest. Do not point this preview at a live installation.
+For an upgrade, finish activities, disable policies, close clients, stop the idle guest service and verify a private backup before installing. The helper checks the current user's units and rejects a proposed package whose version is equal to or older than the installed version. Use a single-user guest. Do not point this preview at a live installation.
 
 ### Windows wizard
 
-This unsigned local alpha targets x64 Windows and a distribution named exactly `Ubuntu-24.04`. The wizard embeds the validated Linux package and helper. Guest installation requires no Windows Node installation. The optional host client helper requires Node 24.12 or later in the 24 series. Its GUI, elevation, guest login, console prompts and host launch still require a Windows test. Use a disposable machine and keep Windows protections enabled.
+The unsigned experimental wizard targets x64 Windows with WSL 2, WSLg, user systemd and an amd64 distribution named exactly `Ubuntu-24.04`. The wizard embeds the Linux package and helper. Guest installation requires no Windows Node installation. The optional host client helper requires Node 24.12 or later in the 24 series. Its GUI, elevation, guest login, console prompts and host launch still require a Windows test. Use a disposable machine and keep Windows protections enabled.
 
-1. Check the executable against the trusted build SHA-256. Open `EngineerFactory-0.2.0-alpha.5-Windows-x64.exe` as a regular user. Select Portuguese or English.
+1. Check the executable against the trusted build SHA-256. Open `Factory.exe` as a regular user. Select Portuguese or English.
 2. Only on a machine missing WSL or Ubuntu, choose **Set up WSL and Ubuntu-24.04**. Confirm the separate Microsoft installation if desired. This starts [WSL installation](https://learn.microsoft.com/en-us/windows/wsl/install) with administrator permission and closes the wizard. Restart if requested, open Ubuntu, create the Linux account and reopen the wizard. If Windows cannot start WSL, complete the Microsoft setup first.
 3. Choose **Preview**. The Windows temporary directory must be accessible in WSL. Review the dependency list and check the guest version. A failed preview blocks installation. Continue to confirm or decline. Silent installation is disabled.
 4. Enter the Linux password only at the guest sudo prompt. Review any APT prompts. An interrupted install may leave partial package state. Inspect Ubuntu before retrying.
@@ -28,7 +30,7 @@ For a distribution with a different name, use the manual path below.
 2. On Windows, use Node 24.12 or newer within major 24. Keep both scripts together on a drive accessible from WSL. Replace the example values. Review the preview before running the second command.
 
 ```powershell
-$deb = 'C:\Downloads\engineer-factory_0.2.0-alpha.5_amd64.deb'
+$deb = 'C:\Downloads\engineer-factory_0.2.0_amd64.deb'
 $sha = '<trusted SHA-256>'
 node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha
 node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha --install
@@ -38,7 +40,7 @@ node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha --install
 
 ### macOS assistant
 
-The unsigned ZIP contains an experimental Finder app. Use it only on a disposable test machine with a preconfigured Ubuntu Desktop 24.04 VM matching the bundled guest architecture. Check the ZIP digest before opening it. If macOS blocks the app, stop and record the message. Do not disable Gatekeeper.
+The unsigned `Factory.zip` contains an experimental Finder app. Use it only on a disposable test machine with a preconfigured Ubuntu Desktop 24.04 VM matching the bundled guest architecture. Check the ZIP digest before opening it. If macOS blocks the app, stop and record the message. Do not disable Gatekeeper.
 
 1. Open **Engineer Factory.app** and choose **Transfer package**. Select a folder shared with the guest and confirm the destination. The assistant copies the bundled package and helper into a new directory and verifies both copies. An interrupted transfer can leave a partial directory. Use only a completed transfer with an `INSTALL.txt` file.
 2. In the guest, open that folder and follow `INSTALL.txt` to preview and install. The guest terminal and Linux authentication are still required. For upgrades, finish work and follow the backup steps above.
@@ -77,7 +79,7 @@ The utility accepts one packaged guest entry under `/home/<user>/.local/share/en
 
 ## Updates and recovery in Ubuntu
 
-Alpha.3 adds **Updates and backup** to the installed desktop shortcut. Right-click it in Ubuntu. On desktops without shortcut actions, run `/opt/engineer-factory/bin/launch --updates`. The menu works with the engine stopped.
+The desktop shortcut has offered **Updates and backup** since 0.2.0-alpha.3. Right-click it in Ubuntu. On desktops without shortcut actions, run `/opt/engineer-factory/bin/launch --updates`. The menu works with the engine stopped.
 
 1. Finish activities, disable policies and close all clients. Choose **Stop idle service for maintenance** if the service is running. Confirm only after closing clients. The action checks for work twice. Reopen the maintenance menu after the service stops.
 2. Choose **Check local package** and enter an independently trusted SHA-256, or **Check stable release on GitHub**. The latter contacts the public [latest release endpoint](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) without account credentials. It accepts a newer stable version only, with a single matching guest package and a SHA-256 digest from GitHub. The digest checks integrity against release metadata. It does not establish a separate publisher signature.
@@ -85,6 +87,27 @@ Alpha.3 adds **Updates and backup** to the installed desktop shortcut. Right-cli
 4. Confirm the simulated APT plan and the private backup. The updater rechecks the staged package, installed version and simulated plan. The system file handler opens the verified copy for a separate decision. Check the actual package version and dependencies there. Opening a file does not prove installation. Retain the backup until projects, history, skills, routing and client access have been checked. Remove redundant downloads and staging copies manually after validation.
 
 The daily check is **off by default**. Enable or disable it in the same menu. At launcher startup it checks at most once per 24 hours, displays an available version and never downloads, stops the service or installs in the background. Failed checks can be retried manually. The check setting lives outside the engine state under `~/.config/engineer-factory`.
+
+### First manual upgrade on native Ubuntu
+
+An older installed helper can reject a newer Ubuntu release before it can install its replacement. Use this procedure on native Ubuntu Desktop only. The guided Windows installation still requires Ubuntu-24.04. Stable `v0.2.0` is newer than both `0.1.4` and `0.2.0-alpha.5`. The release selector skips an equal or older stable version.
+
+1. Obtain the matching `.deb` and `SHA256SUMS` from the [v0.2.0 release page](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Stop if either file is missing. Use `dpkg --print-architecture` to choose `engineer-factory_0.2.0_amd64.deb` or `engineer-factory_0.2.0_arm64.deb`. Verify the release identity and compare `sha256sum` output for the package with its exact entry. Obtain `scripts/install-guest.sh` from the independently verified source revision for that same release. Stop if you cannot verify either input. Leave the installed helper untouched.
+2. Finish work, disable automatic policies, close clients and confirm the service is idle. Use **Stop idle service for maintenance** where available. For an older launcher without this action, confirm that no work remains before running `systemctl --user stop engineer-factory-desktop.service`. Stop any pilot sharing the data directory as well. Check that both Factory user services are inactive and that no client can restart them during maintenance.
+3. Follow [Backup and restore](#backup-and-restore) and retain the verified backup and receipt. If the old launcher has no backup action, make a complete private offline copy of `~/.local/share/engineer-factory/desktop` outside Git, preserving permissions and symbolic links. Compare the copy with the stopped original, including file contents and link targets. Secure external data separately. Stop if the backup cannot be verified. A manual copy requires manual recovery.
+4. As your regular user in a graphical session with user systemd, open a terminal at the verified release source root. Set `deb` to the absolute path of the verified package and `sha` to its trusted 64-character SHA-256. Run the preview first.
+
+```sh
+bash scripts/install-guest.sh "$deb" "$sha" --preview
+```
+
+5. Check the displayed version, architecture and simulated APT changes. Stop on any failure, unexpected dependency change or request to reinstall or downgrade. If the package, environment or plan changes, repeat the preview. Only after approving the preview, run the following command separately. The helper rechecks the package and system prerequisites. It does not create the backup or bind this separate invocation to the earlier APT plan. Review the actual APT transaction and cancel if it differs. Enter your password only at the local sudo prompt.
+
+```sh
+bash scripts/install-guest.sh "$deb" "$sha" --install
+```
+
+6. Check `dpkg-query -W engineer-factory` for `0.2.0`. Reopen the launcher and verify projects, history, skills, provider routing, client grants and isolation before resuming work. Retain the backup until these checks pass. Use the new maintenance menu for subsequent updates.
 
 ### Backup and restore
 
@@ -108,24 +131,24 @@ Test cold install, upgrade with preserved grants and routing, restart, actual ho
 
 ## Building the Windows preview on Linux
 
-Use Node 24, dpkg, NSIS 3.10 with Unicode plugins, 7-Zip with NSIS extraction, Python 3 with Pillow, PyGObject and the Rsvg 2.0 bindings. Use the matching trusted guest alpha digest. Choose an unused output path. The build extracts the result and compares both payload files before writing the final executable.
+Use Node 24, dpkg, NSIS 3.10 with Unicode plugins, 7-Zip with NSIS extraction, Python 3 with Pillow, PyGObject and the Rsvg 2.0 bindings. Use the trusted digest of the matching amd64 guest package for the selected stable or alpha version. Choose an unused output path. The build extracts the result and compares both payload files before writing the final executable.
 
 ```sh
 bash packaging/windows/test.sh
-bash packaging/windows/build.sh "$deb" "$sha" dist/windows/EngineerFactory-0.2.0-alpha.5-Windows-x64.exe
+bash packaging/windows/build.sh "$deb" "$sha" dist/windows/Factory.exe
 ```
 
 The cross-build test produces a synthetic package twice, compares the outputs and checks rejection of an invalid checksum, wrong package name, architecture, version and existing destination. Test the executable separately on Windows, including declined elevation, cancelled installation, a cold WSL setup, an existing distribution and upgrade. Confirm that no provider starts automatically and that grants survive a guest restart.
 
 ## Building the Mac assistant
 
-Use the same Linux guest package and the Python image dependencies listed above. The Linux build verifies the guest digest, Debian metadata and alpha version before packaging. Preserve the original ZIP and use its independently verified digest when creating the disk image on a Mac.
+Use the matching arm64 Linux guest package for the distribution build and the Python image dependencies listed above. The Linux build verifies the guest digest, Debian metadata and stable or alpha version before packaging. Preserve the original ZIP and use its independently verified digest when creating the disk image on a Mac.
 
 ```sh
 # Linux
-python3 packaging/macos/build.py "$deb" "$sha" dist/macos/EngineerFactory.zip
+python3 packaging/macos/build.py "$deb" "$sha" dist/macos/Factory.zip
 # macOS
-bash packaging/macos/dmg.sh dist/macos/EngineerFactory.zip "$zip_sha" dist/macos/EngineerFactory.dmg
+bash packaging/macos/dmg.sh dist/macos/Factory.zip "$zip_sha" dist/macos/EngineerFactory.dmg
 ```
 
 The disk image script uses native macOS tools and verifies the image. Code signing and notarization remain separate release steps. The Linux cross-build cannot validate Finder, AppleScript dialogs, macOS security policy, a real shared folder or SSH access.

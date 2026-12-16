@@ -31,8 +31,16 @@ def digest(path):
 
 def build(package, expected, output):
     version = json.loads((ROOT / "package.json").read_text())["version"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+-alpha\.\d+", version):
-        raise ValueError("Only local alpha versions are supported.")
+    number = r"(?:0|[1-9][0-9]*)"
+    match = isinstance(version, str) and re.fullmatch(
+        rf"({number}\.{number}\.{number})(?:-alpha\.({number}))?", version)
+    if not match:
+        raise ValueError("Expected a stable or alpha version.")
+    release, alpha = match.groups()
+    # Keep existing alpha build numbers and reserve the highest four-digit build for stable.
+    if alpha is not None and (len(alpha) > 4 or not 1 <= int(alpha) < 9999):
+        raise ValueError("Alpha build exceeds the macOS version range.")
+    build_number = alpha or "9999"
     if output.suffix != ".zip" or output.exists() or output.is_symlink():
         raise ValueError("Choose a new ZIP path.")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -72,7 +80,6 @@ def build(package, expected, output):
         svg = svg.replace('width="128" height="128"', 'width="1024" height="1024"', 1)
         pixels = Rsvg.Handle.new_from_data(svg.encode()).get_pixbuf()
         Image.frombytes("RGBA", (1024, 1024), pixels.get_pixels()).save(resources / "Factory.icns")
-        release, build_number = version.split("-alpha.")
         metadata = dict(CFBundleName="Engineer Factory", CFBundleIdentifier="io.github.ayrtonmsa.EngineerFactory.Setup",
                         CFBundlePackageType="APPL", CFBundleExecutable="Factory", CFBundleIconFile="Factory",
                         CFBundleShortVersionString=release, CFBundleVersion=build_number)

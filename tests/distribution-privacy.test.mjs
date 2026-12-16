@@ -738,9 +738,9 @@ test('pull request merges require both event parents and inspect intermediate an
   }
 })
 
-function packageCheckout(t){
+function packageCheckout(t,version='1.0.0-alpha.1'){
   const icon='packaging/ubuntu/engineer-factory.svg'
-  const files={'package.json':JSON.stringify({version:'1.0.0-alpha.1'}),'LICENSE':'Fixture license',
+  const files={'package.json':JSON.stringify({version}),'LICENSE':'Fixture license',
     'scripts/privacy/check.py':'# Fixture checker input\n','packaging/windows/build.sh':'# Fixture Windows\n',
     'packaging/macos/build.py':'# Fixture Mac\n','scripts/install-guest.sh':'# Fixture guest\n',
     'factory/host-bridge.mjs':'export {}','scripts/connect-host.mjs':'export {}',[icon]:svg}
@@ -760,8 +760,17 @@ for(const [condition,prepare] of [
   assert.equal(s.check(['clean','amd64'],false),'Distribution privacy check refused: unclean-build')
 })
 
-function packageSut(t,arch){
-  const s=packageCheckout(t)
+for(const version of ['0.2','v0.2.0','00.2.0','0.02.0','0.2.00','0.2.0-alpha.05','0.2.0-alpha.',
+  '0.2.0-beta.1','0.2.0~alpha.5','0.2.0+build','0.2.0\n','0.2.x','０.2.0',null,2]){
+  test(`distribution refuses noncanonical package version ${JSON.stringify(version)}`,t=>{
+    const s=packageCheckout(t,version)
+    assert.equal(s.check(['clean','amd64'],false),'Distribution privacy check refused: package-version')
+    assert(!existsSync(join(s.root,'dist')))
+  })
+}
+
+function packageSut(t,arch,version='1.0.0-alpha.1'){
+  const s=packageCheckout(t,version)
   s.check(['clean',arch])
   const stage=join(s.parent,'stage'),app='opt/engineer-factory/'
   function put(name,data){const path=join(stage,name);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,data)}
@@ -785,9 +794,9 @@ function packageSut(t,arch){
     'usr/lib/systemd/user/engineer-factory-desktop.service':'engineer-factory-desktop.service',
     'DEBIAN/postinst':'postinst','DEBIAN/prerm':'prerm'}))put(target,read('packaging/ubuntu/'+source))
   put('usr/share/doc/engineer-factory/copyright',read('LICENSE'))
-  put('DEBIAN/control',`Package: engineer-factory\nVersion: 1.0.0~alpha.1\nArchitecture: ${arch}\nMaintainer: Fixture <fixture@example.invalid>\nDescription: Synthetic package\n`)
+  put('DEBIAN/control',`Package: engineer-factory\nVersion: ${version.replace('-','~')}\nArchitecture: ${arch}\nMaintainer: Fixture <fixture@example.invalid>\nDescription: Synthetic package\n`)
   put('DEBIAN/triggers','interest-noawait /usr/bin/bwrap\n')
-  const deb=join(s.root,'dist',`engineer-factory_1.0.0-alpha.1_${arch}.deb`)
+  const deb=join(s.root,'dist',`engineer-factory_${version}_${arch}.deb`)
   const name=arch==='arm64'?'Factory.zip':'Factory.exe'
   const artifact=join(s.root,'dist/host',name)
   mkdirSync(dirname(artifact),{recursive:true})
@@ -835,6 +844,16 @@ test('guest withholds the digest when its receipt is missing or the Debian was s
   s.check(['record-deb',arch])
   writeSubstitutedDeb(s.deb)
   assert.equal(s.check(guest,false),'Distribution privacy check refused: guest-receipt')
+})
+
+for(const arch of ['amd64','arm64'])test(`stable distribution verifies the complete ${arch} receipt chain`,t=>{
+  const s=packageSut(t,arch,'0.2.0')
+  s.build();s.produce();s.verify(true)
+  for(const kind of ['guest','host']){
+    const receipt=JSON.parse(readFileSync(join(s.temp,`factory-privacy-${arch}-${kind}.json`),'utf8'))
+    assert.equal(receipt.version,'0.2.0')
+    assert.equal(receipt.arch,arch)
+  }
 })
 
 for(const arch of ['amd64','arm64'])test(`distribution accepts a synthetic ${arch} receipt chain and rejects substitution`,t=>{

@@ -740,7 +740,9 @@ def distribution(action, arch):
     host = dist / 'host'
     require(not dist.is_symlink() and not host.is_symlink(), 'distribution-directory')
     version = parse(git('show', head + ':package.json'))['version']
-    require(re.fullmatch(r'\d+\.\d+\.\d+-alpha\.\d+', version), 'package-version')
+    number = r'(?:0|[1-9][0-9]*)'
+    require(isinstance(version, str) and re.fullmatch(
+        rf'{number}\.{number}\.{number}(?:-alpha\.{number})?', version), 'package-version')
     deb = dist / f'engineer-factory_{version}_{arch}.deb'
     artifact = host / ('Factory.exe' if arch == 'amd64' else 'Factory.zip')
     base = {'head': head, 'arch': arch, 'version': version}

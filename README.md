@@ -1,8 +1,8 @@
 # Engineer Factory
 
-**0.2.0-alpha.5** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). The candidate includes the previous desktop and cross-platform previews. Keep the stable installer until acceptance is complete.
+**[0.2.0 stable](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0)** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). Verify the release, package and checksum before installing or upgrading. Keep your existing installation if any of these checks cannot be completed.
 
-**0.2.0 alpha** · [Windows and macOS preview](docs/MULTIPLATFORM.md) · The Windows wizard targets WSL 2. The Mac assistant transfers the package to a Linux VM. Both offer Codex and Claude Code setup and manual OpenBot details. The Ubuntu shortcut offers [updates and offline backups](docs/MULTIPLATFORM.md#updates-and-recovery-in-ubuntu). Automatic checks require opt-in. Windows and macOS host acceptance tests remain pending.
+**Optional experimental assistants** · [Windows and macOS preview](docs/MULTIPLATFORM.md) · The Windows wizard targets WSL 2 with Ubuntu-24.04 on amd64. The Mac assistant transfers the package to a Linux VM. Both offer Codex and Claude Code setup and manual OpenBot details. The Ubuntu shortcut offers [updates and offline backups](docs/MULTIPLATFORM.md#updates-and-recovery-in-ubuntu). Automatic checks require opt-in. Windows and macOS host acceptance tests remain pending.
 
 Engineer Factory is a local service that turns a pull request or issue into a reviewable engineering activity. Connect a Git checkout, bring in the context, and review the evidence before anything ships. Each developer uses their own accounts. The local dashboard supports **Portuguese (`PT-BR`)** and **English (`EN`)** via a sidebar language toggle.
 
@@ -16,9 +16,9 @@ Choose **Codex**, **Gemini through Google Antigravity (`agy`)**, **Claude Code**
 
 ## Local desktop and MCP pilot
 
-**PT-BR** — O [piloto local](docs/LOCAL_PILOT.md) oferece um pacote experimental para Ubuntu amd64, um plugin local do Claude Code e um servidor MCP por projeto. No atalho, selecione **Conectar ou verificar assinatura** e escolha o projeto ou um exemplo privado, confira os provedores e selecione uma revisão ou implementação. Reabra a atividade para decidir sobre o plano e as alterações. O pacote foi instalado em um contêiner limpo do Ubuntu 24.04. Na VM Ubuntu 24.04.5, o GDebi instalou o pacote e o atalho abriu a seleção de projetos. Os testes isolados passaram após ativar o perfil AppArmor opcional da Factory na VM. O primeiro login gráfico continua pendente.
+**PT-BR** — O [piloto local](docs/LOCAL_PILOT.md) inclui o pacote para Ubuntu Desktop 24.04 ou posterior em amd64 e arm64, um plugin local do Claude Code e um servidor MCP por projeto. No atalho, selecione **Conectar ou verificar assinatura** e escolha o projeto ou um exemplo privado, confira os provedores e selecione uma revisão ou implementação. Reabra a atividade para decidir sobre o plano e as alterações. Em uma validação anterior do piloto, o pacote foi instalado em um contêiner limpo do Ubuntu 24.04. Na VM Ubuntu 24.04.5, o GDebi instalou o pacote e o atalho abriu a seleção de projetos. Os testes isolados passaram após ativar o perfil AppArmor opcional da Factory na VM. O primeiro login gráfico continua pendente.
 
-**EN** — The [local pilot](docs/LOCAL_PILOT.md) includes an experimental Ubuntu amd64 package, a local Claude Code plugin and a project-scoped MCP server. In the launcher select **Connect or check subscription**, choose a project or a private example, check providers and select review or implementation. Reopen the activity for plan and change decisions. Package installation passed in a clean Ubuntu 24.04 container. In an Ubuntu 24.04.5 VM, GDebi installed the package and the launcher opened project selection. Offline checks passed after enabling the optional Factory AppArmor profile in the VM. First graphical sign-in remains unverified.
+**EN** — The [local pilot](docs/LOCAL_PILOT.md) includes the package for Ubuntu Desktop 24.04 and newer on amd64 and arm64, a local Claude Code plugin and a project-scoped MCP server. In the launcher select **Connect or check subscription**, choose a project or a private example, check providers and select review or implementation. Reopen the activity for plan and change decisions. Earlier pilot validation included a successful package installation in a clean Ubuntu 24.04 container. In an Ubuntu 24.04.5 VM, GDebi installed the package and the launcher opened project selection. Offline checks passed after enabling the optional Factory AppArmor profile in the VM. First graphical sign-in remains unverified.
 
 ### Instalar e configurar pelo chat · Install and set up in chat
 
@@ -38,7 +38,7 @@ Choose workers independently of the chat client. Ask for a private example to tr
 
 | Caminho / Entry point | PT-BR | EN |
 | --- | --- | --- |
-| Ubuntu amd64 | Baixe o pacote e o SHA-256 de [Releases](https://github.com/ayrtonmsa/engineer-factory/releases) quando disponíveis. Siga o [guia do Ubuntu](#ubuntu-desktop). | Download the package and SHA-256 from [Releases](https://github.com/ayrtonmsa/engineer-factory/releases) when available. Follow the [Ubuntu guide](#ubuntu-desktop). |
+| Ubuntu Desktop amd64 / arm64 | Baixe o pacote correspondente e `SHA256SUMS` da [versão v0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Siga o [guia do Ubuntu](#ubuntu-desktop). | Download the matching package and `SHA256SUMS` from the [v0.2.0 release](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Follow the [Ubuntu guide](#ubuntu-desktop). |
 | Código-fonte / Source | Use [o checkout local](#start-the-dashboard-yourself) para desenvolvimento. O padrão usa a porta 4328 e `.data`. | Use the [source checkout](#start-the-dashboard-yourself) for development. It defaults to port 4328 and `.data`. |
 | MCP por projeto / Project MCP | Selecione o projeto → **Conexão MCP deste projeto**. No cliente stdio, use o comando, argumentos e variáveis exibidos. | Select a project → **MCP connection for this project**. Copy the displayed command, arguments and environment into your stdio client. |
 | Claude Code | Use o [plugin local](docs/LOCAL_PILOT.md#local-connections) com o mesmo diretório de dados e ID do projeto. | Load the [local plugin](docs/LOCAL_PILOT.md#local-connections) with the same data directory and project ID. |
@@ -50,6 +50,17 @@ Choose workers independently of the chat client. Ask for a private example to tr
 **Project-scoped MCP** — Start the service first. Test with `factory_activities`, then `factory_progress` and `factory_report` using a returned activity ID. Omit `--interactive` for read-only access. With a trusted local display, interactive mode adds `factory_request_review`, `factory_request_feature`, `factory_request_action` and `factory_request_settings`. The operator completes the local dialogs. Do not share session files or add an entire private workspace as an MCP resource.
 
 ### Ubuntu Desktop
+
+**PT-BR** — A versão estável 0.2.0 destina-se ao Ubuntu Desktop nativo 24.04 ou posterior, incluindo 26.04. Confira a arquitetura com `dpkg --print-architecture`. Na [página da versão v0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0), baixe o pacote correspondente e `SHA256SUMS`. Se faltar algum desses arquivos ou não for possível verificar a origem, interrompa a instalação.
+
+**EN** — Stable version 0.2.0 targets native Ubuntu Desktop 24.04 and newer, including 26.04. Check your architecture with `dpkg --print-architecture`. Download the matching package and `SHA256SUMS` from the [v0.2.0 release page](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Stop if either file is missing or you cannot verify its source.
+
+| Architecture | v0.2.0 package |
+| --- | --- |
+| amd64 | `engineer-factory_0.2.0_amd64.deb` |
+| arm64 | `engineer-factory_0.2.0_arm64.deb` |
+
+`Factory.exe` (Windows) and `Factory.zip` (macOS) are optional experimental host assistants. See the [platform requirements](docs/MULTIPLATFORM.md) before using them. The native Ubuntu version range does not change the guided Windows guest requirement or extend the optional Ubuntu 24.04 AppArmor exception.
 
 **PT-BR · Instalar pela primeira vez**
 
@@ -67,19 +78,19 @@ Choose workers independently of the chat client. Ask for a private example to tr
 
 **PT-BR** — Não há atualização automática. Uma mudança na `main` só fica disponível para instalação após a publicação do pacote.
 
-1. Conclua as atividades, desative as políticas automáticas e feche os clientes MCP. Pare o serviço antes de atualizar a 0.1.3. No GNOME, pressione **Alt+F2** e execute `systemctl --user stop engineer-factory-desktop.service`. Em **Arquivos**, use **Ctrl+L** para abrir `~/.local/share/engineer-factory/desktop` e faça uma cópia privada da pasta.
-2. Confira o novo SHA-256. Se o App Center indicar **Instalado** sem oferecer a atualização, abra o arquivo com **GDebi**. Se necessário, instale **GDebi Package Installer** pelos repositórios do Ubuntu. Selecione **Instalar pacote** e autentique localmente. Mantenha a instalação anterior e seus dados durante a atualização.
+1. Conclua as atividades, desative as políticas automáticas e feche os clientes MCP. Em **Atualizações e backup**, pare o serviço ocioso e crie um backup privado verificado. Se o menu estiver indisponível, siga a [atualização manual](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu).
+2. Confira a origem, a versão e o SHA-256. Revise a simulação do APT e confirme a instalação localmente. Se o instalador antigo exigir Ubuntu 24.04 em um sistema mais recente, use o [procedimento manual com o helper da nova versão](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu). Não ignore a recusa nem remova a instalação anterior.
 3. Peça ao agente local que confira a versão instalada com `dpkg-query -W engineer-factory`. O App Center pode mostrar a versão do arquivo mesmo com a versão anterior instalada. Reabra o atalho e confira projetos, skills, provedores por etapa e `factory_onboard`. Use **Testar e reparar** se necessário. Se aparecer `updateAvailable`, revise as diferenças antes de atualizar a cópia privada do código.
 
 **EN** — Updates are manual. A merge to `main` still requires a published package.
 
-1. Finish activities, disable automatic policies and close MCP clients. Stop the service before upgrading 0.1.3. In GNOME, press **Alt+F2** and run `systemctl --user stop engineer-factory-desktop.service`. In **Files**, use **Ctrl+L** to open `~/.local/share/engineer-factory/desktop` and make a private backup of the directory.
-2. Check the new SHA-256. If App Center says **Installed** without offering an upgrade, open the file with **GDebi**. Install **GDebi Package Installer** from Ubuntu repositories if needed. Choose **Install Package** and authenticate locally. Keep the previous installation and its data in place during the upgrade.
+1. Finish activities, disable automatic policies and close MCP clients. In **Updates and backup**, stop the idle service and create a verified private backup. If the menu is unavailable, follow the [manual upgrade procedure](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu).
+2. Verify the source, version and SHA-256. Review the simulated APT changes and confirm installation locally. If an older installer requires Ubuntu 24.04 on a newer system, follow the [manual procedure using the new release helper](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu). Respect the refusal and keep the previous installation in place.
 3. Ask your local assistant to check the installed version with `dpkg-query -W engineer-factory`. App Center can display the file version while the old package is still installed. Relaunch and check projects, skills, stage routing and `factory_onboard`. Use **Test and repair** if needed. Review any `updateAvailable` differences before changing the private source checkout.
 
 [Validação do piloto · Pilot validation](docs/LOCAL_PILOT.md#packaging-and-validation)
 
-**Maintainers** — Use a reviewed branch and a passing CI run. Assign a new version in the package manifest, npm lockfile and plugin manifest. Both MCP servers and generated plugin directories read the package version. From the reviewed clean revision, build and [test the package](docs/LOCAL_PILOT.md#packaging-and-validation). Match the Git tag to that version, for example `v0.2.0`. Publish the tested `.deb`, its checksum, release notes and migration instructions together. Never attach private data, session files or local reports. The current validation workflow does not publish releases.
+**Maintainers** — Use a reviewed branch and a passing CI run. Assign a new version in the package manifest, npm lockfile and plugin manifest. Both MCP servers and generated plugin directories read the package version. From the reviewed clean revision, build and [test the package](docs/LOCAL_PILOT.md#packaging-and-validation). Match the Git tag to that version, for example `v0.2.0`. Before publication, complete the [distribution and history checks](docs/LOCAL_PILOT.md#packaging-and-validation) on the standalone release revision and confirm its tree matches the reviewed tree. Publish both tested Debian packages, `SHA256SUMS`, release notes and migration instructions together. Include experimental host assistants only after their separate checks. Never attach private data, session files or local reports. The current validation workflow does not publish releases.
 
 ### Espaço em disco · Disk space
 
