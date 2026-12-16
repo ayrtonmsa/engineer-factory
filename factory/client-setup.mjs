@@ -160,7 +160,7 @@ export async function clientMenu(data,ui,first=false){
     if(first)writeJson(join(root,'seen.json'),true)
     return false
   }
-  const existing=records.find(item=>item.name===key || (native.includes(key) && item.kind===key))
+  const existing=records.find(item=>item.name===key || ((native.includes(key)||key==='openbot') && item.kind===key))
   const kind=existing?.kind ?? key
   const action=existing?choose(existing.name,[['repair',tr('Testar e reparar','Test and repair')],['remove',tr('Revogar acesso','Revoke access')]]):'add'
   const remove=action==='remove'
@@ -190,11 +190,13 @@ export async function clientMenu(data,ui,first=false){
     info(clean?tr('Conexão removida.','Connection removed.'):tr('Acesso revogado. Confira a entrada no cliente.','Access revoked. Check the client entry.')+' '+name)
     return true
   }
+  const manual=kind==='manual'||kind==='openbot'
   let result
   try{result=await connectClient(data,name,bins)}
   catch{
-    info(tr('Falha na verificação. Reabra Conectar ou gerenciar assistentes e escolha Testar e reparar.',
-      'Verification failed. Reopen Connect or manage assistants and choose Test and repair.')+' '+name)
+    info((manual?tr('Não foi possível confirmar o handshake MCP local. Abra a Factory, confira o comando sem argumentos e escolha Testar e reparar na entrada existente.','Could not confirm the local MCP handshake. Open Factory, check the command with no arguments and choose Test and repair on the existing entry.'):
+      tr('Falha na verificação. Reabra Conectar ou gerenciar assistentes e escolha Testar e reparar.',
+        'Verification failed. Reopen Connect or manage assistants and choose Test and repair.'))+' '+name)
     return true
   }
   if(result.host){
@@ -215,6 +217,13 @@ export async function clientMenu(data,ui,first=false){
       tr('Adicione apenas esta entrada ao MCP. Preserve as outras.','Add only this MCP entry. Preserve existing entries.'),
       JSON.stringify(result.host,null,2),
       tr('Peça factory_onboard no cliente. Confirme decisões no Linux.','Request factory_onboard in the client. Confirm decisions in Linux.')].join('\n\n'))
+    return true
+  }
+  if(manual){
+    ui.text([name,tr('Handshake MCP local confirmado. A autenticação no OpenBot ou em outro aplicativo ainda precisa ser testada.','Local MCP handshake confirmed. Authentication in OpenBot or another application still needs testing.'),
+      tr('Use o nome acima e o comando abaixo na entrada MCP stdio existente, sem argumentos. Preserve as demais entradas.','Use the name above and command below in the existing stdio MCP entry, with no arguments. Preserve other entries.'),
+      result.launcher,
+      tr('Reabra o aplicativo e peça factory_onboard. Confira os projetos compartilhados. Se falhar, confira o login no aplicativo e escolha Testar e reparar nesta entrada da Factory.','Reopen the application and request factory_onboard. Check shared projects. If it fails, check in-app sign-in and choose Test and repair on this Factory entry.')].join('\n\n'))
     return true
   }
   const message=result.automatic?tr('MCP cadastrado. Reabra o cliente.','MCP registered. Reopen your client.'):

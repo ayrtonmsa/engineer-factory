@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { Store } from '../src/store.mjs'
 import { Projects } from '../src/projects.mjs'
-import { Workflows } from '../src/workflows.mjs'
+import { Workflows, approvedWorkflowRead } from '../src/workflows.mjs'
+import { prepareProposal, decideProposal, proposalDigest } from '../src/proposals.mjs'
+import { createReadOnlyTools } from '../src/factory-read-mcp.mjs'
 import { assessActivityLint } from '../src/activity-lint.mjs'
 import { taskUsage } from '../src/usage.mjs'
 import { validateTestRecipes } from '../src/focused-tests.mjs'
@@ -18,7 +20,7 @@ import { ScopeDecisions } from '../src/scope-decisions.mjs'
 import { TaskRecovery } from '../src/task-recovery.mjs'
 import { handoffSummary, reviewReport } from '../src/review-report.mjs'
 import { profiles } from '../src/profiles.mjs'
-import { digest } from '../src/files.mjs'
+import { digest, workspaceDigest } from '../src/files.mjs'
 
 function makeSut(t, results, withSkill = true, stageResults = {}) {
   const root = mkdtempSync(join(tmpdir(), 'engineer-factory-flow-'))
@@ -287,6 +289,123 @@ async function startPlanned(sut, profile = 'feature') {
   return task
 }
 const change = (path, content) => ({ title: 'Reconcile', reason: 'Approved contract', changes: [{ path, content }] })
+test('workflow evidence requires a current local approval and exact checkout', t => {
+  const sut = makeSut(t, [])
+  const path = '.github/workflows/validate.yml', cwd = sut.workspace.path
+  mkdirSync(join(cwd, '.github/workflows'), { recursive: true })
+  writeFileSync(join(cwd, path), 'name: Fixture\n')
+  const baseline = workspaceDigest(cwd), frozen = { digest: digest('fixture') }
+  const legacyPlan = { paths: [path], baseline, instructionDigest: frozen.digest }
+  const plan = { ...legacyPlan, workflowSha256: digest('name: Fixture\n') }
+  plan.digest = digest(plan)
+  const task = { cwd, baseline, plan, stage: 'execute', target: 'workspace', proposalIds: [] }
+  const read = (current = task) => approvedWorkflowRead(sut.store, current, frozen, [path], { [path]: digest('name: Fixture\n') })
+  assert.equal(read(), null)
+  plan.approval = { actor: 'local_operator', digest: plan.digest, note: 'Approved fixture' }
+  assert.equal(read().sha256, digest('name: Fixture\n'))
+  assert.equal(approvedWorkflowRead(sut.store, task, frozen, [path], { [path]: digest('name: Other\n') }), null)
+  legacyPlan.digest = digest(legacyPlan)
+  legacyPlan.approval = { ...plan.approval, digest: legacyPlan.digest }
+  assert.equal(read({ ...task, plan: legacyPlan }), null)
+  plan.approval.actor = 'jira_policy'
+  assert.equal(read(), null)
+  plan.approval.actor = 'local_operator'
+  plan.approval.digest = digest('stale')
+  assert.equal(read(), null)
+  plan.approval.digest = plan.digest
+  plan.paths.push('unapproved')
+  assert.equal(read(), null)
+  plan.paths.pop()
+  task.stage = 'review'
+  assert.equal(read(), null)
+  task.stage = 'execute'
+  writeFileSync(join(cwd, path), 'name: Changed\n')
+  assert.equal(read(), null)
+})
+
+for (const variant of ['visible', 'ignored replacement', 'ignored creation']) {
+  test('execute binds workflow evidence before approval for ' + variant, async t => {
+    const path = '.github/workflows/validate.yml'
+    const sut = makeSut(t, [result({ paths: [path] }), result({ questions: ['Inspect workflow evidence?'] })])
+    const cwd = sut.workspace.path, file = join(cwd, path)
+    const original = 'name: Fixture\n', changed = 'name: Changed after approval\n'
+    mkdirSync(join(cwd, '.github/workflows'), { recursive: true })
+    if (variant !== 'visible') writeFileSync(join(cwd, '.gitignore'), '/' + path + '\n')
+    if (variant !== 'ignored creation') writeFileSync(file, original)
+    const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id,
+      profile: 'feature', goal: 'Check protected workflow evidence' })
+    sut.workflows.enqueue(task.id)
+    const pending = await settled(sut, task.id, 'awaiting_plan_approval')
+    assert.equal(pending.plan.workflowSha256, variant === 'visible' ? digest(original) : undefined)
+    const { digest: planDigest, ...body } = pending.plan
+    assert.equal(digest(body), planDigest)
+    sut.workflows.concurrency = 0
+    sut.workflows.approvePlan(task.id, planDigest, 'Approve fixture workflow scope')
+    if (variant !== 'visible') writeFileSync(file, changed)
+    assert.equal(workspaceDigest(cwd), pending.plan.baseline)
+    const run = t.mock.method(sut.workflows.model, 'run')
+    sut.workflows.concurrency = 1
+    sut.workflows.pump()
+    const held = await settled(sut, task.id, 'awaiting_answers')
+    assert.equal(held.stage, 'execute')
+    assert.equal(run.mock.callCount(), 1)
+    const [input] = run.mock.calls[0].arguments
+    const sent = JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+    assert.equal(sent.proposalBaseHashes[path], digest(variant === 'visible' ? original : changed))
+    if (variant === 'visible') {
+      assert.deepEqual(input.workflowRead, { path, sha256: digest(original), planDigest,
+        baseline: pending.plan.baseline, stage: 'execute' })
+    } else {
+      assert.equal(input.workflowRead, null)
+      const reader = createReadOnlyTools({ cwd, paths: [path], workflowRead: input.workflowRead })
+      assert.throws(() => reader.call('read_file', { path }), /unavailable or stale/)
+    }
+  })
+}
+
+test('review reads the applied workflow only through a current approved receipt', t => {
+  const sut=makeSut(t,[])
+  const path='.github/workflows/validate.yml',cwd=sut.workspace.path
+  const before='name: Original\n',after='name: Reviewed fixture\n'
+  mkdirSync(join(cwd,'.github/workflows'),{recursive:true})
+  writeFileSync(join(cwd,path),before)
+  const frozen={digest:digest('fixture')}
+  const plan={paths:[path],baseline:workspaceDigest(cwd),instructionDigest:frozen.digest}
+  plan.digest=digest(plan)
+  plan.approval={actor:'local_operator',digest:plan.digest,note:'Approve workflow fixture'}
+  const task={id:'workflow-fixture',cwd,plan,stage:'review',target:'workspace',proposalIds:[],baseline:plan.baseline}
+  const proposal=prepareProposal(sut.store,task,sut.project,cwd,change(path,after),plan.paths)
+  task.proposalIds.push(proposal.id)
+  const read=()=>approvedWorkflowRead(sut.store,task,frozen,[path],{[path]:digest(before)})
+  assert.equal(read(),null)
+  const receipt=decideProposal(sut.store,proposal,'approve',proposal.digest,'Approve fixture bytes')
+  assert.equal(read(),null)
+  task.baseline=workspaceDigest(cwd)
+  const grant=read()
+  assert.deepEqual(grant,{path,stage:'review',sha256:digest(after),baseline:task.baseline,planDigest:plan.digest})
+  const reader=createReadOnlyTools({cwd,paths:[path],workflowRead:grant})
+  assert.match(reader.call('read_file',{path}).content,/Reviewed fixture/)
+  for(const alter of [
+    record=>record.status='pending',record=>record.appliedPaths=[],
+    record=>record.taskId='another-task',record=>record.target='instructions',record=>record.root=sut.repository,
+    record=>record.decision.decision='reject',record=>record.decision.digest=digest('stale'),
+    record=>record.changes[0].before='tampered',record=>record.changes[0].path='other.yml',
+    record=>{record.changes[0].after=before;record.digest=proposalDigest(record);record.decision.digest=record.digest}
+  ]){
+    const altered=structuredClone(receipt);alter(altered)
+    sut.store.put('proposals',altered)
+    assert.equal(read(),null)
+  }
+  sut.store.put('proposals',receipt)
+  assert.deepEqual(read(),grant)
+  assert.equal(approvedWorkflowRead(sut.store,task,{digest:digest('other')},[path]),null)
+  assert.equal(approvedWorkflowRead(sut.store,task,frozen,[]),null)
+  writeFileSync(join(cwd,path),before)
+  task.baseline=workspaceDigest(cwd)
+  assert.equal(read(),null)
+  assert.throws(()=>reader.call('read_file',{path}),/stale/)
+})
+
 const truncatedHash = hash => hash.slice(0, 24) + hash.slice(32)
 const anchoredChange = (path, before, replacement) => ({
   title: 'Edit ' + path, reason: 'Fixture scope',

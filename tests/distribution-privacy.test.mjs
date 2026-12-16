@@ -23,6 +23,7 @@ function makeSut(t,files={},media={}){
     GIT_COMMITTER_EMAIL:'fixture@example.invalid',RUNNER_TEMP:temp}
   for(const key of Object.keys(env))if(key.startsWith('GIT_')&&!['GIT_CONFIG_NOSYSTEM','GIT_CONFIG_GLOBAL','GIT_AUTHOR_NAME','GIT_COMMITTER_NAME','GIT_AUTHOR_EMAIL','GIT_COMMITTER_EMAIL'].includes(key))delete env[key]
   delete env.FACTORY_PRIVACY_DENY_FILE
+  for(const key of ['GITHUB_REF','GITHUB_OUTPUT','GITHUB_EVENT_NAME','FACTORY_EVENT_TAG','FACTORY_TAG_OBJECT'])delete env[key]
   function write(name,data){
     const path=join(root,name)
     mkdirSync(dirname(path),{recursive:true});writeFileSync(path,data)
@@ -693,6 +694,86 @@ test('local and CI checks inspect tag names, taggers and nested annotations',t=>
   assert.equal(mismatch,'Distribution privacy check refused: event-tag')
 })
 
+test('CI binds the original annotated object even after checkout replaces the local tag',t=>{
+  const s=makeSut(t),ref='refs/tags/release',before='0'.repeat(40)
+  const annotate=(name,message,target='HEAD')=>s.git('tag','-a','-m',message,name,target)
+  annotate('inner','Public inner')
+  annotate('release','Public outer','refs/tags/inner')
+  const after=s.git('rev-parse',ref)
+  s.git('update-ref','refs/factory/event-tag',after)
+  s.git('update-ref',ref,s.base)
+  Object.assign(s.env,{GITHUB_REF:ref,FACTORY_EVENT_TAG:'refs/factory/event-tag',GITHUB_OUTPUT:join(s.parent,'outputs')})
+  const push=(extra={},pass=true)=>s.checkEvent('push',{ref,before,after,...extra},pass)
+  push()
+  assert.equal(readFileSync(s.env.GITHUB_OUTPUT,'utf8'),'tag_object='+after+'\n')
+  assert.equal(push({deleted:true},false),'Distribution privacy check refused: event-range')
+  assert.equal(push({after:'f'.repeat(40)},false),'Distribution privacy check refused: event-tag')
+  assert.equal(push({ref:'refs/tags/other'},false),'Distribution privacy check refused: event-ref')
+  annotate('other','Same commit')
+  const other=s.git('rev-parse','refs/tags/other')
+  s.git('update-ref','refs/factory/event-tag',other)
+  assert.equal(push({},false),'Distribution privacy check refused: event-tag')
+  assert.equal(push({after:other},false),'Distribution privacy check refused: event-tag')
+  s.git('update-ref','-d','refs/factory/event-tag')
+  assert.equal(push({},false),'Distribution privacy check refused: tool-failed')
+  assert.equal(readFileSync(s.env.GITHUB_OUTPUT,'utf8'),'tag_object='+after+'\n')
+})
+
+test('CI refuses a lightweight tag replaced by an annotation on the same commit',t=>{
+  const s=makeSut(t),ref='refs/tags/release',preserved='refs/factory/event-tag'
+  const event={ref,before:'0'.repeat(40),after:s.base}
+  Object.assign(s.env,{GITHUB_REF:ref,FACTORY_EVENT_TAG:preserved,GITHUB_OUTPUT:join(s.parent,'outputs')})
+  s.git('tag','release')
+  s.git('update-ref',preserved,s.base)
+  s.checkEvent('push',event)
+  const output='tag_object='+s.base+'\n'
+  assert.equal(readFileSync(s.env.GITHUB_OUTPUT,'utf8'),output)
+  s.git('tag','-f','-a','-m','Replacement annotation','release')
+  const replacement=s.git('rev-parse',ref)
+  assert.notEqual(replacement,event.after)
+  assert.equal(s.git('rev-parse',ref+'^{commit}'),event.after)
+  s.git('update-ref',preserved,replacement)
+  assert.equal(s.checkEvent('push',event,false),'Distribution privacy check refused: event-tag')
+  assert.equal(readFileSync(s.env.GITHUB_OUTPUT,'utf8'),output)
+})
+
+test('CI scans private inner annotations and rejects a missing original object',t=>{
+  const s=makeSut(t)
+  s.git('tag','-a','-m',marker,'inner')
+  s.git('tag','-a','-m','Public','outer','refs/tags/inner')
+  const ref='refs/tags/outer',after=s.git('rev-parse',ref)
+  s.git('update-ref','refs/factory/event-tag',after)
+  s.git('update-ref',ref,s.base)
+  s.env.FACTORY_EVENT_TAG='refs/factory/event-tag'
+  s.env.GITHUB_OUTPUT=join(s.parent,'outputs')
+  const event={ref,before:'0'.repeat(40),after}
+  assert.equal(s.checkEvent('push',event,false),'Distribution privacy check refused: credential')
+  assert.equal(existsSync(s.env.GITHUB_OUTPUT),false)
+  s.git('update-ref','-d','refs/factory/event-tag')
+  assert.equal(s.checkEvent('push',event,false),'Distribution privacy check refused: tool-failed')
+  assert.equal(existsSync(s.env.GITHUB_OUTPUT),false)
+})
+
+test('CI scans history before the previous target when an annotated tag is updated',t=>{
+  const s=makeSut(t),ref='refs/tags/release',preserved='refs/factory/event-tag'
+  s.commit(marker)
+  const previous=s.commit('Previous public target')
+  s.git('tag','-a','-m','Previous release','release')
+  const before=s.git('rev-parse',ref)
+  const head=s.commit('New public target')
+  s.checkEvent('push',{ref:'refs/heads/main',before:previous,after:head})
+  s.git('tag','-f','-a','-m','Updated release','release')
+  const after=s.git('rev-parse',ref)
+  assert.notEqual(before,after)
+  assert.equal(s.git('rev-parse',before+'^{commit}'),previous)
+  assert.equal(s.git('rev-parse',after+'^{commit}'),head)
+  s.git('update-ref',preserved,after)
+  s.git('update-ref',ref,head)
+  Object.assign(s.env,{GITHUB_REF:ref,FACTORY_EVENT_TAG:preserved,GITHUB_OUTPUT:join(s.parent,'outputs')})
+  assert.equal(s.checkEvent('push',{ref,before,after},false),'Distribution privacy check refused: credential')
+  assert.equal(existsSync(s.env.GITHUB_OUTPUT),false)
+})
+
 test('CI validates new refs, push ranges and pull request identity',t=>{
   const s=makeSut(t)
   const push=(before,after,pass)=>s.checkEvent('push',{before,after,ref:'refs/heads/main'},pass)
@@ -844,6 +925,27 @@ test('guest withholds the digest when its receipt is missing or the Debian was s
   s.check(['record-deb',arch])
   writeSubstitutedDeb(s.deb)
   assert.equal(s.check(guest,false),'Distribution privacy check refused: guest-receipt')
+})
+
+for(const arch of ['amd64','arm64'])test(`release metadata binds ${arch} producer bytes and attempt`,t=>{
+  const s=packageSut(t,arch,'1.2.3')
+  s.build();s.produce()
+  Object.assign(s.env,{GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/tags/v1.2.3',GITHUB_REPOSITORY:'fixture/release',
+    GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'2',FACTORY_TAG_OBJECT:'z'.repeat(s.base.length),GITHUB_OUTPUT:join(s.parent,'outputs')})
+  const proof=join(s.temp,`factory-release-${arch}.json`)
+  assert.equal(s.verify(false),'Distribution privacy check refused: release-identity')
+  assert.equal(existsSync(proof),false)
+  assert.equal(existsSync(s.env.GITHUB_OUTPUT),false)
+  s.env.FACTORY_TAG_OBJECT=s.base
+  s.verify(true)
+  const bytes=readFileSync(proof),record=JSON.parse(bytes)
+  assert.deepEqual(record.slice(0,8),[1,'fixture/release','.github/workflows/validate.yml','123','2','refs/tags/v1.2.3',s.base,s.base])
+  assert.equal(record[8],s.git('rev-parse','HEAD^{tree}'))
+  const deb=readFileSync(s.deb),host=readFileSync(s.artifact)
+  assert.deepEqual(record.slice(9),['1.2.3',arch,
+    [`engineer-factory_1.2.3_${arch}.deb`,deb.length,hash(deb)],
+    [arch==='amd64'?'Factory.exe':'Factory.zip',host.length,hash(host)]])
+  assert.equal(readFileSync(s.env.GITHUB_OUTPUT,'utf8'),`proof=proof-2-${arch}-${deb.length}-${hash(deb)}-${host.length}-${hash(host)}-${hash(bytes)}\n`)
 })
 
 for(const arch of ['amd64','arm64'])test(`stable distribution verifies the complete ${arch} receipt chain`,t=>{

@@ -50,8 +50,8 @@ async function makeSut(t, overrides = {}) {
     return new Response(JSON.stringify(await commands[request.command](request.input)))
   }
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
-  await new AsyncFunction('document','window','localStorage','location','fetch','setInterval','clearInterval', readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'))(
-    dom.window.document,dom.window,dom.window.localStorage,dom.window.location,fetch,callback=>{timers.push(callback);return timers.length},()=>{})
+  await new AsyncFunction('document','window','localStorage','location','fetch','setInterval','clearInterval','setTimeout', readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'))(
+    dom.window.document,dom.window,dom.window.localStorage,dom.window.location,fetch,callback=>{timers.push(callback);return timers.length},()=>{},overrides.timeout||setTimeout)
   const click = async text => {
     const node = [...dom.window.document.querySelectorAll('button')].find(node => node.textContent === text || node.getAttribute('aria-label') === text)
     assert.ok(node, 'Missing button: ' + text); await node.onclick()
@@ -1583,6 +1583,207 @@ test('guided model settings preserve per-stage values without requiring JSON',as
   assert.equal(guided.name,'Renamed project')
   assert.deepEqual(guided.stageModels['skill:fixture'],{serviceTier:'fast'})
 })
+
+for(const locale of ['pt-BR','en'])for(const busy of [true,false]){
+  test('initial Jira rejection uses safe progress guidance '+locale+' busy='+busy,async t=>{
+    const en=locale==='en',polls=[]
+    const connector={id:'jira',kind:'jira',name:'Fixture Jira',readTools:[]}
+    const sut=await makeSut(t,{state:{settings:{locale},connectors:[connector]},
+      timeout:(fn,ms)=>{if(ms===1500)polls.push(fn)},commands:{
+        'connector.connect':()=>{throw Error('private connection detail')},
+        'connector.jira.progress':()=>{
+          if(!busy)throw Error('private progress detail')
+          return {status:'connecting'}
+        }
+      }})
+    await sut.navigate('connections');await sut.click(en?'Verify / authorize':'Verificar / autorizar')
+    const dialog=sut.document.querySelector('dialog')
+    assert.match(dialog.textContent,busy
+      ?(en?/Verification in progress\. Please wait/:/Verificação em andamento\. Aguarde/)
+      :(en?/Could not verify Jira/:/Não foi possível verificar o Jira/))
+    assert.doesNotMatch(dialog.textContent,/private connection detail|private progress detail/)
+    assert.equal(dialog.querySelector('a'),null)
+    const label=busy?(en?'Check this connection':'Verificar esta conexão'):(en?'Retry':'Tentar novamente')
+    assert.ok([...dialog.querySelectorAll('button')].some(node=>node.textContent===label&&!node.disabled))
+    assert.deepEqual(sut.calls.filter(call=>call.command.startsWith('connector.')),[
+      {command:'connector.connect',input:{id:'jira'}},
+      {command:'connector.jira.progress',input:{id:'jira'}}
+    ])
+    assert.equal(polls.length,0)
+    assert.equal(sut.calls.some(call=>call.command==='task.create'),false)
+  })
+}
+
+for(const replaced of [false,true])test('delayed initial Jira diagnosis preserves the '+(replaced?'replacement':'closed')+' dialog',async t=>{
+  const progress=Promise.withResolvers()
+  const sut=await makeSut(t,{state:{connectors:[{id:'jira',kind:'jira',name:'Fixture Jira',readTools:[]}]},commands:{
+    'connector.connect':()=>{throw Error('private connection detail')},
+    'connector.jira.progress':()=>progress.promise
+  }})
+  await sut.navigate('connections')
+  const pending=sut.click('Verificar / autorizar')
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(sut.calls.filter(call=>call.command==='connector.jira.progress').length,1)
+  const dialog=sut.document.querySelector('dialog')
+  if(replaced)await sut.click('Ler tarefa')
+  else dialog.close()
+  const previous=dialog.textContent,actions=[...dialog.querySelectorAll('button,a')]
+  progress.resolve({status:'connecting'});await pending
+  assert.equal(dialog.open,replaced)
+  assert.equal(dialog.textContent,previous)
+  assert.deepEqual([...dialog.querySelectorAll('button,a')],actions)
+  assert.equal(sut.calls.filter(call=>call.command==='connector.connect').length,1)
+})
+
+for(const locale of ['pt-BR','en'])for(const [progress,pt,english] of [
+  [{status:'cancelled',reason:'access_denied'},/Acesso recusado.*consentimento/,/Access denied.*consent/],
+  [{status:'expired'},/Autorização expirada.*nova autorização/,/Authorization expired.*new authorization/],
+  [{status:'cancelled',reason:'authorization_failed'},/Falha na autorização.*retome esta conexão/,/Authorization failed.*resume this connection/]
+])test('Jira removes the challenge without restarting login after '+(progress.reason||progress.status)+' '+locale,async t=>{
+  const polls=[],en=locale==='en'
+  const connector={id:'jira',kind:'jira',name:'Fixture Jira',readTools:[]}
+  const sut=await makeSut(t,{state:{settings:{locale},connectors:[connector]},timeout:(fn,ms)=>{if(ms===1500)polls.push(fn)},commands:{
+    'connector.connect':()=>({status:'authorization_required',reused:true,authorizationUrl:'https://auth.atlassian.com/authorize'}),
+    'connector.jira.progress':()=>({...progress,detail:'private provider response'})
+  }})
+  await sut.navigate('connections');await sut.click(en?'Verify / authorize':'Verificar / autorizar')
+  const dialog=sut.document.querySelector('dialog')
+  assert.equal(dialog.querySelector('a')?.href,'https://auth.atlassian.com/authorize')
+  assert.equal(polls.length,1);await polls.shift()()
+  assert.match(dialog.textContent,en?english:pt)
+  assert.doesNotMatch(dialog.innerHTML,/private provider response|access_denied|authorization_failed|auth\.atlassian\.com/)
+  assert.equal(dialog.querySelector('a'),null)
+  const retry=[...dialog.querySelectorAll('button')].find(button=>button.textContent===(en?'Check this connection':'Verificar esta conexão'))
+  assert.ok(retry&&!retry.disabled)
+  assert.equal(sut.calls.filter(c=>c.command==='connector.connect').length,1)
+  assert.equal(sut.calls.filter(c=>c.command==='connector.jira.progress').length,1)
+  assert.ok(!sut.calls.some(c=>c.command==='task.create'||c.command==='connector.save'))
+  assert.equal(polls.length,0)
+})
+
+test('closing Jira authorization invalidates delayed progress',async t=>{
+  const polls=[];let finish
+  const sut=await makeSut(t,{state:{connectors:[{id:'jira',kind:'jira',name:'Fixture Jira'}]},
+    timeout:(fn,ms)=>{if(ms===1500)polls.push(fn)},commands:{
+      'connector.jira.progress':()=>new Promise(resolve=>{finish=resolve})
+    }})
+  await sut.navigate('connections');await sut.click('Verificar / autorizar')
+  const pending=polls.shift()();sut.document.querySelector('dialog').close()
+  finish({status:'authorized'});await pending
+  assert.equal(sut.calls.filter(c=>c.command==='connector.connect').length,1)
+})
+
+async function makeJiraSiteSut(t,locale,extraTools=[]){
+  const en=locale==='en',polls=[],requests=[]
+  const connector={id:'jira',kind:'jira',name:'Fixture Jira',readTools:[],taskArguments:{}}
+  const sites=['first','second'].map(id=>({id,name:id,url:`https://${id}.atlassian.net`}))
+  const sut=await makeSut(t,{state:{settings:{locale},connectors:[connector]},
+    timeout:(fn,ms)=>{if(ms===1500)polls.push(fn)},commands:{
+      'connector.connect':()=>({status:'connected',tools:['getJiraIssue','getAccessibleAtlassianResources',...extraTools].map(name=>({name})),jira:{supported:true,sites}}),
+      'connector.jira.configure':()=>new Promise((resolve,reject)=>requests.push({resolve,reject})),
+    }})
+  const open=()=>sut.click(en?'Verify / authorize':'Verificar / autorizar')
+  await sut.navigate('connections');await open()
+  const dialog=sut.document.querySelector('dialog')
+  const site=dialog.querySelector('[name=jiraSite]');site.value='second'
+  const choose=()=>sut.click(en?'Use this site':'Usar este site')
+  const calls=command=>sut.calls.filter(call=>call.command===command)
+  return {sut,dialog,site,open,choose,calls,polls,requests,configured:{...connector,jiraSite:sites[1]}}
+}
+
+for(const locale of ['pt-BR','en']){
+  for(const [tools,pt,en] of [
+    [[], 'tarefas.', 'issues.'],
+    [['listJiraIssueComments'], 'tarefas, comentários.', 'issues, comments.'],
+    [['searchJiraIssuesUsingJql'], 'tarefas, pesquisa JQL.', 'issues, JQL search.'],
+    [['listJiraIssueComments','searchJiraIssuesUsingJql'], 'tarefas, comentários, pesquisa JQL.', 'issues, comments, JQL search.']
+  ])test('guided Jira reads match the available catalog '+locale+' '+(tools.join(',')||'minimal'),async t=>{
+    const {dialog,calls}=await makeJiraSiteSut(t,locale,tools)
+    const label=locale==='en'?'Currently available reads: ':'Leituras disponíveis agora: '
+    const guidance=[...dialog.querySelectorAll('p')].find(node=>node.textContent.includes(label))
+    assert.ok(guidance)
+    assert.equal(guidance.textContent.split(label)[1],locale==='en'?en:pt)
+    assert.match(guidance.textContent,locale==='en'?/when available, comments and JQL search/:/quando disponíveis, comentários e pesquisa JQL/)
+    assert.equal(calls('connector.jira.configure').length,0)
+    assert.equal(calls('connector.tools').length,0)
+  })
+
+  test('Jira site configuration excludes concurrent clicks and recovers after failure '+locale,async t=>{
+    const {sut,dialog,site,choose,calls,requests,configured}=await makeJiraSiteSut(t,locale)
+    const pending=choose()
+    assert.equal(site.disabled,true)
+    await choose()
+    assert.deepEqual(calls('connector.jira.configure').map(call=>call.input),[{id:'jira',siteId:'second'}])
+    requests[0].reject(new Error('private provider detail'));await pending
+    assert.equal(site.disabled,false)
+    assert.match(dialog.textContent,locale==='en'?/Refresh sites/:/Atualizar sites/)
+    assert.doesNotMatch(dialog.textContent,/private provider detail/)
+    const retry=choose()
+    assert.equal(requests.length,2)
+    assert.doesNotMatch(dialog.textContent,/Refresh sites|Atualizar sites/)
+    requests[1].resolve(configured);await retry
+    assert.ok(sut.document.querySelector('[name=jiraUrl]'))
+    assert.equal(calls('connector.connect').length,1)
+    assert.equal(calls('task.create').length,0)
+  })
+
+  test('Jira site selection resumes one authorization challenge '+locale,async t=>{
+    const {dialog,choose,calls,polls,requests}=await makeJiraSiteSut(t,locale)
+    const pending=choose();await choose()
+    requests[0].resolve({status:'authorization_required',reused:true,authorizationUrl:'https://auth.atlassian.com/authorize'})
+    await pending
+    assert.equal(calls('connector.jira.configure').length,1)
+    assert.equal(calls('connector.connect').length,1)
+    assert.equal(dialog.querySelectorAll('a').length,1)
+    assert.match(dialog.textContent,locale==='en'?/Resume existing authorization/:/Retomar autorização existente/)
+    assert.equal(dialog.querySelector('[name=jiraSite]'),null)
+    assert.equal(polls.length,1)
+    assert.equal(calls('task.create').length,0)
+  })
+
+  for(const replaced of [false,true])for(const outcome of ['success','failure','authorization'])test('obsolete Jira site '+outcome+' leaves the '+(replaced?'replacement':'closed')+' dialog unchanged '+locale,async t=>{
+    const {dialog,open,choose,calls,polls,requests,configured}=await makeJiraSiteSut(t,locale)
+    const pending=choose()
+    assert.equal(requests.length,1)
+    if(replaced)await open()
+    else dialog.close()
+    const site=dialog.querySelector('[name=jiraSite]')
+    assert.ok(site)
+    const previousText=dialog.textContent,previousValue=site.value,previousDisabled=site.disabled
+    const actions=[...dialog.querySelectorAll('button,a')]
+    const handlers=actions.map(node=>node.onclick)
+    const useSite=actions.find(node=>node.textContent===(locale==='en'?'Use this site':'Usar este site'))
+    assert.ok(useSite)
+    assert.equal(useSite.disabled,!replaced)
+    const actionState=node=>({text:node.textContent,href:node.getAttribute('href'),disabled:node.disabled})
+    const expectedActions=actions.map(actionState)
+    // button() releases the initiating button in finally, even after the dialog closes.
+    if(!replaced)expectedActions[actions.indexOf(useSite)].disabled=false
+    if(outcome==='failure')requests[0].reject(new Error('private provider detail'))
+    else requests[0].resolve(outcome==='success'?configured:{status:'authorization_required',authorizationUrl:'https://auth.atlassian.com/authorize'})
+    await pending
+    assert.equal(dialog.open,replaced)
+    assert.equal(dialog.textContent,previousText)
+    assert.equal(dialog.querySelector('[name=jiraSite]'),site)
+    assert.equal(site.value,previousValue)
+    assert.equal(site.disabled,previousDisabled)
+    assert.equal(dialog.querySelector('[name=jiraUrl],a,[data-action-error]'),null)
+    assert.doesNotMatch(dialog.textContent,/private provider detail|Refresh sites|Atualizar sites/)
+    const currentActions=[...dialog.querySelectorAll('button,a')]
+    assert.equal(currentActions.length,actions.length)
+    currentActions.forEach((node,index)=>{
+      assert.equal(node,actions[index])
+      assert.equal(node.onclick,handlers[index])
+    })
+    assert.deepEqual(currentActions.map(actionState),expectedActions)
+    assert.equal(calls('connector.jira.progress').length,0)
+    assert.equal(calls('connector.resolve').length,0)
+    assert.equal(polls.length,0)
+    assert.equal(calls('connector.jira.configure').length,1)
+    assert.equal(calls('connector.connect').length,replaced?2:1)
+    assert.equal(calls('task.create').length,0)
+  })
+}
 
 test('guided Jira site selection and test link prefill a task without creating it',async t=>{
   const connector={id:'jira',kind:'jira',name:'Fixture Jira',readTools:[],taskArguments:{}}

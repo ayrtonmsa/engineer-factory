@@ -165,6 +165,10 @@ python3 scripts/privacy/check.py source - refs/tags/release-example
 
 For an existing tag, replace `-` with its verified previous remote tip. Selecting `HEAD` or the target commit alone skips the tag name and annotation. The checker inspects the supplied ref name and follows up to 16 annotated tag objects, checking each annotation and tagger identity before scanning the commit history and final tree. Lightweight tags have no annotation. A chain deeper than 16 levels or a target that does not resolve to a commit causes refusal. Repeat the check if the tag changes, even when it still points to the same commit.
 
+For a tag push, the `Validate` workflow checks out the commit with full history and fetches the exact remote tag ref separately into `refs/factory/event-tag`. The privacy step receives that ref as `FACTORY_EVENT_TAG`. An annotated push can carry the tag object ID in the event's `after` while `GITHUB_SHA` and `HEAD` identify the peeled commit. Checkout can also replace the local tag with that commit. The preserved object must equal `after`, and the local tag must identify either that object or the checked-out commit. For a lightweight tag the original object is the commit itself.
+
+The checker verifies the outer tag name, annotation chain, tagger metadata, peeled commit, full reachable history and final tree. Replacing a lightweight tag with an annotation at the same commit still changes the event identity. Missing objects, inconsistent refs, unsafe metadata or secret findings stop verification. Investigate the original event and preserved ref before retrying. Substituting the peeled commit for missing annotation evidence loses the original identity. Branch pushes and pull requests retain their own event and history checks.
+
 The checker validates email addresses in Git author, committer and tagger headers. It accepts `git@github.com`, `noreply@github.com` and addresses under `users.noreply.github.com`, `example.invalid`, `example.com`, `example.org` or `example.test`. Address comparisons are case-insensitive. Personal addresses and machine-local addresses with a single-label hostname cause a `private-identifier` refusal.
 
 A new ref can fail even when its final tree is clean. Earlier commits may contain personal email addresses in their metadata or older media versions whose hashes no longer match the current policy. For an existing ref, use its verified previous remote tip as the base.
@@ -207,13 +211,42 @@ GitHub Actions checks occur after Git has received the commits. Run the local ch
 
 1. Use a full-history checkout and run `python3 scripts/privacy/check.py ci` before dependency installation and tests. The command reads the GitHub push or pull request event and checks its identity against the checkout. A new push ref uses the full reachable history.
 2. On a clean hosted Ubuntu runner, set `ARCH` to `amd64` or `arm64` for the job. Require `GITHUB_SHA` to match `HEAD` and a canonical, absolute `RUNNER_TEMP` directory outside the checkout. Run `python3 scripts/privacy/check.py clean "$ARCH"` before building. Start without `dist` or previous receipts. Use the packaging prerequisites above, `dpkg-deb` and the platform producer tools.
-3. Immediately after the Ubuntu producer succeeds, run `python3 scripts/privacy/check.py record-deb "$ARCH"` in the same step. Keep the existing `check-package.sh`, smoke and cold-install checks. Obtain the verified Debian SHA-256 with `python3 scripts/privacy/check.py guest "$ARCH"` and pass it to the appropriate host producer.
+3. Immediately after the Ubuntu producer succeeds, run `python3 scripts/privacy/check.py record-deb "$ARCH"` in the same step. Keep the existing `check-package.sh`, smoke and cold-install checks. Run `bash packaging/ubuntu/upgrade-smoke.sh "$deb" "$deb"` with the same candidate in the existing Ubuntu job for a synthetic upgrade. See [Validation](VALIDATION.md#disposable-ubuntu-installation-and-upgrade) for the separate two-version check. Obtain the verified Debian SHA-256 with `python3 scripts/privacy/check.py guest "$ARCH"` and pass it to the appropriate host producer.
 4. Immediately after the host producer succeeds, run `python3 scripts/privacy/check.py record-host "$ARCH"` in the same step. Generate `SHA256SUMS` in `dist/host` for the single expected installer. Keep both receipts in `RUNNER_TEMP` and outside the upload directory.
-5. Run `python3 scripts/privacy/check.py verify "$ARCH"` immediately before upload. Require success and upload only `dist/host/`. Its complete contents must be `Factory.exe` on amd64 or `Factory.zip` on arm64, plus `SHA256SUMS` containing the lowercase SHA-256, two spaces, the installer filename and a final newline. Stop on any missing check, failed command, changed input or receipt mismatch.
+5. Run `python3 scripts/privacy/check.py verify "$ARCH"` immediately before upload. Require success. For the host artifact, upload only `dist/host/`. Its complete contents must be `Factory.exe` on amd64 or `Factory.zip` on arm64, plus `SHA256SUMS` containing the lowercase SHA-256, two spaces, the installer filename and a final newline. Stop on any missing check, failed command, changed input or receipt mismatch.
 
 Verification matches the Debian identity, control files, build metadata, selected Git sources, `self-source.json` and actual package members. It checks the nine expected macOS ZIP entries and the embedded Debian digest. Windows verification relies on `packaging/windows/build.sh` extracting and comparing the NSIS payload before returning successfully. The final gate checks the executable signature prefix and recorded digest. It does not independently extract NSIS again. The receipts bind the revision, architecture, version and artifact hashes so that replacing an artifact and recalculating `SHA256SUMS` alone cannot satisfy the check.
 
 This procedure assumes clean trusted runners, official Node setup, fresh locked `npm ci --ignore-scripts` dependencies, trusted packaging tools and reviewed producer scripts. Known runtime and vendor components and generated host resources rely on that provenance. The checks do not authenticate a publisher, establish reproducible builds, independently audit third-party binaries or protect against a compromised runner or producer.
+
+#### Independent release evidence
+
+For tag pushes, the privacy step supplies the original tag object to the Ubuntu verification jobs through `FACTORY_TAG_OBJECT`. After verifying the producer receipts, each architecture writes `factory-release-<arch>.json` in `RUNNER_TEMP`. The workflow uploads this separately from `dist/host/`. The configured retention is 90 days for each proof and one day for each `host-<arch>` artifact. Check actual availability and expiry before relying on either.
+
+The proof artifact name carries the run attempt, architecture, Debian and host sizes and SHA-256 values, and a fingerprint of the producer record. The record binds the repository, workflow, run, attempt, tag ref, original object, peeled commit, tree, version and both installer identities. The auditor reconstructs the record from public Actions metadata and verifies its fingerprint. It does not need to download the private contents of an Actions archive.
+
+#### Read-only release audit
+
+From a checkout containing the reviewed commit, use Node.js 24+ and public network access to GitHub. The auditor targets `ayrtonmsa/engineer-factory`. Supply the numeric three-part version without `v`, the full lowercase 40-character SHA of the locally reviewed commit and the numeric Actions run ID for the tag push. Set `VERSION`, `REVIEWED_SHA` and `RUN_ID` to those verified values. Choose one invocation matching the exact published inventory.
+
+```sh
+node scripts/verify-release.mjs "$VERSION" "$REVIEWED_SHA" "$RUN_ID"
+node scripts/verify-release.mjs "$VERSION" "$REVIEWED_SHA" "$RUN_ID" Factory.exe Factory.zip
+```
+
+The first form expects `engineer-factory_<version>_amd64.deb`, `engineer-factory_<version>_arm64.deb` and `SHA256SUMS`. Append `Factory.exe`, `Factory.zip` or both exactly once when distributed. Extra assets cause a mismatch. The release checksum file must contain exactly one line per selected installer with its lowercase SHA-256, two spaces and filename. Keep the host upload checksum files separate from this release-wide inventory.
+
+Use the successful tag push run for `v<version>`. A standalone release snapshot may have a different commit from reviewed main when their trees match. The original tag object, peeled release commit, manifest version and CI run must still agree. The auditor requires the current attempt's five successful jobs, including standalone privacy, both Ubuntu verification and proof retention steps, Windows unattended-install refusal and macOS image and dialog checks. It requires a current, unexpired proof for each architecture even for a Debian-only release.
+
+The auditor compares release metadata, downloaded sizes and SHA-256 values, independently recorded producer evidence and `SHA256SUMS`. It rechecks the tag, run, release, assets and proof inventory for changes during verification. It uses public reads without login credentials or publishing permissions. It cannot publish a release or authorize delivery.
+
+| JSON `status` | Exit code | Operator action |
+| --- | --- | --- |
+| `verified` | 0 | Record the returned tag identity, tree, run, attempt and installer digests with the reviewed revision. Continue human review. |
+| `mismatch` | 1 | Stop and investigate the returned `reason`, including identity, inventory, checksum or evidence changes. |
+| `inconclusive` | 2 | Record the missing proof or access limitation. Check the local revision, public metadata, asset availability and proof expiry. Repeat only when the required evidence is available. |
+
+Only `verified` establishes correspondence for the inspected inputs. A release predating independent receipts can remain inconclusive. Recalculating checksums from the release alone cannot replace missing CI evidence. Keep historical releases unchanged.
 
 #### Handling refusals
 

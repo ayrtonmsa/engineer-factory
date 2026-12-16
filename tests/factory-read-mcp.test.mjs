@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { git } from '../src/files.mjs'
+import { digest, git } from '../src/files.mjs'
 import { createReadOnlyTools, prepareReadMcpSession } from '../src/factory-read-mcp.mjs'
 
 function makeSut(t) {
@@ -59,6 +59,73 @@ function makeSut(t) {
   })
   return { root, repo, outside, baseSha, instructionPaths, auditPath, tools, write }
 }
+
+test('declared scope is not a Git change and real statuses survive', t => {
+  const {repo,write}=makeSut(t)
+  git(repo,['add','-A'])
+  git(repo,['commit','-m','Fixture baseline'])
+  const baseSha=git(repo,['rev-parse','HEAD'])
+  const list=()=>createReadOnlyTools({cwd:repo,baseSha,paths:['src/service.ts','future.mjs']}).call('list_changed_files',{})
+  assert.equal(list().total,0)
+  git(repo,['mv','src/service.ts','src/moved.ts'])
+  git(repo,['rm','src/service.spec.ts'])
+  write('src/new.ts','new')
+  const rows=list().files
+  assert.equal(rows.length,3)
+  assert.match(rows.find(row=>row.path==='src/moved.ts').status,/^R/)
+  assert.equal(rows.find(row=>row.path==='src/service.spec.ts').status,'D')
+  assert.equal(rows.find(row=>row.path==='src/new.ts').status,'?')
+})
+
+test('workflow read requires exact head authorization and validates all original bytes', t => {
+  const {repo,write,baseSha,outside}=makeSut(t)
+  const path='.github/workflows/validate.yml', content='name: Fixture\n'
+  write(path,content)
+  const config={cwd:repo,baseSha,paths:[path]}
+  const grant={path,stage:'execute',sha256:digest(content),baseline:digest('baseline'),planDigest:digest('approval')}
+  const call=(workflowRead,args={path},tool='read_file')=>createReadOnlyTools({...config,workflowRead}).call(tool,args)
+  assert.throws(()=>call(null),/workflow evidence/i)
+  assert.match(call(grant).content,/Fixture/)
+  for(const args of [{path,ref:'base'},{path,ref:'other'},{path:'./'+path},{path:'.github//workflows/validate.yml'},{path:'.env'},{path:'.github/workflows/other.yml'}])assert.throws(()=>call(grant,args))
+  assert.throws(()=>call({...grant,sha256:'invalid'}))
+  assert.throws(()=>call(grant,{path},'get_file_diff'))
+  assert.throws(()=>call(grant,{query:'Fixture',pathPrefix:path},'search_code'))
+  const unsafe=content+'value: gh'+'p_'+'x'.repeat(32)+'\n'
+  write(path,unsafe)
+  assert.throws(()=>call(grant),/stale/)
+  assert.throws(()=>call({...grant,sha256:digest(unsafe)},{path,endLine:1}),/redacted|sensitive/i)
+  rmSync(join(repo,path));symlinkSync(outside,join(repo,path))
+  assert.throws(()=>call({...grant,sha256:digest(readFileSync(outside))}))
+})
+
+test('authorized workflow reads reject sensitive fields anywhere without returning their values', t => {
+  const {repo,write,baseSha}=makeSut(t)
+  const path='.github/workflows/validate.yml'
+  const value='fixture'+'x'.repeat(24)
+  const read=content=>{
+    write(path,content)
+    const workflowRead={path,stage:'review',sha256:digest(content),baseline:digest('baseline'),planDigest:digest('plan')}
+    return createReadOnlyTools({cwd:repo,baseSha,paths:[path],workflowRead}).call('read_file',{path,startLine:1,endLine:1})
+  }
+  const prefix='name: Fixture\npermissions:\n  contents: read\n  persist-credentials: false\n'
+  assert.match(read(prefix).content,/Fixture/)
+  const fields=['session_token','refreshToken','identity-token','personalAccessToken','security_token',
+    'consumerSecret','signing_secret','passwd','signature','credential','X-Engineer-Token',
+    'ENGINEER_FACTORY_OPENAI_API_KEY','OPENAI_DECISIONS_API_KEY','CODEX_API_KEY','GH_TOKEN','JIRA_TOKEN','EF_CONNECTION_FIXTURE']
+  const samples=fields.map(name=>JSON.stringify({[name]:value}))
+  samples.push('refresh'+'_token:\n  '+value,'--session-token '+value,'?auth='+value,
+    JSON.stringify({Authorization:'Basic '+value}),JSON.stringify({'Proxy-Authorization':'Basic '+value}),
+    'Bearer '+value,'AI'+'za'+value,'ey'+'J'+value+'.ey'+'J'+value+'.'+value,
+    'https://fixture:'+value+'@example.invalid/path')
+  for(const sample of samples){
+    assert.throws(()=>read(prefix+sample+'\n'),error=>{
+      assert.match(error.message,/redacted|sensitive/i)
+      assert.equal(error.message.includes(value),false)
+      return true
+    })
+  }
+  assert.match(read(prefix+'run: git -c credential.helper= status\n').content,/Fixture/)
+})
 
 test('factory-read MCP lists changed files in risk order and filters protected and instruction paths', t => {
   const { tools } = makeSut(t)

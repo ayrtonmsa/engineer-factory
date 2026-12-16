@@ -370,13 +370,18 @@ export class Connectors {
     try { secret=this.store.get('credentials',key) } catch(error) { if(error.code!=='ENOENT') throw error }
     if (secret?.state && secret.authorizationUrl)
       return {status:Date.now()-secret.stateAt < 600000 ? 'pending' : 'expired'}
-    return {status:item.connection?.status || 'not_verified'}
+    const status=item.connection?.status || 'not_verified'
+    const reason=item.connection?.reason
+    return {status,...(status==='cancelled' && ['access_denied','authorization_failed'].includes(reason) ? {reason} : {})}
   }
   async connect(key, revision) {
     const connector = this.record(key)
     if (connector.kind === 'mcp') return this.manual('connect', { id: key, revision })
-    if (connector.kind==='jira' && this.jiraProgress(key).status==='pending')
-      return {status:'authorization_required',authorizationUrl:this.store.get('credentials',key).authorizationUrl}
+    if (connector.kind==='jira') {
+      const {status}=this.jiraProgress(key)
+      assert(status!=='connecting','Connector is busy.')
+      if(status==='pending')return {status:'authorization_required',authorizationUrl:this.store.get('credentials',key).authorizationUrl,reused:true}
+    }
     try {
       if(connector.kind === 'jira' && new URL(connector.endpoint).hostname.endsWith('.atlassian.net')) throw new Error('O endereço informado é um site Jira. Corrija para o endpoint MCP da Atlassian antes de autorizar.')
       const result = await this.probe(key)
@@ -449,20 +454,24 @@ export class Connectors {
     if (denied) {
       delete secret.state; delete secret.authorizationUrl; delete secret.verifier
       this.store.put('credentials',secret)
-      this.store.put('connectors',{...connector,connection:{status:'cancelled',checkedAt:now()}})
-      return {status:'cancelled'}
+      const reason=connector.kind==='jira' && typeof denied==='string'
+        ? (denied==='access_denied'?'access_denied':'authorization_failed') : null
+      const result={status:'cancelled',...(reason?{reason}:{})}
+      this.store.put('connectors',{...connector,connection:{...result,checkedAt:now()}})
+      return result
     }
     delete secret.state; delete secret.authorizationUrl
     this.store.put('credentials', secret)
-    const transport = this.transport(this.store.get('connectors', key))
+    let transport
     this.connecting.add(key)
     try {
+      transport = this.transport(this.store.get('connectors', key))
       await transport.finishAuth(code)
       this.store.put('connectors',{...connector,connection:{status:'authorized',checkedAt:now()}})
     } catch {
       this.store.put('connectors',{...connector,connection:{status:'unavailable',checkedAt:now()}})
       throw new Error('OAuth authorization failed. Reconnect and try again.')
-    } finally { try { await transport.close().catch(() => {}) } finally { this.connecting.delete(key) } }
+    } finally { try { await transport?.close().catch(() => {}) } finally { this.connecting.delete(key) } }
     return { status: 'authorized' }
   }
   async read(key, input) {

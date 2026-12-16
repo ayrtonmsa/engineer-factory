@@ -10,6 +10,7 @@ import {verifyCommitTree} from '../factory/independent-checks.mjs'
 import {PullRequests} from '../src/pull-requests.mjs'
 import {restoreMoves} from '../src/worktree-cleanup.mjs'
 import {operatorActions} from '../factory/operator-actions.mjs'
+import {Closed} from '../factory/local-dialog.mjs'
 import {dispatch} from '../factory/assistant-actions.mjs'
 import {digest} from '../src/files.mjs'
 import {GitDelivery} from '../src/git-delivery.mjs'
@@ -96,21 +97,150 @@ test('MCP revocation while waiting for a local decision prevents application',as
   assert.deepEqual(calls,['project.hooks-preview'])
 })
 
+function makeJiraOperatorSut(en,commands,{choose=()=>'existing',confirm=()=>true}={}){
+  const calls=[],messages=[],opened=[],shown=[]
+  const actions=operatorActions(async(name,input)=>{
+    calls.push({name,input})
+    assert.ok(Object.hasOwn(commands,name),'Unexpected command: '+name)
+    return commands[name](input)
+  },{tr:(pt,english)=>en?english:pt,choose,confirm,
+    info:value=>messages.push(value),open:url=>opened.push(url),show:value=>shown.push(value)})
+  return {actions,calls,messages,opened,shown}
+}
+
+for(const en of [false,true]){
+  for(const busy of [true,false])test('desktop Jira checks initial rejection without starting another login '+en+' busy='+busy,async()=>{
+    const {actions,calls,messages,opened}=makeJiraOperatorSut(en,{
+      'factory.jira-accounts':()=>[{id:'existing',name:'Fixture'}],
+      'connector.connect':()=>{throw Error('private connection detail')},
+      'connector.jira.progress':()=>{
+        if(!busy)throw Error('private progress detail')
+        return {status:'connecting'}
+      }
+    })
+    await actions.connections('jira')
+    assert.deepEqual(calls,[
+      {name:'factory.jira-accounts',input:undefined},
+      {name:'connector.connect',input:{id:'existing'}},
+      {name:'connector.jira.progress',input:{id:'existing'}}
+    ])
+    assert.deepEqual(opened,[])
+    assert.equal(messages.length,1)
+    assert.match(messages[0],busy
+      ?(en?/Verification in progress\. Wait/:/Verificação em andamento\. Aguarde/)
+      :(en?/Could not verify Jira/:/Não foi possível verificar o Jira/))
+    assert.doesNotMatch(messages[0],/private connection detail|private progress detail/)
+  })
+
+  for(const reason of ['connection_missing','authentication_required','access_or_resource_unavailable']){
+    test('desktop Jira import explains '+reason+' without login or task creation '+en,async()=>{
+      const url='https://fixture.atlassian.net/browse/DEMO-1'
+      const {actions,calls,messages,opened}=makeJiraOperatorSut(en,{
+        'project.operator-catalog':()=>({missing:[]}),
+        'source.import':()=>({items:[],errors:[{reason,message:'private provider detail'}]})
+      })
+      const result=await actions.create('fixture','issue',{url,goal:'Review fixture',selection:{}})
+      assert.deepEqual(result,{started:false,status:'import_failed',service:'jira',reason,
+        nextAction:reason==='access_or_resource_unavailable'?'check_url_and_access':'configure_connection'})
+      assert.deepEqual(calls.map(call=>call.name),['project.operator-catalog','source.import'])
+      assert.deepEqual(opened,[])
+      assert.equal(messages.length,1)
+      const expected={
+        connection_missing:en?/Check the site.*select or configure a connection/:/Confira o site.*selecione ou configure uma conexão/,
+        authentication_required:en?/resume Jira authorization/:/retome a autorização Jira/,
+        access_or_resource_unavailable:en?/permission to read the issue/:/permissão para ler a tarefa/
+      }
+      assert.match(messages[0],expected[reason])
+      if(reason==='connection_missing')assert.doesNotMatch(messages[0],/authorization|autorização/i)
+      assert.doesNotMatch(messages[0],/private provider detail/)
+    })
+  }
+}
+
+for(const en of [false,true]){
+  const authorizationUrl='https://auth.atlassian.com/authorize?state=fixture-existing'
+  const initialCalls=[
+    {name:'factory.jira-accounts',input:undefined},
+    {name:'connector.connect',input:{id:'existing'}}
+  ]
+  function makeReusedChallenge(progress,cancel=false){
+    const choices=['jira','existing'],confirmations=[]
+    const sut=makeJiraOperatorSut(en,{
+      'factory.jira-accounts':()=>[{id:'existing',name:'Fixture'}],
+      'connector.connect':()=>({status:'authorization_required',reused:true,authorizationUrl}),
+      'connector.jira.progress':()=>({...progress,detail:'private provider response'})
+    },{choose:()=>choices.shift(),confirm(label,packet){
+      confirmations.push({label,packet})
+      if(cancel && confirmations.length===2)throw new Closed()
+      return true
+    }})
+    return {...sut,confirmations}
+  }
+  function checkConfirmations(confirmations){
+    assert.equal(confirmations.length,2)
+    assert.deepEqual(confirmations[0].packet,{choice:'existing'})
+    assert.match(confirmations[1].label,en?/Reopen the existing browser authorization/:/Reabrir a autorização existente no navegador/)
+    assert.deepEqual(confirmations[1].packet,{})
+    assert.doesNotMatch(JSON.stringify(confirmations),/https:|fixture-existing/)
+  }
+  for(const [progress,pt,english] of [
+    [{status:'cancelled',reason:'access_denied'},/Acesso recusado.*consentimento/,/Access denied.*consent/],
+    [{status:'expired'},/Autorização expirada.*nova autorização/,/Authorization expired.*new authorization/],
+    [{status:'cancelled',reason:'authorization_failed'},/Falha na autorização.*retome esta conexão/,/Authorization failed.*resume this connection/]
+  ])test('Jira resumes one challenge and explains '+(progress.reason||progress.status)+' safely '+en,async()=>{
+    const {actions,calls,messages,opened,confirmations}=makeReusedChallenge(progress)
+    await actions.settings('fixture','connections')
+    checkConfirmations(confirmations)
+    assert.deepEqual(calls,[...initialCalls,{name:'connector.jira.progress',input:{id:'existing'}}])
+    assert.deepEqual(opened,[authorizationUrl])
+    assert.equal(messages.length,2)
+    assert.match(messages[0],en?/existing tab/:/aba existente/)
+    assert.match(messages.at(-1),en?english:pt)
+    assert.doesNotMatch(messages.join(' '),/https:|fixture-existing|access_denied|authorization_failed|private provider response/)
+  })
+  test('cancelling Jira challenge reopening stops before browser access and polling '+en,async()=>{
+    const {actions,calls,messages,opened,confirmations}=makeReusedChallenge({status:'expired'},true)
+    await assert.rejects(actions.settings('fixture','connections'),Closed)
+    checkConfirmations(confirmations)
+    assert.deepEqual(calls,initialCalls)
+    assert.deepEqual(opened,[])
+    assert.deepEqual(messages,[])
+  })
+}
+
 test('Jira setup shows the site and search capability and keeps authorization local',async()=>{
   const choices=['jira','new','site'],site={id:'site',url:'https://example.atlassian.net'}
-  let opened=false,count=0
-  const actions=operatorActions(async(name,input)=>{
-    if(name==='factory.jira-accounts')return []
-    if(name==='connector.save')return {id:'link'}
-    if(name==='connector.connect')return ++count===1?{status:'authorization_required',authorizationUrl:'https://auth.atlassian.com/authorize'}:
-      {jira:{supported:true,sites:[site]},tools:[{name:'searchJiraIssuesUsingJql'}]}
-    if(name==='connector.jira.progress'){assert.equal(count,1);return {status:'authorized'}}
-    assert.equal(name,'connector.jira.configure')
-    assert.deepEqual(input,{id:'link',siteId:'site',siteUrl:site.url,search:true})
-    return {jiraSite:site,readTools:['searchJiraIssuesUsingJql']}
-  },{tr:s=>s,choose:()=>choices.shift(),confirm:()=>true,info(){},open:()=>{opened=true},show:value=>assert.equal(value.search,true)})
+  const authorizationUrl='https://auth.atlassian.com/authorize',confirmations=[]
+  let count=0
+  const {actions,calls,messages,opened,shown}=makeJiraOperatorSut(false,{
+    'factory.jira-accounts':()=>[],
+    'connector.save':()=>({id:'link'}),
+    'connector.connect':()=>++count===1?{status:'authorization_required',authorizationUrl}:
+      {jira:{supported:true,sites:[site]},tools:[{name:'searchJiraIssuesUsingJql'}]},
+    'connector.jira.progress':()=>({status:'authorized'}),
+    'connector.jira.configure':()=>({jiraSite:site,readTools:['searchJiraIssuesUsingJql']})
+  },{choose:()=>choices.shift(),confirm(label,packet){
+    confirmations.push({packet,callCount:calls.length})
+    return true
+  }})
   await actions.settings('fixture','connections')
-  assert.ok(opened)
+  assert.deepEqual(calls,[
+    {name:'factory.jira-accounts',input:undefined},
+    {name:'connector.save',input:{kind:'jira',name:'Jira Cloud'}},
+    {name:'connector.connect',input:{id:'link'}},
+    {name:'connector.jira.progress',input:{id:'link'}},
+    {name:'connector.connect',input:{id:'link'}},
+    {name:'connector.jira.configure',input:{id:'link',siteId:'site',siteUrl:site.url,search:true}}
+  ])
+  assert.deepEqual(confirmations,[
+    {packet:{choice:'new'},callCount:1},
+    {packet:{site,search:true},callCount:5}
+  ])
+  assert.deepEqual(opened,[authorizationUrl])
+  assert.deepEqual(shown,[{site:site.url,search:true}])
+  assert.equal(messages.length,1)
+  assert.match(messages[0],/aba existente/)
+  assert.doesNotMatch(JSON.stringify({confirmations,messages,shown}),/auth\.atlassian\.com/)
 })
 
 test('interrupted dependency moves refuse stale approval, collisions and active work',t=>{

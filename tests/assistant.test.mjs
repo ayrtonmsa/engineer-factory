@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import {join} from 'node:path'
-import {statSync,readFileSync} from 'node:fs'
+import {statSync,readFileSync,readdirSync} from 'node:fs'
 import {Client} from '@modelcontextprotocol/sdk/client/index.js'
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
 import {makeSut,makeFactorySut} from './parity-fixture.mjs'
@@ -65,8 +65,8 @@ test('templates are saved only with local consent and exact revision',async t=>{
   assert.equal((await app.command('factory.templates'))[0].id,result.factoryTemplateId)
 })
 
-for(const kind of ['manual','wsl','mac'])test('real guest stdio handshake, scope and live revocation for '+kind,{
-  skip:kind!=='manual' && process.getuid()===0
+for(const kind of ['manual','openbot','wsl','mac'])test('real guest stdio handshake, scope and live revocation for '+kind,{
+  skip:['wsl','mac'].includes(kind) && process.getuid()===0
 },async t=>{
   const {root,app,project}=fixture(t)
   const token='private-fixture-token'
@@ -84,7 +84,17 @@ for(const kind of ['manual','wsl','mac'])test('real guest stdio handshake, scope
   const name=createClient(root,kind,kind==='wsl'?'Ubuntu-24.04':'2222')
   const {launcher,host}=await connectClient(root,name,{})
   // Simulate host transport only. The guest launcher and protocol run for real.
-  const command=kind==='manual'?launcher:host.mcpServers[name].args.at(-1)
+  const command=host?host.mcpServers[name].args.at(-1):launcher
+  if(kind==='manual'||kind==='openbot')for(const en of [false,true]){
+    const choices=[name,'repair'];let message
+    await clientMenu(root,{tr:(pt,english)=>en?english:pt,choose:()=>choices.shift(),confirm:()=>true,
+      text:value=>{message=value},info:()=>assert.fail('Expected a local handshake')})
+    assert.match(message,/factory_onboard/);assert.ok(message.includes(name)&&message.includes(launcher))
+    assert.match(message,en?/Authentication in OpenBot.*needs testing/:/autenticação no OpenBot.*precisa ser testada/)
+    assert.match(message,en?/no arguments/:/sem argumentos/)
+    assert.ok(!message.includes(token))
+    assert.deepEqual(JSON.parse(readFileSync(join(root,'clients',name,'projects.json'))),[])
+  }
   assert.equal(command,launcher)
   if(host){
     assert.deepEqual((await connectClient(root,name,{})).host,host)
@@ -114,12 +124,41 @@ for(const kind of ['manual','wsl','mac'])test('real guest stdio handshake, scope
   assert.deepEqual(JSON.parse((await call('onboard')).content[0].text).projects,[])
   assert((await call('activities',{projectId:project.id})).isError)
   writeJson(join(root,'clients',name,'projects.json'),[project.id])
+  if(kind==='openbot'){
+    const clients=join(root,'clients'),dir=join(clients,name)
+    const identities=()=>readdirSync(clients).filter(entry=>entry.startsWith('engineer-factory-'))
+    const grant=readFileSync(join(dir,'grant.json'),'utf8')
+    const projects=readFileSync(join(dir,'projects.json'),'utf8')
+    const choices=['openbot','repair'],confirmations=[]
+    let message
+    await clientMenu(root,{tr:(_,en)=>en,choose:()=>choices.shift(),
+      confirm:(_,details)=>{confirmations.push(details);return true},
+      text:value=>{message=value},info:()=>assert.fail('Expected the existing OpenBot handshake')})
+    assert.deepEqual(choices,[])
+    assert.deepEqual(confirmations.map(({action,kind,name})=>({action,kind,name})),[{action:'repair',kind,name}])
+    assert.match(message,/factory_onboard/)
+    assert.ok(message.includes(name)&&message.includes(launcher))
+    assert.deepEqual(identities(),[name])
+    assert.equal(readFileSync(join(dir,'grant.json'),'utf8'),grant)
+    assert.equal(readFileSync(join(dir,'projects.json'),'utf8'),projects)
+    assert.deepEqual(JSON.parse(projects),[project.id])
+  }
   const rows=JSON.parse((await call('activities',{projectId:project.id})).content[0].text)
   assert.equal(rows.activities.length,1)
   assert((await call('decision',{projectId:project.id,id:rows.activities[0].id,approve:true})).isError)
   revokeClient(root,name)
   assert((await call('onboard')).isError)
   await assert.rejects(connectClient(root,name),/Revoked/)
+})
+
+test('OpenBot handshake failure offers repair without exposing the underlying error',async t=>{
+  const {root}=fixture(t),name=createClient(root,'openbot')
+  const choices=[name,'repair'];let message
+  await clientMenu(root,{tr:(_,en)=>en,choose:()=>choices.shift(),confirm:()=>true,
+    info:value=>{message=value},text:()=>assert.fail('No running service')})
+  assert.match(message,/local MCP handshake/);assert.match(message,/Test and repair/)
+  assert.ok(message.includes(name));assert.ok(!message.includes(root))
+  assert.deepEqual(JSON.parse(readFileSync(join(root,'clients',name,'projects.json'))),[])
 })
 
 test('first run can be skipped without creating a client',async t=>{

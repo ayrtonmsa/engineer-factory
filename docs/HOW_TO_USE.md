@@ -65,6 +65,35 @@ Configure only the external services your team uses:
 - **Jira MCP:** Needed to import Jira cards and issue context. Click **Connect Jira MCP**, keep the MCP endpoint **`https://mcp.atlassian.com/v2/mcp`** (never enter your `.atlassian.net` site URL as the MCP endpoint), leave the token env var empty for OAuth (or enter an env var name), and authorize.
 - **Linear MCP:** Needed to import Linear issues. Choose **Add connection → GitHub, Jira or Linear**, select **Linear MCP**, use **`https://mcp.linear.app/mcp`**, and authorize.
 
+#### Finish Jira authorization and check issue access
+
+Check `connector.jira.progress {id}` before requesting another login. This read returns no authorization URL, OAuth state, verifier or credentials.
+
+| Status | Meaning and next action |
+| --- | --- |
+| `connecting` | Wait for the active operation. A concurrent connection request is rejected as busy. |
+| `pending` | Complete the existing challenge. `connector.connect {id}` returns `status: "authorization_required"`, the same `authorizationUrl` and `reused: true`. Show the link only to the initiating operator. |
+| `expired` | The challenge has reached its ten-minute lifetime. Discard the link and reconnect. |
+| `cancelled` | The callback consumed the challenge and cleared the pending URL and verifier. Optional `reason: "access_denied"` indicates explicit denial. `reason: "authorization_failed"` indicates another reported authorization error. Older records may omit the reason. |
+| `authorized` | OAuth succeeded. Continue discovery and site selection. |
+| `unavailable` | Verification or the authorization exchange failed. Check access and reconnect explicitly. |
+| `not_verified` or `connected` | Check site discovery and issue access separately. |
+
+Without an active operation or challenge, progress returns the stored connection status, defaulting to `not_verified`. A callback requires matching, unexpired one-time state. Never reuse a consumed callback or share provider error details.
+
+1. If a connection is in progress, wait for it to finish. If authorization is pending, return to the existing browser tab or reopen the same authorization request. Avoid starting another login. A pending link expires after ten minutes.
+2. If the link expired, reconnect once and use the new link. If access was denied, check the intended account and consent before trying again. For a general authorization failure, check the MCP endpoint and account access. An older cancellation record may have no specific reason.
+3. After authorization, refresh discovery and select the intended Jira site. Review the available reads before confirming. Guided setup selects `getJiraIssue` and also enables `listJiraIssueComments` and `searchJiraIssuesUsingJql` when each is available in the eligible catalog. Issue links still resolve through `getJiraIssue` for the selected site. Submit the selection once and wait. If saving fails, retry the selection or refresh the available sites. If authorization is requested again, complete that challenge before continuing. Closing an obsolete dialog leaves its late results out of the current selection.
+4. Test a permitted issue link from the selected site. Check the returned title and description. If the site is missing, check site access with your administrator. If the site is available but the issue cannot be read, check the link origin, issue permissions and available read tools. Successful authorization alone does not establish issue access.
+
+A successful test can prefill the activity form. Review the fields before explicitly creating an activity. Keep authorization links and account credentials out of reports and support messages.
+
+#### Check an OpenBot connection
+
+Choose **Another client or OpenBot · manual stdio MCP** in the desktop client setup. In OpenBot, use the generated launcher as the stdio command and leave its arguments empty. Reuse the existing entry when diagnosing a connection. Check that the command still points to the intended launcher and that the selected projects are authorized.
+
+A successful launcher handshake and `factory_onboard` response establish local MCP communication and show the authorized project scope. Open OpenBot separately, check its own sign-in and confirm that the configured server exposes `factory_onboard` there. If the local check passes but OpenBot cannot use the connection, inspect its account session and stdio configuration before considering launcher repair. If the local check fails, verify the launcher and local service first. Avoid creating duplicate entries or changing grants merely to retry a login.
+
 ### C. Add a manual connection
 
 Open **Connections → Add connection** (`Conexões → Adicionar conexão`). Choose a remote MCP server, a local MCP server or a CLI account. These connections let you run selected reads yourself. They do not change the execution worker, grant tools to agents or automatically attach results to activities. Keep using the dedicated GitHub, Jira and Linear flows for their existing integrations.

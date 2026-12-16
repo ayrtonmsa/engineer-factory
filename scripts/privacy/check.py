@@ -458,7 +458,7 @@ def inspect_git_metadata(text):
             public_address(identity.group(1))
 
 
-def outgoing_commit(ref):
+def outgoing_commit(ref, expected_name=None):
     inspect_text(ref)
     if ref == 'HEAD':
         # Git prints an empty name for a detached HEAD. Other failures refuse.
@@ -475,16 +475,25 @@ def outgoing_commit(ref):
         require(depth < 16, 'tag-depth')
         tag = git('cat-file', 'tag', oid, limit=4*MIB).decode('utf-8')
         inspect_git_metadata(tag)
-        field, _, target = tag.partition('\n')[0].partition(' ')
-        require(field == 'object' and OID.fullmatch(target) and len(target) == len(oid), 'invalid-tag')
+        headers, separator, _ = tag.partition('\n\n')
+        lines = headers.split('\n')
+        require(separator and len(lines) == 4 and lines[0].startswith('object ') and
+                lines[1] in ('type tag', 'type commit') and lines[2].startswith('tag ') and
+                re.fullmatch(r'tagger [^<>\r\n]+ <[^<>\r\n]+> [0-9]+ [+-][0-9]{4}', lines[3]), 'invalid-tag')
+        target = lines[0][7:]
+        name = lines[2][4:]
+        require(OID.fullmatch(target) and len(target) == len(oid) and name, 'invalid-tag')
+        git('check-ref-format', 'refs/tags/' + name)
+        require(depth or expected_name is None or name == expected_name, 'event-tag')
+        require(git('cat-file', '-t', target).decode().strip() == lines[1][5:], 'invalid-tag')
         oid = target
         depth += 1
 
 
-def history(base, head, expected_head=None):
+def history(base, head, expected_head=None, expected_name=None):
     require(git('rev-parse', '--is-shallow-repository').strip() == b'false', 'shallow-history')
     require(not Path(git('rev-parse', '--git-path', 'info/grafts').decode().strip()).exists(), 'grafted-history')
-    end = outgoing_commit(head)
+    end = outgoing_commit(head, expected_name)
     require(expected_head is None or end == expected_head, 'event-tag')
     args = ['rev-list', '--max-count=10001', end]
     if base != '-':
@@ -518,15 +527,29 @@ def event():
     kind = os.environ['GITHUB_EVENT_NAME']
     if kind == 'push':
         before = payload['before']
-        require(OID.fullmatch(before) and payload['after'] == head and not payload.get('deleted'), 'event-range')
+        after = payload['after']
+        require(OID.fullmatch(before) and OID.fullmatch(after) and len(before) == len(after) == len(head) and
+                after.strip('0') and not payload.get('deleted'), 'event-range')
         ref = payload['ref']
-        target = head
+        inspect_text(ref)
+        require(os.environ.get('GITHUB_REF', ref) == ref, 'event-ref')
+        git('check-ref-format', ref)
         if ref.startswith('refs/tags/'):
             require(re.fullmatch(r'refs/tags/[\w./+-]+', ref), 'event-tag')
-            target = ref
+            preserved = os.environ.get('FACTORY_EVENT_TAG')
+            require(not preserved or preserved == 'refs/factory/event-tag', 'event-tag')
+            original = revision(preserved or ref, peel=False)
+            local = revision(ref, peel=False)
+            require(local in (original, head), 'event-tag')
+            require(after == original or (not preserved and after == head and local == original), 'event-tag')
+            # A tag replacement must not hide history behind a previous tag target.
+            history('-', original, expected_head=head, expected_name=ref[10:])
+            if preserved:
+                with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+                    output.write('tag_object=' + original + '\n')
         else:
-            inspect_text(ref)
-        history('-' if not before.strip('0') else before, target, expected_head=head)
+            require(ref.startswith('refs/heads/') and after == head, 'event-range')
+            history('-' if not before.strip('0') else before, head, expected_head=head)
     elif kind == 'pull_request':
         pr = payload['pull_request']
         base, tip = pr['base']['sha'], pr['head']['sha']
@@ -729,6 +752,37 @@ def receipt(path, value=None):
     return parse(path.read_bytes())
 
 
+def release_evidence(temp, arch, version, head, deb, guest, artifact, output):
+    original = os.environ.get('FACTORY_TAG_OBJECT', '')
+    ref = os.environ.get('GITHUB_REF', '')
+    if not original and not ref.startswith('refs/tags/'):
+        return
+    require(os.environ.get('GITHUB_EVENT_NAME') == 'push' and OID.fullmatch(original) and
+            len(original) == len(head) and ref.startswith('refs/tags/'), 'release-identity')
+    repository = os.environ['GITHUB_REPOSITORY']
+    require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository), 'release-identity')
+    inspect_text(ref)
+    inspect_text(repository)
+    run_id, attempt = os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']
+    require(all(re.fullmatch(r'[1-9][0-9]{0,18}', value) for value in (run_id, attempt)), 'release-run')
+    tree_id = git('rev-parse', '--verify', 'HEAD^{tree}').decode().strip()
+    require(OID.fullmatch(tree_id), 'release-tree')
+    deb_size, host_size = regular(deb), regular(artifact)
+    record = [1, repository, '.github/workflows/validate.yml', run_id, attempt, ref, original,
+              head, tree_id, version, arch, [deb.name, deb_size, guest],
+              [artifact.name, host_size, output]]
+    canonical = json.dumps(record, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    fingerprint = sha256(canonical).hexdigest()
+    path = temp / f'factory-release-{arch}.json'
+    with path.open('xb') as stream:
+        stream.write(canonical)
+    # Public artifact metadata carries the independently computed identities.
+    name = f'proof-{attempt}-{arch}-{deb_size}-{guest}-{host_size}-{output}-{fingerprint}'
+    require(len(name) <= 255, 'release-evidence')
+    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as result:
+        result.write('proof=' + name + '\n')
+
+
 def distribution(action, arch):
     require(arch in ('amd64', 'arm64'), 'architecture')
     head = revision('HEAD')
@@ -789,6 +843,7 @@ def distribution(action, arch):
     require(file_hash(deb) == guest and file_hash(artifact) == output and
             sums.read_bytes() == expected_checksum and
             {p.name for p in host.iterdir()} == expected_files, 'artifact-drift')
+    release_evidence(temp, arch, version, head, deb, guest, artifact, output)
 
 
 def main(args):

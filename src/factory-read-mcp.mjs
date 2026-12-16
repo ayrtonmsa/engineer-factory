@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { assert, safePath } from './files.mjs'
+import { assert, digest, safePath } from './files.mjs'
 import { skillRootPrefixes } from './skill-paths.mjs'
 import { isBlockedInstructionPath, prioritizeReviewPaths, protectedPath, secret } from './workspace-context.mjs'
 
@@ -15,6 +15,13 @@ const MAX_RESPONSE_BYTES = 48_000
 const DEFAULT_LINE_WINDOW = 250
 const MAX_LINE_WINDOW = 500
 const MAX_SEARCH_MATCHES = 150
+
+// Reject credential-bearing fields before slicing protected workflow evidence.
+// Keep these names aligned with the distribution privacy check. A protected read
+// cannot safely return a partial value or rely on a log redactor's output limit.
+const workflowCredentialName = /(?:(?:access|refresh|auth|bearer|session|identity|id|api|private|personalAccess|security)[_-]?)?token|(?:client|app|consumer|api|signing)[_-]?secret|password|passwd|secret|api[_-]?key|signature|credential/
+const workflowCredentialField = new RegExp(String.raw`(?:\b|_)(?:${workflowCredentialName.source}|(?:proxy-)?authorization|X-Engineer-Token|EF_CONNECTION_[A-Z][A-Z0-9_]{0,63})["']?\]?\s*[:=](?![=>])|[?&#](?:key|auth)\s*=|(?:^|[^\w-])--?(?:${workflowCredentialName.source})(?:\s|[=:])`, 'i')
+const workflowCredentialValue = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|sk-|npm_|AIza)[\w-]{16,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[\w-]{12,}\.eyJ[\w-]{10,}\.[\w-]{10,}|\b(?:Bearer|Basic)\s+[\w.~+/=-]+|[a-z][a-z0-9+.-]*:\/\/[^\s/?#"'<>]+@/i
 
 function normalizeRelPath(input) {
   assert(typeof input === 'string' && input.trim().length > 0 && input.length <= 1024, 'Path must be a nonempty relative path.')
@@ -222,16 +229,20 @@ export function createReadOnlyTools(config) {
         })
       }
     }
-    const untracked = new Set(runGitReadOnly(cwd, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean))
-    const combined = prioritizeReviewPaths([...declaredPaths, ...statusMap.keys(), ...untracked])
-      .filter(p => !protectedPath.test(p) && !isBlockedInstructionPath(p, instructionPaths))
-      .filter(p => !prefix || p.startsWith(prefix))
-    const files = combined.slice(0, limit).map(p => ({
-      path: p,
-      status: statusMap.get(p)?.status || (untracked.has(p) ? '?' : 'M'),
-      ...(statusMap.get(p)?.from ? { from: statusMap.get(p).from } : {}),
-      ...(numstatMap.get(p) || {}),
-    }))
+    const untracked = runGitReadOnly(cwd, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean)
+    const isVisible = path => !protectedPath.test(path) && !isBlockedInstructionPath(path, instructionPaths)
+    const combined = prioritizeReviewPaths([...statusMap.keys(), ...untracked])
+      .filter(isVisible)
+      .filter(path => !prefix || path.startsWith(prefix))
+    const files = combined.slice(0, limit).map(path => {
+      const { status, from } = statusMap.get(path) ?? {}
+      return {
+        path,
+        status: status ?? '?',
+        ...(from && isVisible(from) ? { from } : {}),
+        ...(numstatMap.get(path) || {}),
+      }
+    })
     audit('list_changed_files', { prefix, count: files.length, total: combined.length })
     return { baseSha, total: combined.length, truncated: combined.length > files.length, files }
   }
@@ -270,8 +281,27 @@ export function createReadOnlyTools(config) {
   function readFile(args = {}) {
     const relPath = normalizeRelPath(args.path)
     const ref = args.ref === 'base' ? 'base' : 'head'
+    const isProtectedWorkflow = relPath === '.github/workflows/validate.yml'
     let bytes
-    if (ref === 'base') {
+    if (isProtectedWorkflow) {
+      const grant = config.workflowRead
+      const unavailable = 'Protected workflow evidence unavailable or stale. Request a fresh executor-verified snapshot and check the approved plan.'
+      assert(args.path === relPath && (args.ref === undefined || args.ref === 'head') &&
+        grant?.path === relPath && declaredPaths.includes(relPath) &&
+        !isBlockedInstructionPath(relPath, instructionPaths) &&
+        ['execute','remediate','simplify','quality','review','understanding','documentation-check'].includes(grant.stage) &&
+        [grant.sha256, grant.planDigest, grant.baseline].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)), unavailable)
+      try {
+        const path = safePath(rootReal, relPath)
+        const stat = lstatSync(path)
+        assert(stat.isFile() && stat.nlink === 1 && stat.size > 0 && stat.size <= 1024 * 1024 && realpathSync(path) === path, unavailable)
+        bytes = readFileSync(path)
+        assert(bytes.length === stat.size && digest(bytes) === grant.sha256, unavailable)
+        const current = lstatSync(path)
+        assert(current.isFile() && current.dev === stat.dev && current.ino === stat.ino && current.nlink === 1 &&
+          safePath(rootReal, relPath) === path && realpathSync(path) === path, unavailable)
+      } catch { throw new Error(unavailable) }
+    } else if (ref === 'base') {
       assertPolicyAllowed(relPath, instructionPaths)
       assert(baseSha, 'No pinned baseSha is configured for base reads.')
       try {
@@ -290,6 +320,10 @@ export function createReadOnlyTools(config) {
     assert(isUtf8(bytes) && !bytes.includes(0), `Binary or non-UTF-8 file cannot be read as text: ${relPath}`)
     const text = bytes.toString('utf8')
     assert(!secret.test(text), `Content redacted due to secret pattern in ${relPath}`)
+    if (isProtectedWorkflow) {
+      assert(!workflowCredentialField.test(text) && !workflowCredentialValue.test(text),
+        'Workflow contains sensitive content. Request a sanitized, approved snapshot.')
+    }
     const lines = text.split('\n')
     const sliced = sliceLinesWithByteBudget(lines, args.startLine, args.endLine)
     audit('read_file', { path: relPath, ref, startLine: sliced.startLine, endLine: sliced.endLine })
@@ -374,7 +408,7 @@ export function createReadOnlyMcpServer(config) {
 
 const mcpEntrypoint = fileURLToPath(import.meta.url)
 
-export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null, frozenFiles = [] } = {}) {
+export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null, frozenFiles = [], workflowRead = null } = {}) {
   if (!['gemini', 'claude', 'codex'].includes(provider) || !cwd) return null
   if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return null
   const dir = mkdtempSync(join(tmpdir(), 'factory-read-mcp-'))
@@ -393,6 +427,7 @@ export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [
       cwd: resolve(cwd),
       baseSha: baseSha && /^[a-f0-9]{40}$/.test(baseSha) ? baseSha : null,
       paths: Array.isArray(paths) ? paths : [],
+      ...(workflowRead && { workflowRead }),
       instructionPaths: Array.isArray(instructionPaths) ? instructionPaths : [],
       auditPath,
       ...(provider==='codex' && {frozenFiles:frozenFiles.map(({path,content})=>({path,content}))}),

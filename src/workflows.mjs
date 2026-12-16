@@ -73,6 +73,36 @@ function proposedInternalCorrection(store, task, proposals) {
     eligibleInternalCorrection(store,task,proposals[0].changes)
 }
 
+const workflowPath = '.github/workflows/validate.yml'
+
+// Only the executor can derive this grant. It is never part of a model request schema.
+export function approvedWorkflowRead(store, task, frozen, paths, hashes = {}) {
+  const path = workflowPath
+  const { approval, digest: planDigest, ...plan } = task.plan || {}
+  if (task.target !== 'workspace' || approval?.actor !== 'local_operator' ||
+      !approval.note?.trim() || approval.digest !== planDigest || digest(plan) !== planDigest ||
+      plan.instructionDigest !== frozen.digest || !plan.paths?.includes(path) || !paths.includes(path) ||
+      !['execute','remediate','simplify','quality','review','understanding','documentation-check'].includes(task.stage)) return null
+  const baseline = task.baseline
+  const initialExecution = task.stage === 'execute' && baseline === plan.baseline
+  let sha256
+  if (initialExecution) {
+    sha256 = plan.workflowSha256
+    if (!sha256 || hashes[path] !== sha256) return null
+  } else {
+    const applied = [...task.proposalIds].reverse().map(id => store.get('proposals', id))
+      .find(item => item.status === 'applied' && item.changes.some(change => change.path === path))
+    if (!applied || applied.taskId !== task.id || applied.target !== 'workspace' || applied.root !== task.cwd ||
+        applied.decision?.decision !== 'approve' || applied.decision.digest !== applied.digest ||
+        proposalDigest(applied) !== applied.digest || !applied.appliedPaths?.includes(path)) return null
+    const after = applied.changes.find(change => change.path === path).after
+    if (typeof after !== 'string' || textFile(safePath(task.cwd, path)) !== after) return null
+    sha256 = digest(after)
+  }
+  if (!/^[a-f0-9]{64}$/.test(sha256 || '') || workspaceDigest(task.cwd) !== baseline) return null
+  return { path, sha256, planDigest, baseline, stage: task.stage }
+}
+
 export class Workflows {
   constructor(store, projects, model, concurrency = 10, decisions = null, { focusedTestRunner = null, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver } = {}) {
     this.store = store; this.projects = projects; this.model = model; this.concurrency = concurrency
@@ -989,7 +1019,8 @@ export class Workflows {
         }
         if (attemptId) this.store.event(task, 'runtime_selected', { ...requestedRuntime, attemptId })
         const localAttempt = this.providerConsent?.attempt(task,attemptId,requestedRuntime,repair,controller.signal,sources,activeLocale,originalVersion)
-        outcome = reusedOutcome ?? await this.model.run({ localAttempt, project: routing.project, evidence:{...(snapshotPath && {frozenFiles:frozen.files}),packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
+        outcome = reusedOutcome ?? await this.model.run({ localAttempt, project: routing.project,
+          workflowRead: approvedWorkflowRead(this.store, task, frozen, reviewPaths, promptTask.proposalBaseHashes), evidence:{...(snapshotPath && {frozenFiles:frozen.files}),packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
           prompt: attemptPrompt, onEvent: event => {
             this.store.event(task, 'model', event)
             if (event.type !== 'usage') return
@@ -1250,6 +1281,12 @@ export class Workflows {
         if (documentation.openApi.status === 'required') documentationSkill(task.project, frozen)
         assert((result.externalArtifacts || []).every(item => result.paths.includes(item.path) && item.kind?.trim() && item.reason?.trim()), 'External artifacts require an approved path and generator reason.')
         task.plan = { details: result.planDetails || null, externalArtifacts: result.externalArtifacts || [], summary: result.summary, paths: [...new Set(result.paths)], documentation, baseline: task.baseline, instructionDigest: frozen.digest }
+        // Bind only tracked or non-ignored workflow bytes before the operator sees the digest.
+        if (task.target === 'workspace' && task.plan.paths.includes(workflowPath) &&
+            git(task.cwd, ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', workflowPath]) === workflowPath + '\0') {
+          const sha256 = proposalBaseHashes(task, [workflowPath])[workflowPath]
+          if (sha256) task.plan.workflowSha256 = sha256
+        }
         task.plan.digest = digest(task.plan); task.status = 'awaiting_plan_approval'
         task.recommendedStageRoute = recommendStageRoute(task, task.plan)
         this.scheduleSplit(task,result,'plan')

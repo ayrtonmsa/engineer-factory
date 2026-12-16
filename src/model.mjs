@@ -124,7 +124,7 @@ export class Model {
     mkdirSync(this.home, { recursive: true, mode: 0o700 })
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
   }
-  async run({ project, evidence, agentHooks, cwd, prompt, schema = resultSchema, signal, onEvent, images = [], localAttempt }) {
+  async run({ project, evidence, workflowRead = null, agentHooks, cwd, prompt, schema = resultSchema, signal, onEvent, images = [], localAttempt }) {
     if (project.provider && project.provider !== 'codex') {
       const omittedImages = ['gemini', 'openai-compatible'].includes(project.provider) ? images.length : 0
       const snapshotStage = Boolean(evidence?.packedReview || evidence?.snapshotQuestion || evidence?.snapshotProposal || evidence?.snapshotValidation || evidence?.snapshotStage)
@@ -137,6 +137,7 @@ export class Model {
               cwd,
               baseSha: evidence?.baseSha || null,
               paths: evidence?.paths || [],
+              workflowRead,
               instructionPaths: project.instructionPaths || [],
               workspace: session?.workspace || null,
             })
@@ -185,7 +186,7 @@ export class Model {
     const env = {...account,HOME:account.CODEX_HOME,GH_CONFIG_DIR:'/dev/null',
       GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0'}
     if(schema!==intentSchema && !evidence?.packedReview && !evidence?.testTriage){
-      reader=prepareReadMcpSession('codex',{cwd,baseSha:evidence?.baseSha,paths:evidence?.paths,
+      reader=prepareReadMcpSession('codex',{cwd,baseSha:evidence?.baseSha,paths:evidence?.paths,workflowRead,
         instructionPaths:project.instructionPaths,frozenFiles:evidence?.frozenFiles})
     }
     const create = this.createCodex || (async options => {
@@ -208,7 +209,7 @@ export class Model {
     const inlineReview = reader && evidence?.reviewOnly && evidence.paths?.length
       ? workspaceContext(cwd,project,{...evidence,diffOnly:true,preferDiff:true,mcpRead:false}) : ''
     const input = prompt + inlineReview + (reader
-      ? '\n\nUse the supplied evidence and only factory_read MCP tools for additional checkout reads. Read additional frozen instructions with read_instruction by exact bundle path. Report missing evidence.'
+      ? '\n\nUse the supplied evidence and only factory_read MCP tools for additional checkout reads. Read additional frozen instructions with read_instruction by exact bundle path. The changed-file inventory excludes planned-only paths. If protected workflow evidence is unavailable, report the exact path and request a fresh executor-verified snapshot or approval. Never infer file contents from the scope or repeat a denied read automatically.'
       : '\n\nUse only the provided evidence. No shell, filesystem, or publication actions.')
     signal?.throwIfAborted()
     localAttempt?.beforeSend({input,schema,images,project,evidence,agentHooks,serviceTier,modelReasoningEffort,readAccess:!!reader})

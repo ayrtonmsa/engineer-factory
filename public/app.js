@@ -4341,6 +4341,38 @@ function renderModels(parent,records,stages){
   const scroll=el('div',undefined,'model-table');scroll.append(table);parent.append(scroll,el('p','Prévia da configuração, não confirmação de disponibilidade. OpenAPI, documentação e ajustes só entram quando necessários.','muted'))
 }
 
+function jiraGuidance({status,reason}={}){
+  const t=connectionText
+  if(reason==='access_denied')return t('Acesso recusado. Confira a conta e o consentimento antes de tentar novamente.','Access denied. Check your account and consent before retrying.')
+  if(reason==='authorization_failed')return t('Falha na autorização. Confira a conta e retome esta conexão.','Authorization failed. Check your account and resume this connection.')
+  return ({
+    pending:t('Aguardando autorização na aba existente.','Waiting for authorization in the existing tab.'),
+    connecting:t('Verificação em andamento. Aguarde.','Verification in progress. Please wait.'),
+    expired:t('Autorização expirada. Inicie uma nova autorização nesta conexão.','Authorization expired. Start a new authorization in this connection.'),
+    cancelled:t('Autorização cancelada. Retome esta conexão quando desejar.','Authorization cancelled. Resume this connection when ready.'),
+    authorized:t('Autorização concluída. Verifique o acesso ao site.','Authorization completed. Check site access.'),
+    connected:t('Conexão verificada. Confira o site e teste a leitura.','Connection verified. Check the site and test read access.')
+  })[status]||t('Não foi possível verificar o Jira. Confira a rede e o acesso da conta.','Could not verify Jira. Check the network and account access.')
+}
+function jiraAuthorization(body,connector,result,generation){
+  const t=connectionText,active=()=>generation===modalGeneration&&dialog.open
+  const challenge=el('section');body.append(challenge)
+  showAuthorization(challenge,result)
+  const waiting=el('p',jiraGuidance({status:'pending'}));body.append(waiting)
+  let attempts=0
+  const poll=async()=>{
+    if(!active())return
+    let progress
+    try{progress=await api('connector.jira.progress',{id:connector.id})}catch{progress={status:'unavailable'}}
+    if(!active())return
+    if(progress.status==='authorized')return configureConnection(connector)
+    waiting.textContent=jiraGuidance(progress)
+    if(['pending','connecting'].includes(progress.status)&&++attempts<400){setTimeout(poll,1500);return}
+    challenge.remove()
+    body.append(button(t('Verificar esta conexão','Check this connection'),()=>configureConnection(connector)))
+  }
+  setTimeout(poll,1500)
+}
 async function configureConnection(connector){
   const t=connectionText
   const body=modal('Conexão · '+connector.name)
@@ -4350,36 +4382,49 @@ async function configureConnection(connector){
   }
   const pending=el('p','Verificando conexão…');body.append(pending);const generation=modalGeneration
   let result
-  try{result=await api('connector.connect',{id:connector.id})}catch(error){if(generation===modalGeneration){pending.textContent=error.message;body.append(button('Tentar novamente',()=>configureConnection(connector)))}await refresh(false);return}
-  await refresh(false);if(generation!==modalGeneration||!dialog.open)return;pending.remove()
-  if(showAuthorization(body,result)){
-    if(connector.kind!=='jira'){body.append(button('Já autorizei · verificar conexão',()=>configureConnection(connector)));return}
-    const waiting=el('p',t('Aguardando autorização no navegador…','Waiting for browser authorization…'))
-    body.append(waiting)
-    const poll=async()=>{
+  try{result=await api('connector.connect',{id:connector.id})}catch(error){
+    if(generation!==modalGeneration||!dialog.open)return
+    let label=t('Tentar novamente','Retry')
+    if(connector.kind==='jira'){
+      const progress=await api('connector.jira.progress',{id:connector.id}).catch(()=>null)
       if(generation!==modalGeneration||!dialog.open)return
-      let status
-      try {({status}=await api('connector.jira.progress',{id:connector.id}))}catch{status='unavailable'}
-      if(generation!==modalGeneration||!dialog.open)return
-      if(status==='authorized')return configureConnection(connector)
-      if(['connecting','pending'].includes(status)){setTimeout(poll,1500);return}
-      waiting.textContent=t('Conexão pendente','Connection pending')+' · '+status
-      body.append(button(t('Tentar novamente','Retry'),()=>configureConnection(connector)))
-    }
-    setTimeout(poll,1500)
-    return
+      const busy=progress?.status==='connecting'
+      pending.textContent=jiraGuidance({status:busy?'connecting':'unavailable'})
+      if(busy)label=t('Verificar esta conexão','Check this connection')
+    }else pending.textContent=error.message
+    body.append(button(label,()=>configureConnection(connector)))
+    await refresh(false);return
   }
-  body.append(el('p',connectionLabel({status:result.status})))
+  await refresh(false);if(generation!==modalGeneration||!dialog.open)return;pending.remove()
+  if(connector.kind==='jira'&&result.status==='authorization_required')return jiraAuthorization(body,connector,result,generation)
+  if(showAuthorization(body,result)){body.append(button(t('Já autorizei · verificar conexão','Check authorization'),()=>configureConnection(connector)));return}
+  body.append(el('p',connector.kind==='jira'?jiraGuidance(result):connectionLabel({status:result.status})))
   if(result.jira?.supported){
-    append(body,el('p','Selecione o site para ler tarefas. A configuração guiada habilita somente a leitura de issues.'))
+    const reads=[t('tarefas','issues')]
+    if(result.tools?.some(tool=>tool.name==='listJiraIssueComments'))reads.push(t('comentários','comments'))
+    if(result.tools?.some(tool=>tool.name==='searchJiraIssuesUsingJql'))reads.push(t('pesquisa JQL','JQL search'))
+    append(body,literal('p',t('Selecione o site. A configuração guiada habilita a leitura de tarefas e, quando disponíveis, comentários e pesquisa JQL. Leituras disponíveis agora: ','Select a site. Guided setup enables issue reads and, when available, comments and JQL search. Currently available reads: ')+reads.join(', ')+'.'))
     const site=select(body,'Site Jira',result.jira.sites.map(item=>({id:item.id,label:item.name+' · '+item.url})),connector.jiraSite?.id);site.name='jiraSite'
-    if(!result.jira.sites.length)body.append(el('p','Nenhum site acessível foi retornado. Confira as permissões da conta.'))
-    else body.append(button('Usar este site',async()=>{
-      const saved=await api('connector.jira.configure',{id:connector.id,siteId:site.value})
-      if(showAuthorization(body,saved))return
-      await refresh(false);readJira(saved)
-    }))
-  }else if(connector.kind==='jira')body.append(el('p','As ferramentas deste servidor não são compatíveis com a configuração guiada. Confira o catálogo e use as opções avançadas.'))
+    if(!result.jira.sites.length)body.append(el('p',t('Nenhum site acessível foi retornado. Confira a conta Atlassian e as permissões do site.','No accessible sites returned. Check your Atlassian account and site permissions.')))
+    else {
+      const recovery=el('section')
+      const active=()=>generation===modalGeneration&&dialog.open&&site.isConnected
+      const useSite=button(t('Usar este site','Use this site'),async()=>{
+        if(!active())return
+        recovery.replaceChildren();site.disabled=true
+        let saved
+        try{saved=await api('connector.jira.configure',{id:connector.id,siteId:site.value})}
+        catch{
+          if(active())recovery.replaceChildren(el('p',t('Não foi possível confirmar o site. Confira a permissão de leitura e atualize a lista.','Could not confirm the site. Check read access and refresh the list.')),button(t('Atualizar sites','Refresh sites'),()=>configureConnection(connector)))
+          return
+        }finally{if(active())site.disabled=false}
+        if(!active())return
+        if(saved.status==='authorization_required'){body.replaceChildren();return jiraAuthorization(body,connector,saved,generation)}
+        await refresh(false);if(active())readJira(saved)
+      })
+      body.append(useSite,recovery)
+    }
+  }else if(connector.kind==='jira')body.append(el('p',t('As ferramentas deste servidor não são compatíveis com a configuração guiada. Confira o catálogo e use as opções avançadas.','This server lacks compatible guided Jira tools. Check the catalog and use advanced settings.')))
   const panel=advanced(body);code(panel,'Ferramentas disponíveis',result.tools||[])
   if(result.tools){
     const allowed=choices(panel,'Ferramentas de leitura autorizadas',result.tools.map(tool=>({id:tool.name,label:tool.name})),connector.readTools)
@@ -4390,17 +4435,28 @@ async function configureConnection(connector){
 }
 function showAuthorization(body,result){
   if(result.status!=='authorization_required')return false
-  const link=el('a','Autorizar conexão','button');link.href=result.authorizationUrl;link.target='_blank';link.rel='noopener noreferrer'
-  append(body,el('p','Abra o provedor e conclua a autorização. Depois volte para verificar a conexão.'),link);copyField(body,'Link',result.authorizationUrl);return true
+  const t=connectionText
+  const link=el('a',result.reused?t('Retomar autorização existente','Resume existing authorization'):t('Autorizar conexão','Authorize connection'),'button');link.href=result.authorizationUrl;link.target='_blank';link.rel='noopener noreferrer'
+  append(body,el('p',t('Abra o provedor e conclua a autorização. Depois volte para verificar a conexão.','Complete authorization with the provider, then return to check the connection.')),link);copyField(body,'Link',result.authorizationUrl);return true
 }
 function readJira(connector){
-  const body=modal('Testar link Jira · '+connector.name)
-  append(body,el('p','Site selecionado: '+connector.jiraSite.url))
-  const url=field(body,'Link da tarefa Jira','jiraUrl');const output=el('section');body.append(output)
-  body.append(button('Consultar tarefa Jira',async()=>{
-    const result=await api('connector.resolve',{id:connector.id,url:url.value.trim()})
+  const t=connectionText,body=modal(t('Testar link Jira · ','Test Jira link · ')+connector.name),generation=modalGeneration
+  append(body,el('p',t('Site selecionado: ','Selected site: ')+connector.jiraSite.url))
+  const url=field(body,t('Link da tarefa Jira','Jira issue link'),'jiraUrl');const output=el('section');body.append(output)
+  let reading=false
+  body.append(button(t('Consultar tarefa Jira','Read Jira issue'),async()=>{
+    if(reading)return
+    const requested=url.value.trim()
+    let result
+    reading=true
+    try{result=await api('connector.resolve',{id:connector.id,url:requested})}
+    catch{
+      if(generation===modalGeneration&&dialog.open)output.replaceChildren(el('p',t('Confira o link, o site e a permissão para ler a tarefa. Retome a conexão se a autorização expirou.','Check the link, site and issue read permission. Resume the connection if authorization expired.')),button(t('Verificar conexão','Check connection'),()=>configureConnection(connector)))
+      return
+    }finally{reading=false}
+    if(generation!==modalGeneration||!dialog.open||requested!==url.value.trim())return
     output.replaceChildren(el('h3',result.title||'Tarefa recebida'),el('p',result.body||'Sem descrição.','message'))
-    output.append(button('Criar atividade com esta tarefa',()=>taskForm({title:result.title,goal:result.body||result.title,sourceUrl:url.value.trim(),connectorId:connector.id})))
+    output.append(button('Criar atividade com esta tarefa',()=>taskForm({title:result.title,goal:result.body||result.title,sourceUrl:requested,connectorId:connector.id})))
   }))
 }
 

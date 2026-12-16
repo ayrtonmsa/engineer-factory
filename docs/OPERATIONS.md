@@ -494,6 +494,20 @@ Review context follows the configured quality/review bindings and follows local 
 
 In eligible Gemini and Claude sessions, the `factory_read` MCP tool `read_file` can read the current worktree copy of an instruction file, including uncommitted edits, when its exact relative file path is declared in the session's review paths. Use `ref: "head"` or omit `ref`. A directory declaration grants no access to its children, and appearing in a diff grants no access. Other instruction paths remain blocked, and protected paths and secret checks still apply. The exception applies only to this worktree read. The activity's frozen instruction bundle remains authoritative, and the worktree copy serves as review evidence.
 
+### Protected workflow evidence
+
+`factory_read` treats `.github/workflows/validate.yml` as a separate, narrowly authorized worktree read. The executor must verify a workspace plan approved by the local operator with a note, the plan digest, frozen instruction digest, current workspace baseline, exact planned and requested path and an eligible stage. Eligible stages are `execute`, `remediate`, `simplify`, `quality`, `review`, `understanding` and `documentation-check`.
+
+Before presenting the plan for approval, the executor records the workflow's SHA-256 in `workflowSha256` when the planned file is tracked by Git or is untracked and non-ignored, and its hash is available. The plan digest covers this field. At initial `execute` on the approved plan baseline, the hash observed at dispatch must match the recorded value. An ignored untracked workflow receives no initial authorization, even if creating or replacing it leaves the workspace baseline unchanged. Older plans without `workflowSha256` also cannot authorize this initial read.
+
+For a different baseline or another eligible stage, the executor independently verifies the latest applied proposal for this workflow, its approval digest, task, workspace and applied path, and matches the recorded result against the current file. This verification does not require `workflowSha256` in the plan. The executor supplies the authorization separately from ordinary evidence and declared review paths.
+
+Use `read_file` with the exact path and `ref: "head"` or omit `ref`. The reader checks the complete file against the authorized hash even when returning a line range. A base revision, alternate spelling, link, stale authorization or sensitive content cannot establish valid evidence. Other hidden paths remain protected. Declaring the file alone grants no access.
+
+`list_changed_files` reports visible Git differences against the base and non-ignored untracked files. It filters protected and instruction paths. A planned path alone does not constitute a change, and an omitted protected workflow does not establish that its bytes are unchanged.
+
+If the reader reports unavailable or stale workflow evidence, stop the affected inspection. Check the approved plan, current baseline and applicable proposal receipt. For an initial read, check Git tracking and ignore rules and compare `workflowSha256` with the current file hash. If the field is missing or the hash differs, obtain a fresh plan and local approval covering the eligible file before relying on initial read access. Request a fresh executor-verified snapshot with the exact path and SHA-256 when direct inspection is unavailable. Reconcile any mismatch through the normal approval process. Do not retry automatically, relax the path filters or treat an older snapshot as current.
+
 ### Snapshot review hooks
 
 A project can provide `.codex/hooks/snapshot-review.mjs` in its approved hook

@@ -52,33 +52,56 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
     const choice=choose('Jira Cloud',[...accounts.map(row=>[row.id,row.site||row.name]),['new',tr('Nova conexão','New connection')]])
     if(!await confirm(tr('Conectar ao Jira Cloud','Connect to Jira Cloud'),{choice}))return
     const id=choice==='new'?(await command('connector.save',{kind:'jira',name:'Jira Cloud'})).id:choice
-    let result=await command('connector.connect',{id})
+    const connecting=tr('Verificação em andamento. Aguarde e volte à mesma conexão.','Verification in progress. Wait and return to this connection.')
+    const readProgress=async()=>{
+      try{return await command('connector.jira.progress',{id}) ?? {status:'unavailable'}}
+      catch{return {status:'unavailable'}}
+    }
+    const check=async()=>{
+      try{return await command('connector.connect',{id})}
+      catch{
+        const progress=await readProgress()
+        return {status:progress.status==='connecting'?'connecting':'unavailable'}
+      }
+    }
+    const unavailable=()=>info(tr('Não foi possível verificar o Jira. Confira a rede e a permissão de leitura da conta e selecione esta mesma conexão.','Could not verify Jira. Check the network and account read access, then select this same connection.'))
+    let result=await check()
     if(result.status==='authorization_required'){
       const url=new URL(result.authorizationUrl)
       assert(url.protocol==='https:' && ['auth.atlassian.com','mcp.atlassian.com'].includes(url.hostname) &&
         !url.username && !url.password && !url.port,'Invalid authorization site.')
-      ui.open(url.href)
-      info(tr('Conclua o login no navegador antes de continuar.','Complete browser sign-in before continuing.'))
-      let {status}=await command('connector.jira.progress',{id})
-      for(let n=0;n<12 && ['connecting','pending'].includes(status);n++){
+      if(!result.reused || await confirm(tr('Reabrir a autorização existente no navegador?','Reopen the existing browser authorization?'),{}))ui.open(url.href)
+      info(tr('Conclua a autorização na aba existente. Não crie outra conexão.','Complete authorization in the existing tab. Keep this connection.'))
+      let progress=await readProgress()
+      for(let n=0;n<12 && ['connecting','pending'].includes(progress.status);n++){
         await new Promise(resolve=>setTimeout(resolve,500))
-        ;({status}=await command('connector.jira.progress',{id}))
+        progress=await readProgress()
       }
-      if(status!=='authorized'){
+      if(progress.status!=='authorized'){
+        if(progress.reason==='access_denied')return info(tr('Acesso recusado. Confira a conta e o consentimento antes de tentar novamente nesta conexão.','Access denied. Check your account and consent before retrying this connection.'))
+        if(progress.reason==='authorization_failed')return info(tr('Falha na autorização. Confira a conta e retome esta conexão.','Authorization failed. Check your account and resume this connection.'))
         const message={pending:tr('Aguardando o navegador. Abra esta mesma conexão após autorizar.','Waiting for browser. Select this same connection after authorization.'),
-          expired:tr('Autorização expirada. Inicie novamente.','Authorization expired. Start again.'),
-          cancelled:tr('Autorização cancelada.','Authorization cancelled.')}[status]
-        return info(message || tr('Confira o andamento da conexão.','Check connection progress.'))
+          connecting,
+          expired:tr('Autorização expirada. Selecione esta conexão para iniciar uma nova autorização.','Authorization expired. Select this connection to start a new authorization.'),
+          cancelled:tr('Autorização cancelada. Retome a mesma conexão quando desejar.','Authorization cancelled. Resume this connection when ready.')}[progress.status]
+        return message?info(message):unavailable()
       }
-      result=await command('connector.connect',{id})
+      result=await check()
     }
-    if(!result.jira?.supported || !result.jira.sites.length)return info(tr('Nenhum site Jira disponível','No Jira site available'))
+    if(result.status==='authorization_required')return info(tr('A autorização requer outra confirmação. Retome esta conexão.','Authorization needs another confirmation. Resume this connection.'))
+    if(result.status==='connecting')return info(connecting)
+    if(result.status==='unavailable')return unavailable()
+    if(!result.jira?.supported)return info(tr('O catálogo MCP não oferece a leitura guiada do Jira. Confira as ferramentas na configuração avançada.','The MCP catalog lacks guided Jira reads. Check tools in advanced settings.'))
+    if(!result.jira.sites.length)return info(tr('Nenhum site Jira acessível. Confira a conta Atlassian e o acesso ao site.','No accessible Jira sites. Check your Atlassian account and site access.'))
     const siteId=choose('Jira',result.jira.sites.map(site=>[site.id,site.url]))
     const site=result.jira.sites.find(s=>s.id===siteId)
     const search=result.tools.some(t=>t.name==='searchJiraIssuesUsingJql')
     if(!site || !await confirm(tr('Autorizar leitura no site selecionado','Allow reads on this site'),{site,search}))return
-    const saved=await command('connector.jira.configure',{id,siteId,siteUrl:site.url,search})
-    assert(saved.jiraSite?.url===site.url,'Jira authorization incomplete.')
+    let saved
+    try{saved=await command('connector.jira.configure',{id,siteId,siteUrl:site.url,search})}
+    catch{return info(tr('Não foi possível confirmar o site. Verifique o acesso de leitura e selecione novamente o site nesta conexão.','Could not confirm the site. Check read access and select the site again in this connection.'))}
+    if(saved.status==='authorization_required')return info(tr('Autorização pendente. Retome esta mesma conexão para concluir no navegador.','Authorization pending. Resume this connection to finish in the browser.'))
+    if(saved.jiraSite?.url!==site.url)return unavailable()
     ui.show({site:site.url,search:saved.readTools.includes('searchJiraIssuesUsingJql')})
   }
   async function connect() {
@@ -175,7 +198,13 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
         const nextAction=({network_unavailable:'check_network',rate_limited:'wait_for_quota',cli_missing:'install_cli',
           feedback_changed:'refresh_feedback',access_or_resource_unavailable:'check_url_and_access'})[reason] || 'configure_connection'
         const failure={started:false,status:'import_failed',service,reason,nextAction}
-        info(tr('Falha na importação','Import failed')+' · '+service+' · '+reason+' · '+nextAction)
+        if(service==='jira' && reason==='connection_missing'){
+          info(tr('Confira o site do link Jira. Em Conexões, selecione ou configure uma conexão para esse site.','Check the site in the Jira link. In Connections, select or configure a connection for that site.'))
+        }else if(service==='jira' && reason==='authentication_required'){
+          info(tr('Abra Conexões e retome a autorização Jira da conta correspondente.','Open Connections and resume Jira authorization for this account.'))
+        }else if(service==='jira' && reason==='access_or_resource_unavailable'){
+          info(tr('Confira o link, o site Jira selecionado e a permissão para ler a tarefa.','Check the link, selected Jira site and permission to read the issue.'))
+        }else info(tr('Falha na importação','Import failed')+' · '+service+' · '+reason+' · '+nextAction)
         if(supplied || kind==='issue')return supplied?failure:undefined
         if(['authentication_required','connection_missing'].includes(reason) &&
             choose(tr('Como continuar?','How to continue?'),[['stop',tr('Adiar','Later')],['connect',tr('Conectar e conferir o pedido novamente','Connect and review this request again')]])==='connect'){

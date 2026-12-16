@@ -301,6 +301,8 @@ test('Codex receives a filtered inline review diff even if the MCP client denies
   const events=[]
   const model=new Model(sut.store.root,sut.local,options=>{
     assert.equal(options.config.mcp_servers.factory_read.required,true)
+    const session=JSON.parse(readFileSync(options.config.mcp_servers.factory_read.args.at(-1),'utf8'))
+    assert.equal(session.workflowRead,undefined)
     return {startThread(settings){
       assert.equal(settings.approvalPolicy,'never')
       return {id:'fixture',async runStreamed(input){
@@ -314,9 +316,39 @@ test('Codex receives a filtered inline review diff even if the MCP client denies
     }}
   })
   await model.run({project:{instructionPaths:['AGENTS.md']},cwd:repository,prompt:'Review',
-    evidence:{baseSha,paths:['file.txt','.env'],reviewOnly:true},onEvent:event=>events.push(event)})
+    evidence:{baseSha,paths:['file.txt','.env'],reviewOnly:true,workflowRead:{path:'.github/workflows/validate.yml'}},onEvent:event=>events.push(event)})
   assert.equal(events.find(event=>event.type==='activity').reason,'read_approval_required')
   assert.doesNotMatch(JSON.stringify(events),/private-value/)
+})
+
+test('Codex forwards the trusted review grant to a functional read-only MCP session',async t=>{
+  const {makeSut:makeCheckout}=await import('./parity-fixture.mjs')
+  const {repository}=makeCheckout(t)
+  const {digest,git,workspaceDigest}=await import('../src/files.mjs')
+  const {createReadOnlyTools}=await import('../src/factory-read-mcp.mjs')
+  const path='.github/workflows/validate.yml',content='name: Applied fixture\n'
+  mkdirSync(join(repository,'.github/workflows'),{recursive:true})
+  writeFileSync(join(repository,path),content)
+  const workflowRead={path,stage:'review',sha256:digest(content),baseline:workspaceDigest(repository),planDigest:digest('fixture plan')}
+  const sut=makeSut(t)
+  const preview=await sut.local.inspect()
+  await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
+  let received=false
+  const model=new Model(sut.store.root,sut.local,options=>{
+    const entry=options.config.mcp_servers.factory_read
+    const session=JSON.parse(readFileSync(entry.args.at(-1),'utf8'))
+    assert.deepEqual(session.workflowRead,workflowRead)
+    const reader=createReadOnlyTools(session)
+    assert.match(reader.call('read_file',{path}).content,/Applied fixture/)
+    assert.throws(()=>reader.call('read_file',{path,ref:'base'}))
+    received=true
+    return {startThread(){return {id:'fixture',async runStreamed(){return {events:(async function*(){
+      yield {type:'item.completed',item:{type:'agent_message',text:'{"summary":"Fixture"}'}}
+    })()}}}}}
+  })
+  await model.run({project:{instructionPaths:['AGENTS.md']},cwd:repository,prompt:'Review',workflowRead,
+    evidence:{baseSha:git(repository,['rev-parse','HEAD']),paths:[path],workflowRead:{...workflowRead,sha256:digest('untrusted')}}})
+  assert.equal(received,true)
 })
 
 test('native model subprocesses cannot use Git transport or inherited publication settings',async t=>{

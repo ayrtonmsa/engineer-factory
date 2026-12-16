@@ -5,12 +5,25 @@ permissions:
 jobs:
   standalone:
     runs-on: ubuntu-latest
+    outputs:
+      tag-object: ${{ steps.privacy.outputs.tag_object }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
+          ref: ${{ github.ref_type == 'tag' && github.sha || '' }}
+      - name: Preserve the original tag object independently of checkout
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/tags/* ]]
+          git check-ref-format "$GITHUB_REF"
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch --no-tags --no-recurse-submodules origin "$GITHUB_REF:refs/factory/event-tag" >/dev/null 2>&1
       - name: Check outgoing history and distribution sources
+        id: privacy
+        env:
+          FACTORY_EVENT_TAG: ${{ github.event_name == 'push' && github.ref_type == 'tag' && 'refs/factory/event-tag' || '' }}
         run: python3 -B scripts/privacy/check.py ci
       - uses: pnpm/action-setup@v4
         with:
@@ -49,6 +62,7 @@ jobs:
           bash packaging/ubuntu/check-package.sh "$deb"
           bash packaging/ubuntu/smoke.sh "$deb"
           bash packaging/ubuntu/cold-install.sh "$deb"
+          bash packaging/ubuntu/upgrade-smoke.sh "$deb" "$deb"
           sha256sum "$deb"
       - name: Cross-build verified local assistant
         run: |
@@ -66,7 +80,18 @@ jobs:
           fi
           (cd dist/host && sha256sum Factory.* > SHA256SUMS)
       - name: Verify guest contents, producer receipts and upload inventory
+        id: verified
+        env:
+          FACTORY_TAG_OBJECT: ${{ needs.standalone.outputs.tag-object }}
         run: python3 -B scripts/privacy/check.py verify "${{ matrix.arch }}"
+      - name: Retain independent release evidence
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.verified.outputs.proof }}
+          path: ${{ runner.temp }}/factory-release-${{ matrix.arch }}.json
+          retention-days: 90
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: host-${{ matrix.arch }}

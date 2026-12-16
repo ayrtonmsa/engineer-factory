@@ -47,14 +47,17 @@ const server = createServer(async (request, response) => {
     if (request.method === 'GET' && url.pathname.startsWith('/oauth/callback/')) {
       let result
       try {
-        result=await app.connectors.callback(url.pathname.split('/').at(-1),url.searchParams.get('state'),url.searchParams.get('code'),url.searchParams.has('error'))
+        const denied=url.searchParams.has('error') ? (url.searchParams.get('error')==='access_denied'?'access_denied':'authorization_failed') : false
+        result=await app.connectors.callback(url.pathname.split('/').at(-1),url.searchParams.get('state'),denied?null:url.searchParams.get('code'),denied)
       } catch {
         response.writeHead(400,{'Content-Type':'text/plain; charset=utf-8'})
         response.end('Autorização inválida, expirada ou já utilizada. Volte à Factory e confira a conexão.\nInvalid, expired or used authorization. Return to Factory and check the connection.')
         return
       }
       response.writeHead(200, {'Content-Type':'text/plain; charset=utf-8'})
-      response.end(result?.status==='cancelled'?'Autorização cancelada. / Authorization cancelled.':'Conexão autorizada. Volte à Factory. / Connection authorized. Return to Factory.')
+      response.end(result?.reason==='access_denied'?'Acesso recusado. Volte à Factory para revisar a conexão. / Access denied. Return to Factory to review the connection.':
+        result?.reason==='authorization_failed'?'Falha na autorização. Confira a conexão na Factory. / Authorization failed. Check the connection in Factory.':
+        result?.status==='cancelled'?'Autorização cancelada. / Authorization cancelled.':'Conexão autorizada. Volte à Factory. / Connection authorized. Return to Factory.')
       return
     }
     if (request.method === 'GET' && assets[url.pathname]) {

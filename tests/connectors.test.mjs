@@ -514,6 +514,33 @@ test('focused Jira comment import stores only a verified excerpt from the select
   assert.doesNotMatch(JSON.stringify(sut.store.list('source-imports')), /private sample|Unrelated comment|Bearer secret|Not in the comment/)
 })
 
+for(const [error,reason] of [['access_denied','access_denied'],['untrusted-provider-detail','authorization_failed']])test('Jira records only the safe callback reason '+reason,async t=>{
+  const {connectors,store}=makeSut(t),item=connectors.save({kind:'jira'})
+  const provider=connectors.provider(item),state=provider.state()
+  await provider.redirectToAuthorization(new URL('https://auth.atlassian.com/authorize'))
+  assert.equal((await connectors.connect(item.id)).reused,true)
+  await assert.rejects(connectors.callback(item.id,'wrong',null,error),/invalid or expired/)
+  assert.deepEqual(await connectors.callback(item.id,state,null,error),{status:'cancelled',reason})
+  assert.deepEqual(connectors.jiraProgress(item.id),{status:'cancelled',reason})
+  await assert.rejects(connectors.callback(item.id,state,null,error),/invalid or expired/)
+  const saved=store.get('connectors',item.id)
+  assert.deepEqual(saved.readTools,[])
+  assert.doesNotMatch(JSON.stringify(saved),/untrusted-provider-detail|auth\.atlassian\.com/)
+  assert.equal(store.get('credentials',item.id).state,undefined)
+})
+
+test('Jira expiration blocks exchange and a busy connection cannot be restarted',async t=>{
+  const {connectors,store}=makeSut(t),item=connectors.save({kind:'jira'})
+  const provider=connectors.provider(item),state=provider.state()
+  await provider.redirectToAuthorization(new URL('https://auth.atlassian.com/authorize'))
+  store.put('credentials',{...store.get('credentials',item.id),stateAt:Date.now()-600001})
+  assert.deepEqual(connectors.jiraProgress(item.id),{status:'expired'})
+  await assert.rejects(connectors.callback(item.id,state,'fixture'),/invalid or expired/)
+  connectors.connecting.add(item.id)
+  await assert.rejects(connectors.connect(item.id),/busy/)
+  assert.deepEqual(connectors.jiraProgress(item.id),{status:'connecting'})
+})
+
 test('Jira reuses a pending browser challenge and consumes cancellation once',async t=>{
   const {connectors}=makeSut(t)
   const item=connectors.save({kind:'jira'})
