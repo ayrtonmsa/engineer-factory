@@ -16,8 +16,9 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { git, workspaceDigest, digest } from '../src/files.mjs'
 import { checkpointQuestions, identifyFindings } from '../src/checkpoints.mjs'
-import { Model } from '../src/model.mjs'
+import { Model, pendingReviewContext } from '../src/model.mjs'
 import { prepareProposal } from '../src/proposals.mjs'
+import { budgetView } from '../src/task-recovery.mjs'
 import { attachImages, imagePaths } from '../src/inputs.mjs'
 
 async function fixtureCli(t, { root, app }) {
@@ -1910,6 +1911,56 @@ test('evidence ingress rejects credential-bearing references and free text befor
   assert.equal(saved.validationEvidence.at(-1).actor,'local_operator')
 })
 
+test('pending replaces a linked failure without closing the condition',async t=>{
+  const sut=makeSut(t),{app}=sut
+  await app.command('task.validation-check',{id:sut.task.id})
+  const task=paused(sut),{id}=task
+  app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)]})
+  const before=await app.command('task.inspect',{id})
+  const validationItemId=before.reviewStatus.conditions[0].id
+  const input={id,digest:task.baseline,category:'manual',reference:'linked-42',validationItemId,coversItem:true}
+  for(const status of ['failed','pending','failed']){
+    await app.command('task.evidence',{...input,status,...(status==='failed'?{failureKind:'code'}:{category:'integration'})})
+    const view=await app.command('task.inspect',{id})
+    assert.equal(view.mergeValidation.checks.find(item=>item.id===validationItemId).status,status==='pending'?'pending':'failed_code')
+    assert.equal(pendingReviewContext(view.task).failures.length,status==='pending'?0:1)
+  }
+  assert.deepEqual(app.store.get('tasks',id).validationEvidence.map(item=>item.status),['failed','pending','failed'])
+})
+
+test('a complete pass in another category clears only the linked review condition',async t=>{
+  const sut = makeSut(t), {app} = sut
+  await app.command('task.validation-check',{id:sut.task.id})
+  const task = paused(sut), {id} = task
+  const review = reviewWithPendingSuite(task.baseline)
+  review.result.validationGaps.push('Independent contract check')
+  app.store.put('tasks',{...task,results:[review]})
+  const before = await app.command('task.inspect',{id})
+  const [suite,contract] = before.reviewStatus.conditions
+  const input = {id,digest:task.baseline,category:'manual',status:'failed',failureKind:'code',
+    reference:'ci/manual-42',coversItem:true}
+  for (const condition of [suite,contract]) {
+    await app.command('task.evidence',{...input,validationItemId:condition.id})
+  }
+  const pass = {id,digest:task.baseline,category:'integration',status:'passed',
+    reference:'ci/integration-43',validationItemId:suite.id,coversItem:true}
+  await assert.rejects(app.command('task.evidence',{...pass,coversItem:false}),/Select a validation item/)
+  const failed = await app.command('task.inspect',{id})
+  assert.deepEqual(new Set(pendingReviewContext(failed.task).failures.map(item=>item.validationItemId)),
+    new Set([suite.id,contract.id]))
+  await app.command('task.evidence',pass)
+  const after = await app.command('task.inspect',{id})
+  const check = condition => after.mergeValidation.checks.find(item=>item.id===condition.id)
+  assert.equal(check(suite).status,'passed')
+  assert.equal(check(suite).evidence.category,'integration')
+  assert.equal(check(contract).status,'failed_code')
+  assert.deepEqual(pendingReviewContext(after.task).failures.map(item=>[item.validationItemId,item.category]),
+    [[contract.id,'manual']])
+  assert.equal(after.task.validationEvidence.length,3)
+  assert.deepEqual(after.reviewStatus,before.reviewStatus)
+  assert.equal(after.reviewReport.digest,before.reviewReport.digest)
+})
+
 test('external contract validation keeps its reported startup and interruption reasons',async t=>{
   const sut = makeSut(t), task = paused(sut), {app} = sut
   const review = reviewWithPendingSuite(task.baseline)
@@ -1944,13 +1995,110 @@ test('external contract validation keeps its reported startup and interruption r
   assert.equal(check(await app.command('task.report',{id:task.id})).status,'passed')
 })
 
+for(const stage of ['quality','review'])for(const [target,outcome,verdict,expected] of [
+  ['workspace','new','approved','approved_with_conditions'],
+  ['read','new','approved','approved_with_conditions'],
+  ['workspace','new','approved_with_conditions','approved_with_conditions'],
+  ['workspace','new','blocked','blocked'],
+  ['workspace','duplicate','approved','approved'],
+  ['workspace','resolved','approved','approved'],
+  ['workspace','resolved with revision','approved','approved'],
+  ['workspace','pending','approved','approved'],
+  ['workspace','pending then failed','approved','approved_with_conditions'],
+  ['workspace','linked pending','approved','approved'],
+  ['workspace','linked pending then failed','approved','approved_with_conditions'],
+  ['workspace','independent failure','approved','approved_with_conditions'],
+])test(stage+' preserves '+outcome+' evidence during '+target+' review with '+verdict+' verdict',async t=>{
+  const questions=verdict==='blocked'?['Clarify the fixture scope.']:[]
+  const sut=makeSut(t,[result({paths:[],questions:[...questions]})])
+  const {app}=sut
+  await app.command('task.validation-check',{id:sut.task.id})
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=target==='read'
+    ? app.workflows.create({projectId:sut.project.id,profile:'code-review',goal:'Review fixture evidence'})
+    : paused(sut,'queued')
+  const {id}=task
+  Object.assign(task,{stage,stageIndex:task.stages.indexOf(stage),status:'queued',lintBeforeReview:false,testBeforeReview:false})
+  if(target==='read')app.store.put('tasks',task)
+  else approveFixturePlan(sut,task,['file.txt'])
+  const evidence={id,digest:task.baseline,category:'unit',status:'failed',reference:'run-42',note:'Fixture failure'}
+  if(outcome==='duplicate')await app.command('task.evidence',evidence)
+  const run=app.workflows.model.run.bind(app.workflows.model)
+  t.mock.method(app.workflows.model,'run',async input=>{
+    await assert.rejects(app.command('task.evidence',{...evidence,digest:'older'}),/current task diff/)
+    if(outcome.startsWith('linked pending')){
+      // A running activity has no handoff. Inject concurrent historical records only in this fixture.
+      const current=app.store.get('tasks',id)
+      const linked={...evidence,validationItemId:'fixture-condition',coversItem:true}
+      const statuses=outcome.endsWith('then failed')?['pending','failed']:['failed','pending']
+      current.validationEvidence=statuses.map(status=>({...linked,status}))
+      app.store.put('tasks',current)
+    }else{
+      if(outcome==='pending then failed')await app.command('task.evidence',{...evidence,status:'pending'})
+      await app.command('task.evidence',evidence)
+      if(outcome==='pending')await app.command('task.evidence',{...evidence,status:'pending'})
+    }
+    if(outcome==='resolved')await app.command('task.evidence',{...evidence,status:'passed'})
+    if(outcome==='resolved with revision' || outcome==='independent failure'){
+      if(outcome==='independent failure')await app.command('task.evidence',{...evidence,reference:'run-43'})
+      await app.command('task.evidence',{...evidence,status:'passed',revision:'a'.repeat(40)})
+    }
+    const response=await run(input)
+    response.result.reviewAssessment.verdict=verdict
+    return response
+  })
+  await app.workflows.perform(app.store.get('tasks',id),new AbortController())
+  const saved=app.store.get('tasks',id)
+  assert.equal(saved.results.at(-1).stage,stage)
+  assert.equal(saved.validationEvidence.length,outcome==='new'?1:outcome==='independent failure'?3:2)
+  if(outcome==='resolved with revision' || outcome==='independent failure'){
+    assert.equal(saved.validationEvidence[0].revision,undefined)
+    assert.equal(saved.validationEvidence.at(-1).revision,'a'.repeat(40))
+    assert.equal(saved.validationEvidence.at(-1).status,'passed')
+  }
+  const recorded=saved.results.at(-1).result
+  const active=outcome==='new' || outcome==='independent failure' || outcome.endsWith('then failed')
+  const needsAnswer=target==='workspace' && active
+  assert.equal(saved.status==='awaiting_answers',needsAnswer)
+  assert.equal(recorded.validationGaps.length,active?1:0)
+  assert.equal(recorded.reviewAssessment.verdict,expected)
+  assert.deepEqual(recorded.questions,needsAnswer?[...questions,...recorded.validationGaps]:questions)
+  if(needsAnswer)assert.deepEqual(saved.questions,recorded.questions)
+  if(target==='read'){
+    assert.equal(saved.status,stage==='quality'?'queued':'completed')
+    const {html}=await app.command('task.review-html',{id,includeHtml:true,locale:'en'})
+    const label=stage==='quality'?'Quality':'Code review'
+    assert.ok(html.includes(label+' · Approved with conditions'))
+    assert.ok(html.includes(recorded.validationGaps[0]))
+  }
+  assert.equal(saved.remediationRounds,0)
+  assert.equal(sut.calls.length,1)
+  assert.equal(saved.proposalIds.length,0)
+})
+
 test('external validation failures become selectable findings bound to the reviewed workspace',async t=>{
   const sut=makeSut(t),task=paused(sut),{app}=sut
-  app.store.put('tasks',{...task,results:[reviewWithPendingSuite(task.baseline)]})
+  task.stage='done'
+  task.stageIndex=task.stages.length
+  task.results=[reviewWithPendingSuite(task.baseline)]
+  approveFixturePlan(sut,task,['file.txt'])
+  t.mock.method(app.workflows,'pump',()=>{})
   const before = await app.command('task.inspect',{id:task.id})
   await assert.rejects(app.command('validation.failure',{taskId:task.id,digest:'stale',reference:'ci/1',failures:[]}),/current CI/)
-  const failed=await app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/1',failures:[{title:'Contract failed',recommendation:'Fix bounded behavior',paths:['file.txt']}]})
+  const failed=await app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/1',failures:[{title:'Contract failed',recommendation:'Fix bounded behavior',paths:['file.txt','file.txt']}]})
   assert.equal(failed.status,'awaiting_findings_decision');assert.equal(failed.results.at(-1).result.findings[0].severity,'required')
+  assert.equal(failed.results.at(-1).stage,'validation.failure')
+  assert.equal(failed.results.at(-1).baseline,task.baseline)
+  assert.deepEqual(failed.results.at(-1).result.findings[0].repairPaths,['file.txt'])
+  app.workflows.conduct(failed)
+  assert.equal(app.store.get('tasks',task.id).status,'awaiting_findings_decision')
+  assert.equal(failed.stage,'done')
+  const expected=['remediate','simplify','documentation-check','quality','review','understanding']
+  const {budget}=await app.command('task.inspect',{id:task.id})
+  assert.deepEqual(budget.remediationEstimate.stages,expected)
+  assert.deepEqual(budget.projection.rows.map(row=>row.stage),expected)
+  assert.equal(budget.projection.minimumAttempts,failed.attempts+expected.length)
+  assert.equal(budget.projection.rounds,failed.remediationRounds+1)
   for (const command of ['task.inspect','task.report']) {
     const after = await app.command(command,{id:task.id})
     assert.deepEqual(after.reviewStatus,before.reviewStatus)
@@ -1960,6 +2108,128 @@ test('external validation failures become selectable findings bound to the revie
     assert.equal(external.evidence.reference,'ci/1')
   }
   await assert.rejects(app.command('task.merge-validation-preview',{id:task.id}),/Resolve pending findings/)
+  const queued=await app.command('task.findings',{id:task.id,decision:'remediate',note:'Correct the external failure'})
+  assert.equal(queued.stage,'remediate')
+  assert.equal(queued.reviewDelta,null)
+  assert.deepEqual((await app.command('task.inspect',{id:task.id})).budget.projection.rows.map(row=>row.stage),expected)
+  app.workflows.next(queued)
+  assert.deepEqual(queued.stages.slice(queued.stageIndex),expected.slice(1))
+})
+
+for(const stage of ['done','quality','review'])
+  for(const owners of [['remediate','openapi'],['remediate','documentation'],...(stage==='done'?[['remediate','openapi','documentation'],['documentation']]:[])])
+  for(const selective of [false,true])test('external repair groups at '+stage+' follow approved owners '+owners.join('+')+' selective='+selective,async t=>{
+    const sut=makeSut(t),{app}=sut
+    await app.command('task.validation-check',{id:sut.task.id})
+    const task=paused(sut),{id}=task
+    task.stage=stage
+    task.stageIndex=stage==='done'?task.stages.length:task.stages.indexOf(stage)
+    if(stage!=='done')task.status='failed'
+    task.autoConduct=true;task.delegateProposals=true
+    const paths={remediate:'implementation.md',openapi:'api.yaml',documentation:'guide.md'}
+    approveFixturePlan(sut,task,Object.values(paths))
+    const {approval,digest:old,...plan}=task.plan
+    for(const [kind,path] of [['openApi',paths.openapi],['other',paths.documentation]]){
+      plan.documentation[kind]={status:'required',reason:'External repair fixture',paths:[path],targets:['Fixture'],evidence:[path]}
+    }
+    const key=digest(plan)
+    task.plan={...plan,digest:key,approval:{...approval,digest:key}}
+    app.store.put('tasks',task)
+    const frozen=app.store.get('snapshots',task.snapshotId)
+    frozen.files.push({path:'.codex/skills/repo-openapi-docs/SKILL.md',content:'Fixture OpenAPI procedure'})
+    app.store.put('snapshots',frozen)
+    t.mock.method(app.workflows,'pump',()=>{})
+    const selected=owners.map(owner=>paths[owner])
+    const failures=[{title:'Mixed failure',recommendation:'Correct approved files',paths:[...selected,selected[0]]}]
+    if(selective && stage!=='done')failures.push({title:'Independent finding',recommendation:'Review separately',
+      paths:[owners.includes('openapi')?paths.documentation:paths.openapi]})
+    const failed=await app.command('validation.failure',{taskId:id,digest:task.baseline,reference:'ci/mixed',failures})
+    assert.equal(failed.stage,stage)
+    assert.equal(failed.results.at(-1).stage,'validation.failure')
+    const [finding,independent]=failed.results.at(-1).result.findings
+    assert.deepEqual(finding.evidence,['ci/mixed',...selected,selected[0]])
+    assert.deepEqual(finding.repairPaths,selected)
+    app.workflows.conduct(failed)
+    assert.equal(app.store.get('tasks',id).status,'awaiting_findings_decision')
+    assert.equal(failed.remediationRounds,0)
+    assert.equal(finding.disposition,undefined)
+    if(stage!=='done')await assert.rejects(app.command('findings.scope-preview',{taskId:id,ids:[finding.id]}),/Review baseline changed/)
+    if(independent){
+      const triaged=await app.command('findings.select',{taskId:id,ids:[independent.id],decision:'accept',note:'Handle separately'})
+      assert.equal(triaged.status,'awaiting_findings_decision')
+      assert.equal(triaged.remediationRounds,0)
+      assert.deepEqual(triaged.results,failed.results)
+      await assert.rejects(app.command('findings.select',{taskId:id,ids:[independent.id],decision:'remediate',note:'Stale selection'}),/already been decided/)
+      app.workflows.conduct(triaged)
+      assert.equal(app.store.get('tasks',id).status,'awaiting_findings_decision')
+    }
+    const forecast=async()=> (await app.command('task.inspect',{id})).budget.projection.rows.map(row=>row.stage)
+    const before=await forecast()
+    assert.deepEqual(before.slice(0,owners.length),owners)
+    const decision={decision:'remediate',note:'Repair each authorized group'}
+    const queued=selective?await app.command('findings.select',{taskId:id,ids:[finding.id],...decision}):await app.command('task.findings',{id,...decision})
+    assert.deepEqual(queued.findingBatches.map(batch=>[batch.stage,batch.paths]),owners.map(owner=>[owner,[paths[owner]]]))
+    assert.equal(queued.remediationRounds,1)
+    assert.equal(queued.reviewDelta,null)
+    assert.deepEqual(queued.findingDecisions.at(-1).ids,[finding.id])
+    if(independent)assert.deepEqual(queued.findingDecisions.map(item=>item.decision),['accept','remediate'])
+    assert.deepEqual(queued.results,failed.results)
+    assert.deepEqual(await forecast(),before)
+    for(const owner of owners){
+      assert.equal(queued.stage,owner)
+      app.workflows.next(queued)
+    }
+    assert.equal(queued.stage,'simplify')
+    assert.deepEqual(queued.stages.slice(queued.stageIndex),['simplify','documentation-check','quality','review','understanding'])
+    assert.deepEqual(queued.plan,task.plan)
+  })
+
+for(const reason of ['omitted','artifact','missing specialist'])test('external evidence rejects '+reason+' before persistence',async t=>{
+  const sut=makeSut(t),{app}=sut
+  await app.command('task.validation-check',{id:sut.task.id})
+  const task=paused(sut),path='api.yaml'
+  task.stage='done';task.stageIndex=task.stages.length
+  approveFixturePlan(sut,task,['file.txt',path],reason==='artifact'?[{path,kind:'generated',reason:'Fixture'}]:[])
+  const {approval,digest:old,...plan}=task.plan
+  if(reason!=='artifact')plan.documentation.openApi={status:'required',paths:[path],targets:['Fixture'],reason:'Fixture',evidence:[path]}
+  const key=digest(plan)
+  task.plan={...plan,digest:key,approval:{...approval,digest:key}}
+  if(reason==='omitted')task.documentationDecisions=[{baseline:task.baseline,decision:'omit',paths:[path]}]
+  app.store.put('tasks',task)
+  await assert.rejects(app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/invalid',
+    failures:[{title:'Invalid route',recommendation:'Review ownership',paths:['file.txt',path]}]}),/approved path|OpenAPI skill/)
+  assert.deepEqual(app.store.get('tasks',task.id),task)
+})
+
+test('external failures without explicit paths remain manual and bounded by the approved plan',async t=>{
+  const sut=makeSut(t),{app}=sut
+  await app.command('task.validation-check',{id:sut.task.id})
+  const task=paused(sut)
+  task.stage='done'
+  task.stageIndex=task.stages.length
+  task.autoConduct=true
+  task.delegateProposals=true
+  approveFixturePlan(sut,task,['file.txt'])
+  t.mock.method(app.workflows,'pump',()=>{})
+  const report=paths=>app.command('validation.failure',{taskId:task.id,digest:task.baseline,reference:'ci/2',
+    failures:[{title:'External check failed',recommendation:'Review the approved implementation',paths}]})
+  await assert.rejects(report(['outside.txt']),/inside the approved scope/)
+  assert.equal(app.store.get('tasks',task.id).status,'ready_for_manual_review')
+  const failed=await report([])
+  const finding=failed.results.at(-1).result.findings[0]
+  assert.equal(Object.hasOwn(finding,'repairPaths'),false)
+  assert.deepEqual(finding.evidence,['ci/2'])
+  app.workflows.conduct(failed)
+  const pending=app.store.get('tasks',task.id)
+  assert.equal(pending.status,'awaiting_findings_decision')
+  assert.equal(pending.remediationRounds,task.remediationRounds)
+  assert.deepEqual(pending.findingDecisions||[],[])
+  const queued=await app.command('task.findings',{id:task.id,decision:'remediate',note:'Review the failure within the approved scope'})
+  assert.equal(queued.status,'queued')
+  assert.equal(queued.stage,'remediate')
+  assert.equal(queued.remediationRounds,task.remediationRounds+1)
+  assert.deepEqual(queued.selectedFindings.map(item=>item.id),[finding.id])
+  assert.deepEqual(queued.plan,task.plan)
 })
 
 test('partial proposal recovery requires a fresh digest and a new reviewed continuation',async t=>{
@@ -3339,7 +3609,9 @@ test('changed workspace invalidates an early plan and configuration changes inva
 
 async function makeContinuationSut(t, decision, changeInstructions = false, options = {}) {
   const {paths = ['file.txt'], profile = 'hotfix', documentationCurrent, boundaryPath, risk} = options
-  const sut = makeSut(t,[result({continuationAssessment:{decision,reason:'Checked call and contract',ruleImpact:[],documentationCurrent}})])
+  const outputs = [result({continuationAssessment:{decision,reason:'Checked call and contract',ruleImpact:[],documentationCurrent}}),...(options.afterReview || [])]
+  if (options.fullWorkflow) outputs.unshift(result({paths:[]}))
+  const sut = makeSut(t,outputs)
   const {app,workspace} = sut
   for(let i=1;i<24;i++) writeFileSync(join(workspace.path,'reviewed-'+i+'.txt'),'reviewed')
   writeFileSync(join(workspace.path,'file.txt'),'old condition')
@@ -3352,7 +3624,12 @@ async function makeContinuationSut(t, decision, changeInstructions = false, opti
   app.store.put('tasks',parent)
   if (changeInstructions) writeFileSync(join(sut.repository,'AGENTS.md'),'Updated fixture guidance')
   const child = app.workflows.create({profile,risk,parentTaskId:parent.id,projectId:parent.projectId,workspaceId:parent.workspaceId,goal:'Extract the condition',lintBeforeReview:false})
-  child.stages=['plan','execute',...(parent.documentation ? ['documentation-check'] : []),'quality','review','understanding']
+  if (options.fullWorkflow) {
+    for (const skill of ['repo-simplify','repo-delivery-understanding']) {
+      deliverySkill(sut,skill)
+      deliverySkill({...sut,task:child},skill)
+    }
+  } else child.stages=['plan','execute',...(parent.documentation ? ['documentation-check'] : []),'quality','review','understanding']
   child.stage='plan';child.stageIndex=0;child.status='awaiting_plan_approval'
   child.plan={paths,digest:'fixture',baseline:child.baseline,documentation:parent.documentation,
     details:{reuseParentDocumentation:!!parent.documentation,patternChecks:paths.map(path=>({
@@ -3379,6 +3656,66 @@ test('single continuation review carries 23 unchanged files and open gaps from t
   assert.equal(child.stage,'understanding')
   assert.equal(child.results.at(-1).result.reviewAssessment.coverage.filter(item=>item.inheritedFrom).length,23)
   assert.deepEqual(child.results.at(-1).result.validationGaps,['Pending external check'])
+})
+
+test('a finding after focused review forecasts the Quality stage restored by the approved correction',async t=>{
+  const finding={rootCauseKey:'condition',title:'Correct the named condition',severity:'required',
+    remediationSkill:'repo-execute',repairPaths:['file.txt'],evidence:['file.txt']}
+  const understanding={objective:'Explain the condition',changes:'Named the condition',decisions:'Keep the existing behavior',
+    flow:'Read the named condition',troubleshooting:'Inspect file.txt',validation:'Synthetic evidence',
+    risks:'The condition needs correction',questions:'Which condition is evaluated?'}
+  const afterReview=[result({understanding,findings:[finding]}),result({proposals:[{title:'Correct condition',
+    reason:'Resolve the required finding',changes:[{path:'file.txt',content:'corrected condition'}]}]})]
+  const {app,child}=await makeContinuationSut(t,'equivalent',false,{fullWorkflow:true,documentationCurrent:true,afterReview})
+  const id=child.id
+  const read=()=>app.store.get('tasks',id)
+  const perform=()=>app.workflows.perform(read(),new AbortController())
+  assert.equal(child.stage,'simplify')
+  await perform()
+  assert.equal(read().stage,'documentation-check')
+  await perform()
+  const focused=read()
+  assert.equal(focused.stage,'understanding')
+  assert.ok(focused.continuationReview)
+  assert.equal(focused.stages.includes('quality'),false)
+  await perform()
+  const initial=await app.command('task.progress',{id})
+  const tail=['simplify','documentation-check','quality','review','understanding']
+  assert.equal(initial.status,'awaiting_findings_decision')
+  assert.deepEqual(initial.remediationEstimate.stages,['remediate',...tail])
+  assert.deepEqual(initial.projection.rows.map(row=>row.stage),initial.remediationEstimate.stages)
+  assert.equal(initial.projection.minimumAttempts,initial.attempts+6)
+  assert.equal(initial.projection.calls.codex,6)
+  assert.deepEqual(read().stages,focused.stages)
+  await app.command('task.findings',{id,decision:'remediate',note:'Correct the selected condition'})
+  await perform()
+  const pending=await app.command('task.progress',{id})
+  assert.equal(pending.status,'awaiting_changes_approval')
+  assert.deepEqual(pending.remediationEstimate.stages,tail)
+  assert.deepEqual(pending.projection.rows.map(row=>row.stage),tail)
+  assert.equal(pending.projection.minimumAttempts,initial.projection.minimumAttempts)
+  assert.equal(pending.projection.projectedAttempts,initial.projection.projectedAttempts)
+  assert.equal(pending.projection.calls.codex,5)
+  assert.deepEqual(read().stages,focused.stages)
+  const [proposal]=pending.checkpoint.proposals
+  const decision={id:proposal.id,decision:'approve',note:'Approve the reviewed correction'}
+  await assert.rejects(app.command('proposal.decide',{...decision,digest:'stale'}),/Proposal changed/)
+  assert.equal(workspaceDigest(child.cwd),focused.baseline)
+  assert.deepEqual(read().stages,focused.stages)
+  const applied=await app.command('proposal.decide',{...decision,digest:proposal.digest})
+  assert.equal(applied.status,'applied')
+  const current=read()
+  assert.equal(current.continuationReview,null)
+  assert.equal(current.remediationRounds,1)
+  assert.equal(current.stage,'simplify')
+  assert.equal(current.baseline,workspaceDigest(child.cwd))
+  assert.notEqual(current.baseline,focused.baseline)
+  const routes=app.store.events(id).filter(event=>event.type==='remediation_route')
+  assert.equal(routes.length,1)
+  assert.deepEqual(routes[0].data.stages,pending.remediationEstimate.stages)
+  assert.deepEqual(routes[0].data.stages,initial.remediationEstimate.stages.slice(1))
+  assert.deepEqual(current.stages.slice(current.stageIndex),tail)
+  assert.equal(current.attempts+tail.length,initial.projection.projectedAttempts)
 })
 
 test('uncertain continuation restores both full review stages', async t=>{
@@ -3534,6 +3871,1228 @@ function approveFixturePlan(sut,task,paths,externalArtifacts=[]) {
   task.plan = {...plan,digest:key,approval:{digest:key,note:'Approved fixture plan'}}
   sut.app.store.put('tasks',task)
 }
+
+for(const {paired,stale=false,policy} of [
+  {paired:false},{paired:false,stale:true},{paired:true},{paired:true,stale:true},
+  {paired:true,policy:'lintRepairRules'},{paired:true,policy:'verifier'},
+])test('applied internal correction follows the forecast with stale evidence '+stale+(paired?' and an adjacent test':'')+(policy?' and frozen '+policy:''),async t=>{
+  const outputs=[]
+  const sut=makeSut(t,outputs)
+  if(paired)for(const skill of ['repo-simplify','repo-delivery-understanding'])deliverySkill(sut,skill)
+  const {app,workspace}=sut
+  t.mock.method(app.workflows,'pump',()=>{})
+  const path='src/internal/format.js'
+  const before='function value() {\n  return 1\n}\n'
+  const after='function value() {\n    return 1\n}\n'
+  mkdirSync(join(workspace.path,'src/internal'),{recursive:true})
+  writeFileSync(join(workspace.path,path),before)
+  const testPath='src/internal/format.test.js'
+  const testBefore='function check() {\n  const expected = 1\n}\n'
+  const testAfter=testBefore.replace('  const','    const')
+  const paths=paired?[path,testPath]:[path]
+  if(paired)writeFileSync(join(workspace.path,testPath),testBefore)
+  const task=paused(sut,'awaiting_changes_approval')
+  const fromBaseline=task.baseline
+  const unchangedScope=workspaceDigest(task.cwd,paths)
+  if(policy){
+    const frozen=app.store.get('snapshots',task.snapshotId)
+    const descriptor={version:1}
+    if(policy==='lintRepairRules')descriptor.lintRepairRules=['no-shadow']
+    else {
+      const path='.codex/review/check.mjs'
+      const content='console.log(JSON.stringify({findings:[]}))'
+      frozen.files.push({path,content,digest:digest(content)})
+      descriptor.verifier={path,sha256:digest(content),extensions:['.ts'],messages:{style:'Check indentation.'}}
+    }
+    const content=JSON.stringify(descriptor)
+    frozen.files.push({path:'.codex/review-policy.json',content,digest:digest(content)})
+    frozen.digest=digest(frozen.files)
+    app.store.put('snapshots',frozen)
+    assert.equal(task.patternReview,undefined)
+    assert.ok(!task.project.agentHookDigest)
+  }
+  const impact={status:'not_applicable',reason:'Internal indentation only',paths:[],targets:[],evidence:[path]}
+  const documentation={openApi:impact,other:impact}
+  const plan={paths,baseline:fromBaseline,externalArtifacts:[],documentation,
+    instructionDigest:app.store.get('snapshots',task.snapshotId).digest,
+    details:{patternChecks:paths.map(path=>({path,precedentPath:path,classification:'existing_pattern'}))}}
+  const key=digest(plan)
+  const finding={id:'indent',rootCauseKey:'indent',severity:'required',title:'Align the return statement',repairPaths:paths}
+  const assessment={reviewedBaseline:fromBaseline,objectiveGate:'fail',remainingChecks:[],
+    coverage:paths.map(path=>({path,evidence:['Reviewed the return statement'],gaps:[]})),
+    gates:['security','contracts','architecture','reliability'].map(name=>({name,status:'pass'}))}
+  Object.assign(task,{stage:'remediate',stageIndex:task.stages.indexOf('quality'),risk:'green',attempts:6,remediationRounds:1,
+    plan:{...plan,digest:key,approval:{digest:key,note:'Approve the internal correction'}},documentation,
+    selectedFindings:[finding],reviewDelta:{fromBaseline,paths:[],proposalIds:[]},
+    results:[{stage:'simplify',baseline:fromBaseline,result:result({paths})},
+      {stage:'documentation-check',baseline:stale?'older':fromBaseline,result:result({paths,documentation})},
+      {stage:'quality',baseline:fromBaseline,result:result({paths,findings:[finding],reviewAssessment:assessment})}]})
+  if(paired){
+    task.lintBeforeReview=true
+    task.testBeforeReview=true
+    task.project.testRecipes={isolated:{mode:'isolated',command:process.execPath,args:['--test','{paths}']}}
+    task.workspaceValidation={version:1,status:'checked',identity:'fixture'}
+    t.mock.method(app.workflows.workspaceDependencies,'check',async()=>({
+      report:{identity:'fixture',checks:{eslint:{status:'ready'},isolated:{status:'ready'}}},
+      context:{identity:'fixture',tools:{isolated:{status:'ready'}}},
+    }))
+  }
+  const original=prepareProposal(app.store,task,task.project,task.cwd,{title:'Indent return',reason:'Align the body',
+    changes:[{path,content:before.replace('  return','   return')},
+      ...(paired?[{path:testPath,content:testBefore.replace('  const','   const')}]:[])]},task.plan.paths)
+  task.proposalIds=[original.id]
+  app.store.put('tasks',task)
+  const proposal=await app.command('proposal.revise',{id:original.id,digest:original.digest,
+    changes:[...(paired?[{path:testPath,content:testAfter}]:[]),{path,content:after}],note:'Use the reviewed indentation'})
+  const pending=app.store.get('tasks',task.id)
+  const {projection,remediationEstimate:estimate}=budgetView(pending,app.store.events(task.id))
+  const full=['simplify','documentation-check','quality','review','understanding']
+  const requiresFull=stale||Boolean(policy)
+  const expected=requiresFull?full:full.slice(2)
+  assert.equal(pending.proposedInternalCorrection,!requiresFull)
+  assert.deepEqual(estimate.stages,full)
+  assert.deepEqual(projection.rows.filter(row=>!row.conditional).map(row=>row.stage),expected)
+  assert.equal(projection.projectedAttempts-projection.minimumAttempts,requiresFull?0:2)
+  assert.deepEqual(projection.calls,{codex:5})
+  assert.deepEqual(projection.minimumCalls,{codex:expected.length})
+  assert.deepEqual(projection.rows.filter(row=>row.conditional).map(row=>row.stage),requiresFull?[]:full.slice(0,2))
+  const decision={id:proposal.id,decision:'approve',note:'Approve the reviewed correction'}
+  await assert.rejects(app.command('proposal.decide',{...decision,digest:original.digest}),/Proposal changed/)
+  assert.equal(workspaceDigest(task.cwd),fromBaseline)
+  if(paired){
+    for(const changed of [path,testPath,'file.txt']){
+      const file=join(task.cwd,changed)
+      const prior=readFileSync(file,'utf8')
+      writeFileSync(file,prior+'\n')
+      try {
+        await assert.rejects(app.command('proposal.decide',{...decision,digest:proposal.digest}),/Workspace changed/)
+        assert.equal(app.store.get('proposals',proposal.id).status,'pending')
+      } finally { writeFileSync(file,prior) }
+    }
+  }
+  const applied=await app.command('proposal.decide',{...decision,digest:proposal.digest})
+  assert.equal(applied.status,'applied')
+  assert.equal(applied.decision.digest,proposal.digest)
+  const current=app.store.get('tasks',task.id)
+  assert.equal(readFileSync(join(task.cwd,path),'utf8'),after)
+  if(paired)assert.equal(readFileSync(join(task.cwd,testPath),'utf8'),testAfter)
+  assert.equal(workspaceDigest(task.cwd,paths),unchangedScope)
+  assert.notEqual(current.baseline,fromBaseline)
+  assert.equal(current.baseline,workspaceDigest(task.cwd))
+  assert.equal(current.reviewDelta.toBaseline,current.baseline)
+  assert.equal(current.reviewDelta.verifiedProposal,requiresFull?undefined:proposal.digest)
+  const routes=app.store.events(task.id).filter(event=>event.type==='remediation_route')
+  assert.equal(routes.length,1)
+  const route=routes[0].data
+  assert.equal(route.fromBaseline,fromBaseline)
+  assert.equal(route.toBaseline,current.baseline)
+  assert.deepEqual(route.paths,paired?[testPath,path]:[path])
+  assert.deepEqual(route.proposals,[proposal.id])
+  assert.equal(route.reason,requiresFull?'full_reconciliation':'verified_internal_indentation')
+  assert.deepEqual(route.stages,expected)
+  assert.equal(current.status,'queued')
+  assert.equal(current.stage,expected[0])
+  assert.deepEqual(current.stages.slice(current.stageIndex),route.stages)
+  assert.equal(current.attempts+route.stages.length,projection.minimumAttempts)
+  assert.equal(sut.calls.length,0)
+  if(paired){
+    const checks=[]
+    t.mock.method(app.workflows,'assessActivityLint',async active=>{
+      checks.push(['lint',active.baseline])
+      return {changes:[],evidence:{status:'passed',diagnostics:[],paths,baseline:active.baseline}}
+    })
+    app.workflows.focusedTestRunner=async()=>{
+      checks.push(['isolated',app.store.get('tasks',task.id).baseline])
+      return {exitCode:0,durationMs:1}
+    }
+    const understanding={objective:'Align fixture indentation',changes:'Updated the source and test',decisions:'Keep behavior',
+      flow:'Review both files',troubleshooting:'Inspect the route',validation:'Synthetic checks',
+      risks:'External validation pending',questions:'Which files changed?'}
+    for(const stage of expected){
+      const queued=app.store.get('tasks',task.id)
+      assert.equal(queued.stage,stage)
+      assert.equal(queued.status,'queued')
+      outputs.push(result({paths,...(stage==='documentation-check'?{documentation}:{}),
+        ...(stage==='understanding'?{understanding}:{})}))
+      await app.workflows.perform(queued,new AbortController())
+      assert.equal(outputs.length,0)
+    }
+    const done=app.store.get('tasks',task.id)
+    assert.deepEqual(checks,[['lint',current.baseline],['isolated',current.baseline]])
+    assert.deepEqual(done.results.slice(current.results.length).map(record=>record.stage),expected)
+    assert.equal(done.status,'ready_for_manual_review')
+    assert.equal(done.finalDigest,current.baseline)
+    assert.equal(done.attempts,projection.minimumAttempts)
+    assert.equal(sut.calls.length,expected.length)
+    assert.equal(done.understanding.baseline,current.baseline)
+    if(policy==='verifier')assert.equal(done.patternReview.status,'no_matching_files')
+    assert.equal(app.store.list('publications').length,0)
+  }
+})
+
+test('an omitted document returns to the forecast before an approved production correction changes the baseline',async t=>{
+  const paths=['file.txt','README.md']
+  const documentation={openApi:{status:'not_applicable',reason:'No API change',paths:[],targets:[],evidence:['file.txt']},
+    other:{status:'required',reason:'Describe the fixture',paths:['README.md'],targets:['Fixture'],evidence:['file.txt']}}
+  const finding={rootCauseKey:'fixture-change',title:'Correct fixture behavior',severity:'required',remediationSkill:'repo-execute',
+    repairPaths:['file.txt'],evidence:['file.txt'],recommendation:'Correct the implementation'}
+  const sut=makeSut(t,[result({paths,findings:[finding]}),result({paths:['file.txt'],proposals:[{title:'Correct fixture',reason:'Approved finding',
+    changes:[{path:'file.txt',content:'corrected fixture'}]}]}),result({paths:[]}),result({paths,documentation})])
+  const {app}=sut
+  await app.command('task.validation-check',{id:sut.task.id})
+  assert.equal(app.store.get('tasks',sut.task.id).workspaceValidation.status,'checked')
+  deliverySkill(sut,'repo-simplify')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_changes_approval')
+  const id=task.id,baseline=task.baseline
+  const plan={paths,documentation,baseline,externalArtifacts:[],instructionDigest:app.store.get('snapshots',task.snapshotId).digest}
+  const key=digest(plan)
+  Object.assign(task,{plan:{...plan,digest:key,approval:{digest:key,note:'Approve fixture scope'}},documentation,
+    stages:['plan','execute','simplify','documentation-check','documentation','quality','review','understanding'],stage:'documentation',stageIndex:4})
+  task.project.providerPolicy={provider:'codex',stages:{documentation:'claude'}}
+  const rejected=prepareProposal(app.store,task,task.project,task.cwd,{title:'Document fixture',reason:'Approved topic',
+    changes:[{path:'README.md',content:'# Fixture\n'}]},['README.md'])
+  task.proposalIds=[rejected.id]
+  app.store.put('tasks',task)
+  const read=()=>app.store.get('tasks',id)
+  const inspect=()=>app.command('task.inspect',{id})
+  const perform=async stage=>{
+    const queued=read()
+    assert.equal(queued.status,'queued')
+    assert.equal(queued.stage,stage)
+    await app.workflows.perform(queued,new AbortController())
+  }
+  await app.command('proposal.decide',{id:rejected.id,digest:rejected.digest,decision:'reject',note:'Omit this document for now'})
+  const preview=await app.command('task.documentation-omit-preview',{taskId:id})
+  assert.equal((await app.command('task.documentation-omit-preview',{taskId:id})).digest,preview.digest)
+  await app.command('task.omit-documentation',{taskId:id,digest:preview.digest,acceptRuntime:true,note:'Omit for the current baseline'})
+  assert.equal(read().documentationDecisions[0].baseline,baseline)
+  await perform('quality')
+  assert.equal((await inspect()).budget.projection.calls.claude,1)
+  await app.command('task.findings',{id,decision:'remediate',note:'Correct fixture behavior'})
+  await perform('remediate')
+  const pending=await inspect()
+  const forecast=pending.budget.projection
+  assert.equal(pending.task.baseline,baseline)
+  assert.deepEqual(forecast.rows.filter(row=>row.conditional).map(row=>[row.stage,row.provider]),[['documentation','claude']])
+  assert.deepEqual((await app.command('task.progress',{id})).projection,forecast)
+  const proposal=pending.proposals.find(item=>item.status==='pending')
+  await assert.rejects(app.command('proposal.decide',{id:proposal.id,digest:'stale',decision:'approve',note:'Stale approval'}),/Proposal changed/)
+  assert.equal(read().baseline,baseline)
+  await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:'approve',note:'Approve exact correction'})
+  assert.notEqual(read().baseline,baseline)
+  assert.equal(read().baseline,workspaceDigest(task.cwd))
+  await perform('simplify')
+  await perform('documentation-check')
+  const scheduled=await inspect()
+  assert.equal(scheduled.task.stage,'documentation')
+  assert.deepEqual(scheduled.budget.projection.rows.map(row=>[row.stage,row.provider]),forecast.rows.slice(2).map(row=>[row.stage,row.provider]))
+  assert.equal(scheduled.budget.projection.minimumCalls.claude,1)
+  assert.equal(scheduled.budget.projection.projectedAttempts,forecast.projectedAttempts)
+  assert.equal(scheduled.task.plan.approval.digest,key)
+  assert.equal(app.store.get('proposals',rejected.id).status,'rejected')
+})
+
+for(const insert of [false,true])test('custom provider reservations follow documentation '+(insert?'insertion':'removal'),async t=>{
+  const paths=['file.txt','README.md']
+  const documentation={openApi:{status:'not_applicable',reason:'No API change',paths:[],targets:[],evidence:['file.txt']},
+    other:{status:'required',reason:'Describe the fixture',paths:['README.md'],targets:['Fixture'],evidence:['file.txt']}}
+  const assessed=structuredClone(documentation)
+  if(!insert)assessed.other.status='current'
+  const outputs=[result({paths,documentation:assessed}),...(insert?[result({paths:[]})]:[]),result(),result()]
+  const sut=makeSut(t,outputs)
+  const {app}=sut
+  deliverySkill(sut,'verify')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'queued')
+  const plan={paths,documentation,baseline:task.baseline,externalArtifacts:[],instructionDigest:app.store.get('snapshots',task.snapshotId).digest}
+  const key=digest(plan)
+  const skill='skill:verify'
+  const stages=['plan','execute','simplify','documentation-check',...(insert?[]:['documentation']),skill,skill,'quality','review','understanding']
+  const customSteps=stages.map((stage,index)=>stage===skill
+    ? {stage,mode:'read',skillName:'verify',skillPath:'.codex/skills/verify/SKILL.md',label:'Verify fixture',provider:index===stages.indexOf(skill)?'gemini':'claude'}
+    : {stage,provider:'codex'})
+  Object.assign(task,{profile:'custom',customSteps,stages,stage:'documentation-check',stageIndex:3,
+    plan:{...plan,digest:key,approval:{digest:key,note:'Approve fixture scope'}}})
+  app.store.put('tasks',task)
+  const inspect=()=>app.command('task.inspect',{id:task.id})
+  const run=async stage=>{
+    const queued=app.store.get('tasks',task.id)
+    assert.equal(queued.status,'queued')
+    assert.equal(queued.stage,stage)
+    await app.workflows.perform(queued,new AbortController())
+  }
+  const before=(await inspect()).budget.projection
+  assert.equal(before.rows.filter(row=>row.stage==='documentation'&&row.conditional).length,1)
+  assert.equal(before.calls.gemini,insert?1:2)
+  assert.equal(before.minimumCalls.gemini,1)
+  assert.equal(before.calls.claude,1)
+  assert.equal(before.minimumCalls.claude,insert?1:undefined)
+  await run('documentation-check')
+  const scheduled=await inspect()
+  const expected=insert?['claude','gemini']:['gemini','gemini']
+  const projected=scheduled.budget.projection
+  assert.deepEqual(projected.rows.filter(row=>row.stage===skill).map(row=>row.provider),expected)
+  assert.deepEqual(projected.calls,projected.minimumCalls)
+  assert.deepEqual(scheduled.task.customSteps,customSteps)
+  assert.equal(projected.projectedAttempts,before.minimumAttempts+Number(insert))
+  if(insert)await run('documentation')
+  await run(skill)
+  await run(skill)
+  const reserved=app.store.events(task.id).filter(event=>event.type==='runtime_selected'&&event.data.stage===skill)
+  assert.deepEqual(reserved.map(event=>event.data.provider),expected)
+  assert.deepEqual(sut.calls.slice(-2).map(call=>call.project.provider),expected)
+  for(const provider of new Set(expected)){
+    const count=expected.filter(value=>value===provider).length
+    assert.ok(count<=(before.calls[provider]||0))
+    assert.equal(projected.calls[provider],count)
+  }
+  assert.equal(outputs.length,0)
+})
+
+for(const [previous,required] of [[[],['openapi','documentation']],[['openapi','documentation'],[]],[['documentation'],['documentation']],[['openapi'],['documentation']]]){
+  test('documentation assessment replaces '+previous.join(',')+' with '+required.join(','),async t=>{
+    const paths=['file.txt','api.yaml','README.md']
+    const topic=path=>({status:'required',reason:'Describe the fixture',paths:[path],targets:['Fixture'],evidence:['file.txt']})
+    const documentation={openApi:topic('api.yaml'),other:topic('README.md')}
+    const assessed=structuredClone(documentation)
+    if(!required.includes('openapi'))assessed.openApi.status='current'
+    if(!required.includes('documentation'))assessed.other.status='current'
+    const sut=makeSut(t,[result({paths,documentation:assessed})])
+    const {app}=sut
+    deliverySkill(sut,'repo-openapi-docs')
+    t.mock.method(app.workflows,'pump',()=>{})
+    const task=paused(sut,'queued')
+    const plan={paths,documentation,baseline:task.baseline,externalArtifacts:[],instructionDigest:app.store.get('snapshots',task.snapshotId).digest}
+    const key=digest(plan)
+    const tail=['quality','review','understanding']
+    Object.assign(task,{plan:{...plan,digest:key,approval:{digest:key,note:'Approve the fixture topics'}},
+      stages:['plan','execute','simplify','documentation-check',...previous,...tail],stage:'documentation-check',stageIndex:3})
+    app.store.put('tasks',task)
+    const inspect=()=>app.command('task.inspect',{id:task.id})
+    const initial=(await inspect()).budget.projection
+    assert.deepEqual(initial.rows.map(row=>row.stage),['documentation-check','openapi','documentation',...tail])
+    assert.deepEqual(initial.rows.filter(row=>row.conditional).map(row=>row.stage),['openapi','documentation'])
+    assert.deepEqual(app.store.get('tasks',task.id).stages,task.stages)
+    const run=app.workflows.model.run.bind(app.workflows.model)
+    t.mock.method(app.workflows.model,'run',async input=>{
+      const running=(await inspect()).budget.projection
+      assert.deepEqual(running.rows,initial.rows.slice(1))
+      assert.equal(running.projectedAttempts,initial.projectedAttempts)
+      return run(input)
+    })
+    await app.workflows.perform(task,new AbortController())
+    const {task:scheduled,budget}=await inspect()
+    assert.equal(scheduled.status,'queued')
+    assert.deepEqual(scheduled.stages.slice(scheduled.stageIndex),[...required,...tail])
+    assert.deepEqual(budget.projection.rows.map(row=>row.stage),[...required,...tail])
+    assert.ok(budget.projection.rows.every(row=>!row.conditional))
+    assert.equal(budget.projection.minimumAttempts,budget.projection.projectedAttempts)
+    assert.equal(budget.projection.projectedAttempts,initial.minimumAttempts+required.length)
+    assert.equal(sut.calls.length,1)
+  })
+}
+
+for(const kind of ['documentation','artifact','mixed'])test('approved '+kind+' plan schedules the projected writable stages',async t=>{
+  const none={status:'not_applicable',reason:'No change',paths:[],targets:[],evidence:['file.txt']}
+  const other=kind==='artifact'?none:{status:'required',reason:'Document the fixture',paths:['README.md'],targets:['Fixture'],evidence:['file.txt']}
+  const externalArtifacts=kind==='documentation'?[]:[{path:'generated.sql',kind:'generated',reason:'External fixture generator'}]
+  const paths=[...other.paths,...externalArtifacts.map(item=>item.path)]
+  if(kind==='mixed')paths.push('file.txt')
+  const sut=makeSut(t,[result({paths,documentation:{openApi:none,other},externalArtifacts})])
+  const {app,task:{id}}=sut
+  t.mock.method(app.workflows,'pump',()=>{})
+  const queued=await app.command('task.start',{id})
+  await app.workflows.perform(queued,new AbortController())
+  const view=await app.command('task.inspect',{id})
+  assert.equal(view.task.status,'awaiting_plan_approval')
+  const projected=view.budget.projection.rows.filter(row=>!row.conditional).map(row=>row.stage)
+  const approved=await app.command('task.approve-plan',{id,digest:view.task.plan.digest,note:'Approve the displayed reservations'})
+  const skipped=app.store.events(id).filter(event=>event.type==='stage_skipped' && event.data.reason==='no_writable_paths')
+  assert.deepEqual(skipped.map(event=>event.data.stage),kind==='mixed'?[]:['execute','simplify'])
+  assert.ok(skipped.every(event=>event.data.planDigest===view.task.plan.digest))
+  assert.equal(approved.stage,projected[0])
+  assert.deepEqual(approved.stages.slice(approved.stageIndex),projected)
+  assert.equal(approved.status,kind==='artifact'?'awaiting_artifacts':'queued')
+  assert.equal(sut.calls.length,1)
+})
+
+for(const [path,assess,blocked] of [
+  ['README.md',false,false],['README.md',true,false],
+  ['fixture.test.mjs',false,false],['fixture.test.mjs',true,false],
+  ['README.md',false,true],
+])test(`review-fix preserves final checks after ${path} correction with assessment=${assess} blocked=${blocked}`,async t=>{
+  const docs=path==='README.md'
+  const correction=docs?'documentation':'remediate'
+  const paths=['file.txt',path]
+  const none={status:'not_applicable',reason:'No related documentation',paths:[],targets:[],evidence:['file.txt']}
+  const documentation={openApi:none,other:docs?{status:'required',reason:'Describe the fixture',paths:[path],targets:['Fixture'],evidence:['file.txt']}:none}
+  const current={openApi:none,other:docs?{...documentation.other,status:'current'}:none}
+  const finding=(key,file)=>({rootCauseKey:key,title:'Correct '+file,severity:'required',remediationSkill:'repo-execute',
+    repairPaths:[file],evidence:[file],recommendation:'Correct the fixture'})
+  const change=(file,content)=>result({paths:[file],proposals:[{title:'Update '+file,reason:'Resolve the fixture finding',changes:[{path:file,content}]}]})
+  const content=docs?'# Corrected fixture\n':'export const corrected = true\n'
+  const understanding={objective:'Correct the fixture',changes:'Updated the approved files',decisions:'Preserved the final checks',
+    flow:'Review the corrected baseline',troubleshooting:'Inspect the remediation route',validation:'Synthetic review only',
+    risks:'External validation pending',questions:'Which files changed?'}
+  const outputs=[]
+  const sut=makeSut(t,outputs)
+  const {app,project,workspace}=sut
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=app.workflows.create({projectId:project.id,workspaceId:workspace.id,profile:'review-fix',goal:'Review then correct the fixture',autoConduct:true})
+  for(const skill of ['repo-simplify','repo-delivery-understanding'])deliverySkill({...sut,task},skill)
+  const id=task.id
+  const read=()=>app.store.get('tasks',id)
+  async function perform(stage,output){
+    const queued=read()
+    assert.equal(queued.status,'queued')
+    assert.equal(queued.stage,stage)
+    outputs.push(output)
+    await app.workflows.perform(queued,new AbortController())
+    assert.equal(outputs.length,0)
+    return read()
+  }
+  app.workflows.enqueue(id)
+  const initial=await perform('review',result({findings:[finding('initial','file.txt')]}))
+  assert.equal(initial.stageIndex,0)
+  assert.equal(initial.status,'awaiting_findings_decision')
+  assert.equal(initial.plan,null)
+  await app.command('task.findings',{id,decision:'remediate',note:'Authorize the initial correction'})
+  const planned=await perform('plan',result({paths,documentation}))
+  assert.equal(planned.status,'awaiting_plan_approval')
+  const planDigest=planned.plan.digest
+  const finalChecks=['quality','review','understanding']
+  const selectedStages=['simplify',...(assess?['documentation-check']:[]),...finalChecks]
+  await app.command('task.approve-plan',{id,digest:planDigest,note:'Approve the fixture checks',selectedStages})
+  assert.deepEqual(read().stages,['review','plan','execute',...selectedStages])
+  const implementation=await perform('execute',change('file.txt','implemented fixture'))
+  assert.equal(implementation.status,'awaiting_changes_approval')
+  app.workflows.conduct(implementation)
+  await perform('simplify',result({paths:[]}))
+  if(assess)await perform('documentation-check',result({paths,documentation:current}))
+  const held=await perform('quality',result({paths,findings:[finding('final-correction',path)]}))
+  assert.equal(held.status,'awaiting_findings_decision')
+  assert.equal(Boolean(held.documentation),assess)
+  const before=held.baseline
+  const tail=docs||assess?finalChecks:['simplify',...finalChecks]
+  const conservative=docs?finalChecks:selectedStages
+  const forecast=(await app.command('task.inspect',{id})).budget
+  assert.deepEqual(forecast.remediationEstimate.stages,[correction,...conservative])
+  assert.deepEqual(forecast.projection.rows.filter(row=>!row.conditional).map(row=>row.stage),[correction,...tail])
+  assert.equal(forecast.projection.minimumAttempts,held.attempts+1+tail.length)
+  app.workflows.conduct(held)
+  const active=read()
+  assert.equal(active.remediationRounds,1)
+  assert.deepEqual(active.findingBatches[0].paths,[path])
+  const queued=(await app.command('task.inspect',{id})).budget.projection
+  assert.deepEqual(queued.rows.map(row=>row.stage),[correction,...conservative])
+  assert.deepEqual(queued.minimumCalls,{codex:1+tail.length})
+  const pending=await perform(correction,change(path,content))
+  assert.equal(pending.status,'awaiting_changes_approval')
+  const proposal=app.store.get('proposals',pending.proposalIds.at(-1))
+  assert.equal(proposal.status,'pending')
+  assert.deepEqual(proposal.changes.map(item=>item.path),[path])
+  const {budget}=await app.command('task.inspect',{id})
+  const progress=await app.command('task.progress',{id})
+  assert.deepEqual(progress.remediationEstimate,budget.remediationEstimate)
+  assert.deepEqual(progress.remediationEstimate.stages,tail)
+  assert.deepEqual(progress.projection.rows.map(row=>row.stage),tail)
+  assert.deepEqual(budget.projection.calls,{codex:tail.length})
+  assert.deepEqual(budget.projection.minimumCalls,budget.projection.calls)
+  assert.equal(budget.projection.projectedAttempts,forecast.projection.minimumAttempts)
+  await assert.rejects(app.command('proposal.decide',{id:proposal.id,decision:'approve',digest:'stale',note:'Reject stale approval'}),/Proposal changed/)
+  assert.equal(workspaceDigest(task.cwd),before)
+  assert.equal(app.store.get('proposals',proposal.id).status,'pending')
+  app.workflows.conduct(pending)
+  const applied=app.store.get('proposals',proposal.id)
+  assert.equal(applied.status,'applied')
+  assert.equal(applied.decision.actor,'delegated_agent')
+  assert.equal(applied.decision.digest,proposal.digest)
+  assert.equal(readFileSync(join(task.cwd,path),'utf8'),content)
+  const corrected=read()
+  assert.equal(corrected.plan.approval.digest,planDigest)
+  assert.equal(corrected.plan.digest,planDigest)
+  assert.notEqual(corrected.baseline,before)
+  assert.equal(corrected.baseline,workspaceDigest(task.cwd))
+  assert.ok(corrected.stageIndex>corrected.stages.indexOf('execute'))
+  const routes=app.store.events(id).filter(event=>event.type==='remediation_route')
+  assert.equal(routes.length,1)
+  const route=routes[0].data
+  assert.deepEqual(route.stages,tail)
+  assert.deepEqual(corrected.stages.slice(corrected.stageIndex),tail)
+  assert.equal(route.reason,docs?'documentation_only':assess?'test_or_openapi':'full_reconciliation')
+  assert.deepEqual(route.paths,[path])
+  assert.deepEqual(route.proposals,[proposal.id])
+  assert.equal(route.fromBaseline,before)
+  assert.equal(route.toBaseline,corrected.baseline)
+  const firstCall=sut.calls.length
+  for(const stage of tail){
+    const next=read()
+    assert.ok(next.stageIndex>next.stages.indexOf('execute'))
+    assert.equal(next.baseline,corrected.baseline)
+    if(blocked && stage==='quality'){
+      const stopped=await perform(stage,result({paths,findings:[finding('outside-plan','other.txt')]}))
+      app.workflows.conduct(stopped)
+      assert.equal(read().status,'awaiting_findings_decision')
+      assert.equal(read().remediationRounds,1)
+      assert.ok(!read().understanding)
+      assert.equal(sut.calls.length,firstCall+1)
+      return
+    }
+    await perform(stage,stage==='understanding'?result({paths,understanding}):stage==='simplify'?result({paths:[]}):result({paths}))
+  }
+  const done=read()
+  assert.equal(done.status,'ready_for_manual_review')
+  assert.equal(done.remediationRounds,1)
+  assert.equal(done.finalDigest,corrected.baseline)
+  assert.equal(done.understanding.baseline,corrected.baseline)
+  assert.equal(done.attempts,budget.projection.projectedAttempts)
+  assert.equal(sut.calls.length,firstCall+tail.length)
+  assert.deepEqual(done.results.slice(corrected.results.length).map(record=>record.stage),route.stages)
+  assert.ok(done.results.slice(corrected.results.length).every(record=>record.baseline===corrected.baseline))
+  assert.equal(done.results.filter(record=>record.stage==='review').length,2)
+})
+
+for(const blockedAt of [null,'openapi','documentation'])test(blockedAt
+  ? 'delegated correction stops before '+blockedAt+' when PR feedback cannot be verified'
+  : 'three delegated ownership groups apply exact proposals and reach human review in one round',async t=>{
+  const groups=[['remediate','file.txt','corrected fixture'],['openapi','api.yaml','openapi: 3.1.0\n'],['documentation','README.md','# Corrected fixture\n']]
+  const paths=groups.map(([,path])=>path)
+  const topic=path=>({status:'required',reason:'Correct the fixture',paths:[path],targets:['Fixture'],evidence:['file.txt']})
+  const documentation={openApi:topic('api.yaml'),other:topic('README.md')}
+  const current={openApi:{...documentation.openApi,status:'current'},other:{...documentation.other,status:'current'}}
+  const understanding={objective:'Correct the fixture',changes:'Updated three owned files',decisions:'Preserved approved ownership',
+    flow:'Apply each group and reconcile',troubleshooting:'Inspect the proposal receipts',validation:'Synthetic review only',
+    risks:'External validation pending',questions:'Which files changed?'}
+  const outputs=groups.map(([,path,content])=>result({paths:[path],proposals:[{title:'Correct '+path,reason:'Approved finding',changes:[{path,content}]}]}))
+  outputs.push(result({paths:[]}),result({paths,documentation:current}),result(),result(),result({paths,understanding}))
+  const sut=makeSut(t,outputs)
+  const {app}=sut
+  for(const skill of ['repo-openapi-docs','repo-simplify','repo-delivery-understanding'])deliverySkill(sut,skill)
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_findings_decision')
+  const read=()=>app.store.get('tasks',task.id)
+  const baseline=task.baseline
+  const plan={paths,baseline,externalArtifacts:[],documentation,instructionDigest:app.store.get('snapshots',task.snapshotId).digest}
+  const planDigest=digest(plan)
+  const findings=groups.map(([stage,path])=>({id:stage,rootCauseKey:stage,title:'Correct '+path,severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:stage==='openapi'?'repo-openapi-docs':'repo-execute',repairPaths:[path],evidence:[path]}))
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),autoConduct:true,delegateProposals:true,
+    plan:{...plan,digest:planDigest,approval:{digest:planDigest,note:'Approve the three owners'}},documentation:current,
+    source:{feedback:{digest:'selected-feedback',url:'https://github.com/example/fixture/pull/1'},items:[{connectorId:'fixture'}]},
+    results:[{stage:'quality',baseline,result:result({paths,findings})}]})
+  const feedbackChecks=[]
+  t.mock.method(app.workflows,'checkPullFeedback',async currentTask=>{
+    feedbackChecks.push(currentTask.stage)
+    if(currentTask.stage===blockedAt && blockedAt==='documentation')throw new Error('Fixture connection unavailable')
+    return currentTask.stage!==blockedAt
+  })
+  app.store.put('tasks',task)
+  const forecast=(await app.command('task.inspect',{id:task.id})).budget.projection
+  const tail=['simplify','documentation-check','quality','review','understanding']
+  const projectedTail=['simplify','documentation-check','openapi','documentation','quality','review','understanding']
+  assert.deepEqual(forecast.rows.map(row=>row.stage),[...groups.map(([stage])=>stage),...projectedTail])
+  assert.deepEqual(forecast.rows.filter(row=>['openapi','documentation'].includes(row.stage)).map(row=>row.conditional),[false,false,true,true])
+  app.workflows.conduct(task)
+  const proposalIds=[]
+  const run=app.workflows.model.run.bind(app.workflows.model)
+  t.mock.method(app.workflows.model,'run',async input=>{
+    const running=read()
+    if(running.findingBatches?.length){
+      const {budget}=await app.command('task.inspect',{id:task.id})
+      const remaining=[...running.findingBatches.slice(1).map(batch=>batch.stage),...projectedTail]
+      assert.equal(running.status,'running')
+      assert.deepEqual(budget.projection.rows.map(row=>row.stage),remaining)
+      assert.deepEqual(budget.projection.calls,{codex:remaining.length})
+      assert.equal(budget.projection.used.codex,running.attempts)
+      assert.equal(budget.projection.projectedAttempts,forecast.projectedAttempts)
+      assert.equal(budget.projection.rounds,1)
+    }
+    return run(input)
+  })
+  for(const [index,[stage,path,content]] of groups.entries()){
+    const queued=read()
+    assert.equal(queued.status,'queued')
+    assert.equal(queued.stage,stage)
+    assert.equal(queued.remediationRounds,1)
+    assert.deepEqual(queued.findingBatches[0].paths,[path])
+    assert.deepEqual(queued.selectedFindings.map(item=>item.id),[stage])
+    const projected=(await app.command('task.inspect',{id:task.id})).budget.projection
+    const queuedStages=[...groups.slice(index).map(([name])=>name),...projectedTail]
+    assert.deepEqual(projected.rows.map(row=>row.stage),queuedStages)
+    assert.deepEqual(projected.calls,{codex:queuedStages.length})
+    assert.equal(projected.projectedAttempts,forecast.projectedAttempts)
+    if(index)assert.equal(projected.minimumAttempts,forecast.projectedAttempts-2)
+    const beforeGroup=workspaceDigest(task.cwd)
+    await app.workflows.perform(queued,new AbortController())
+    assert.deepEqual(feedbackChecks,groups.slice(0,index+1).map(([name])=>name))
+    if(stage===blockedAt){
+      const blocked=read()
+      assert.equal(blocked.status,'blocked')
+      assert.equal(blocked.stage,stage)
+      assert.equal(blocked.attempts,index)
+      assert.equal(sut.calls.length,index)
+      assert.deepEqual(blocked.proposalIds,proposalIds)
+      assert.equal(app.store.list('proposals').length,index)
+      assert.equal(workspaceDigest(task.cwd),beforeGroup)
+      assert.equal(blocked.baseline,beforeGroup)
+      assert.equal(app.store.events(task.id).findLast(event=>event.type==='feedback_check_blocked').data.reason,
+        stage==='openapi'?'changed':'unavailable')
+      const retry=(await app.command('task.inspect',{id:task.id})).budget.projection
+      assert.deepEqual(retry.rows.map(row=>row.stage),queuedStages)
+      assert.equal(retry.projectedAttempts,forecast.projectedAttempts)
+      return
+    }
+    const packet=JSON.parse(sut.calls.at(-1).prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+    assert.deepEqual(packet.writablePaths,[path])
+    assert.deepEqual(packet.selectedFindings.map(item=>item.id),[stage])
+    const pending=read()
+    assert.equal(pending.status,'awaiting_changes_approval')
+    const proposal=app.store.get('proposals',pending.proposalIds.at(-1))
+    assert.equal(proposal.status,'pending')
+    assert.deepEqual(proposal.changes.map(change=>change.path),[path])
+    const {budget}=await app.command('task.inspect',{id:task.id})
+    const progress=await app.command('task.progress',{id:task.id})
+    const remaining=[...groups.slice(index+1).map(([name])=>name),...projectedTail]
+    const expectedAttempts=groups.length+tail.length
+    assert.equal(pending.attempts,index+1)
+    assert.deepEqual(budget.projection.rows.map(row=>row.stage),remaining)
+    assert.equal(budget.projection.minimumAttempts,expectedAttempts)
+    assert.equal(budget.projection.projectedAttempts,expectedAttempts+2)
+    assert.deepEqual(budget.projection.minimumCalls,{codex:remaining.length-2})
+    assert.deepEqual(budget.projection.calls,{codex:remaining.length})
+    assert.deepEqual(budget.remediationEstimate.conditionalStages,['openapi','documentation'])
+    assert.deepEqual(progress.projection.rows,budget.projection.rows)
+    assert.equal(budget.remediationEstimate.minimumAttempts??budget.remediationEstimate.projectedAttempts,expectedAttempts)
+    assert.deepEqual(progress.remediationEstimate,budget.remediationEstimate)
+    assert.equal(progress.projection.minimumAttempts,expectedAttempts)
+    assert.deepEqual(progress.projection.minimumCalls,budget.projection.minimumCalls)
+    const other=paths[(index+1)%paths.length]
+    await assert.rejects(app.command('proposal.revise',{id:proposal.id,digest:proposal.digest,note:'Attempt another owner',
+      changes:[{path:other,content:'unauthorized'}]}),/outside the approved plan/)
+    assert.equal(workspaceDigest(task.cwd),pending.baseline)
+    assert.equal(app.store.get('proposals',proposal.id).status,'pending')
+    app.workflows.conduct(pending)
+    const applied=app.store.get('proposals',proposal.id)
+    assert.equal(applied.status,'applied')
+    assert.equal(applied.decision.actor,'delegated_agent')
+    assert.equal(applied.decision.digest,proposal.digest)
+    assert.equal(readFileSync(join(task.cwd,path),'utf8'),content)
+    proposalIds.push(proposal.id)
+    const after=read()
+    assert.equal(after.plan.digest,planDigest)
+    assert.equal(after.plan.approval.digest,planDigest)
+    assert.equal(after.automaticHold,undefined)
+    assert.equal(after.remediationRounds,1)
+    assert.notEqual(after.baseline,pending.baseline)
+    assert.equal(after.baseline,workspaceDigest(task.cwd))
+    assert.deepEqual(after.reviewDelta.paths,paths.slice(0,index+1))
+    assert.deepEqual(after.reviewDelta.proposalIds,proposalIds)
+  }
+  const reconciled=read()
+  assert.equal(reconciled.findingBatches,undefined)
+  const routes=app.store.events(task.id).filter(event=>event.type==='remediation_route')
+  assert.equal(routes.length,1)
+  const route=routes[0].data
+  assert.equal(route.reason,'full_reconciliation')
+  assert.equal(route.fromBaseline,baseline)
+  assert.equal(route.toBaseline,reconciled.baseline)
+  assert.deepEqual(route.paths,paths)
+  assert.deepEqual(route.proposals,proposalIds)
+  assert.deepEqual(route.stages,tail)
+  assert.deepEqual(reconciled.stages.slice(reconciled.stageIndex),route.stages)
+  for(const stage of route.stages){
+    const queued=read()
+    assert.equal(queued.status,'queued')
+    assert.equal(queued.stage,stage)
+    await app.workflows.perform(queued,new AbortController())
+  }
+  const done=read()
+  assert.equal(done.status,'ready_for_manual_review')
+  assert.equal(done.finalDigest,workspaceDigest(task.cwd))
+  assert.equal(done.remediationRounds,1)
+  assert.equal(done.findingDecisions.length,1)
+  assert.equal(done.plan.digest,planDigest)
+  assert.equal(done.attempts,forecast.projectedAttempts-2)
+  assert.equal(sut.calls.length,groups.length+tail.length)
+  assert.deepEqual(feedbackChecks,['remediate','openapi','documentation','understanding'])
+  assert.deepEqual(done.results.slice(1).map(record=>record.stage),[...groups.map(([stage])=>stage),...tail])
+  assert.deepEqual(done.proposalIds,proposalIds)
+  assert.equal(done.understanding.baseline,done.finalDigest)
+})
+
+function mixedFindingFixture(t) {
+  const sut=makeSut(t)
+  const task=paused(sut,'awaiting_findings_decision')
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),autoConduct:true,delegateProposals:true})
+  const findings=['file.txt','README.md'].map((path,index)=>({id:'f'+index,rootCauseKey:'shared',title:'Correct '+path,
+    repairPaths:[path],severity:'required',disposition:'must_fix_in_scope',remediationSkill:'repo-execute'}))
+  task.results=[{stage:'quality',baseline:task.baseline,result:result({findings})}]
+  approveFixturePlan(sut,task,['file.txt','README.md'])
+  const {approval,digest:prior,...plan}=task.plan
+  plan.documentation.other={status:'required',reason:'Document behavior',paths:['README.md'],targets:['Behavior'],evidence:['file.txt']}
+  const key=digest(plan)
+  task.plan={...plan,digest:key,approval:{...approval,digest:key}}
+  task.documentation=plan.documentation
+  sut.app.store.put('tasks',task)
+  t.mock.method(sut.app.workflows,'pump',()=>{})
+  return {...sut,task,findings,read:()=>sut.app.store.get('tasks',task.id)}
+}
+
+for(const variant of ['none','one','multiple','overlap','missing','assisted','deferred','rejected','exhausted','stale'])test('simplify delegates only verified mandatory corrections: '+variant,async t=>{
+  const files=variant==='none'?[]:variant==='multiple'?['first.js','second.js']:['first.js']
+  const path=variant==='overlap'?'first.js':'file.txt'
+  const finding={rootCauseKey:'fixture-repair',title:'Correct fixture',severity:'required',disposition:'must_fix_in_scope',
+    remediationSkill:'repo-execute',repairPaths:[path],evidence:[path],recommendation:'Correct the fixture'}
+  const proposals=files.map(file=>({title:'Simplify '+file,reason:'Remove duplication',changes:[{path:file,content:'simplified'}]}))
+  const sut=makeSut(t,[result({paths:files,findings:[finding],proposals})])
+  const {app,task:{id}}=sut
+  await app.command('task.validation-check',{id})
+  deliverySkill(sut,'repo-simplify')
+  t.mock.method(app.workflows,'pump',()=>{})
+  for(const file of ['file.txt',...files])writeFileSync(join(sut.workspace.path,file),'implementation')
+  const task=paused(sut,'queued')
+  Object.assign(task,{stage:'simplify',stageIndex:task.stages.indexOf('simplify'),autoConduct:variant!=='assisted',
+    assistedConduct:variant==='assisted',delegateProposals:true,lintBeforeReview:false})
+  if(variant==='exhausted')task.limits.maxRemediationRounds=0
+  approveFixturePlan(sut,task,['file.txt',...files])
+  const read=()=>app.store.get('tasks',id)
+  await app.workflows.perform(read(),new AbortController())
+  const pending=read()
+  assert.equal(pending.status,files.length?'awaiting_changes_approval':'awaiting_findings_decision')
+  if(variant==='missing')delete pending.simplificationProof
+  if(variant==='stale')pending.plan.approval.digest='stale'
+  app.store.put('tasks',pending)
+  if(['deferred','rejected'].includes(variant)){
+    const proposal=app.store.get('proposals',pending.proposalIds.at(-1))
+    await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:variant==='deferred'?'defer':'reject',note:'Keep the human decision'})
+  }
+  app.workflows.conduct(read())
+  await Promise.resolve()
+  const saved=read()
+  const eligible=['none','one','multiple'].includes(variant)
+  assert.equal(saved.remediationRounds,eligible?1:0)
+  assert.equal(saved.stage,eligible?'remediate':'simplify')
+  if(eligible){
+    assert.equal(saved.status,'queued')
+    assert.deepEqual(saved.selectedFindings.map(item=>item.rootCauseKey),['fixture-repair'])
+    assert.equal(saved.findingDecisions.length,1)
+    assert.ok(saved.proposalIds.every(key=>app.store.get('proposals',key).status==='applied'))
+    app.workflows.conduct(pending)
+    app.workflows.conduct(read())
+    assert.equal(read().remediationRounds,1)
+    assert.equal(read().findingDecisions.length,1)
+  }else if(['deferred','rejected','stale'].includes(variant)){
+    const proposal=app.store.get('proposals',saved.proposalIds.at(-1))
+    assert.equal(proposal.status,variant==='stale'?'pending':variant)
+    assert.equal(saved.status,variant==='rejected'?'revision_required':'awaiting_changes_approval')
+  }else assert.equal(saved.status,'awaiting_findings_decision')
+  assert.equal(sut.calls.length,1)
+})
+
+for(const decision of ['accept','false_positive','out_of_scope'])test('automatic correction excludes current '+decision+' decisions without losing the remaining cause',t=>{
+  const {app,task,findings,read}=mixedFindingFixture(t)
+  findings[1].rootCauseKey='disposed-documentation'
+  task.findingDecisions=[{baseline:task.baseline,ids:['f1'],decision},{baseline:'previous',ids:['f0'],decision:'accept'},
+    {baseline:task.baseline,ids:['f0'],decision:'remediate'}]
+  app.store.put('tasks',task)
+  app.workflows.conduct(task)
+  assert.deepEqual(read().findingBatches.map(batch=>batch.paths),[['file.txt']])
+  assert.equal(read().remediationRounds,1)
+  assert.deepEqual(read().findingDecisions.slice(0,3),task.findingDecisions)
+})
+
+test('automatic mixed corrections preserve approved ownership and consume one round',async t=>{
+  const {app,task,read}=mixedFindingFixture(t)
+  const forecast=(await app.command('task.inspect',{id:task.id})).budget.projection
+  assert.deepEqual(forecast.rows.slice(0,2).map(row=>row.stage),['remediate','documentation'])
+  app.workflows.conduct(task)
+  const current=read()
+  assert.equal(current.remediationRounds,1)
+  assert.equal(current.plan.digest,task.plan.digest)
+  assert.deepEqual(current.findingBatches.map(batch=>[batch.stage,batch.paths]),[['remediate',['file.txt']],['documentation',['README.md']]])
+  app.workflows.next(current)
+  assert.equal(current.stage,'documentation')
+  assert.equal(current.remediationRounds,1)
+  assert.equal(current.automaticHold,undefined)
+})
+
+for(const protection of ['delegation','omission','artifact','stale','outside','question','rejected'])test('automatic mixed corrections preserve '+protection,t=>{
+  const {app,task,read}=mixedFindingFixture(t)
+  if(protection==='delegation')task.delegateProposals=false
+  if(protection==='omission')task.documentationDecisions=[{decision:'omit',baseline:task.baseline,paths:['README.md']}]
+  if(protection==='artifact'){
+    const {approval,digest:prior,...plan}=task.plan
+    plan.externalArtifacts=[{path:'README.md',kind:'generated'}]
+    const key=digest(plan)
+    task.plan={...plan,digest:key,approval:{...approval,digest:key}}
+  }
+  if(protection==='stale')task.plan.approval.digest='stale'
+  if(protection==='outside')task.results[0].result.findings[0].repairPaths=['outside.js']
+  if(protection==='question')task.questions=['Pending decision']
+  if(protection==='rejected'){
+    const proposal=prepareProposal(app.store,task,task.project,task.cwd,{title:'Fixture',reason:'Protected',changes:[{path:'file.txt',content:'changed'}]},task.plan.paths)
+    proposal.status='rejected'
+    app.store.put('proposals',proposal)
+    task.proposalIds=[proposal.id]
+  }
+  app.store.put('tasks',task)
+  app.workflows.conduct(task)
+  assert.equal(read().status,'awaiting_findings_decision')
+  assert.equal(read().remediationRounds,0)
+  assert.equal(read().findingBatches,undefined)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+})
+
+test('a documentation-only delegated correction verifies PR feedback before its first call',async t=>{
+  const {app,task,read,calls,findings}=mixedFindingFixture(t)
+  task.source={feedback:{digest:'selected',url:'https://github.com/example/fixture/pull/2'},items:[{connectorId:'fixture'}]}
+  task.results[0].result.findings=[findings[1]]
+  app.store.put('tasks',task)
+  const check=t.mock.method(app.workflows,'checkPullFeedback',async()=>false)
+  app.workflows.conduct(task)
+  const queued=read()
+  assert.equal(queued.stage,'documentation')
+  assert.equal(queued.documentationOnlyRemediation,true)
+  await app.workflows.perform(queued,new AbortController())
+  assert.equal(check.mock.callCount(),1)
+  assert.equal(read().status,'blocked')
+  assert.equal(read().attempts,0)
+  assert.equal(calls.length,0)
+  assert.deepEqual(read().proposalIds,[])
+  assert.equal(workspaceDigest(task.cwd),task.baseline)
+})
+
+for(const mixed of [false,true])test('manual Markdown correction follows the approved implementation route '+mixed,async t=>{
+  const paths=mixed?['README.md','file.txt']:['README.md']
+  const changes=paths.map(path=>({path,content:path==='README.md'?'# Corrected fixture\n':'corrected fixture'}))
+  const sut=makeSut(t,[result({paths,proposals:[{title:'Correct fixture',reason:'Approved implementation finding',changes}]})])
+  const {app}=sut
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_findings_decision')
+  const finding={id:'manual',rootCauseKey:'manual',title:'Correct approved files',severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:'repo-execute',repairPaths:paths,evidence:paths}
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),autoConduct:false,delegateProposals:false,
+    results:[{stage:'quality',baseline:task.baseline,result:result({paths,findings:[finding]})}]})
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'codex',documentation:'gemini'}}
+  approveFixturePlan(sut,task,paths)
+  task.documentation=structuredClone(task.plan.documentation)
+  app.store.put('tasks',task)
+  const inspect=()=>app.command('task.inspect',{id:task.id})
+  const initial=(await inspect()).budget.projection
+  const tail=['simplify','documentation-check','quality','review','understanding']
+  assert.deepEqual(initial.rows.map(row=>row.stage),['remediate',...tail])
+  assert.equal(initial.rows[0].provider,'codex')
+  assert.equal(initial.calls.gemini,undefined)
+  const queued=await app.command('task.findings',{id:task.id,decision:'remediate',note:'Correct approved implementation'})
+  assert.equal(queued.stage,'remediate')
+  assert.equal(queued.findingBatches,undefined)
+  assert.equal(queued.documentationOnlyRemediation,false)
+  assert.deepEqual((await inspect()).budget.projection.rows.map(row=>row.stage),initial.rows.map(row=>row.stage))
+  await app.workflows.perform(queued,new AbortController())
+  const pending=await inspect()
+  assert.equal(pending.task.status,'awaiting_changes_approval')
+  assert.equal(sut.calls[0].project.provider,initial.rows[0].provider)
+  assert.deepEqual(pending.budget.projection.rows.map(row=>row.stage),tail)
+  assert.equal(pending.budget.projection.minimumAttempts,initial.projectedAttempts)
+  const proposal=pending.proposals.find(item=>item.status==='pending')
+  await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:'approve',note:'Approve exact implementation changes'})
+  const route=app.store.events(task.id).findLast(event=>event.type==='remediation_route').data
+  assert.equal(route.reason,'full_reconciliation')
+  assert.deepEqual(route.stages,initial.rows.slice(1).map(row=>row.stage))
+  assert.deepEqual(route.paths,paths)
+  const current=app.store.get('tasks',task.id)
+  assert.equal(current.plan.digest,task.plan.digest)
+  assert.equal(current.baseline,workspaceDigest(task.cwd))
+  assert.equal(readFileSync(join(task.cwd,'README.md'),'utf8'),changes[0].content)
+})
+
+async function sharedFindingFixture(t){
+  const sut=makeSut(t),{app,task:{id}}=sut
+  await app.command('task.validation-check',{id})
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_findings_decision')
+  task.stage='quality'
+  task.stageIndex=task.stages.indexOf(task.stage)
+  const paths=['file.txt','other.js']
+  const review=result({paths,findings:['independent','shared','shared'].map((rootCauseKey,index)=>{
+    const path=paths[index===2?1:0]
+    return {rootCauseKey,title:'Check '+path,severity:'required',disposition:'must_fix_in_scope',
+      remediationSkill:'repo-execute',repairPaths:[path],evidence:[path],recommendation:'Correct '+path}
+  })})
+  identifyFindings(task,review)
+  const [independent,first,second]=review.findings
+  assert.notEqual(independent.id,first.id)
+  assert.equal(first.id,second.id)
+  task.results.push({stage:task.stage,baseline:task.baseline,result:review})
+  approveFixturePlan(sut,task,paths)
+  return {sut,app,id,task,paths,independent,first,second}
+}
+
+for(const disposition of ['accept','false_positive','out_of_scope'])for(const decision of ['accept','remediate']){
+  test('ordinary '+decision+' excludes a shared ID after '+disposition,async t=>{
+    const {sut,app,id,task,independent,first,second}=await sharedFindingFixture(t)
+    task.findingDecisions=[
+      {ids:[independent.id,first.id],decision:disposition,baseline:'older',note:'Historical decision'},
+      {ids:[independent.id,first.id],decision:'remediate',baseline:task.baseline,note:'Prior correction'},
+    ]
+    app.store.put('tasks',task)
+    const input={taskId:id,ids:[first.id],decision:disposition,note:'Decide the complete shared cause'}
+    const triaged=await app.command('findings.select',input)
+    assert.equal(triaged.status,'awaiting_findings_decision')
+    assert.deepEqual(triaged.findingDecisions.at(-1).ids,[first.id,second.id])
+    for(const ids of [[first.id],[independent.id,first.id]]){
+      await assert.rejects(app.command('findings.select',{...input,ids,decision}),/already been decided/)
+      assert.deepEqual(app.store.get('tasks',id),triaged)
+    }
+    const saved=await app.command('task.findings',{id,decision,note:'Decide only pending causes'})
+    assert.deepEqual(saved.findingDecisions.slice(0,-1),triaged.findingDecisions)
+    assert.deepEqual(saved.findingDecisions.at(-1).ids,[independent.id])
+    assert.deepEqual(saved.findingDecisions.at(-1).rootCauses,[independent.rootCauseKey])
+    assert.deepEqual(saved.results,triaged.results)
+    assert.equal(saved.stage,decision==='remediate'?'remediate':'review')
+    assert.equal(saved.remediationRounds,decision==='remediate'?1:0)
+    if(decision==='remediate')assert.deepEqual(saved.selectedFindings,[independent])
+    assert.equal(sut.calls.length,0)
+  })
+}
+
+test('initial review-fix planning preserves only pending causes after partial triage',async t=>{
+  const {app,id,task,independent,first}=await sharedFindingFixture(t)
+  Object.assign(task,{profile:'review-fix',plan:null,stage:'review',stageIndex:0,
+    stages:['review','plan','execute','simplify','documentation-check','quality','review','understanding']})
+  task.results.at(-1).stage='review'
+  app.store.put('tasks',task)
+  const triaged=await app.command('findings.select',{taskId:id,ids:[first.id],decision:'out_of_scope',note:'Exclude the shared cause'})
+  const saved=await app.command('task.findings',{id,decision:'remediate',note:'Plan the remaining cause'})
+  assert.equal(saved.stage,'plan')
+  assert.equal(saved.stageIndex,1)
+  assert.equal(saved.status,'queued')
+  assert.deepEqual(saved.selectedFindings,[independent])
+  assert.deepEqual(saved.findingDecisions.slice(0,-1),triaged.findingDecisions)
+  assert.deepEqual(saved.findingDecisions.at(-1).ids,[independent.id])
+  assert.equal(saved.stages.at(-2),'review')
+})
+
+for(const decision of ['accept','remediate'])test('partial triage can '+decision+' every occurrence of one finding ID',async t=>{
+  const {sut,app,id,paths,independent,first,second}=await sharedFindingFixture(t)
+  const triaged=await app.command('findings.select',{taskId:id,ids:[independent.id],decision:'false_positive',note:'Independent cause disproved'})
+  assert.equal(triaged.status,'awaiting_findings_decision')
+  const selection={taskId:id,ids:[first.id],decision,note:'Decide the complete remaining cause'}
+  await assert.rejects(app.command('findings.select',{...selection,ids:[first.id,'unknown']}),/Invalid finding selection/)
+  assert.deepEqual(app.store.get('tasks',id),triaged)
+  const decided=await app.command('findings.select',selection)
+  assert.deepEqual(decided.findingDecisions.slice(0,-1),triaged.findingDecisions)
+  assert.equal(decided.findingDecisions.at(-1).decision,decision)
+  assert.deepEqual([...new Set(decided.findingDecisions.at(-1).ids)],[first.id])
+  assert.deepEqual(decided.results,triaged.results)
+  assert.equal(decided.status,'queued')
+  if(decision==='remediate'){
+    assert.equal(decided.stage,'remediate')
+    assert.equal(decided.remediationRounds,1)
+    assert.deepEqual(decided.selectedFindings,[first,second])
+    assert.deepEqual(decided.selectedFindings.flatMap(item=>item.repairPaths),paths)
+  }else{
+    assert.equal(decided.stage,'review')
+    assert.equal(decided.remediationRounds,0)
+  }
+  assert.equal(sut.calls.length,0)
+})
+
+test('ordinary selection rejects incomplete clusters with distinct finding IDs',async t=>{
+  const sut=makeSut(t),{app,task:{id}}=sut
+  await app.command('task.validation-check',{id})
+  const task=paused(sut)
+  approveFixturePlan(sut,task,['file.txt'])
+  t.mock.method(app.workflows,'pump',()=>{})
+  const failure={title:'Shared validation failure',recommendation:'Correct the fixture',paths:['file.txt']}
+  const failed=await app.command('validation.failure',{taskId:id,digest:task.baseline,reference:'ci/cluster',failures:[failure,failure]})
+  const [first,second]=failed.results.at(-1).result.findings
+  assert.equal(first.rootCauseKey,second.rootCauseKey)
+  assert.notEqual(first.id,second.id)
+  const selection={taskId:id,ids:[first.id],decision:'remediate',note:'Correct the validation cluster'}
+  await assert.rejects(app.command('findings.select',selection),/same root-cause cluster/)
+  assert.deepEqual(app.store.get('tasks',id),failed)
+  const queued=await app.command('findings.select',{...selection,ids:[first.id,second.id]})
+  assert.deepEqual(queued.selectedFindings,[first,second])
+  assert.equal(queued.remediationRounds,1)
+})
+
+test('partial triage removes a disposed OpenAPI promotion from the forecast and actual correction route',async t=>{
+  const path='README.md'
+  const sut=makeSut(t,[result({paths:[path],proposals:[{title:'Correct guide',reason:'Remaining finding',changes:[{path,content:'# Corrected fixture\n'}]}]})])
+  const {app,task:{id}}=sut
+  const read=()=>app.store.get('tasks',id)
+  const inspect=()=>app.command('task.inspect',{id})
+  await app.command('task.validation-check',{id})
+  assert.equal(read().workspaceValidation.status,'checked')
+  deliverySkill(sut,'repo-openapi-docs')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_findings_decision')
+  const paths=[path,'api.yaml']
+  const findings=paths.map((file,index)=>({id:index?'api':'guide',rootCauseKey:file,title:'Correct '+file,severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:index?'repo-openapi-docs':'repo-execute',repairPaths:[file],evidence:[file]}))
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),attempts:5,remediationRounds:0,
+    autoConduct:false,delegateProposals:false,results:[{stage:'quality',baseline:task.baseline,result:result({paths,findings})}]})
+  Object.assign(task.limits,{maxAttempts:10,maxRemediationRounds:0})
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'gemini',openapi:'claude',documentation:'openai-compatible'}}
+  approveFixturePlan(sut,task,paths)
+  task.documentation=structuredClone(task.plan.documentation)
+  app.store.put('tasks',task)
+  const all={taskId:id,ids:['guide','api']}
+  const original=await inspect()
+  const preview=await app.command('findings.scope-preview',all)
+  assert.equal(original.budget.projection.projectedAttempts,10)
+  assert.equal(original.budget.projection.rows[0].stage,'openapi')
+  const triaged=await app.command('findings.select',{taskId:id,ids:['api'],decision:'false_positive',note:'Schema already matches'})
+  assert.equal(triaged.status,'awaiting_findings_decision')
+  assert.deepEqual(triaged.results,original.task.results)
+  const before=read()
+  const {budget,operatorDigest}=await inspect()
+  const forecast=budget.projection
+  const expected=['remediate','simplify','documentation-check','quality','review','understanding']
+  assert.notEqual(operatorDigest,original.operatorDigest)
+  assert.deepEqual(forecast.rows.map(row=>row.stage),expected)
+  assert.deepEqual(forecast.calls,{gemini:1,codex:5})
+  assert.deepEqual(budget.remediationEstimate.stages,expected)
+  assert.equal(forecast.projectedAttempts,11)
+  assert.equal(forecast.risks.rounds,true)
+  assert.equal(forecast.risks.attempts,true)
+  assert.deepEqual((await app.command('task.progress',{id})).projection,forecast)
+  await assert.rejects(app.command('findings.scope-preview',all),/already been decided/)
+  await assert.rejects(app.command('findings.scope-approve',{...all,digest:preview.digest,note:'Obsolete selection'}),/already been decided/)
+  const selection={taskId:id,ids:['guide'],decision:'remediate',note:'Correct the remaining guide'}
+  await assert.rejects(app.command('findings.select',selection),/exhausted/)
+  assert.deepEqual(read(),before)
+  const increase={taskId:id,digest:budget.digest,limits:{maxAttempts:11,maxRemediationRounds:1},note:'Reserve the remaining route'}
+  await app.command('task.budget',increase)
+  await assert.rejects(app.command('task.budget',increase),/Budget changed/)
+  const increased=await inspect()
+  assert.equal(increased.task.remediationRounds,0)
+  assert.deepEqual(increased.task.findingDecisions,before.findingDecisions)
+  assert.deepEqual(increased.budget.projection.rows,forecast.rows)
+  assert.equal(increased.budget.projection.risks.attempts,false)
+  assert.equal(increased.budget.projection.risks.rounds,false)
+  const queued=await app.command('findings.select',selection)
+  assert.deepEqual(queued.selectedFindings.map(item=>item.id),['guide'])
+  assert.deepEqual(queued.findingDecisions.slice(0,-1),before.findingDecisions)
+  assert.equal(queued.remediationRounds,1)
+  assert.deepEqual((await inspect()).budget.projection.rows,forecast.rows)
+  await app.workflows.perform(queued,new AbortController())
+  const pending=await inspect()
+  assert.equal(pending.task.status,'awaiting_changes_approval')
+  const proposal=pending.proposals.find(item=>item.status==='pending')
+  assert.deepEqual(proposal.changes.map(item=>item.path),[path])
+  assert.equal(pending.budget.projection.projectedAttempts,11)
+  const reservation=app.store.events(id).find(event=>event.type==='runtime_selected').data
+  assert.equal(reservation.stage,forecast.rows[0].stage)
+  assert.equal(reservation.provider,forecast.rows[0].provider)
+  await assert.rejects(app.command('proposal.decide',{id:proposal.id,digest:'stale',decision:'approve',note:'Expired approval'}),/Proposal changed/)
+  assert.equal(read().baseline,before.baseline)
+  await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:'approve',note:'Approve the selected guide change'})
+  const corrected=read()
+  const route=app.store.events(id).find(event=>event.type==='remediation_route').data
+  assert.equal(route.reason,'full_reconciliation')
+  assert.deepEqual(route.paths,[path])
+  assert.deepEqual(route.stages,expected.slice(1))
+  assert.deepEqual(corrected.stages.slice(corrected.stageIndex),route.stages)
+  assert.equal(corrected.stage,'simplify')
+  assert.notEqual(corrected.baseline,before.baseline)
+  assert.deepEqual(corrected.plan,before.plan)
+  assert.deepEqual(corrected.findingDecisions.slice(0,-1),before.findingDecisions)
+  assert.equal(corrected.remediationRounds,1)
+})
+
+test('unheld OpenAPI ownership follows the displayed scope digest and projected review route',async t=>{
+  const path='api.yaml'
+  const content='openapi: 3.1.0\n'
+  const sut=makeSut(t,[result({paths:[path],proposals:[{title:'Correct schema',reason:'Selected finding',changes:[{path,content}]}]})])
+  const {app,task:{id}}=sut
+  await app.command('task.validation-check',{id})
+  const read=()=>app.store.get('tasks',id)
+  assert.equal(read().workspaceValidation.status,'checked')
+  deliverySkill(sut,'repo-openapi-docs')
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_findings_decision')
+  const finding={id:'schema',rootCauseKey:'schema',title:'Correct schema',severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:'repo-openapi-docs',repairPaths:[path],evidence:[path]}
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),autoConduct:false,delegateProposals:false,
+    results:[{stage:'quality',baseline:task.baseline,result:result({paths:[path],findings:[finding]})}]})
+  task.project.providerPolicy={provider:'codex',stages:{remediate:'gemini',openapi:'claude'}}
+  approveFixturePlan(sut,task,['file.txt',path])
+  task.documentation=structuredClone(task.plan.documentation)
+  app.store.put('tasks',task)
+  const before=read()
+  assert.equal(before.automaticHoldContext,undefined)
+  assert.equal(before.plan.documentation.openApi.status,'not_applicable')
+  const inspect=()=>app.command('task.inspect',{id})
+  const forecast=(await inspect()).budget.projection
+  const checks=['quality','review','understanding']
+  assert.deepEqual(forecast.rows.map(row=>row.stage),['openapi',...checks])
+  assert.deepEqual(forecast.calls,{claude:1,codex:3})
+  assert.deepEqual((await app.command('task.progress',{id})).projection,forecast)
+  const input={taskId:id,ids:[finding.id]}
+  await assert.rejects(app.command('findings.select',{...input,decision:'remediate',note:'Ordinary selection'}),/authorize the OpenAPI finding paths/)
+  const preview=await app.command('findings.scope-preview',input)
+  assert.deepEqual(preview.added,[])
+  assert.deepEqual(preview.routes.openapi.map(item=>item.path),[path])
+  assert.deepEqual(preview.routes.remediate,[])
+  await assert.rejects(app.command('findings.scope-approve',{...input,digest:'stale',note:'Expired scope'}),/Finding scope changed/)
+  assert.deepEqual(read(),before)
+  const approved=await app.command('findings.scope-approve',{...input,digest:preview.digest,note:'Approve schema ownership'})
+  assert.equal(approved.plan.approval.amendmentDigest,preview.digest)
+  assert.notEqual(approved.plan.digest,before.plan.digest)
+  assert.deepEqual(approved.plan.paths,before.plan.paths)
+  assert.equal(approved.plan.documentation.openApi.status,'required')
+  assert.deepEqual(approved.plan.documentation.openApi.paths,[path])
+  assert.deepEqual(approved.findingBatches.map(batch=>[batch.stage,batch.paths]),[['openapi',[path]]])
+  assert.equal(approved.remediationRounds,1)
+  assert.deepEqual((await inspect()).budget.projection,forecast)
+  await app.workflows.perform(approved,new AbortController())
+  const pending=await inspect()
+  assert.equal(pending.task.status,'awaiting_changes_approval')
+  const proposal=pending.proposals.find(item=>item.status==='pending')
+  assert.deepEqual(proposal.changes.map(change=>change.path),[path])
+  assert.deepEqual(pending.budget.projection.rows,forecast.rows.slice(1))
+  const reservation=app.store.events(id).find(event=>event.type==='runtime_selected').data
+  assert.equal(reservation.stage,forecast.rows[0].stage)
+  assert.equal(reservation.provider,forecast.rows[0].provider)
+  await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:'approve',note:'Approve the schema correction'})
+  const corrected=read()
+  assert.notEqual(corrected.baseline,before.baseline)
+  assert.equal(corrected.remediationRounds,1)
+  assert.equal(corrected.stage,'quality')
+  assert.deepEqual(corrected.stages.slice(corrected.stageIndex),checks)
+  const route=app.store.events(id).find(event=>event.type==='remediation_route').data
+  assert.equal(route.reason,'documentation_only')
+  assert.deepEqual(route.stages,checks)
+  assert.deepEqual(route.paths,[path])
+})
+
+for(const status of ['required','current'])test('scope promotion matches the subsequent '+status+' documentation assessment',async t=>{
+  const outputs=[]
+  const sut=makeSut(t,outputs)
+  const {app,task:{id}}=sut
+  await app.command('task.validation-check',{id})
+  const read=()=>app.store.get('tasks',id)
+  assert.equal(read().workspaceValidation.status,'checked')
+  for(const skill of ['repo-openapi-docs','repo-simplify'])deliverySkill(sut,skill)
+  t.mock.method(app.workflows,'pump',()=>{})
+  const task=paused(sut,'awaiting_findings_decision')
+  const groups=[['remediate','file.txt','corrected fixture'],['openapi','api.yaml','openapi: 3.1.0\n'],['documentation','README.md','# Corrected fixture\n']]
+  const paths=groups.map(([,path])=>path)
+  const findings=groups.map(([stage,path])=>({id:stage,rootCauseKey:stage,title:'Correct '+path,severity:'required',
+    disposition:'must_fix_in_scope',remediationSkill:stage==='openapi'?'repo-openapi-docs':'repo-execute',repairPaths:[path],evidence:[path]}))
+  const baseline=task.baseline
+  Object.assign(task,{stage:'quality',stageIndex:task.stages.indexOf('quality'),autoConduct:true,delegateProposals:true,
+    results:[{stage:'quality',baseline,result:result({paths,findings})}]})
+  task.project.providerPolicy={provider:'codex',stages:{openapi:'gemini',documentation:'claude'}}
+  approveFixturePlan(sut,task,paths)
+  task.documentation=structuredClone(task.plan.documentation)
+  app.store.put('tasks',task)
+  app.workflows.conduct(task)
+  const held=read()
+  assert.equal(held.automaticHoldContext.kind,'finding_scope')
+  const inspect=()=>app.command('task.inspect',{id})
+  const progress=()=>app.command('task.progress',{id})
+  const input={taskId:id,ids:findings.map(item=>item.id)}
+  const preview=await app.command('findings.scope-preview',input)
+  assert.equal(preview.digest,held.automaticHoldContext.digest)
+  assert.deepEqual(preview.added,[])
+  const before=await inspect()
+  const forecast=before.budget.projection
+  const checks=['quality','review','understanding']
+  const tail=['simplify','documentation-check',...checks]
+  const topics=['openapi','documentation']
+  assert.deepEqual(forecast.rows.map(row=>row.stage),['remediate',...topics,...tail.slice(0,2),...topics,...checks])
+  assert.deepEqual(forecast.rows.filter(row=>row.conditional).map(row=>row.stage),['simplify','documentation-check',...topics])
+  assert.deepEqual(forecast.minimumCalls,{codex:4,gemini:1,claude:1})
+  assert.deepEqual(forecast.calls,{codex:6,gemini:2,claude:2})
+  assert.deepEqual((await progress()).projection,forecast)
+  assert.deepEqual(read(),held)
+  await assert.rejects(app.command('findings.scope-approve',{...input,digest:'stale',note:'Expired selection'}),/Finding scope changed/)
+  assert.deepEqual(read(),held)
+  assert.equal((await inspect()).operatorDigest,before.operatorDigest)
+  const approved=await app.command('findings.scope-approve',{...input,digest:preview.digest,note:'Approve the displayed ownership'})
+  assert.equal(approved.automaticHold,undefined)
+  assert.equal(approved.remediationRounds,1)
+  assert.notEqual(approved.plan.digest,held.plan.digest)
+  assert.equal(approved.plan.approval.amendmentDigest,preview.digest)
+  assert.deepEqual(approved.planRevisions.at(-1).plan,held.plan)
+  for(const [kind,path] of [['openApi','api.yaml'],['other','README.md']]){
+    assert.equal(held.plan.documentation[kind].status,'not_applicable')
+    assert.equal(approved.plan.documentation[kind].status,'required')
+    assert.deepEqual(approved.plan.documentation[kind].paths,[path])
+  }
+  assert.deepEqual((await inspect()).budget.projection,forecast)
+  async function perform(stage,output){
+    const queued=read()
+    assert.equal(queued.status,'queued')
+    assert.equal(queued.stage,stage)
+    outputs.push(output)
+    await app.workflows.perform(queued,new AbortController())
+    assert.equal(outputs.length,0)
+  }
+  for(const [index,[stage,path,content]] of groups.entries()){
+    assert.deepEqual(read().findingBatches[0].paths,[path])
+    await perform(stage,result({paths:[path],proposals:[{title:'Correct '+path,reason:'Selected finding',changes:[{path,content}]}]}))
+    const pending=await inspect()
+    const proposal=pending.proposals.find(item=>item.status==='pending')
+    assert.equal(pending.task.status,'awaiting_changes_approval')
+    assert.deepEqual(proposal.changes.map(change=>change.path),[path])
+    assert.deepEqual((await progress()).projection,pending.budget.projection)
+    assert.deepEqual(pending.budget.projection.rows.map(row=>row.stage),forecast.rows.slice(index+1).map(row=>row.stage))
+    assert.equal(pending.budget.projection.projectedAttempts,forecast.projectedAttempts)
+    await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:'approve',note:'Approve the exact group'})
+    assert.notEqual(read().baseline,pending.task.baseline)
+    assert.equal(read().baseline,workspaceDigest(task.cwd))
+    assert.equal(readFileSync(join(task.cwd,path),'utf8'),content)
+    assert.equal(read().plan.digest,approved.plan.digest)
+  }
+  const routes=app.store.events(id).filter(event=>event.type==='remediation_route')
+  assert.equal(routes.length,1)
+  assert.equal(routes[0].data.reason,'full_reconciliation')
+  assert.deepEqual(routes[0].data.paths,paths)
+  assert.deepEqual(routes[0].data.stages,tail)
+  assert.equal(routes[0].data.fromBaseline,baseline)
+  assert.equal(routes[0].data.toBaseline,read().baseline)
+  await perform('simplify',result({paths:[]}))
+  const documentation=structuredClone(approved.plan.documentation)
+  documentation.openApi.status=status
+  documentation.other.status=status
+  await perform('documentation-check',result({paths,documentation}))
+  const scheduled=await inspect()
+  const repeated=status==='required'?topics:[]
+  assert.deepEqual(scheduled.task.stages.slice(scheduled.task.stageIndex),[...repeated,...checks])
+  assert.deepEqual(scheduled.budget.projection.rows.map(row=>row.stage),[...repeated,...checks])
+  assert.ok(scheduled.budget.projection.rows.every(row=>!row.conditional))
+  assert.equal(scheduled.budget.projection.projectedAttempts,forecast.projectedAttempts-2+repeated.length)
+  for(const stage of repeated)await perform(stage,result({paths:[]}))
+  const reservations=app.store.events(id).filter(event=>event.type==='runtime_selected')
+  const expected=forecast.rows.slice(0,5+repeated.length)
+  assert.deepEqual(reservations.map(({data})=>[data.stage,data.provider]),expected.map(row=>[row.stage,row.provider]))
+  assert.equal(read().stage,'quality')
+  assert.deepEqual(read().stages.slice(read().stageIndex),checks)
+  assert.equal(read().remediationRounds,1)
+  assert.equal(read().findingDecisions.length,1)
+})
+
+for(const related of [true,false])test('scope approval clears only the bound automatic hold '+related,async t=>{
+  const {app,task,read}=mixedFindingFixture(t)
+  approveFixturePlan({app},task,['file.txt','README.md'])
+  app.workflows.conduct(task)
+  const held=read()
+  assert.equal(held.automaticHoldContext.kind,'finding_scope')
+  const input={taskId:task.id,ids:['f0','f1']}
+  const preview=await app.command('findings.scope-preview',input)
+  assert.equal(held.automaticHoldContext.digest,preview.digest)
+  if(!related){held.automaticHold='Independent lint hold';delete held.automaticHoldContext;app.store.put('tasks',held)}
+  await assert.rejects(app.command('findings.scope-approve',{...input,digest:'stale',note:'Confirm'}),/changed/)
+  assert.equal(read().automaticHold,held.automaticHold)
+  const approved=await app.command('findings.scope-approve',{...input,digest:preview.digest,note:'Confirm exact ownership'})
+  assert.equal(approved.automaticHold,related?undefined:'Independent lint hold')
+  assert.equal(approved.remediationRounds,1)
+})
 
 test('generated file reconciliation binds the actual path, exact bytes and unchanged checkout',async t=>{
   const sut=makeSut(t)

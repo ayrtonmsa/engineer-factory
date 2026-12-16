@@ -1,7 +1,9 @@
 import {activityLimits} from '../src/activity-summary.mjs'
-import {assert} from '../src/files.mjs'
+import {expectsFindingBatches, pendingRequiredFindings} from '../src/task-recovery.mjs'
+import {assert,digest} from '../src/files.mjs'
+import {planApprovalStage} from '../src/checkpoints.mjs'
 
-export function operatorActions(command, ui) {
+export function operatorActions(command, ui, {foreground=false} = {}) {
   const {choose, entry, confirm, info, tr} = ui
   const options = [['codex','Codex'],['claude','Claude Code'],['gemini','Gemini (agy)']]
   const guidance=reason=>({
@@ -270,6 +272,10 @@ export function operatorActions(command, ui) {
         preview.blocked.map(item=>item.stage+' · '+item.provider+' · '+explain(item)).join('\n'))
       return
     }
+    if (preview.localDecision && foreground) {
+      const result = await command('task.local-start',{id,projectId,startDigest:preview.startDigest})
+      return result.started ? id : undefined
+    }
     const counting=preview.selection?.limits?.tokenBasis==='uncached_output'
       ? tr('Entrada sem cache confirmado + saída. ','Input excluding confirmed cache plus output. ')
       : tr('Total com cache. ','Total including cache. ')
@@ -281,10 +287,14 @@ export function operatorActions(command, ui) {
   }
 
   async function manage(projectId,id) {
-    const {task,proposals,operatorDigest,modelPreview,budget} = await command('task.inspect',{id})
+    const {task,proposals,operatorDigest,modelPreview,budget,instructions} = await command('task.inspect',{id})
     assert(task.id === id && task.projectId === projectId && operatorDigest, 'Invalid activity scope.')
     const guard = {operatorDigest,operatorTaskId:id,projectId}
     const context = {id,goal:task.goal,workspace:task.cwd,stage:task.stage,status:task.status,baseline:task.baseline,operatorDigest}
+    if (budget?.projection && ['awaiting_plan_approval','awaiting_findings_decision','awaiting_changes_approval'].includes(task.status)) {
+      context.projection = budget.projection
+      context.projectionNote = tr('Uma chamada por etapa prevista. Novas correções e tentativas podem aumentar o consumo. Tokens sem amostras permanecem desconhecidos.','One call per projected stage. Further corrections and retries may increase usage. Tokens without samples remain unknown.')
+    }
     if (['queued','running'].includes(task.status)) {
       if (!await confirm(tr('Interromper esta execução','Stop this run'),context)) return
       await command('task.stop',{id,...guard})
@@ -346,26 +356,56 @@ export function operatorActions(command, ui) {
       return id
     }
     if (['draft','interrupted','failed','blocked'].includes(task.status)) return start(projectId,id)
+    async function findingDecisionCurrent(){
+      const current=await command('task.inspect',{id})
+      if(current.task.id===id && current.task.projectId===projectId && current.operatorDigest===operatorDigest)return true
+      ui.show({id,action:tr('A atividade mudou. Confira a decisão atual no painel local.','The activity changed. Review the current decision on the local dashboard.')})
+      return false
+    }
     if (task.status==='awaiting_findings_decision' && task.remediationRounds>=task.limits.maxRemediationRounds) {
       const rounds=task.remediationRounds+1
       if(rounds>5 || task.profile==='hotfix')return info(tr('É necessária uma continuação.','A continuation is required.'))
-      const attempts=Math.max(task.attempts+4,task.limits.maxAttempts)
+      const {projection,remediationEstimate}=budget
+      if(!projection?.rows.length || projection.rounds!==rounds ||
+          projection.projectedAttempts!==remediationEstimate?.projectedAttempts ||
+          projection.rows.length!==remediationEstimate?.stages.length ||
+          projection.rows.some((row,index)=>row.stage!==remediationEstimate.stages[index]))
+        return info(tr('Confira a rota de correção antes de alterar os limites.','Review the correction route before changing limits.'))
+      const attempts=Math.max(projection.projectedAttempts,task.limits.maxAttempts)
       if(attempts>50)return info(tr('Limite de etapas atingido.','Stage limit reached.'))
-      const limits={maxAttempts:attempts,maxRemediationRounds:rounds,
-        ...(task.limits.maxCallsPerProvider && {maxCallsPerProvider:Math.max(task.limits.maxCallsPerProvider,attempts)})}
-      if(await confirm(tr('Reservar outra rodada e suas verificações','Reserve another round and its checks'),{...context,previous:task.limits,limits}))
+      const limits={maxAttempts:attempts,maxRemediationRounds:projection.rounds,
+        ...(task.limits.maxCallsPerProvider && {maxCallsPerProvider:Math.max(task.limits.maxCallsPerProvider,
+          ...Object.entries(projection.calls).map(([provider,count])=>(projection.used[provider]||0)+count))})}
+      if(limits.maxCallsPerProvider>50)return info(tr('Limite de chamadas atingido.','Provider call limit reached.'))
+      if(await confirm(tr('Reservar outra rodada e suas verificações sem iniciar a correção','Reserve another round and its checks without starting remediation'),{...context,budgetDigest:budget.digest,previous:task.limits,limits})){
+        // A partial triage can change the projected route without changing the budget digest.
+        if(!await findingDecisionCurrent())return
         await command('task.budget',{taskId:id,digest:budget.digest,limits,note:'Operator approved the displayed remaining budget.'})
+      }
       return id
     }
     if(task.status==='awaiting_findings_decision'){
-      const required=task.results.at(-1).result.findings.filter(f=>f.severity==='required')
+      const required=pendingRequiredFindings(task)
+      if(required.length && expectsFindingBatches(task,required)){
+        ui.show({...context,hold:task.automaticHold,action:tr('Revise o escopo da correção no painel local.','Review the correction scope on the local dashboard.')})
+        return
+      }
       if(required.length && required.every(f=>f.disposition==='must_fix_in_scope' && f.repairPaths?.length && f.repairPaths.every(path=>task.plan.paths.includes(path)))){
-        if(await confirm(tr('Corrigir itens obrigatórios no plano','Correct required in-plan findings'),{...context,required}))
-          await command('findings.select',{taskId:id,ids:required.map(f=>f.id),decision:'remediate',note:'Operator selected required in-plan findings.'})
+        if(!await confirm(tr('Corrigir itens obrigatórios no plano','Correct required in-plan findings'),{...context,required}))return
+        if(!await findingDecisionCurrent())return
+        await command('findings.select',{taskId:id,ids:[...new Set(required.map(f=>f.id))],decision:'remediate',note:'Operator selected required in-plan findings.'})
         return id
       }
     }
-    if (task.status!=='awaiting_answers' && (task.autoConduct || task.delegateProposals || task.delegateLintFixes)) {
+    const revised = task.status === 'awaiting_plan_approval' && task.target === 'workspace' &&
+      task.planRevisions?.some(revision => revision.plan?.approval)
+    if (revised) {
+      const {digest:recorded,...plan} = task.plan || {}
+      assert(planApprovalStage(task) && recorded && !plan.approval && digest(plan) === recorded && plan.baseline === task.baseline &&
+        !instructions?.changed && plan.instructionDigest === instructions?.digest && !task.questions?.length,
+        'Review the current revised plan and instructions.')
+    }
+    if (!revised && task.status!=='awaiting_answers' && (task.autoConduct || task.delegateProposals || task.delegateLintFixes)) {
       ui.show({...context,hold:task.automaticHold,action:tr('Confira a pendência no painel local.','Inspect the pending action on the local dashboard.')})
       return
     }
@@ -401,16 +441,26 @@ export function operatorActions(command, ui) {
       return id
     }
     if (task.status === 'awaiting_plan_approval') {
-      const stages = task.stages.map(stage=>modelPreview.find(item=>item.stage===stage))
-      const packet = {...context,plan:task.plan,stages,lint:task.lintBeforeReview,tests:task.testBeforeReview,conduct:task.requestedConduct||'manual',limits:task.limits}
-      const label=task.requestedConduct==='automatic'
+      const stages = task.stages.map((stage,stageIndex)=>
+        modelPreview.find(item=>item.stage===stage && item.stageIndex===stageIndex) ??
+        modelPreview.find(item=>item.stage===stage))
+      const conduct = revised
+        ? task.autoConduct && task.delegateProposals ? 'automatic' : task.assistedConduct && task.delegateProposals ? 'assisted' : 'manual'
+        : task.requestedConduct || 'manual'
+      const delegation = revised ? {autoConduct:!!task.autoConduct,assistedConduct:!!task.assistedConduct,
+        delegateProposals:!!task.delegateProposals,delegateLintFixes:!!task.delegateLintFixes} : undefined
+      const packet = {...context,plan:task.plan,stages,lint:task.lintBeforeReview,tests:task.testBeforeReview,conduct,delegation,limits:task.limits}
+      const label=revised
+        ? tr('Aprovar o plano revisado e continuar com as permissões exibidas até a revisão humana','Approve the revised plan and continue with the displayed permissions through human review')
+        : conduct==='automatic'
         ? tr('Aprovar plano, propostas, lint e correções obrigatórias em escopo até a revisão humana','Approve plan, proposals, lint and mandatory in-scope fixes through human review')
-        : task.requestedConduct==='assisted'
+        : conduct==='assisted'
           ? tr('Aprovar plano, propostas em escopo e lint. Decidir achados manualmente','Approve plan, in-scope proposals and lint. Decide findings manually')
           : tr('Aprovar este plano e iniciar a implementação','Approve this plan and start implementation')
       if (!await confirm(label,packet)) return
-      const note = task.requestedConduct && task.requestedConduct!=='manual'?'Operator approved the displayed plan and delegation.':entry(tr('Motivo da aprovação','Reason for approval'))
-      await command('task.approve-plan',{id,digest:task.plan.digest,note,conduct:task.requestedConduct,...guard})
+      const note = revised ? 'Operator approved the displayed revised plan with the existing permissions.'
+        : conduct !== 'manual' ? 'Operator approved the displayed plan and delegation.' : entry(tr('Motivo da aprovação','Reason for approval'))
+      await command('task.approve-plan',{id,digest:task.plan.digest,note,...(!revised && {conduct:task.requestedConduct}),...guard})
     } else if (task.status === 'awaiting_changes_approval') {
       const pending = proposals.filter(p=>p.taskId===id && p.target==='workspace' && ['pending','deferred'].includes(p.status))
       assert(pending.length,'No pending workspace changes.')

@@ -14,7 +14,7 @@ For an upgrade, finish activities, disable policies, close clients, back up priv
 
 This unsigned local alpha targets x64 Windows and a distribution named exactly `Ubuntu-24.04`. The wizard embeds the validated Linux package and helper. Guest installation requires no Windows Node installation. The optional host client helper requires Node 24.12 or later in the 24 series. Its GUI, elevation, guest login, console prompts and host launch still require a Windows test. Use a disposable machine and keep Windows protections enabled.
 
-1. Check the executable against the trusted build SHA-256. Open `EngineerFactory-0.2.0-alpha.4-Windows-x64.exe` as a regular user. Select Portuguese or English.
+1. Check the executable against the trusted build SHA-256. Open `EngineerFactory-0.2.0-alpha.5-Windows-x64.exe` as a regular user. Select Portuguese or English.
 2. Only on a machine missing WSL or Ubuntu, choose **Set up WSL and Ubuntu-24.04**. Confirm the separate Microsoft installation if desired. This starts [WSL installation](https://learn.microsoft.com/en-us/windows/wsl/install) with administrator permission and closes the wizard. Restart if requested, open Ubuntu, create the Linux account and reopen the wizard. If Windows cannot start WSL, complete the Microsoft setup first.
 3. Choose **Preview**. The Windows temporary directory must be accessible in WSL. Review the dependency list and check the guest version. A failed preview blocks installation. Continue to confirm or decline. Silent installation is disabled.
 4. Enter the Linux password only at the guest sudo prompt. Review any APT prompts. An interrupted install may leave partial package state. Inspect Ubuntu before retrying.
@@ -28,7 +28,7 @@ For a distribution with a different name, use the manual path below.
 2. On Windows, use Node 24.12 or newer within major 24. Keep both scripts together on a drive accessible from WSL. Replace the example values. Review the preview before running the second command.
 
 ```powershell
-$deb = 'C:\Downloads\engineer-factory_0.2.0-alpha.4_amd64.deb'
+$deb = 'C:\Downloads\engineer-factory_0.2.0-alpha.5_amd64.deb'
 $sha = '<trusted SHA-256>'
 node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha
 node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha --install
@@ -112,7 +112,7 @@ Use Node 24, dpkg, NSIS 3.10 with Unicode plugins, 7-Zip with NSIS extraction, P
 
 ```sh
 bash packaging/windows/test.sh
-bash packaging/windows/build.sh "$deb" "$sha" dist/windows/EngineerFactory-0.2.0-alpha.4-Windows-x64.exe
+bash packaging/windows/build.sh "$deb" "$sha" dist/windows/EngineerFactory-0.2.0-alpha.5-Windows-x64.exe
 ```
 
 The cross-build test produces a synthetic package twice, compares the outputs and checks rejection of an invalid checksum, wrong package name, architecture, version and existing destination. Test the executable separately on Windows, including declined elevation, cancelled installation, a cold WSL setup, an existing distribution and upgrade. Confirm that no provider starts automatically and that grants survive a guest restart.

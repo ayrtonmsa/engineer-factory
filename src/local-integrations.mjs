@@ -61,7 +61,16 @@ export class LocalIntegrations {
     const account = value.tokens?.account_id ? 'ChatGPT · ' + String(value.tokens.account_id).slice(0,8) : 'ChatGPT local'
     // Identity changes invalidate selection; token refresh does not invalidate an account.
     const identity = digest(value.tokens?.account_id || value.tokens.access_token)
-    return { path, account, identity }
+    return { path, account, identity, stable:typeof value.tokens.account_id === 'string' && !!value.tokens.account_id.trim() }
+  }
+  consentIdentity() {
+    try {
+      const selected = this.settings().codex
+      if (selected.mode !== 'local') return null
+      const auth = this.authFile()
+      return auth.stable && auth.path === selected.path && auth.identity === selected.identity
+        ? digest([auth.identity,auth.path]) : null
+    } catch { return null }
   }
   session(path) {
     const home = mkdtempSync(join(this.directory,'session-'))

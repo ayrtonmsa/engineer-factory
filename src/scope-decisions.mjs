@@ -3,7 +3,7 @@ import { lstatSync, readFileSync } from 'node:fs'
 import { isUtf8 } from 'node:buffer'
 import { assert, digest, git, now, safePath, workspaceDigest } from './files.mjs'
 import { assertProposalPath } from './proposals.mjs'
-import { documentationSkill, omittedDocumentationPaths } from './documentation.mjs'
+import { documentationSkill, findingOwner, omittedDocumentationPaths } from './documentation.mjs'
 
 function approvedPlan(task) {
   const { approval, digest: recorded, ...plan } = task.plan || {}
@@ -25,6 +25,28 @@ function amend(task, plan, preview, note) {
   task.planRevisions.push({ plan:task.plan, amendmentDigest:preview.digest, note, at:now() })
   const planDigest = digest(plan)
   task.plan = { ...plan, digest:planDigest, approval:{ digest:planDigest, amendmentDigest:preview.digest, actor:'local_operator', at:now(), note } }
+}
+
+export function findingBatches(task, preview) {
+  return Object.entries(preview.routes).filter(([,items]) => items.length).map(([stage,items]) => ({
+    stage, paths:[...new Set(items.map(item => item.path))],
+    findings:task.results.at(-1).result.findings.filter(f => items.some(item => item.id === f.id)),
+  }))
+}
+
+export function startFindingBatches(task, preview, batches, note) {
+  assert(batches.length && task.remediationRounds < task.limits.maxRemediationRounds, 'Increase the remediation limit before continuing.')
+  task.findingBatches = batches
+  task.remediationSkill = null
+  task.pendingDocumentationRemediation = null
+  task.reviewDelta = { fromBaseline:task.baseline, paths:[], proposalIds:[] }
+  task.documentationOnlyRemediation = batches.every(batch => batch.stage !== 'remediate') && !task.hookRecovery
+  task.remediationRounds++
+  task.findingDecisions ||= []
+  task.findingDecisions.push({ids:preview.ids,rootCauses:[...new Set(batches.flatMap(batch => batch.findings.map(f => f.rootCauseKey)))],decision:'remediate',note,baseline:task.baseline,at:now()})
+  task.stage = batches[0].stage
+  task.selectedFindings = batches[0].findings
+  task.status = 'queued'
 }
 
 export class ScopeDecisions {
@@ -99,13 +121,18 @@ export class ScopeDecisions {
 
   findingPreview(input) {
     const task = this.paused(input.taskId, 'awaiting_findings_decision')
+    return ScopeDecisions.previewFor(this.store, task, input)
+  }
+
+  static previewFor(store, task, input) {
     const plan = approvedPlan(task)
     assert(['quality','review'].includes(task.stage) && workspaceDigest(task.cwd) === task.baseline, 'Select findings from the current review.')
     const record = task.results.at(-1)
     assert(record?.stage === task.stage && record.baseline === task.baseline, 'Review baseline changed.')
     assert(Array.isArray(input.ids) && input.ids.length, 'Select findings.')
     const findings = record.result.findings.filter(item => input.ids.includes(item.id))
-    assert(findings.length === input.ids.length && record.result.findings.every(item => !findings.some(f => f.rootCauseKey && f.rootCauseKey === item.rootCauseKey) || input.ids.includes(item.id)), 'Select complete finding clusters.')
+    assert(input.ids.every(id => typeof id === 'string' && id && findings.some(item => item.id === id)) &&
+      record.result.findings.every(item => !findings.some(f => f.rootCauseKey && f.rootCauseKey === item.rootCauseKey) || input.ids.includes(item.id)), 'Select complete finding clusters.')
     const disposed = (task.findingDecisions || []).filter(item => item.baseline === task.baseline && item.decision !== 'remediate')
     assert(!disposed.some(item => item.ids.some(id => input.ids.includes(id))), 'A selected finding has already been decided.')
     const omitted = omittedDocumentationPaths(task)
@@ -117,15 +144,13 @@ export class ScopeDecisions {
         candidate(task,path)
         assert(!omitted.has(path), 'The current documentation decision omits this path.')
         assert(!plan.externalArtifacts?.some(item => item.path === path), 'Use the generated artifact procedure.')
-        const route = plan.documentation.other.paths.includes(path) ? 'documentation'
-          : plan.documentation.openApi.paths.includes(path) || finding.remediationSkill === 'repo-openapi-docs' ? 'openapi'
-          : /\.md$/i.test(path) ? 'documentation' : 'remediate'
+        const route = findingOwner(plan, finding, path)
         assert(!owners.has(path) || owners.get(path) === route, 'Conflicting path ownership.')
         owners.set(path, route)
         if (!routes[route].some(item => item.id === finding.id && item.path === path)) routes[route].push({id:finding.id, title:finding.title, path})
       }
     }
-    if (routes.openapi.length) documentationSkill(task.project, this.store.get('snapshots',task.snapshotId))
+    if (routes.openapi.length) documentationSkill(task.project, store.get('snapshots',task.snapshotId))
     const preview = { taskId:task.id, priorDigest:task.plan.digest, baseline:task.baseline, reviewDigest:digest(record), round:task.remediationRounds, ids:input.ids, routes, added:[...owners.keys()].filter(path => !plan.paths.includes(path)) }
     return { ...preview, digest:digest(preview) }
   }
@@ -138,29 +163,21 @@ export class ScopeDecisions {
     const plan = approvedPlan(task)
     plan.paths = [...plan.paths, ...preview.added]
     plan.baseline = task.baseline
-    const batches = []
-    for (const [stage, items] of Object.entries(preview.routes)) {
-      if (!items.length) continue
-      const paths = [...new Set(items.map(item => item.path))]
-      const findings = task.results.at(-1).result.findings.filter(f => items.some(item => item.id === f.id))
+    const batches = findingBatches(task,preview)
+    for (const {stage,paths,findings} of batches) {
       if (stage !== 'remediate') {
         const kind = stage === 'documentation' ? 'other' : 'openApi'
         const prior = plan.documentation[kind]
         plan.documentation[kind] = { ...prior, status:'required', reason:'Correct selected review findings.', paths:[...new Set([...prior.paths,...paths])], targets:[...new Set([...prior.targets,...findings.map(f=>f.title)])], evidence:[...new Set([...prior.evidence,...paths])] }
       }
-      batches.push({ stage, paths, findings })
     }
     amend(task,plan,preview,input.note)
-    task.findingBatches = batches
-    task.remediationSkill = null
-    task.reviewDelta = { fromBaseline:task.baseline, paths:[], proposalIds:[] }
-    task.documentationOnlyRemediation = batches.every(batch => batch.stage !== 'remediate')
-    task.remediationRounds++
-    task.findingDecisions ||= []
-    task.findingDecisions.push({ids:preview.ids,decision:'remediate',note:input.note,baseline:task.baseline,at:now()})
-    task.stage = batches[0].stage
-    task.selectedFindings = batches[0].findings
-    task.status = 'queued'
+    const hold = task.automaticHoldContext
+    if (hold?.kind === 'finding_scope' && hold.digest === preview.digest && hold.message === task.automaticHold) {
+      delete task.automaticHold
+      delete task.automaticHoldContext
+    }
+    startFindingBatches(task,preview,batches,input.note)
     this.workflows.save(task,'finding_scope_approved',{digest:preview.digest,routes:preview.routes})
     this.workflows.pump()
     return task

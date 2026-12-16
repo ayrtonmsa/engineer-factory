@@ -18,7 +18,8 @@ mkdirSync(root, { recursive: true, mode: 0o700 })
 const lockPath = join(root, 'server.lock')
 acquireProcessLock(lockPath, origin)
 const token = randomBytes(32).toString('hex')
-const app = factoryApplication({ root, origin })
+const {providerDialog} = await import('./local-dialog.mjs')
+const app = factoryApplication({ root, origin, providerDialog })
 if(installed || process.env.ENGINEER_FACTORY_REGISTER_SELF==='1' || (process.env.npm_lifecycle_event==='start' && !process.env.ENGINEER_LOOP_DATA && !process.env.ENGINEER_FACTORY_DATA)){
   try {
     const result=await app.command('factory.self-register')
@@ -77,7 +78,10 @@ const server = createServer(async (request, response) => {
     if (request.method === 'POST' && url.pathname === '/api/command') {
       assert(request.headers['content-type']?.startsWith('application/json'), 'JSON content type required.')
       const value = await body(request)
-      json(response, 200, await app.command(value.command, value.input)); return
+      const controller = new AbortController()
+      response.once('close',()=>{if (!response.writableEnded) controller.abort()})
+      if (response.destroyed) controller.abort()
+      json(response, 200, await app.command(value.command, value.input, controller.signal)); return
     }
     json(response, 404, { error: 'Not found.' })
   } catch (error) { json(response, 400, { error: error.message }) }

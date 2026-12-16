@@ -21,7 +21,7 @@ async function main() {
     return setup(command,ui,operatorActions(command,ui))
   }
   const projects = await command('factory.projects',requested?{projectId:process.env.ENGINEER_FACTORY_PROJECT}:{})
-  const actions = operatorActions(command,ui)
+  const actions = operatorActions(command,ui,{foreground:!requested})
   if(requested && !projects.some(project => project.id === process.env.ENGINEER_FACTORY_PROJECT)) throw Error()
   let projectId = requested ? process.env.ENGINEER_FACTORY_PROJECT : choose(tr('Escolha o projeto','Choose a project'),[
     ['setup',tr('Configuração inicial, contas, projetos e avisos','Setup, accounts, projects and alerts')],
@@ -163,6 +163,7 @@ async function main() {
         ['evidence',tr('Última verificação independente','Latest independent verification')]]:[]),
       ['replay',tr('Conferir histórico sem executar','Inspect history without running')],
       ['manage',tr('Iniciar, retomar, interromper ou responder à etapa','Start, resume, stop or respond to the current stage')],
+      ['revoke',tr('Revogar retomada autorizada de Quality','Revoke authorized Quality resume')],
     ])
     if(option==='evidence')return ui.show(await command('verification.report',{projectId,id}))
     if(option==='prepare'){
@@ -180,6 +181,10 @@ async function main() {
       return ui.show(await command('verification.run',{projectId,id,digest:preview.digest,confirm:true}))
     }
     if(option==='replay')return ui.show(await command('task.replay',{id}))
+    if(option==='revoke') {
+      await command('task.local-revoke',{id,projectId})
+      return info(tr('Autorização de retomada revogada.','Resume authorization revoked.'))
+    }
     if(option==='manage' && !await actions.manage(projectId,id))return
   }
   let progress

@@ -1,6 +1,6 @@
 # Engineer Factory
 
-**0.2.0-alpha.4** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). The candidate includes the previous desktop and cross-platform previews. Keep the stable installer until acceptance is complete.
+**0.2.0-alpha.5** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). The candidate includes the previous desktop and cross-platform previews. Keep the stable installer until acceptance is complete.
 
 **0.2.0 alpha** · [Windows and macOS preview](docs/MULTIPLATFORM.md) · The Windows wizard targets WSL 2. The Mac assistant transfers the package to a Linux VM. Both offer Codex and Claude Code setup and manual OpenBot details. The Ubuntu shortcut offers [updates and offline backups](docs/MULTIPLATFORM.md#updates-and-recovery-in-ubuntu). Automatic checks require opt-in. Windows and macOS host acceptance tests remain pending.
 
@@ -217,7 +217,9 @@ Engineer Factory shines most when you treat it as a **parallel engineering contr
 
 ### 4. Compound quality over time
 - **Reuse skills you already have:** Open **Projects → Project options → Skills & flows** to turn existing skills in `.codex/skills/`, `.claude/skills/`, `.agents/skills/`, `.gemini/skills/`, or `skills/` into 1-click activities or reusable multi-step project pipelines.
-- **Track and eliminate rework:** Check **Factory Improvements** (`product.improvements`) periodically to monitor `firstPassHandoffs` and `reworkCauses`, and use **Improve project instructions** (`improvement`) on triaged findings to turn recurring review comments into crisp project rules.
+- **Investigate recurring work.** Open **Factory Improvements** (`product.improvements`) on demand to review `firstPassHandoffs`, `reworkCauses`, repeated stages, plan revisions, automatic holds and budget pauses. The report also flags activities spanning at least an hour or reaching one million counted tokens. Ranked observations include aggregate evidence, a suggested investigation and a validation step.
+- **Compare equivalent workflows.** Check stage calls, counted tokens and elapsed time alongside review coverage. Elapsed time includes waits, groups can overlap and incomplete histories can undercount usage. The [operations guide](docs/OPERATIONS.md#compare-equivalent-synthetic-runs) describes reproducible synthetic comparisons. These signals establish neither cause nor monetary cost.
+- **Keep investigations local.** Suggestions exclude project content, prompts and identifiers. Activity references remain separate for inspection. The report adds no model calls, background polling, external telemetry or source changes. Use **Improve project instructions** (`improvement`) separately for explicitly triaged findings.
 
 ## Context, custom project skills and PR drafts
 

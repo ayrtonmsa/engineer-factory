@@ -1,45 +1,293 @@
 import {activityReplay} from './activity-replay.mjs'
-import {stagePolicy} from './model-policy.mjs'
+import {stagePolicy, stageProvider} from './model-policy.mjs'
 import { taskUsage, budgetStop, stageCalls } from './usage.mjs'
 import { unlinkSync } from 'node:fs'
 import { assert, digest, now, safePath, workspaceDigest } from './files.mjs'
 import { assertProposalPath, buildProposal, proposalDigest } from './proposals.mjs'
-import { documentationImpact, documentationSkill, documentationWritesExpand, isDocumentationScopeHold, proposalPaths, remediationTail } from './documentation.mjs'
+import { documentationImpact, documentationSkill, documentationWritesExpand, findingOwner, isDocumentationScopeHold, omittedDocumentationPaths, proposalPaths, remediationTail } from './documentation.mjs'
 import { validateStageContract } from './stage-contract.mjs'
+import { skillPath } from './skill-paths.mjs'
+import { resolveCatalogSkill } from './custom-activities.mjs'
 
 // Forecast the configured route before triage, using the mandatory findings only.
 export function remediationEstimate(task) {
-  if (task.stage === 'remediate' && task.status === 'awaiting_changes_approval' && task.proposedRemediationPaths) {
-    const tail = remediationTail(task, task.reviewDelta ? [...(task.reviewDelta.paths || []), ...task.proposedRemediationPaths] : [])
-    const stages = [...(task.pendingDocumentationRemediation ? ['remediate'] : []), ...tail]
-    const projectedAttempts = task.attempts + stages.length
-    return {stages, projectedAttempts, additionalAttempts:Math.max(0,projectedAttempts-task.limits.maxAttempts)}
-  }
-  if (task.status !== 'awaiting_findings_decision' || !task.plan || task.target !== 'workspace' ||
-      !['quality','review'].includes(task.stage) || task.remediationRounds >= task.limits.maxRemediationRounds) return null
-  const findings = task.results.at(-1)?.result.findings.filter(item => item.severity === 'required') || []
-  if (!findings.length) return null
-  const docs = findings.some(item => item.remediationSkill === 'repo-openapi-docs')
-  const implementation = findings.some(item => item.remediationSkill !== 'repo-openapi-docs')
-  const docOnly = docs && !implementation && task.documentation && !task.hookRecovery
-  const prefix = ['remediate', ...(docs && implementation ? ['remediate'] : [])]
-  const stages = [...prefix, ...remediationTail({...task, documentationOnlyRemediation:docOnly})]
-  const projectedAttempts = task.attempts + stages.length
-  const estimate = { stages, projectedAttempts, additionalAttempts:Math.max(0,projectedAttempts - task.limits.maxAttempts) }
-  if (implementation && task.documentation && !task.hookRecovery) {
-    const shortest = remediationTail({...task, documentationOnlyRemediation:true})
-    estimate.minimumAttempts = task.attempts + prefix.length + shortest.length
-    estimate.confirmedStages = [...prefix, ...shortest]
-    estimate.conditionalStages = stages.slice(prefix.length, stages.length - shortest.length)
-  }
-  return estimate
+  return remediationForecast(task)?.estimate ?? null
 }
+
+// A pending assessment replaces the documentation suffix independently of
+// preceding correction groups. Only an unchanged baseline retains omissions.
+function forecastSteps(task, stages, offset, {optional = 0, assessing = false, afterChange = false} = {}) {
+  const steps = stages.map((stage,index) => ({stage,stageIndex:offset+index,conditional:index<optional}))
+  const check = assessing ? -1 : stages.indexOf('documentation-check')
+  if (!assessing && check < 0) return steps
+  const after = steps.splice(check+1)
+  const omitted = afterChange ? new Set() : omittedDocumentationPaths(task)
+  for (const [kind,stage] of [['openApi','openapi'],['other','documentation']]) {
+    const topic = task.plan?.documentation?.[kind]
+    const previous = after.find(step => step.stage === stage)
+    if (topic?.status !== 'required' && (!previous || topic?.status === 'not_applicable')) continue
+    if (kind === 'other' && topic?.paths?.length && topic.paths.every(path => omitted.has(path))) continue
+    steps.push({stage,stageIndex:offset+steps.length,conditional:true,reassessed:true})
+  }
+  for (const step of after) {
+    if (['openapi','documentation'].includes(step.stage)) continue
+    steps.push({...step,originalIndex:step.stageIndex,stageIndex:offset+steps.length})
+  }
+  return steps
+}
+
+// Workflows.next changes stages without rewriting customSteps. Resolve each
+// possible suffix at its dispatch indices, including the short reconciliation
+// that bypasses the assessment and retains the original indices.
+function projectionSchedules(task, steps) {
+  const required = steps.filter(step => !step.conditional)
+  if (required.length === steps.length) return [steps]
+  if (!task.customSteps?.length) return [steps,required]
+  const schedules = [steps]
+  for (const {stage} of steps.filter(step => step.reassessed)) {
+    for (const schedule of schedules.slice()) {
+      const index = schedule.findIndex(step => step.reassessed && step.stage === stage)
+      schedules.push(schedule.slice(0,index).concat(schedule.slice(index+1).map(step =>
+        ({...step,stageIndex:step.stageIndex-1}))))
+    }
+  }
+  if (steps.some(step => step.conditional && !step.reassessed)) {
+    schedules.push(required.map(step => ({...step,stageIndex:step.originalIndex ?? step.stageIndex})))
+  }
+  return schedules
+}
+
+function forecastRoute(task, prefix, tail, shortest) {
+  const optional = shortest ? Math.max(0,tail.length-shortest.length) : 0
+  const steps = prefix.map(stage => ({stage,stageIndex:task.stageIndex,conditional:false}))
+    .concat(forecastSteps(task,tail,task.stages.length-tail.length,{optional,afterChange:true}))
+  const stages = steps.map(step => step.stage)
+  const projectedAttempts = task.attempts + stages.length
+  const estimate = {stages, projectedAttempts, additionalAttempts:Math.max(0,projectedAttempts-task.limits.maxAttempts)}
+  if (shortest || steps.some(step => step.conditional)) {
+    estimate.confirmedStages = steps.filter(step => !step.conditional).map(step => step.stage)
+    estimate.minimumAttempts = task.attempts + estimate.confirmedStages.length
+    estimate.conditionalStages = steps.filter(step => step.conditional).map(step => step.stage)
+  }
+  return {estimate,steps}
+}
+
+// Workflows.next restores Quality before choosing the remediation tail. A local
+// lint repair returns directly to its interrupted stage instead.
+function remediationWorkflow(task) {
+  if (!task.continuationReview || task.localLintRepair || task.stages.includes('quality')) return task
+  const review = task.stages.indexOf('review')
+  return review < 0 ? task : {...task, stages:task.stages.toSpliced(review,0,'quality')}
+}
+
+export function pendingRequiredFindings(task) {
+  const disposed = new Set((task.findingDecisions || [])
+    .filter(item => item.baseline === task.baseline && item.decision !== 'remediate')
+    .flatMap(item => item.ids))
+  const pending = (task.results.at(-1)?.result.findings || []).filter(item => !disposed.has(item.id))
+  const roots = new Set(pending.filter(item => item.severity === 'required').map(item => item.rootCauseKey).filter(Boolean))
+  return pending.filter(item => item.severity === 'required' || roots.has(item.rootCauseKey))
+}
+
+export function expectsFindingBatches(task, findings) {
+  if (task.results.at(-1)?.stage === 'validation.failure') return false
+  const {plan,automaticHold,automaticHoldContext:hold} = task
+  if (plan?.approval && ['quality','review'].includes(task.stage)) {
+    if (automaticHold && hold?.kind === 'finding_scope' && hold.digest && hold.message === automaticHold) {
+      // The hold digest belongs to the original mandatory selection, not a later subset.
+      const original = task.results.at(-1)?.result.findings.filter(item => item.severity === 'required') || []
+      if (original.length === findings.length && original.every((item,index) => item.id === findings[index].id)) return true
+    }
+    if (findings.some(item => item.repairPaths?.some(path =>
+      !plan.paths?.includes(path) || plan.documentation?.other?.paths?.includes(path) ||
+      (item.remediationSkill === 'repo-openapi-docs') !== Boolean(plan.documentation?.openApi?.paths?.includes(path))))) return true
+  }
+  // Delegation alone does not select a route. A budget increase leaves the
+  // ordinary decision pending. Started batches are handled by the active route.
+  return false
+}
+
+// External evidence names affected files. Only the approved plan assigns their owners.
+export function externalFailureBatches(task,findings,frozen) {
+  const {approval,digest:recorded,...plan} = task.plan || {}
+  assert(recorded && approval?.digest === recorded && digest(plan) === recorded &&
+    !task.hookRecovery && !task.localLintRepair && !task.findingBatches?.length,
+    'Review the approved plan before recording external repairs.')
+  const omitted = omittedDocumentationPaths(task)
+  const artifacts = new Set((plan.externalArtifacts || []).map(item=>item.path))
+  const implementation = proposalPaths({...task,stage:'remediate',remediationSkill:null})
+    .filter(path=>!artifacts.has(path) && !omitted.has(path))
+  const owners = [['remediate',implementation],['openapi',plan.documentation?.openApi?.paths || []],
+    ['documentation',plan.documentation?.other?.paths || []]]
+  const batches = owners.map(([stage])=>({stage,paths:[],findings:[]}))
+  for (const finding of findings) {
+    const paths = finding.repairPaths?.length ? [...new Set(finding.repairPaths)] : implementation
+    assert(paths.length,'No authorized implementation path for this external failure.')
+    for (const path of paths) {
+      const matches = owners.filter(([,allowed])=>allowed.includes(path))
+      assert(plan.paths.includes(path) && matches.length === 1 && !omitted.has(path) && !artifacts.has(path),
+        'External correction requires an unambiguous approved path outside omissions and generated artifacts.')
+      const batch = batches.find(item=>item.stage === matches[0][0])
+      if (!batch.paths.includes(path)) batch.paths.push(path)
+      if (!batch.findings.includes(finding)) batch.findings.push(finding)
+    }
+  }
+  const selected = batches.filter(batch=>batch.paths.length)
+  assert(selected.length,'No authorized external correction route.')
+  if (frozen) for (const {stage} of selected) {
+    if (stage === 'openapi') documentationSkill(task.project,frozen)
+    else {
+      const skill = task.project.skills?.[stage]
+      if (skill) assert(frozen.files.some(file=>file.path === skillPath(frozen.files,skill)) ||
+        !!resolveCatalogSkill(frozen,skill)?.path,'Required correction skill is missing from the frozen source.')
+    }
+  }
+  return selected
+}
+
+function remediationForecast(task) {
+  task = remediationWorkflow(task)
+  const pending = task.status === 'awaiting_changes_approval'
+  const active = task.stage === 'remediate' || (task.findingBatches?.length && task.findingBatches[0].stage === task.stage)
+  if (active && task.stages?.length && (pending || ['queued','running','blocked','interrupted','failed','awaiting_answers'].includes(task.status))) {
+    // The configured stage index still identifies the interrupted review.
+    const remaining = task.findingBatches?.length ? task.findingBatches.map(batch => batch.stage)
+      : task.pendingDocumentationRemediation ? ['remediate','remediate'] : ['remediate']
+    if (pending || task.status === 'running') remaining.shift()
+    // A later group can still carry the preceding proposal fields until it returns.
+    const proposed = pending ? task.proposedRemediationPaths : null
+    const paths = task.reviewDelta ? [...(task.reviewDelta.paths || []), ...(proposed || [])] : []
+    const unresolved = !proposed || remaining.length > 0
+    const tail = task.localLintRepair ? task.stages.slice(task.stageIndex) : remediationTail(task,unresolved ? [] : paths)
+    const internal = !unresolved && task.proposedInternalCorrection && !task.reviewDelta?.paths?.length && !task.reviewDelta?.proposalIds?.length
+    let shortest = null
+    if (!task.localLintRepair && task.reviewDelta && task.documentation && !task.hookRecovery && (unresolved || internal)) {
+      // Additional paths cannot undo an already known production change.
+      shortest = paths.length ? remediationTail(task,paths,internal) : remediationTail({...task,documentationOnlyRemediation:true})
+    }
+    return forecastRoute(task,remaining,tail,shortest)
+  }
+  if (task.status !== 'awaiting_findings_decision' || !task.plan || task.target !== 'workspace' || !task.stages?.length) return null
+  const findings = pendingRequiredFindings(task)
+  if (!findings.length) return null
+  if (task.results.at(-1)?.stage === 'validation.failure') {
+    try {
+      const groups = externalFailureBatches(task,findings).map(batch=>batch.stage)
+      return forecastRoute(task,groups,remediationTail({...task,documentationOnlyRemediation:false}))
+    } catch { return null }
+  }
+  const review = ['quality','review'].includes(task.stage)
+  const grouped = expectsFindingBatches(task,findings)
+  // Ordinary task.findings and findings.select route by skill, including Markdown
+  // already approved as implementation. Only grouped decisions classify each path.
+  const owners = new Set(findings.flatMap(item => grouped && item.repairPaths?.length
+    ? item.repairPaths.map(path => findingOwner(task.plan,item,path))
+    : [item.remediationSkill === 'repo-openapi-docs' ? 'openapi' : 'remediate']))
+  const prefix = grouped ? ['remediate','openapi','documentation'].filter(stage => owners.has(stage))
+    : Array(owners.size).fill('remediate')
+  // Non-review decisions, including external validation at done, have no review delta.
+  if (!review) return forecastRoute(task,prefix,remediationTail({...task,documentationOnlyRemediation:false}))
+  // Scope approval promotes selected documentation topics before reconciliation.
+  // Forecast that classification without changing the approved paths or decision.
+  if (grouped) {
+    const documentation = {...task.plan.documentation}
+    for (const [stage,kind] of [['openapi','openApi'],['documentation','other']]) {
+      if (owners.has(stage)) documentation[kind] = {...documentation[kind],status:'required'}
+    }
+    task = {...task,plan:{...task.plan,documentation}}
+  }
+  const implementation = owners.has('remediate')
+  const docOnly = !implementation && (grouped || task.documentation) && !task.hookRecovery
+  const tail = remediationTail({...task, documentationOnlyRemediation:docOnly})
+  const shortest = implementation && task.documentation && !task.hookRecovery
+    ? remediationTail({...task, documentationOnlyRemediation:true}) : null
+  return forecastRoute(task,prefix,tail,shortest)
+}
+export function stageProjection(task, usage, used, estimate, correctionSteps = estimate ? remediationForecast(task)?.steps : null) {
+  if (estimate) task = remediationWorkflow(task)
+  const done = ['completed','ready_for_manual_review','incomplete'].includes(task.status) || ['closed','archived'].includes(task.organization?.state)
+  const offset = (task.stageIndex ?? 0) + Number(['awaiting_plan_approval','awaiting_changes_approval','running'].includes(task.status) && !task.lintProposalId)
+  const assessing = task.stage === 'documentation-check' && task.status === 'running' && !task.lintProposalId
+  const afterChange = task.status === 'awaiting_changes_approval' || ['execute','simplify'].includes(task.stage)
+  let steps = done ? [] : correctionSteps ?? forecastSteps(task,(task.stages || []).slice(offset),offset,{assessing,afterChange})
+  const samples = new Map()
+  const seen = new Set()
+  for (const row of usage.stages) {
+    if (!row.usage || row.attemptId && seen.has(row.attemptId)) continue
+    if (row.attemptId) seen.add(row.attemptId)
+    const key = JSON.stringify([row.stage,row.provider])
+    const tokens = row.usage.total - (usage.tokenBasis === 'uncached_output' ? row.usage.cached ?? 0 : 0)
+    const prior = samples.get(key)
+    samples.set(key,{low:Math.min(prior?.low ?? tokens,tokens),high:Math.max(prior?.high ?? tokens,tokens),count:(prior?.count || 0)+1,
+      unknownCache:Boolean(prior?.unknownCache || row.usage.cached === null && row.usage.input)})
+  }
+  const resolve = ({stage,stageIndex,conditional}) => {
+    const provider = stageProvider(task.project,stage,{...task,stageIndex})
+    const sample = samples.get(JSON.stringify([stage,provider]))
+    return {stage,provider,conditional,sample:sample || null}
+  }
+  if (!estimate && task.status === 'awaiting_plan_approval') {
+    const plan = task.plan
+    if (task.target === 'workspace' && plan?.paths?.length &&
+        (!plan.documentation || ['openApi','other'].every(kind => Array.isArray(plan.documentation[kind]?.paths)))) {
+      // Skipped stages retain their slots in the configured sequence.
+      const writable = proposalPaths({...task,stage:'execute'})
+      const generated = new Set((plan.externalArtifacts || []).map(item => item.path))
+      const canSimplify = writable.some(path => !generated.has(path))
+      steps = steps.filter(step => (step.stage !== 'execute' || writable.length > 0) &&
+        (step.stage !== 'simplify' || canSimplify))
+    }
+  }
+  const schedules = projectionSchedules(task,steps).map(schedule => schedule.map(resolve))
+  const rows = schedules[0]
+  const totals = schedules.map(schedule => {
+    const counts = {}
+    let low = 0, high = 0, unknown = 0
+    for (const row of schedule) {
+      counts[row.provider] = (counts[row.provider] || 0) + 1
+      if (!row.sample) unknown++
+      else {
+        low += row.sample.low
+        high += row.sample.high
+      }
+    }
+    return {counts,low,high,unknown}
+  })
+  // Provider maxima can come from different schedules. Never add those maxima
+  // together to estimate attempts or tokens for a single execution.
+  const calls = {}, minimumCalls = {}
+  for (const provider of new Set(totals.flatMap(total => Object.keys(total.counts)))) {
+    const counts = totals.map(total => total.counts[provider] || 0)
+    calls[provider] = Math.max(...counts)
+    const minimum = Math.min(...counts)
+    if (minimum) minimumCalls[provider] = minimum
+  }
+  const low = Math.min(...totals.map(total => total.low))
+  const high = Math.max(...totals.map(total => total.high))
+  const unknownStages = Math.max(...totals.map(total => total.unknown))
+  const attempts = task.attempts || 0
+  const rounds = (task.remediationRounds || 0) + Number(Boolean(estimate) && task.status === 'awaiting_findings_decision')
+  const limits = task.limits
+  const risks = {attempts:attempts+rows.length > limits.maxAttempts,
+    rounds:rounds > limits.maxRemediationRounds,
+    providers:Object.keys(calls).filter(key => limits.maxCallsPerProvider && (used[key] || 0)+calls[key] > limits.maxCallsPerProvider),
+    tokens:usage.budgetTokens+high > limits.tokens}
+  return {rows,calls,minimumCalls,used,minimumAttempts:attempts+rows.filter(row => !row.conditional).length,
+    projectedAttempts:attempts+rows.length,rounds,countedTokens:usage.budgetTokens,
+    tokens:{low,high:unknownStages ? null : high,observedHigh:high,unknownStages,
+      uncertain:Boolean(unknownStages || usage.unattributed || usage.unknownCacheInput || schedules.some(schedule => schedule.some(row => row.sample?.unknownCache || row.sample?.count < 2)))},
+    risks,warning:Boolean(risks.attempts || risks.rounds || risks.providers.length || risks.tokens)}
+}
+
 export function budgetView(task, events = []) {
   const usage = taskUsage(task, events)
   const stopReason = budgetStop(task,events)
-  const calls = task.limits.maxCallsPerProvider ? {callsByProvider:stageCalls(events),blockedProvider:task.budgetProvider} : {}
-  return { usage, ...calls, limits: task.limits, tokens: usage.total, attempts: task.attempts,
-    exhausted: Boolean(stopReason), stopReason, tokenPolicy: usage.tokenPolicy, remediationEstimate:remediationEstimate(task),
+  const used = stageCalls(events)
+  const calls = task.limits.maxCallsPerProvider ? {callsByProvider:used,blockedProvider:task.budgetProvider} : {}
+  const {estimate = null, steps = null} = remediationForecast(task) ?? {}
+  const projection = stageProjection(task,usage,used,estimate,steps)
+  return { usage, ...calls, limits: task.limits, tokens: usage.total, attempts: task.attempts, projection,
+    exhausted: Boolean(stopReason), stopReason, tokenPolicy: usage.tokenPolicy, remediationEstimate:estimate,
     digest: digest([task.id, task.status, task.stage, task.limits, task.tokens, task.attempts, task.runtime, usage, calls]) }
 }
 function increasedLimits(task, input) {

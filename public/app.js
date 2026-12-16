@@ -242,6 +242,13 @@ const EN_MAP = {
   'Confirmar promoção':'Confirm promotion',
   'Retomar início da atividade':'Resume starting the activity',
   'Revisão local opcional':'Optional local revision',
+  'Solicitar ajustes':'Request changes',
+  'Revisar escopo da correção':'Review correction scope',
+  'Revisar escopo dos ajustes obrigatórios':'Review required correction scope',
+  'Arquivos acrescentados':'Added files',
+  'Motivo da decisão':'Decision reason',
+  'Aprovar escopo e corrigir':'Approve scope and correct',
+  'Como deseja tratar os apontamentos?':'How should the findings be handled?',
   'Decisão de base registrada':'Recorded base decision',
   'O operador aprova o plano pelo digest exibido.':'The operator approves the plan using its displayed digest.',
   'O agente pode aprovar propostas limitadas aos caminhos do plano aprovado.':'The agent can approve proposals limited to the approved plan paths.',
@@ -315,6 +322,32 @@ function syncChromeLocale() {
   })
 }
 function fmtLocale() { return locale === 'en' ? 'en-US' : 'pt-BR' }
+let localeWrite = null, localeRevision = 0, localeUnconfirmed = false
+function persistLocale(wanted) {
+  if (localeWrite?.locale === wanted) return localeWrite.ready
+  if (!localeWrite && !localeUnconfirmed && (!data?.settings || !Object.hasOwn(data.settings,'locale') || data.settings.locale === wanted)) return Promise.resolve(true)
+  const previous = localeWrite?.ready
+  const write = {locale:wanted}
+  localeWrite = write
+  localeRevision++
+  write.ready = Promise.resolve(previous).then(async()=>{
+    try {
+      // A lost response can follow a successful server-side write.
+      localeUnconfirmed = true
+      const saved = await api('factory.locale',{locale:wanted})
+      if (saved.locale !== wanted) return false
+      localeUnconfirmed = false
+      if (data?.settings) data.settings.locale = wanted
+      return true
+    } catch {
+      return false
+    } finally {
+      localeRevision++
+      if (localeWrite === write) localeWrite = null
+    }
+  })
+  return write.ready
+}
 function setLocale(next) {
   locale = next === 'en' ? 'en' : 'pt-BR'
   localStorage.setItem(LOCALE_KEY, locale)
@@ -328,11 +361,8 @@ function setLocale(next) {
     content.querySelectorAll('[data-review-gate]').forEach(cell => cell.redraw())
   }
   if (data) {
+    void persistLocale(locale)
     renderAttention(); renderPage({preserveDialog:Boolean(panel || mergePanel)})
-    if (data.settings && Object.hasOwn(data.settings, 'locale') && data.settings.locale !== locale) {
-      data.settings.locale = locale
-      api('factory.locale', { locale }).catch(() => {})
-    }
   }
 }
 let viewGeneration = 0, modalGeneration = 0, overviewGeneration = 0, pendingActions = 0, polling = false
@@ -376,7 +406,7 @@ function showError(error) {
 async function guard(action) { const page=viewGeneration,modal=modalGeneration;try { await action() } catch(error) { if(!(error instanceof ObsoleteResponse)&&page===viewGeneration&&modal===modalGeneration)showError(error) } }
 function advanced(parent,title='Opções avançadas') { const node=el('details');append(node,el('summary',title));parent.append(node);return node }
 function choices(parent,label,items,values=[]) { const box=el('fieldset');box.append(el('legend',label));for(const item of items){const node=el('input');node.type='checkbox';node.value=item.id;node.checked=values.includes(item.id);append(box,append(el('label',item.label),node))}if(!items.length)box.append(el('p','Nenhum item disponível.','muted'));parent.append(box);return ()=>[...box.querySelectorAll('input:checked')].map(node=>node.value) }
-async function api(command,input={}) { const page=viewGeneration,generation=modalGeneration;const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-Engineer-Token':token},body:JSON.stringify({command,input})}); const value=await response.json(); if(command!=='activity.wait'&&(page!==viewGeneration||generation!==modalGeneration))throw new ObsoleteResponse(); if(!response.ok)throw new Error(value.error); return value }
+async function api(command,input={}) { const page=viewGeneration,generation=modalGeneration;const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-Engineer-Token':token},body:JSON.stringify({command,input})}); const value=await response.json(); if(!['activity.wait','factory.locale'].includes(command)&&(page!==viewGeneration||generation!==modalGeneration))throw new ObsoleteResponse(); if(!response.ok)throw new Error(value.error); return value }
 function field(parent,label,name,value='',type='text') { const node=el(type==='textarea'?'textarea':'input'); node.name=name; node.value=value; if(type!=='textarea')node.type=type; const wrapper=el('label',label); append(wrapper,node); parent.append(wrapper); return node }
 function select(parent,label,options,value='') { const wrapper=el('label',label),node=el('select'); options.forEach(item=>{const option=el('option',item.label);option.value=item.id;node.append(option)});node.value=value||options[0]?.id||'';append(wrapper,node);parent.append(wrapper);return node }
 function modal(title,renderTitle=el) { clearNotice();content.onpaste=null;modalGeneration++; delete dialog.dataset.taskId;delete dialog.dataset.dirty; content.replaceChildren(renderTitle('h2',title)); if(!dialog.open)dialog.showModal();return content }
@@ -385,9 +415,10 @@ function artifactGuidance(status){return {awaiting_artifacts:'Gere o artefato pe
 function project(id=selected) { const value=data.projects.find(item=>item.id===id);if(!value)throw new Error('Selecione ou cadastre um projeto.');return value }
 function code(parent,title,value,render=el) { const details=el('details');append(details,render('summary',title),render('pre',typeof value==='string'?value:JSON.stringify(value,null,2)));parent.append(details) }
 async function refresh(render=true,fresh=false,{preserveDialog=false}={}) {
-  const generation=++overviewGeneration
+  const generation=++overviewGeneration, preference=localeRevision
   const latest=await api('overview',{view:'dashboard',fresh})
   if(generation!==overviewGeneration)return
+  if(preference!==localeRevision && data?.settings?.locale && latest.settings)latest.settings.locale=data.settings.locale
   data=latest
   if(!localStorage.getItem(LOCALE_KEY)&&data.settings?.locale){locale=data.settings.locale==='en'?'en':'pt-BR';syncChromeLocale()}
   const picker=$('#project')
@@ -2740,7 +2771,67 @@ function renderAnswerForm(parent,task){
     await api('task.answer',{id:task.id,text:fields.map(item=>item.question+'\n'+item.input.value.trim()).join('\n\n')});await inspect(task.id)
   }))
 }
-function renderPlanDecision(parent,task){
+function renderProjection(parent,task,projection,checkboxes=[]){
+  if(!projection?.rows)return
+  const panel=el('section',undefined,'callout')
+  panel.dataset.stageProjection=''
+  parent.append(panel)
+  const copy=validationCopy
+  const update=()=>{
+    panel.replaceChildren()
+    const selected=new Set(checkboxes.filter(input=>input.checked).map(input=>input.value))
+    const available=new Set(checkboxes.map(input=>input.value))
+    const includesStage=stage=>!available.has(stage)||selected.has(stage)
+    const rows=projection.rows.filter(row=>includesStage(row.stage) &&
+      (!['documentation','openapi'].includes(row.stage) || includesStage('documentation-check')))
+    const limits=task.limits||{}
+    const calls=new Map()
+    let low=0,high=0,unknown=0
+    for(const row of rows){
+      const count=calls.get(row.provider)||[0,0]
+      if(!row.conditional)count[0]++
+      count[1]++
+      calls.set(row.provider,count)
+      if(!row.sample)unknown++
+      else {if(!row.conditional)low+=row.sample.low;high+=row.sample.high}
+    }
+    // The server also accounts for provider changes after documentation
+    // resequencing. Keep the local calculation for unsaved stage exclusions.
+    if(rows.length===projection.rows.length && projection.calls && projection.minimumCalls){
+      calls.clear()
+      for(const [provider,max] of Object.entries(projection.calls))calls.set(provider,[projection.minimumCalls[provider]||0,max])
+      if(projection.tokens){
+        low=projection.tokens.low
+        high=projection.tokens.observedHigh
+        unknown=projection.tokens.unknownStages
+      }
+    }
+    const range=(a,b)=>a===b?String(a):a+'–'+b
+    const minimum=(task.attempts||0)+rows.filter(row=>!row.conditional).length
+    const maximum=(task.attempts||0)+rows.length
+    const risks=[]
+    if(maximum>limits.maxAttempts)risks.push(copy('tentativas','attempts'))
+    if(projection.rounds>limits.maxRemediationRounds)risks.push(copy('rodadas','rounds'))
+    if(projection.countedTokens+high>limits.tokens)risks.push('tokens')
+    const providers=[...calls].map(([provider,[min,max]])=>{
+      const used=projection.used?.[provider]||0
+      const cap=limits.maxCallsPerProvider
+      if(cap&&used+max>cap)risks.push(provider)
+      return provider+' '+range(min,max)+(cap?' ('+used+'/'+cap+' '+copy('usadas','used')+')':'')
+    })
+    append(panel,el('strong',copy('Previsão até a revisão humana','Projection to human review')),
+      el('p',copy('Etapas restantes','Remaining stages')+' · '+(rows.map(row=>tr(stageLabel(row.stage,task))+(row.conditional?' *':'')).join(' → ')||'—')),
+      el('p',copy('Chamadas previstas','Projected calls')+' · '+(providers.join(' · ')||'0')),
+      el('p',copy('Tentativas acumuladas','Cumulative attempts')+' '+range(minimum,maximum)+' / '+(limits.maxAttempts??'—')+' · '+copy('Rodadas','Rounds')+' '+projection.rounds+' / '+(limits.maxRemediationRounds??'—')),
+      el('p',copy('Tokens contabilizados','Counted tokens')+' '+projection.countedTokens+' / '+(limits.tokens??'—')+' · '+copy('Adicionais','Additional')+' '+(unknown?copy('desconhecidos','unknown')+' ('+unknown+' '+copy('etapas sem amostra','stages without samples')+')':range(low,high))))
+    if(risks.length)panel.append(el('p',copy('Risco de limite insuficiente','Risk of insufficient limits')+' · '+risks.join(', '),'stop-reason'))
+    panel.append(el('small',copy('* Etapas condicionais. Uma chamada por etapa. O histórico pode ser insuficiente. Novas correções, tentativas e mudanças de rota podem aumentar o consumo.','* Conditional stages. One call per stage. Historical data may be insufficient. Further corrections, retries and route changes can increase usage.')))
+  }
+  for(const input of checkboxes)input.addEventListener('change',update)
+  update()
+}
+
+function renderPlanDecision(parent,task,projection,operatorDigest){
   const plan=task.plan
   if(plan.summary)parent.append(el('p',plan.summary,'message'))
   for(const [key,title] of [['acceptanceCriteria','O que será entregue'],['risks','Riscos'],['exclusions','Fora do escopo']]){
@@ -2779,11 +2870,23 @@ function renderPlanDecision(parent,task){
     }
     parent.append(box)
   }
-  if(task.requestedConduct && task.requestedConduct!=='manual'){
+  const revised=task.planRevisions?.some(revision=>revision.plan?.approval)
+  if(revised){
+    const mode=task.autoConduct && task.delegateProposals ? connectionText('Automática','Automatic')
+      : task.assistedConduct && task.delegateProposals ? connectionText('Assistida','Assisted') : connectionText('Manual','Manual')
+    const enabled=value=>value?connectionText('sim','yes'):connectionText('não','no')
+    parent.append(el('p',[
+      connectionText('Condução vigente','Current conduct')+' · '+mode,
+      connectionText('Propostas delegadas','Delegated proposals')+' · '+enabled(task.delegateProposals),
+      connectionText('Correções automáticas do ESLint','Automatic ESLint fixes')+' · '+enabled(task.delegateLintFixes),
+      connectionText('A aprovação mantém estas permissões até a revisão humana.','Approval preserves these permissions through human review.'),
+    ].join(' — '),'callout'))
+  }else if(task.requestedConduct && task.requestedConduct!=='manual'){
     parent.append(el('p',task.requestedConduct==='automatic'
       ? connectionText('A aprovação permite aplicar propostas, lint e correções obrigatórias no plano até a revisão humana.','Approval allows proposals, lint and mandatory fixes in the plan through human review.')
       : connectionText('A aprovação permite aplicar propostas e lint no plano. Você decide os achados.','Approval allows in-plan proposals and lint. You decide findings.'),'callout'))
   }
+  renderProjection(parent,task,projection,stageCheckboxes)
   const note=field(parent,'Observação da aprovação','planApprovalNote','Aprovo o plano exibido.','textarea')
   parent.append(button('Aprovar este plano',async()=>{
     if(!note.value.trim())invalid('Registre sua decisão.',note)
@@ -2793,7 +2896,14 @@ function renderPlanDecision(parent,task){
       if(!selectedStages.length)invalid('Selecione ao menos uma etapa de verificação após a implementação.',stageCheckboxes[0])
       stagePayload={selectedStages,lintBeforeReview:Boolean(lintCheck?.checked),...(testCheck?{testBeforeReview:Boolean(testCheck.checked)}:{})}
     }
-    await api('task.approve-plan',{id:task.id,digest:plan.digest,note:note.value,...(task.requestedConduct && {conduct:task.requestedConduct}),...stagePayload})
+    const input={id:task.id,digest:plan.digest,note:note.value,...(!revised && task.requestedConduct && {conduct:task.requestedConduct}),...stagePayload}
+    if(revised && operatorDigest){
+      const current=await api('task.inspect',{id:task.id})
+      if(current.operatorDigest!==operatorDigest || current.instructions?.changed){
+        invalid(connectionText('A atividade ou as instruções mudaram. Reabra o plano antes de aprovar.','The activity or instructions changed. Reopen the plan before approving.'))
+      }
+    }
+    await api('task.approve-plan',input)
     await inspect(task.id)
   }))
 }
@@ -2896,8 +3006,20 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
       await api('task.delegation',{id:task.id,planDigest:task.plan.digest,enabled:Boolean(task.delegateProposals),autoConduct:Boolean(task.autoConduct),lintFixes:!task.delegateLintFixes});await inspect(task.id)
     }))
   }
-  if(result.budget?.remediationEstimate && task.status==='awaiting_changes_approval')
-    next.append(el('p','Após aplicar a correção, previsão de '+result.budget.remediationEstimate.projectedAttempts+' execuções acumuladas.'))
+  const projection=result.budget?.projection
+  const finished=['completed','ready_for_manual_review','incomplete'].includes(task.status)||['closed','archived'].includes(task.organization?.state)
+  const currentStage=stageLabel(task.stage,task)
+  const observed=task.results?.length||0
+  next.append(el('p',validationCopy('Etapa atual','Current stage')+' · '+tr(currentStage||'—')+' · '+validationCopy('Resultados registrados','Recorded results')+' '+observed+' · '+validationCopy('Tentativas','Attempts')+' '+(task.attempts??'—'),'muted'))
+  if(!finished && result.budget?.stopReason)next.append(el('p',validationCopy('Limite atingido. Confira o orçamento antes de retomar.','Limit reached. Review the budget before resuming.'),'stop-reason'))
+  if(!finished && task.automaticHold)next.append(el('p',validationCopy('Condução pausada. Confira a decisão pendente.','Automatic conduct paused. Review the pending decision.'),'stop-reason'))
+  if(!finished && ['awaiting_changes_approval','awaiting_findings_decision'].includes(task.status)){
+    renderProjection(next,task,projection)
+    const projectedAttempts=result.budget?.remediationEstimate?.projectedAttempts
+    if(task.status==='awaiting_changes_approval' && !projection && Number.isSafeInteger(projectedAttempts))
+      next.append(el('p',validationCopy('Tentativas acumuladas previstas','Projected cumulative attempts')+' '+projectedAttempts))
+  }
+  else if(!finished && task.status!=='awaiting_plan_approval' && projection?.rows.length)next.append(el('p',validationCopy('Trabalho restante','Remaining work')+' · '+projection.rows.map(row=>tr(stageLabel(row.stage,task))).join(' → ')))
   if(task.profile==='backlog-triage' && task.results.at(-1)?.result.cards){
     const statuses={covered:'Candidato a encerramento',partial:'Parcial',pending:'Pendente',unclear:'Inconclusivo'}
     const efforts={easy:'Fácil',normal:'Normal',hard:'Difícil',unknown:'A esclarecer',none:'Sem trabalho restante'}
@@ -3079,6 +3201,7 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
   if(['running','queued'].includes(task.status))actions.append(button('Interromper',async()=>{await api('task.stop',{id:key});await inspect(key)},'danger'))
   options.append(button('Atualizar',()=>inspect(key),'quiet'));options.append(button('Anexar evidência',()=>evidenceForm(task),'quiet'));code(history,'Evidências de validação',task.validationEvidence||[]);const currentProgress=progressFromInspection(result)
   if(task.progress===undefined&&currentProgress)previousServerProgress.set(key,{key:previousServerProgressKey(task),progress:currentProgress})
+  else previousServerProgress.delete(key)
   const live=el('p',progressText(task,currentProgress),'muted');live.id='live-task-progress';next.append(live)
   options.append(button('Criar continuação',()=>taskForm({title:task.title+' · continuação',goal:task.goal+'\n\nContinuar a atividade '+task.id,profile:task.profile,workspaceId:task.workspaceId,parentTask:task}),'quiet'))
   if(task.dependencies.length&&['draft','blocked','interrupted'].includes(task.status))actions.append(button('Registrar integração',async()=>{const note=window.prompt('Descreva a revisão e como as mudanças predecessoras foram integradas neste clone:');if(note){await api('task.integrate',{id:key,note});await inspect(key)}},'quiet'))
@@ -3091,25 +3214,44 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
       code(next,'Classificação consultiva',advisory)
     },'quiet'))
   }
-  if(task.plan){code(history,'Plano e arquivos autorizados',task.plan);if(task.status==='awaiting_plan_approval')renderPlanDecision(next,task)}
+  if(task.plan){code(history,'Plano e arquivos autorizados',task.plan);if(task.status==='awaiting_plan_approval')renderPlanDecision(next,task,projection,result.operatorDigest)}
   if(task.status==='awaiting_findings_decision'){
     if(task.limits && task.remediationRounds >= task.limits.maxRemediationRounds && task.profile!=='hotfix' && task.limits.maxRemediationRounds<5)next.append(button('Rever limite de correções',()=>budgetForm(task),'quiet'))
     const estimate = result.budget?.remediationEstimate
-    if (estimate?.minimumAttempts) next.append(el('p','Previsão de '+estimate.minimumAttempts+' a '+estimate.projectedAttempts+' etapas acumuladas. Dependem do diff: '+estimate.conditionalStages.map(s=>stageLabels[s]||s).join(', ')))
+    if (!projection && estimate?.minimumAttempts) next.append(el('p',validationCopy('Etapas acumuladas previstas','Projected cumulative stages')+' '+estimate.minimumAttempts+'–'+estimate.projectedAttempts+' · '+estimate.conditionalStages.map(s=>tr(stageLabel(s,task))).join(', ')))
     if (estimate?.additionalAttempts) next.append(el('p',`Corrigir os apontamentos obrigatórios e repetir as etapas configuradas projeta ${estimate.projectedAttempts} execuções. O limite atual é ${task.limits.maxAttempts}.`,'callout'),button('Rever limite de etapas',()=>budgetForm(task),'quiet'))
     const note=field(next,'Como deseja tratar os apontamentos?','findingNote','','textarea')
-    const decide=async decision=>{if(decision==='remediate' && needsFindingScope(task,findings))return findingScopeForm(task,findings,note.value);if(!note.value.trim())invalid('Explique sua decisão.',note);await api('task.findings',{id:task.id,decision,note:note.value});await inspect(task.id)}
-    const findings=task.results.at(-1)?.result.findings||[]
+    const findings=pendingFindings(task)
+    const decide=async decision=>{
+      if(decision==='remediate' && needsFindingScope(task,findings))return findingScopeForm(task,findings,note.value)
+      if(!note.value.trim())invalid('Explique sua decisão.',note)
+      return submitFindingDecision(result,findings,decision,note.value,true)
+    }
+    const required=findings.filter(item=>item.severity==='required')
+    if(required.length<findings.length && findingScopeHold(task,required)){
+      next.append(button('Revisar escopo dos ajustes obrigatórios',()=>findingScopeForm(task,required,note.value)))
+    }
     const specialized=findings.some(item=>item.remediationSkill==='repo-openapi-docs')
     if (specialized && findings.some(item => item.remediationSkill !== 'repo-openapi-docs')) {
       next.append(button('Corrigir implementação e documentação', async () => {
         if (!note.value.trim()) invalid('Explique sua decisão.', note)
         if(needsFindingScope(task,findings))return findingScopeForm(task,findings,note.value)
-        await api('findings.select', {taskId: task.id, ids: findings.map(item => item.id), decision: 'remediate', note: note.value})
-        await inspect(task.id)
+        await submitFindingDecision(result,findings,'remediate',note.value)
       }))
     }
-    if(specialized){for(const [skill,label] of [['repo-execute','Corrigir implementação'],['repo-openapi-docs','Corrigir documentação OpenAPI']]){const selected=findings.filter(item=>(item.remediationSkill||'repo-execute')===skill);if(selected.length)next.append(button(label,async()=>{if(!note.value.trim())invalid('Explique sua decisão.',note);if(needsFindingScope(task,selected))return findingScopeForm(task,selected,note.value);await api('findings.select',{taskId:task.id,ids:selected.map(item=>item.id),decision:'remediate',note:note.value});await inspect(task.id)}))}next.append(button('Aceitar com justificativa',()=>decide('accept'),'quiet'))}
+    if(specialized){
+      for(const [skill,label] of [['repo-execute','Corrigir implementação'],['repo-openapi-docs','Corrigir documentação OpenAPI']]){
+        const selected=findings.filter(item=>(item.remediationSkill||'repo-execute')===skill)
+        const roots=new Set(selected.map(item=>item.rootCauseKey||item.id))
+        if(!selected.length || findings.some(item=>roots.has(item.rootCauseKey||item.id) && !selected.includes(item)))continue
+        next.append(button(label,async()=>{
+          if(!note.value.trim())invalid('Explique sua decisão.',note)
+          if(needsFindingScope(task,selected))return findingScopeForm(task,selected,note.value)
+          await submitFindingDecision(result,selected,'remediate',note.value)
+        }))
+      }
+      next.append(button('Aceitar com justificativa',()=>decide('accept'),'quiet'))
+    }
     else next.append(button('Solicitar ajustes',()=>decide('remediate')),button('Aceitar com justificativa',()=>decide('accept'),'quiet'))
   }
   task.results.forEach((record,index)=>{const section=el('section',undefined,'section');section.dataset.resultStage=record.stage;append(section,el('h3',stageLabel(record.stage,task)),el('p',record.result.summary,'message'));(result.reviewReport&&['quality','review'].includes(record.stage)?[]:record.result.findings).forEach(finding=>{const card=el('div',undefined,'card');append(card,el('strong',finding.title),badge(finding.severity));renderFindingDetails(card,finding);code(card,'Evidências',finding.evidence);card.append(button('Registrar feedback',()=>feedbackForm({origin:'automatic',text:finding.title+'\n'+finding.recommendation,evidence:finding.evidence.join('\n')}),'quiet'));section.append(card)});for(const [key,label] of [['planDetails','Plano: critérios, passos e riscos'],['answerDetails','Resposta: evidências e incertezas'],['deliveryDetails','Entrega: realizado, desvios e pendências'],['reviewAssessment','Gates e cobertura da revisão']])if(record.result[key])code(section,label,record.result[key]);if(record.result.questions?.length)code(section,'Perguntas e esclarecimentos',record.result.questions);if(record.result.understanding){if(record.baseline!==task.baseline)append(section,el('p','Explicação histórica: o conteúdo mudou depois desta etapa.','muted'));const titles={objective:'Objetivo e comportamento',changes:'Onde mudou',decisions:'Por que foi feito assim',flow:'Como funciona',troubleshooting:'Como investigar problemas',validation:'Evidências e pendências',risks:'Riscos e limites',questions:'Perguntas para manutenção'};for(const [key,title] of Object.entries(titles))append(section,el('h4',title),el('p',record.result.understanding[key],'message'));code(section,'Fontes consultadas',record.result.paths)}if(record.result.pullRequest)code(section,'Rascunho de PR',record.result.pullRequest);if(record.result.documentation)code(section,'Impacto documental',record.result.documentation);if(record.result.validationGaps?.length)code(section,'Evidências pendentes',record.result.validationGaps);(index===task.results.length-1&&(!result.reviewReport||!['quality','review'].includes(record.stage))?latest:history).append(section)})
@@ -3281,31 +3423,46 @@ function editProposal(proposal) {
 }
 
 function improvementsPage(){
-  append(view,el('p','Onde o Engineer Factory encontra dificuldades e o que melhorar no seu processo. A análise considera as atividades de todos os projetos.','muted'))
+  const copy=validationCopy
+  append(view,el('p',copy('Onde o Engineer Factory encontra dificuldades e o que melhorar no seu processo. A análise considera as atividades de todos os projetos.','Investigate local workflow difficulties and improvements across all projects.'),'muted'))
   const holder=el('div',undefined,'section');view.append(holder)
-  const generation=viewGeneration
+  const generation=viewGeneration, requestedLocale=locale
+  const current=()=>generation===viewGeneration && requestedLocale===locale && location.hash==='#improvements' && holder.isConnected
   guard(async()=>{
-    const report=await api('product.improvements')
-    if(generation!==viewGeneration)return
-    append(holder,el('p',`${report.affectedActivities} de ${report.totalActivities} atividades com sinais para investigar · ${report.activitiesWithHistory} com histórico disponível.`))
-    if(report.delivery?.handoffs || Object.keys(report.delivery?.operations || {}).length){
-      const metrics=advanced(holder,'Retrabalho e custo das entregas')
-      metrics.append(el('p',report.delivery.firstPassHandoffs+' de '+report.delivery.handoffs+' atividades chegaram à primeira revisão humana sem retrabalho registrado.'))
-      code(metrics,'Ocorrências por motivo',report.delivery.reworkCauses)
-      code(metrics,'Execuções e tempo total por operação (ms)',report.delivery.operations)
+    const ready=await persistLocale(requestedLocale)
+    if(!current())return
+    if(!ready){
+      holder.append(el('p',copy('Não foi possível salvar o idioma. Use Atualizar para tentar novamente.','Could not save the language. Use Refresh to try again.'),'error'))
+      return
     }
-    if(!report.observations.length)append(holder,el('h2','Nenhum sinal recorrente identificado'),el('p','O histórico disponível ainda não aponta oportunidades pelas regras analisadas. Isso não comprova ausência de problemas.','muted'))
+    const report=await api('product.improvements')
+    if(!current())return
+    append(holder,el('p',copy(`${report.affectedActivities} de ${report.totalActivities} atividades com sinais para investigar · ${report.activitiesWithHistory} com histórico disponível.`,`${report.affectedActivities} of ${report.totalActivities} activities with signals to investigate · ${report.activitiesWithHistory} with history.`)))
+    const activities=new Map(data.tasks.map(task=>[task.id,task]))
+    if(report.delivery?.handoffs || Object.keys(report.delivery?.operations || {}).length){
+      const metrics=advanced(holder,copy('Retrabalho e custo das entregas','Delivery rework and effort'))
+      metrics.append(el('p',report.delivery.firstPassHandoffs+copy(' de ',' of ')+report.delivery.handoffs+copy(' atividades chegaram à primeira revisão humana sem retrabalho registrado.',' activities reached human review without recorded rework.')))
+      code(metrics,copy('Ocorrências por motivo','Occurrences by reason'),report.delivery.reworkCauses)
+      code(metrics,copy('Execuções e tempo total por operação (ms)','Runs and total time by operation (ms)'),report.delivery.operations)
+    }
+    if(!report.observations.length)append(holder,el('h2',copy('Nenhum sinal recorrente identificado','No recurring signal identified')),el('p',copy('O histórico disponível ainda não aponta oportunidades pelas regras analisadas. Isso não comprova ausência de problemas.','The available history shows no matching signals. Problems may still exist.'),'muted'))
     for(const item of report.observations){
       const card=el('article',undefined,'card section')
-      append(card,el('h2',item.title),el('p',`${item.affectedActivities} atividades · ${item.occurrences} ocorrências`),el('h3','Melhoria sugerida'),el('p',item.suggestion),el('h3','Como verificar'),el('p',item.validation))
-      const evidence=advanced(card,'Ver atividades relacionadas')
+      append(card,el('h2',item.title),el('p',item.affectedActivities+copy(' atividades · ',' activities · ')+item.occurrences+copy(' ocorrências',' occurrences')))
+      if(item.evidence){
+        const {calls,elapsedSeconds,timedActivities,countedTokens,measuredActivities}=item.evidence
+        const unknown=copy('desconhecido','unknown')
+        card.append(el('p',copy('Reservas registradas','Recorded reservations')+' '+calls+' · '+copy('Tempo observado','Elapsed time')+' '+(timedActivities?elapsedSeconds+' s ('+timedActivities+'/'+item.affectedActivities+')':unknown)+' · '+copy('Tokens contabilizados','Counted tokens')+' '+(measuredActivities?countedTokens.toLocaleString(fmtLocale())+' ('+measuredActivities+'/'+item.affectedActivities+')':unknown),'muted'))
+      }
+      append(card,el('h3',copy('Melhoria sugerida','Suggested improvement')),el('p',item.suggestion),el('h3',copy('Como verificar','How to validate')),el('p',item.validation))
+      const evidence=advanced(card,copy('Ver atividades relacionadas','View related activities'))
       for(const reference of item.activities){
-        const task=data.tasks.find(task=>task.id===reference.taskId)
+        const task=activities.get(reference.taskId)
         if(task)evidence.append(button(task.title+' · '+reference.occurrences,()=>inspect(task.id),'quiet'))
       }
       holder.append(card)
     }
-    append(holder,el('p',report.limitation,'muted'),el('p','As sugestões não alteram arquivos nem iniciam atividades automaticamente. Use Atualizar para analisar novamente o histórico local.','muted'))
+    append(holder,el('p',report.limitation,'muted'),el('p',copy('As sugestões não alteram arquivos nem iniciam atividades automaticamente. Use Atualizar para analisar novamente o histórico local.','Suggestions do not change files or start activities. Refresh to analyze local history again.'),'muted'))
   })
 }
 
@@ -3670,7 +3827,15 @@ dialog.addEventListener('close',()=>{clearNotice();modalGeneration++;delete dial
 document.querySelectorAll('.locale-switch button[data-locale]').forEach(btn=>{btn.onclick=()=>setLocale(btn.dataset.locale)})
 syncChromeLocale()
 $('#project').onchange=()=>{selectProject($('#project').value);renderPage()}
-$('#refresh').onclick=()=>guard(()=>refresh(true,true))
+let improvementsRefresh = 0
+$('#refresh').onclick=()=>guard(async()=>{
+  if(location.hash!=='#improvements')return refresh(true,true)
+  // A monitor read may supersede the overview without cancelling the user's
+  // request for a report. Navigation and newer explicit requests still win.
+  const request=++improvementsRefresh, page=viewGeneration
+  await refresh(false,true)
+  if(request===improvementsRefresh && page===viewGeneration && location.hash==='#improvements')renderPage()
+})
 window.onhashchange=()=>guard(async()=>{resetActivityFilters();await refresh(false);renderPage()})
 await guard(async()=>{const response=await fetch('/api/session');token=(await response.json()).token;await refresh()
   const params=new URLSearchParams(location.search), requested=params.get('activity')
@@ -3716,19 +3881,21 @@ async function pollActivities(){
         }else{await inspect(key,{background:true});return}
       }
       const live=$('#live-task-progress')
-      if(live&&progress.progress!==undefined)live.textContent=progressText(progress,progress.progress)
-      else if(live&&progress.status==='running'){
-        const current=previousServerProgress.get(key)?.progress
-        const event=progress.lastEvent
-        if(current&&event?.type==='model'&&event.data.type==='activity'&&['command_execution','mcp_tool_call','web_search'].includes(event.data.itemType)){
-          current.lastAction={kind:event.data.itemType,at:event.at,phase:'started'}
-        }
-        if(current)live.textContent=progressText(progress,current)
+      if(live){
+        let current=progress.progress
+        if(current===undefined){
+          current=previousServerProgress.get(key)?.progress
+          const event=progress.lastEvent
+          if(progress.status==='running'&&current&&event?.type==='model'&&event.data.type==='activity'&&['command_execution','mcp_tool_call','web_search'].includes(event.data.itemType)){
+            current.lastAction={kind:event.data.itemType,at:event.at,phase:'started'}
+          }
+        }else previousServerProgress.delete(key)
+        live.textContent=tr(progressText(progress,current))
       }
       return
     }
     if(location.hash==='#tasks'){await loadPreviousServerProgress();updateActivityCards();return}
-    if($('#production-floor'))return
+    if(location.hash==='#improvements'||$('#production-floor'))return
     const active=data?.tasks.some(task=>['running','queued'].includes(task.status))
     const canRefresh=!view.querySelector('input,textarea,select') && !view.contains(document.activeElement)
     if(active&&canRefresh)renderPage()
@@ -3853,8 +4020,13 @@ function lifecycleActions(body,task,result,next=body){
     }group.append(card)
   }
   if(task.status==='awaiting_findings_decision'){
-    const triage=advanced(group,'Decidir apontamentos individualmente');const findings=task.results.at(-1)?.result.findings||[];const clusters=[...new Set(findings.map(item=>item.rootCauseKey||item.id))].map(key=>({id:key,label:findings.filter(item=>(item.rootCauseKey||item.id)===key).map(item=>item.title).join(' / ')}));const selectClusters=choices(triage,'Causas e apontamentos selecionados',clusters,[]);const selected=()=>findings.filter(item=>selectClusters().includes(item.rootCauseKey||item.id)).map(item=>item.id);const decision=select(triage,'Decisão sobre selecionados',[{id:'remediate',label:'Corrigir'},{id:'accept',label:'Aceitar com ressalva'},{id:'false_positive',label:'Falso positivo'},{id:'out_of_scope',label:'Fora do escopo'}]);const note=field(triage,'Justificativa da triagem','triage','','textarea')
-    triage.append(button('Aplicar decisão aos selecionados',async()=>{const items=findings.filter(item=>selected().includes(item.id));if(decision.value==='remediate'&&needsFindingScope(task,items))return findingScopeForm(task,items,note.value);await api('findings.select',{taskId:task.id,ids:selected(),decision:decision.value,note:note.value});await inspect(task.id)}))
+    const triage=advanced(group,'Decidir apontamentos individualmente');const findings=pendingFindings(task);const clusters=[...new Set(findings.map(item=>item.rootCauseKey||item.id))].map(key=>({id:key,label:findings.filter(item=>(item.rootCauseKey||item.id)===key).map(item=>item.title).join(' / ')}));const selectClusters=choices(triage,'Causas e apontamentos selecionados',clusters,[]);const selected=()=>findings.filter(item=>selectClusters().includes(item.rootCauseKey||item.id)).map(item=>item.id);const decision=select(triage,'Decisão sobre selecionados',[{id:'remediate',label:'Corrigir'},{id:'accept',label:'Aceitar com ressalva'},{id:'false_positive',label:'Falso positivo'},{id:'out_of_scope',label:'Fora do escopo'}]);const note=field(triage,'Justificativa da triagem','triage','','textarea')
+    triage.append(button('Aplicar decisão aos selecionados',async()=>{
+      const ids=new Set(selected())
+      const items=findings.filter(item=>ids.has(item.id))
+      if(decision.value==='remediate'&&needsFindingScope(task,items))return findingScopeForm(task,items,note.value)
+      await submitFindingDecision(result,items,decision.value,note.value)
+    }))
   }
   if(task.target==='workspace'&&task.plan?.approval&&!['running','queued','awaiting_changes_approval','awaiting_artifact_approval'].includes(task.status)){
     if(task.status==='awaiting_artifacts' && task.plan.externalArtifacts?.length)group.append(button('Conferir arquivo gerado na worktree',()=>generatedArtifactForm(task)))
@@ -3894,14 +4066,48 @@ function lifecycleActions(body,task,result,next=body){
   for(const pr of result.pullRequests||[]){code(group,'PR preparado',pr);if(pr.status==='pending')group.append(button('Autorizar publicação do PR draft',async()=>{const note=window.prompt('Autorize explicitamente a criação do PR draft exibido:');if(note){await api('pr.publish',{id:pr.id,digest:pr.digest,note});await inspect(task.id)}}))}
   for(const publication of result.publications||[])if(publication.status==='pending'){code(group,'Publicação pendente',publication);group.append(button('Autorizar push deste commit',async()=>{const note=window.prompt('Autorize explicitamente o envio para o remoto e branch exibidos:');if(note){await api('git.publish',{id:publication.id,digest:publication.digest,note});await inspect(task.id)}}))}
 }
+function pendingFindings(task) {
+  const disposed=new Set((task.findingDecisions||[])
+    .filter(item=>item.baseline===task.baseline && item.decision!=='remediate')
+    .flatMap(item=>item.ids))
+  return (task.results.at(-1)?.result.findings||[]).filter(item=>!disposed.has(item.id))
+}
+async function submitFindingDecision(result,findings,decision,note,whole=false) {
+  const {task,operatorDigest}=result
+  if(operatorDigest && (await api('task.inspect',{id:task.id})).operatorDigest!==operatorDigest){
+    invalid(validationCopy('A atividade mudou. Reabra a atividade antes de decidir.','The activity changed. Reopen the activity before deciding.'))
+  }
+  if(whole && findings.length===(task.results.at(-1)?.result.findings||[]).length){
+    await api('task.findings',{id:task.id,decision,note})
+  }else{
+    await api('findings.select',{taskId:task.id,ids:[...new Set(findings.map(item=>item.id))],decision,note})
+  }
+  await inspect(task.id)
+}
+function reviewFindingDecision(task) {
+  return task.results.at(-1)?.stage!=='validation.failure' && task.plan?.approval && ['quality','review'].includes(task.stage)
+}
+function findingScopeHold(task,findings) {
+  const hold=task.automaticHoldContext
+  if(!reviewFindingDecision(task) || !task.automaticHold ||
+      hold?.kind!=='finding_scope' || !hold.digest || hold.message!==task.automaticHold)return null
+  // The stored digest covers the original mandatory selection, not a later subset.
+  const required=task.results.at(-1)?.result.findings.filter(item=>item.severity==='required')||[]
+  return required.length && required.length===findings.length && required.every((item,index)=>item.id===findings[index].id) ? hold : null
+}
 function needsFindingScope(task,findings) {
-  return task.plan?.approval && ['quality','review'].includes(task.stage) && findings.some(item =>
-    item.repairPaths?.some(path => !task.plan.paths?.includes(path) || task.plan.documentation?.other?.paths?.includes(path)))
+  return Boolean(findingScopeHold(task,findings)) || reviewFindingDecision(task) && findings.some(item =>
+    item.repairPaths?.some(path => !task.plan.paths?.includes(path) || task.plan.documentation?.other?.paths?.includes(path) ||
+      (item.remediationSkill === 'repo-openapi-docs') !== Boolean(task.plan.documentation?.openApi?.paths?.includes(path))))
 }
 async function findingScopeForm(task,findings,note) {
-  const input={taskId:task.id,ids:findings.map(item=>item.id)}
+  const hold=findingScopeHold(task,findings)
+  const ids=[...new Set(findings.map(item=>item.id))]
+  const input={taskId:task.id,ids}
   const preview=await api('findings.scope-preview',input)
+  if(hold && preview.digest!==hold.digest)invalid(validationCopy('O escopo da correção mudou. Reabra a atividade antes de decidir.','The correction scope changed. Reopen the activity before deciding.'))
   const body=modal('Revisar escopo da correção')
+  body.append(literal('p',preview.digest,'path'))
   for(const [stage,items] of Object.entries(preview.routes)) {
     if(items.length)code(body,stageLabels[stage]||stage,items.map(item=>item.title+' · '+item.path))
   }
