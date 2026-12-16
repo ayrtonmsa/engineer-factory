@@ -1,0 +1,21 @@
+export const profiles = [
+  { id: 'backlog-triage', label: 'Triagem de backlog', stages: ['backlog-triage'], target: 'read', description: 'Comparar até 10 cards Jira ou Linear com a branch base atualizada e estimar o trabalho restante.' },
+  { id: 'discovery', label: 'Explorar ideia', stages: ['intake'], target: 'read', description: 'Investigar a ideia com a skill de descoberta do projeto antes de planejar.' },
+  { id: 'feature-decompose', label: 'Avaliar divisão da feature', stages: ['feature-decompose'], target: 'read', description: 'Avaliar sub-features e dependências sem criar branches ou alterar código.' },
+  { id: 'feature-split-prs', label: 'Avaliar divisão em PRs', stages: ['feature-split-prs'], target: 'read', description: 'Analisar um diff existente e planejar PRs menores preservando a origem.' },
+  { id: 'simplify', label: 'Simplificar código', stages: ['plan','execute','quality','review'], target: 'workspace', description: 'Avaliar e simplificar um diff, endpoint, fluxo ou arquivos com escopo e aprovação.' },
+  { id: 'understanding', label: 'Entender entrega ou fluxo', stages: ['understanding'], target: 'read', description: 'Explicar comportamento, decisões e manutenção com evidências do código.' },
+  { id: 'pr-draft', label: 'Rascunho de PR', stages: ['draft-pr'], target: 'read', description: 'Preparar título e descrição, sem publicar.' },
+  { id: 'audit', label: 'Auditar checkout', stages: ['quality','review'], target: 'read', description: 'Auditar o diff sem alterar arquivos.' },
+  { id: 'review-fix', label: 'Revisar e corrigir', stages: ['review','plan','execute','quality','review'], target: 'workspace', description: 'Planejar correções e aplicar somente com aprovação.' },
+  { id: 'feature', label: 'Nova funcionalidade', stages: ['plan', 'execute', 'quality', 'review'], target: 'workspace', description: 'Planejar, aprovar, implementar, reconciliar a documentação e revisar.' },
+  { id: 'hotfix', label: 'Correção de problema', stages: ['plan', 'execute', 'quality', 'review'], target: 'workspace', description: 'Diagnóstico e correção limitada com revisões.' },
+  { id: 'code-review', label: 'Revisar alteração', stages: ['quality', 'review'], target: 'read', description: 'Revisão sem alteração dos arquivos.' },
+  { id: 'fix-code-review', label: 'Corrigir apontamentos', stages: ['plan', 'execute', 'quality', 'review'], target: 'workspace', description: 'Corrigir feedback selecionado e revisar.' },
+  { id: 'documentation', label: 'Documentação', stages: ['plan', 'execute', 'quality', 'review'], target: 'workspace', description: 'Documentar o escopo aprovado; contratos HTTP usam a skill OpenAPI do projeto.' },
+  { id: 'onboarding', label: 'Preparar projeto', stages: ['propose'], target: 'instructions', description: 'Diagnosticar e propor instruções. Aplicar somente após aprovação.' },
+  { id: 'improvement', label: 'Melhorar instruções do projeto', stages: ['propose'], target: 'instructions', description: 'Usar a skill de melhoria de instruções configurada no projeto; propostas exigem aprovação.' },
+  { id: 'question', label: 'Perguntar ao projeto', stages: ['answer'], target: 'read', description: 'Investigar com evidências, sem modificar arquivos.' },
+  { id: 'workspace', label: 'Personalizado', stages: ['plan', 'execute', 'quality', 'review'], target: 'workspace', description: 'Escolher as revisões; planejamento e aprovação continuam obrigatórios.' },
+]
+export function profile(name) { const found = profiles.find(item => item.id === name); if (!found) throw new Error('Unknown profile.'); return found }

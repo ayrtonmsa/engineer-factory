@@ -1,0 +1,252 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 800" width="1440" height="800" role="img" aria-labelledby="ef-t ef-d">
+<title id="ef-t">Engineer Factory — Local Control Plane Architecture</title>
+<desc id="ef-d">Dual-track engineering control plane for human-gated feature delivery (with plan and digest approval gates, isolated Git worktrees, and Bubblewrap sandboxes) and read-only GitHub PR reviews, powered by Codex, Gemini agy, Claude Code (all validated), and local Ollama/OpenAI-compatible endpoints.</desc>
+<defs>
+    <radialGradient id="ambient" cx="85%" cy="8%" r="65%">
+      <stop offset="0%" stop-color="#173442" stop-opacity="0.72"/>
+      <stop offset="55%" stop-color="#0C1924" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#091119" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="bp-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#152532" stroke-width="0.9"/>
+    </pattern>
+    <linearGradient id="rail1-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6EC6F8"/>
+      <stop offset="50%" stop-color="#F4C67A"/>
+      <stop offset="100%" stop-color="#8EE5B8"/>
+    </linearGradient>
+    <linearGradient id="rail2-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6EC6F8"/>
+      <stop offset="60%" stop-color="#B79CFF"/>
+      <stop offset="100%" stop-color="#8EE5B8"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="card-sh" x="-5%" y="-5%" width="110%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+    <marker id="ar-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5L8.5 5L1 8.5z" fill="#8EE5B8"/></marker>
+    <marker id="ar-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5L8.5 5L1 8.5z" fill="#F4C67A"/></marker>
+    <marker id="ar-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5L8.5 5L1 8.5z" fill="#6EC6F8"/></marker>
+    <marker id="ar-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5L8.5 5L1 8.5z" fill="#B79CFF"/></marker>
+  </defs>
+<style>
+    .stage, .worker-card, .infra-card { filter: url(#card-sh); }
+    .stage.lit .stage-bg { stroke-width: 2.2; }
+    .stage.lit .stage-bar { opacity: 1; }
+    .stage.lit-mint .stage-bg { stroke: #8EE5B8; }
+    .stage.lit-amber .stage-bg { stroke: #F4C67A; }
+    .stage.lit-cyan .stage-bg { stroke: #6EC6F8; }
+    .stage.lit-violet .stage-bg { stroke: #B79CFF; }
+    .gate.lit .gate-diamond { stroke-width: 3; filter: url(#glow); fill: #4E3A19; }
+    .worker-card.lit-mint rect.w-bg { stroke: #8EE5B8; stroke-width: 2.3; }
+    .worker-card.lit-cyan rect.w-bg { stroke: #6EC6F8; stroke-width: 2.3; }
+  </style>
+<rect width="1440" height="800" fill="#091119"/>
+<rect width="1440" height="800" fill="url(#bp-grid)" opacity="0.65"/>
+<rect width="1440" height="800" fill="url(#ambient)"/>
+<g>
+    <rect x="28" y="20" width="40" height="40" rx="11" fill="#1A3B31" stroke="#387B62" stroke-width="1.5"/>
+    <g transform="translate(36, 28) scale(1)">
+    <path d="M3 20V10.5l5.5 3V10.5l5.5 3V6h7v14H3z" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M16.5 10h2M16.5 14h2" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linecap="round"/>
+  </g>
+    <text x="82" y="38" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="25" font-weight="800" letter-spacing="-0.6" fill="#EEF7FC">Engineer Factory</text>
+    <text x="82" y="58" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="13.2" fill="#9DB4C4">Local engineering control plane: human-gated feature delivery and read-only PR reviews on your own machine.</text>
+
+    <g >
+    <rect x="942" y="27" width="149" height="24" rx="12" fill="#1A3B31" stroke="#387B62" stroke-width="1"/>
+    <text x="1016.5" y="43.08" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10" font-weight="700" fill="#8EE5B8">LOCAL · 127.0.0.1:4328</text>
+  </g>
+    <g >
+    <rect x="1112" y="27" width="113" height="24" rx="12" fill="#132E40" stroke="#2F6C94" stroke-width="1"/>
+    <text x="1168.5" y="43.08" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10" font-weight="700" fill="#6EC6F8">READ-ONLY MODELS</text>
+  </g>
+    <g >
+    <rect x="1254" y="27" width="125" height="24" rx="12" fill="#332819" stroke="#8C6833" stroke-width="1"/>
+    <text x="1316.5" y="43.08" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10" font-weight="700" fill="#F4C67A">DIGEST-BOUND GATES</text>
+  </g>
+  </g>
+<g>
+    <rect x="28" y="84" width="1384" height="252" rx="16" fill="#0E1923" stroke="#233645" stroke-width="1.4"/>
+    <rect x="28" y="84" width="5" height="252" rx="2.5" fill="#8EE5B8"/>
+    <text x="48" y="110" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" letter-spacing="1.2" fill="#8EE5B8">TRACK 01 · FEATURE DELIVERY (IMPLEMENTAR)</text>
+    <text x="394" y="110" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12" fill="#6F889A">Every file write requires an approved plan and an exact digest match before Factory touches the worktree.</text>
+  </g>
+<g id="rail1-paths" fill="none" stroke-width="2.2" stroke-linecap="round">
+    <path id="r1-12" d="M 246 218 L 288 218" stroke="#6EC6F8" marker-end="url(#ar-cyan)"/>
+    <path id="r1-2g1" d="M 498 218 L 520 218" stroke="#F4C67A"/>
+    <path id="r1-g13" d="M 564 218 L 594 218" stroke="#F4C67A" marker-end="url(#ar-amber)"/>
+    <path id="r1-3g2" d="M 804 218 L 826 218" stroke="#F4C67A"/>
+    <path id="r1-g24" d="M 870 218 L 900 218" stroke="#8EE5B8" marker-end="url(#ar-mint)"/>
+    <path id="r1-45" d="M 1126 218 L 1168 218" stroke="#8EE5B8" marker-end="url(#ar-mint)"/>
+  </g>
+<g class="stage" data-stage="fd-intake"><rect class="stage-bg" x="48" y="132" width="198" height="174" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="49" y="133" width="196" height="3" rx="1.5" fill="#6EC6F8" opacity="0.35"/><rect x="60" y="146" width="26" height="26" rx="7" fill="#132E40" stroke="#2F6C94" stroke-width="1"/><g transform="translate(63.8, 149.8) scale(0.76)">
+    <rect x="4" y="3.5" width="16" height="17" rx="3" fill="none" stroke="#6EC6F8" stroke-width="1.8"/>
+    <path d="M8 8.5h8M8 12.5h8M8 16.5h4.5" fill="none" stroke="#6EC6F8" stroke-width="1.8" stroke-linecap="round"/>
+  </g><text x="92" y="155" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#6EC6F8">STEP 01 · INTAKE</text><text x="92" y="171" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Issue or Checkout</text><text x="62" y="192" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">Jira / Linear / Git</text><text x="62" y="208.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Select project &amp; base ref</text><text x="62" y="225" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Freeze AGENTS.md + skills</text><text x="62" y="241.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">No silent worktree fallback</text><rect class="stage-tag-bg" x="60" y="277" width="174" height="19" rx="5" fill="#132E40" stroke="#2F6C94" stroke-width="1"/><text class="stage-tag-txt" x="147" y="289.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#6EC6F8">SNAPSHOT FROZEN</text></g>
+<g class="stage" data-stage="fd-plan"><rect class="stage-bg" x="288" y="132" width="210" height="174" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="289" y="133" width="208" height="3" rx="1.5" fill="#6EC6F8" opacity="0.35"/><rect x="300" y="146" width="26" height="26" rx="7" fill="#132E40" stroke="#2F6C94" stroke-width="1"/><g transform="translate(303.8, 149.8) scale(0.76)">
+    <path d="M5 7h14M5 12h9M5 17h6" fill="none" stroke="#6EC6F8" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M14.5 15.5l2.2 2.2 4-4.2" fill="none" stroke="#6EC6F8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g><text x="332" y="155" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#6EC6F8">STEP 02 · PLAN</text><text x="332" y="171" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Plan &amp; Scope</text><text x="302" y="192" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">read-only worker</text><text x="302" y="208.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Inspects code &amp; frozen rules</text><text x="302" y="225" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Proposes scope &amp; target files</text><text x="302" y="241.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Pauses on open questions</text><rect class="stage-tag-bg" x="300" y="277" width="186" height="19" rx="5" fill="#172734" stroke="#2E4658" stroke-width="1"/><text class="stage-tag-txt" x="393" y="289.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#9DB4C4">TOOLS DISABLED</text></g>
+<g class="gate" data-gate="gate-plan">
+    <polygon class="gate-diamond" points="542,198 564,218 542,238 520,218" fill="#332819" stroke="#F4C67A" stroke-width="1.8"/>
+    <g transform="translate(533.5, 209.5) scale(0.7)">
+    <path d="M12 3l7 3v5.5c0 4.5-3 7.7-7 9.5-4-1.8-7-5-7-9.5V6l7-3z" fill="none" stroke="#F4C67A" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M9 12l2.1 2.1 4-4.2" fill="none" stroke="#F4C67A" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+    <rect x="504" y="243" width="76" height="28" rx="6" fill="#332819" stroke="#8C6833" stroke-width="1"/>
+    <text x="542" y="255" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="8.4" font-weight="700" fill="#F4C67A">HUMAN GATE</text>
+    <text x="542" y="266" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="8.2" fill="#FDE6B8">APPROVE PLAN</text>
+  </g>
+<g class="stage" data-stage="fd-propose"><rect class="stage-bg" x="594" y="132" width="210" height="174" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="595" y="133" width="208" height="3" rx="1.5" fill="#F4C67A" opacity="0.35"/><rect x="606" y="146" width="26" height="26" rx="7" fill="#332819" stroke="#8C6833" stroke-width="1"/><g transform="translate(609.8, 149.8) scale(0.76)">
+    <rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="#F4C67A" stroke-width="1.8"/>
+    <path d="M9 9.5h6M12 6.5v6M9 15.5h6" fill="none" stroke="#F4C67A" stroke-width="1.8" stroke-linecap="round"/>
+  </g><text x="638" y="155" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#F4C67A">STEP 03 · PROPOSE</text><text x="638" y="171" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Propose Diff</text><text x="608" y="192" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">read-only worker</text><text x="608" y="208.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Generates exact patch in scope</text><text x="608" y="225" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Computes content digest</text><text x="608" y="241.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Zero direct file mutations</text><rect class="stage-tag-bg" x="606" y="277" width="186" height="19" rx="5" fill="#332819" stroke="#8C6833" stroke-width="1"/><text class="stage-tag-txt" x="699" y="289.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#F4C67A">DIGEST COMPUTED</text></g>
+<g class="gate" data-gate="gate-digest">
+    <polygon class="gate-diamond" points="848,198 870,218 848,238 826,218" fill="#332819" stroke="#F4C67A" stroke-width="1.8"/>
+    <g transform="translate(839.5, 209.5) scale(0.7)">
+    <path d="M12 3l7 3v5.5c0 4.5-3 7.7-7 9.5-4-1.8-7-5-7-9.5V6l7-3z" fill="none" stroke="#F4C67A" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M9 12l2.1 2.1 4-4.2" fill="none" stroke="#F4C67A" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+    <rect x="810" y="243" width="76" height="28" rx="6" fill="#332819" stroke="#8C6833" stroke-width="1"/>
+    <text x="848" y="255" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="8.4" font-weight="700" fill="#F4C67A">DIGEST GATE</text>
+    <text x="848" y="266" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="8.2" fill="#FDE6B8">APPROVE DIFF</text>
+  </g>
+<g class="stage" data-stage="fd-verify"><rect class="stage-bg" x="900" y="132" width="226" height="174" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="901" y="133" width="224" height="3" rx="1.5" fill="#B79CFF" opacity="0.35"/><rect x="912" y="146" width="26" height="26" rx="7" fill="#231E3A" stroke="#5B4A99" stroke-width="1"/><g transform="translate(915.8, 149.8) scale(0.76)">
+    <path d="M12 3l7 3v5.5c0 4.5-3 7.7-7 9.5-4-1.8-7-5-7-9.5V6l7-3z" fill="none" stroke="#B79CFF" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M9 12l2.1 2.1 4-4.2" fill="none" stroke="#B79CFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g><text x="944" y="155" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#B79CFF">STEP 04 · APPLY &amp; VERIFY</text><text x="944" y="171" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Worktree &amp; Review</text><text x="914" y="192" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">Factory applies + bwrap</text><text x="914" y="208.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Verifies digest -&gt; isolated tree</text><text x="914" y="225" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Isolated lint &amp; project hooks</text><text x="914" y="241.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Quality + independent Review</text><rect class="stage-tag-bg" x="912" y="277" width="202" height="19" rx="5" fill="#231E3A" stroke="#5B4A99" stroke-width="1"/><text class="stage-tag-txt" x="1013" y="289.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#B79CFF">BWRAP + DUAL REVIEW</text></g>
+<g class="stage" data-stage="fd-handoff"><rect class="stage-bg" x="1168" y="132" width="224" height="174" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="1169" y="133" width="222" height="3" rx="1.5" fill="#8EE5B8" opacity="0.35"/><rect x="1180" y="146" width="26" height="26" rx="7" fill="#1A3B31" stroke="#387B62" stroke-width="1"/><g transform="translate(1183.8, 149.8) scale(0.76)">
+    <circle cx="12" cy="8" r="3.4" fill="none" stroke="#8EE5B8" stroke-width="1.8"/>
+    <path d="M5.5 20a6.5 6.5 0 0 1 13 0" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linecap="round"/>
+  </g><text x="1212" y="155" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#8EE5B8">STEP 05 · HANDOFF</text><text x="1212" y="171" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Human Review</text><text x="1182" y="192" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">ready for human review</text><text x="1182" y="208.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Inspect diff, evidence &amp; gaps</text><text x="1182" y="225" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Triage findings &amp; Q&amp;A</text><text x="1182" y="241.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Commit / PR = own decision</text><rect class="stage-tag-bg" x="1180" y="277" width="200" height="19" rx="5" fill="#1A3B31" stroke="#387B62" stroke-width="1"/><text class="stage-tag-txt" x="1280" y="289.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#8EE5B8">NO AUTO-MERGE</text></g>
+<g>
+    <rect x="28" y="356" width="1384" height="206" rx="16" fill="#0E1923" stroke="#233645" stroke-width="1.4"/>
+    <rect x="28" y="356" width="5" height="206" rx="2.5" fill="#6EC6F8"/>
+    <text x="48" y="382" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" letter-spacing="1.2" fill="#6EC6F8">TRACK 02 · READ-ONLY PR REVIEW (REVISAR)</text>
+    <g >
+    <rect x="1082" y="366" width="292" height="21" rx="10.5" fill="#132E40" stroke="#2F6C94" stroke-width="1"/>
+    <text x="1228" y="380.07" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#6EC6F8">ZERO WRITES · NEVER POSTS, APPROVES, OR MERGES</text>
+  </g>
+  </g>
+<g id="rail2-paths" fill="none" stroke-width="2.2" stroke-linecap="round">
+    <path id="r2-12" d="M 332 472 L 386 472" stroke="#6EC6F8" marker-end="url(#ar-cyan)"/>
+    <path id="r2-23" d="M 678 472 L 732 472" stroke="#B79CFF" marker-end="url(#ar-violet)"/>
+    <path id="r2-34" d="M 1054 472 L 1108 472" stroke="#8EE5B8" marker-end="url(#ar-mint)"/>
+  </g>
+<g class="stage" data-stage="pr-link"><rect class="stage-bg" x="48" y="400" width="284" height="144" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="49" y="401" width="282" height="3" rx="1.5" fill="#6EC6F8" opacity="0.35"/><rect x="60" y="414" width="26" height="26" rx="7" fill="#132E40" stroke="#2F6C94" stroke-width="1"/><g transform="translate(63.8, 417.8) scale(0.76)">
+    <circle cx="6.5" cy="6" r="2.3" fill="none" stroke="#6EC6F8" stroke-width="1.8"/>
+    <circle cx="6.5" cy="18" r="2.3" fill="none" stroke="#6EC6F8" stroke-width="1.8"/>
+    <circle cx="17.5" cy="18" r="2.3" fill="none" stroke="#6EC6F8" stroke-width="1.8"/>
+    <path d="M6.5 8.3v7.4M17.5 15.7V9a3 3 0 0 0-3-3h-2.5m2-2-2 2 2 2" fill="none" stroke="#6EC6F8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g><text x="92" y="423" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#6EC6F8">01 · SOURCE</text><text x="92" y="439" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">GitHub PR Link</text><text x="62" y="460" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">base..head pinned refs</text><text x="62" y="476.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Import PR URL + optional Jira/Linear card</text><text x="62" y="493" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Zero edits to reviewed branch</text><rect class="stage-tag-bg" x="60" y="515" width="260" height="19" rx="5" fill="#132E40" stroke="#2F6C94" stroke-width="1"/><text class="stage-tag-txt" x="190" y="527.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#6EC6F8">READ-ONLY IMPORT</text></g>
+<g class="stage" data-stage="pr-packet"><rect class="stage-bg" x="386" y="400" width="292" height="144" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="387" y="401" width="290" height="3" rx="1.5" fill="#B79CFF" opacity="0.35"/><rect x="398" y="414" width="26" height="26" rx="7" fill="#231E3A" stroke="#5B4A99" stroke-width="1"/><g transform="translate(401.8, 417.8) scale(0.76)">
+    <path d="M6 3.5h8.5L18.5 7.5V20.5H6z" fill="none" stroke="#B79CFF" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M14.5 3.5v4h4M9 12h6M9 16h4" fill="none" stroke="#B79CFF" stroke-width="1.8" stroke-linecap="round"/>
+  </g><text x="430" y="423" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#B79CFF">02 · SNAPSHOT</text><text x="430" y="439" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Pinned Packet &amp; Hooks</text><text x="400" y="460" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">exact patches + frozen docs</text><text x="400" y="476.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Optional snapshot-review.mjs in bwrap</text><text x="400" y="493" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Operator previews recipients &amp; scope</text><rect class="stage-tag-bg" x="398" y="515" width="268" height="19" rx="5" fill="#231E3A" stroke="#5B4A99" stroke-width="1"/><text class="stage-tag-txt" x="532" y="527.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#B79CFF">BWRAP SANDBOX</text></g>
+<g class="stage" data-stage="pr-dual"><rect class="stage-bg" x="732" y="400" width="322" height="144" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="733" y="401" width="320" height="3" rx="1.5" fill="#F4C67A" opacity="0.35"/><rect x="744" y="414" width="26" height="26" rx="7" fill="#332819" stroke="#8C6833" stroke-width="1"/><g transform="translate(747.8, 417.8) scale(0.76)">
+    <circle cx="10.5" cy="10.5" r="5.8" fill="none" stroke="#F4C67A" stroke-width="1.8"/>
+    <path d="M15 15l5 5" fill="none" stroke="#F4C67A" stroke-width="2" stroke-linecap="round"/>
+  </g><text x="776" y="423" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#F4C67A">03 · REVIEW STAGES</text><text x="776" y="439" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Quality → Code Review</text><text x="746" y="460" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Stage 1 · Quality (contracts &amp; CI gaps)</text><text x="746" y="476.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Stage 2 · Code Review (regressions &amp; impact)</text><text x="746" y="493" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Use one provider or choose one per stage</text><rect class="stage-tag-bg" x="744" y="515" width="298" height="19" rx="5" fill="#332819" stroke="#8C6833" stroke-width="1"/><text class="stage-tag-txt" x="893" y="527.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#F4C67A">PER-STAGE WORKER ROUTING</text></g>
+<g class="stage" data-stage="pr-report"><rect class="stage-bg" x="1108" y="400" width="284" height="144" rx="12" fill="#13222E" stroke="#2C4252" stroke-width="1.4"/><rect class="stage-bar" x="1109" y="401" width="282" height="3" rx="1.5" fill="#8EE5B8" opacity="0.35"/><rect x="1120" y="414" width="26" height="26" rx="7" fill="#1A3B31" stroke="#387B62" stroke-width="1"/><g transform="translate(1123.8, 417.8) scale(0.76)">
+    <path d="M6 3.5h9l4 4v13H6z" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M15 3.5v4h4M9 12.2l2.2 2.2 4-4.2M9 17h6" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g><text x="1152" y="423" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.5" font-weight="700" letter-spacing="0.8" fill="#8EE5B8">04 · OUTPUT</text><text x="1152" y="439" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#EEF7FC">Consolidated Report</text><text x="1122" y="460" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">dashboard + HTML export</text><text x="1122" y="476.5" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Verdict, PR-impact findings &amp; gaps</text><text x="1122" y="493" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Interactive contextual Q&amp;A</text><rect class="stage-tag-bg" x="1120" y="515" width="260" height="19" rx="5" fill="#1A3B31" stroke="#387B62" stroke-width="1"/><text class="stage-tag-txt" x="1250" y="527.8" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.2" font-weight="700" fill="#8EE5B8">NOTHING POSTED TO GITHUB</text></g>
+<g class="infra-card">
+    <rect x="28" y="582" width="488" height="172" rx="16" fill="#0E1923" stroke="#233645" stroke-width="1.4"/>
+    <text x="48" y="608" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.8" font-weight="700" letter-spacing="1.1" fill="#B79CFF">ISOLATION &amp; LOCAL BOUNDARIES</text>
+
+    <rect x="48" y="622" width="216" height="54" rx="9" fill="#13222E" stroke="#2C4252" stroke-width="1.2"/>
+    <g transform="translate(58, 636) scale(0.78)">
+    <rect x="5" y="10.5" width="14" height="10" rx="2.5" fill="none" stroke="#B79CFF" stroke-width="1.8"/>
+    <path d="M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3" fill="none" stroke="#B79CFF" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="12" cy="15.5" r="1.2" fill="#B79CFF"/>
+  </g>
+    <text x="86" y="644" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#EEF7FC">Bubblewrap (bwrap)</text>
+    <text x="86" y="661" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.6" fill="#9DB4C4">read-only lint &amp; hooks</text>
+
+    <rect x="280" y="622" width="216" height="54" rx="9" fill="#13222E" stroke="#2C4252" stroke-width="1.2"/>
+    <g transform="translate(290, 636) scale(0.78)">
+    <path d="M6 3.5h8.5L18.5 7.5V20.5H6z" fill="none" stroke="#6EC6F8" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M14.5 3.5v4h4M9 12h6M9 16h4" fill="none" stroke="#6EC6F8" stroke-width="1.8" stroke-linecap="round"/>
+  </g>
+    <text x="318" y="644" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#EEF7FC">Project-Owned Rules</text>
+    <text x="318" y="661" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.6" fill="#9DB4C4">AGENTS.md · skills · hooks</text>
+
+    <rect x="48" y="688" width="216" height="52" rx="9" fill="#13222E" stroke="#2C4252" stroke-width="1.2"/>
+    <g transform="translate(58, 701) scale(0.78)">
+    <path d="M12 3l7 3v5.5c0 4.5-3 7.7-7 9.5-4-1.8-7-5-7-9.5V6l7-3z" fill="none" stroke="#F4C67A" stroke-width="1.8" stroke-linejoin="round"/>
+    <path d="M9 12l2.1 2.1 4-4.2" fill="none" stroke="#F4C67A" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+    <text x="86" y="709" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#EEF7FC">Digest Enforcement</text>
+    <text x="86" y="726" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.6" fill="#9DB4C4">stale diffs block writes</text>
+
+    <rect x="280" y="688" width="216" height="52" rx="9" fill="#13222E" stroke="#2C4252" stroke-width="1.2"/>
+    <g transform="translate(290, 701) scale(0.78)">
+    <circle cx="12" cy="8" r="3.4" fill="none" stroke="#8EE5B8" stroke-width="1.8"/>
+    <path d="M5.5 20a6.5 6.5 0 0 1 13 0" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linecap="round"/>
+  </g>
+    <text x="318" y="709" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#EEF7FC">Private Local State</text>
+    <text x="318" y="726" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9.6" fill="#9DB4C4">.data/ · own accounts</text>
+  </g>
+<g>
+    <rect x="536" y="582" width="876" height="172" rx="16" fill="#0E1923" stroke="#233645" stroke-width="1.4"/>
+    <text x="556" y="608" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.8" font-weight="700" letter-spacing="1.1" fill="#F4C67A">PLUGGABLE SUBSCRIPTION WORKERS · OVERRIDE PER FLOW OR PER STAGE</text>
+  </g>
+<g class="worker-card" data-worker="codex">
+    <rect class="w-bg" x="556" y="622" width="270" height="118" rx="11" fill="#13222E" stroke="#387B62" stroke-width="1.5"/>
+    <rect x="568" y="635" width="26" height="26" rx="7" fill="#1A3B31" stroke="#387B62" stroke-width="1"/>
+    <g transform="translate(571.8, 638.8) scale(0.76)">
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="#8EE5B8" stroke-width="1.8"/>
+    <path d="M7.5 9.5l3 2.5-3 2.5M12.5 14.5h4" fill="none" stroke="#8EE5B8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+    <text x="603" y="653" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#EEF7FC">Codex</text>
+    <g >
+    <rect x="732" y="637" width="72" height="19" rx="9.5" fill="#1A3B31" stroke="#387B62" stroke-width="1"/>
+    <text x="768" y="649.73" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9" font-weight="700" fill="#8EE5B8">VALIDATED</text>
+  </g>
+    <text x="568" y="681" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">OpenAI Codex SDK</text>
+    <text x="568" y="700" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Validated in live usage.</text>
+    <text x="568" y="717" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Native hook adapter &amp; full flow.</text>
+  </g>
+<g class="worker-card" data-worker="gemini">
+    <rect class="w-bg" x="840" y="622" width="270" height="118" rx="11" fill="#13222E" stroke="#2F6C94" stroke-width="1.5"/>
+    <rect x="852" y="635" width="26" height="26" rx="7" fill="#132E40" stroke="#2F6C94" stroke-width="1"/>
+    <g transform="translate(855.8, 638.8) scale(0.76)">
+    <path d="M12 3l2.2 6.2L20.5 12l-6.3 2.2L12 20.5l-2.2-6.3L3.5 12l6.3-2.8L12 3z" fill="none" stroke="#6EC6F8" stroke-width="1.8" stroke-linejoin="round"/>
+  </g>
+    <text x="887" y="653" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#EEF7FC">Gemini (agy)</text>
+    <g >
+    <rect x="1016" y="637" width="72" height="19" rx="9.5" fill="#132E40" stroke="#2F6C94" stroke-width="1"/>
+    <text x="1052" y="649.73" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9" font-weight="700" fill="#6EC6F8">VALIDATED</text>
+  </g>
+    <text x="852" y="681" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#CFE4F2">Google Antigravity CLI</text>
+    <text x="852" y="700" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Validated in live usage.</text>
+    <text x="852" y="717" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Optional model &amp; workspace hooks.</text>
+  </g>
+<g class="worker-card" data-worker="claude">
+    <rect class="w-bg" x="1124" y="622" width="270" height="118" rx="11" fill="#13222E" stroke="#5B4A99" stroke-width="1.4"/>
+    <rect x="1136" y="635" width="26" height="26" rx="7" fill="#231E3A" stroke="#5B4A99" stroke-width="1"/>
+    <g transform="translate(1139.8, 638.8) scale(0.76)">
+    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="#B79CFF" stroke-width="1.8"/>
+    <path d="M7.5 9.5l3 2.5-3 2.5M12.5 14.5h4" fill="none" stroke="#B79CFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+    <text x="1171" y="653" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#EEF7FC">Claude Code</text>
+    <g >
+    <rect x="1300" y="637" width="72" height="19" rx="9.5" fill="#231E3A" stroke="#5B4A99" stroke-width="1"/>
+    <text x="1336" y="649.73" text-anchor="middle" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="9" font-weight="700" fill="#B79CFF">VALIDATED</text>
+  </g>
+    <text x="1136" y="681" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.2" fill="#E3D7FF">claude CLI (Linux OAuth)</text>
+    <text x="1136" y="700" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Validated in live usage.</text>
+    <text x="1136" y="717" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="11.2" fill="#9DB4C4">Native hooks &amp; approved images.</text>
+  </g>
+<g id="worker-links" fill="none" stroke-width="1.5" stroke-dasharray="4 4" opacity="0.45">
+    <path id="w-pr-gemini" d="M 893 544 L 893 572 L 975 572 L 975 622" stroke="#6EC6F8"/>
+    <path id="w-pr-codex" d="M 852 544 L 852 566 L 691 566 L 691 622" stroke="#8EE5B8"/>
+  </g>
+<text x="28" y="780" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.5" fill="#6F889A">Engineer Factory · Source-available (FSL-1.1-MIT) · Linux validated · Model stages are read-only</text>
+<text x="1412" y="780" text-anchor="end" font-family="'JetBrainsMono Nerd Font', ui-monospace, 'SFMono-Regular', 'DejaVu Sans Mono', monospace" font-size="10.5" fill="#6F889A">Codex, Gemini (agy) &amp; Claude Code: validated · Ollama (OpenAI-compatible): partial</text>
+</svg>

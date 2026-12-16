@@ -1,0 +1,10 @@
+{
+  "engineer-factory": {
+    "command": "node",
+    "args": ["${ENGINEER_FACTORY_HOME}/factory/operator-mcp.mjs", "--interactive"],
+    "env": {
+      "ENGINEER_FACTORY_DATA": "${ENGINEER_FACTORY_DATA}",
+      "ENGINEER_FACTORY_PROJECT": "${ENGINEER_FACTORY_PROJECT}"
+    }
+  }
+}

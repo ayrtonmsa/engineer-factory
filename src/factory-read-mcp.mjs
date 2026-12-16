@@ -1,0 +1,432 @@
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { isUtf8 } from 'node:buffer'
+import { tmpdir } from 'node:os'
+import { dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { assert, safePath } from './files.mjs'
+import { skillRootPrefixes } from './skill-paths.mjs'
+import { isBlockedInstructionPath, prioritizeReviewPaths, protectedPath, secret } from './workspace-context.mjs'
+
+const MAX_RESPONSE_BYTES = 48_000
+const DEFAULT_LINE_WINDOW = 250
+const MAX_LINE_WINDOW = 500
+const MAX_SEARCH_MATCHES = 150
+
+function normalizeRelPath(input) {
+  assert(typeof input === 'string' && input.trim().length > 0 && input.length <= 1024, 'Path must be a nonempty relative path.')
+  const cleaned = input.trim().replaceAll('\\', '/')
+  assert(!cleaned.includes('\0') && !cleaned.startsWith('/'), 'Absolute or null-byte paths are forbidden.')
+  const normalized = posix.normalize(cleaned)
+  assert(normalized && normalized !== '.' && normalized !== '..' && !normalized.startsWith('../'), 'Path traversal outside checkout is forbidden.')
+  return normalized
+}
+
+function isInsideRoot(rootReal, targetReal) {
+  return targetReal === rootReal || targetReal.startsWith(rootReal + sep)
+}
+
+// Reads never need the user's Git config, helpers, agent sockets or provider tokens.
+const readEnv = {PATH:'/usr/bin:/bin',HOME:'/nonexistent',GIT_CONFIG_GLOBAL:'/dev/null',
+  GIT_CONFIG_NOSYSTEM:'1',GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'none'}
+const readConfig = ['-c','core.quotePath=false','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','credential.helper=']
+
+function runGitReadOnly(cwd, args, { allowExit1 = false } = {}) {
+  try {
+    return execFileSync('git', [...readConfig, ...args], {env:readEnv,
+      cwd,
+      encoding: 'utf8',
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 30_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (error) {
+    if (allowExit1 && error.status === 1) return error.stdout ? String(error.stdout) : ''
+    throw new Error(`Git read failed (${args[0]}): ${String(error.stderr || error.message || '').trim().slice(0, 240)}`)
+  }
+}
+
+function runGitBuffer(cwd, args) {
+  return execFileSync('git', [...readConfig, ...args], {env:readEnv,
+    cwd,
+    maxBuffer: 8 * 1024 * 1024,
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+}
+
+function assertPolicyAllowed(relPath, instructionPaths, reviewPath = null) {
+  const instruction = isBlockedInstructionPath(relPath, instructionPaths)
+  const reviewInstruction = instruction && relPath === reviewPath
+  assert(!instruction || reviewInstruction, `Access denied for worktree instruction path (use the frozen instructions embedded in the prompt): ${relPath}`)
+  // Exempt only the leading dot of a recognized skill root from the hidden-path filter.
+  const hiddenSkillRoot = reviewInstruction && relPath.startsWith('.') && skillRootPrefixes.some(prefix => relPath.startsWith(prefix))
+  const candidate = hiddenSkillRoot ? relPath.slice(1) : relPath
+  const protectedReviewName = reviewInstruction && /(?:^|\/)(?:auth\.json|node_modules)(?:\/|$)/i.test(relPath)
+  assert(!protectedPath.test(candidate) && !protectedReviewName, `Access denied for protected path: ${relPath}`)
+}
+
+function assertRealHeadPath(rootReal, cwd, relPath, instructionPaths, reviewPath = null) {
+  assertPolicyAllowed(relPath, instructionPaths, reviewPath)
+  const target = safePath(cwd, relPath)
+  const stat = lstatSync(target, { throwIfNoEntry: false })
+  assert(stat, `File not found: ${relPath}`)
+  const resolved = realpathSync(target)
+  assert(isInsideRoot(rootReal, resolved), `Symlink target outside checkout is forbidden: ${relPath}`)
+  const realRel = relative(rootReal, resolved).split(sep).join('/')
+  assertPolicyAllowed(realRel, instructionPaths, reviewPath)
+  const realStat = lstatSync(resolved, { throwIfNoEntry: false })
+  assert(realStat?.isFile(), `Path is not a regular file: ${relPath}`)
+  return { resolved, realRel }
+}
+
+function sliceLinesWithByteBudget(lines, startLine, endLine, maxBytes = MAX_RESPONSE_BYTES) {
+  const totalLines = lines.length
+  const safeStart = Math.max(1, Math.min(totalLines || 1, Math.floor(startLine || 1)))
+  const requestedEnd = endLine ? Math.floor(endLine) : safeStart + DEFAULT_LINE_WINDOW - 1
+  const cappedEnd = Math.min(totalLines, Math.max(safeStart, Math.min(requestedEnd, safeStart + MAX_LINE_WINDOW - 1)))
+  const out = []
+  let bytes = 0
+  let actualEnd = safeStart - 1
+  for (let lineNo = safeStart; lineNo <= cappedEnd; lineNo++) {
+    const formatted = `${lineNo}: ${lines[lineNo - 1]}`
+    const size = Buffer.byteLength(formatted) + 1
+    if (out.length && bytes + size > maxBytes) break
+    out.push(formatted)
+    bytes += size
+    actualEnd = lineNo
+  }
+  return {
+    totalLines,
+    startLine: totalLines ? safeStart : 0,
+    endLine: totalLines ? actualEnd : 0,
+    truncated: actualEnd < totalLines,
+    content: out.join('\n'),
+  }
+}
+
+export function createReadOnlyTools(config) {
+  const cwd = resolve(config.cwd)
+  const rootReal = realpathSync(cwd)
+  const baseSha = config.baseSha && /^[a-f0-9]{40}$/.test(config.baseSha) ? config.baseSha : null
+  const instructionPaths = Array.isArray(config.instructionPaths) ? config.instructionPaths : []
+  const declaredPaths = Array.isArray(config.paths) ? config.paths.filter(p => typeof p === 'string') : []
+  const auditPath = typeof config.auditPath === 'string' && config.auditPath ? config.auditPath : null
+
+  const audit = (tool, details = {}) => {
+    if (!auditPath) return
+    try {
+      appendFileSync(auditPath, JSON.stringify({ tool, ...details, at: new Date().toISOString() }) + '\n', { mode: 0o600 })
+    } catch {}
+  }
+
+  const tools = [
+    {
+      name: 'list_changed_files',
+      description: 'List changed/untracked files in the reviewed checkout with git status and line counts. Optional arguments: { "prefix": "optional/dir/prefix", "limit": 200 }.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          prefix: { type: 'string', description: 'Optional path prefix filter (e.g. "apps/api/").' },
+          limit: { type: 'integer', minimum: 1, maximum: 500, description: 'Max entries to return (default 200).' },
+        },
+      },
+    },
+    {
+      name: 'get_file_diff',
+      description: 'Return the git unified diff against the pinned base commit for one repository-relative path. Arguments: { "path": "relative/file.ts", "contextLines": 3, "startLine": 1, "endLine": 250 }.',
+      inputSchema: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Checkout-relative file path.' },
+          contextLines: { type: 'integer', minimum: 0, maximum: 10, description: 'Unified diff context lines (default 3).' },
+          startLine: { type: 'integer', minimum: 1, description: 'Optional 1-based start line of the diff output for pagination (default 1).' },
+          endLine: { type: 'integer', minimum: 1, description: 'Optional 1-based end line of the diff output (default startLine + 249).' },
+        },
+      },
+    },
+    {
+      name: 'read_file',
+      description: 'Read a bounded line range of a repository file at "head" (current checkout, default) or "base" (pinned base commit via git show). Arguments: { "path": "relative/file.ts", "ref": "head", "startLine": 1, "endLine": 250 }.',
+      inputSchema: {
+        type: 'object',
+        required: ['path'],
+        properties: {
+          path: { type: 'string', description: 'Checkout-relative file path.' },
+          ref: { type: 'string', enum: ['head', 'base'], description: 'Version to read: "head" (default) or "base" (pinned base commit).' },
+          startLine: { type: 'integer', minimum: 1, description: '1-based start line (default 1).' },
+          endLine: { type: 'integer', minimum: 1, description: '1-based end line inclusive (default startLine + 249, max 500 lines).' },
+        },
+      },
+    },
+    {
+      name: 'search_code',
+      description: 'Search literal text in checkout source files using read-only git grep (excludes secrets and worktree instruction files). Arguments: { "query": "SymbolName", "pathPrefix": "optional/dir", "maxMatches": 50 }.',
+      inputSchema: {
+        type: 'object',
+        required: ['query'],
+        properties: {
+          query: { type: 'string', description: 'Literal text or symbol to search for.' },
+          pathPrefix: { type: 'string', description: 'Optional checkout-relative directory or file prefix.' },
+          maxMatches: { type: 'integer', minimum: 1, maximum: MAX_SEARCH_MATCHES, description: 'Maximum matches (default 50, max 150).' },
+        },
+      },
+    },
+  ]
+
+  const frozen = new Map((config.frozenFiles || []).map(file=>[file.path,file.content]))
+  if(frozen.size)tools.push({
+    name:'read_instruction',
+    description:'Read an exact path from the frozen instruction bundle. No checkout fallback.',
+    inputSchema:{type:'object',additionalProperties:false,required:['path'],properties:{
+      path:{type:'string'},startLine:{type:'integer',minimum:1},endLine:{type:'integer',minimum:1}
+    }}
+  })
+
+  for (const tool of tools) {
+    tool.annotations = {readOnlyHint:true,destructiveHint:false,openWorldHint:false}
+  }
+
+  function listChangedFiles(args = {}) {
+    const prefix = typeof args.prefix === 'string' && args.prefix.trim() ? args.prefix.trim().replace(/^\/+/, '') : ''
+    const limit = Math.max(1, Math.min(500, Number.isInteger(args.limit) ? args.limit : 200))
+    const statusMap = new Map()
+    const numstatMap = new Map()
+    if (baseSha) {
+      const nameStatus = runGitReadOnly(cwd, ['diff', '--name-status', '-z', '-M', baseSha, '--'])
+      const parts = nameStatus.split('\0')
+      for (let i = 0; parts[i];) {
+        const status = parts[i++]
+        const first = parts[i++]
+        const target = status.startsWith('R') ? parts[i++] : first
+        if (target) statusMap.set(target, { status, ...(target !== first ? { from: first } : {}) })
+      }
+      const numstat = runGitReadOnly(cwd, ['diff', '--numstat', '-z', '-M', baseSha, '--'])
+      const nums = numstat.split('\0')
+      for (let i = 0; nums[i];) {
+        const token = nums[i++]
+        const [added, removed, rest] = token.split('\t')
+        let target = rest
+        if (rest === '') {
+          // Rename entry in -z numstat emits empty third field followed by old and new paths
+          i++
+          target = nums[i++]
+        }
+        if (target) numstatMap.set(target, {
+          additions: added === '-' ? null : Number(added),
+          deletions: removed === '-' ? null : Number(removed),
+        })
+      }
+    }
+    const untracked = new Set(runGitReadOnly(cwd, ['ls-files', '--others', '--exclude-standard', '-z']).split('\0').filter(Boolean))
+    const combined = prioritizeReviewPaths([...declaredPaths, ...statusMap.keys(), ...untracked])
+      .filter(p => !protectedPath.test(p) && !isBlockedInstructionPath(p, instructionPaths))
+      .filter(p => !prefix || p.startsWith(prefix))
+    const files = combined.slice(0, limit).map(p => ({
+      path: p,
+      status: statusMap.get(p)?.status || (untracked.has(p) ? '?' : 'M'),
+      ...(statusMap.get(p)?.from ? { from: statusMap.get(p).from } : {}),
+      ...(numstatMap.get(p) || {}),
+    }))
+    audit('list_changed_files', { prefix, count: files.length, total: combined.length })
+    return { baseSha, total: combined.length, truncated: combined.length > files.length, files }
+  }
+
+  function getFileDiff(args = {}) {
+    const relPath = normalizeRelPath(args.path)
+    assertPolicyAllowed(relPath, instructionPaths)
+    assert(baseSha, 'No pinned baseSha is configured for diff comparison.')
+    const contextLines = Math.max(0, Math.min(10, Number.isInteger(args.contextLines) ? args.contextLines : 3))
+    // If file exists in head, verify symlink does not escape checkout.
+    const candidate = safePath(cwd, relPath)
+    if (lstatSync(candidate, { throwIfNoEntry: false })) {
+      assertRealHeadPath(rootReal, cwd, relPath, instructionPaths)
+    }
+    let patch = runGitReadOnly(cwd, ['--literal-pathspecs', 'diff', `-U${contextLines}`, '--no-ext-diff', '--no-textconv', baseSha, '--', relPath])
+    let untrackedFile = false
+    if (!patch && existsSync(candidate)) {
+      const untracked = runGitReadOnly(cwd, ['ls-files', '--others', '--exclude-standard', '--', relPath]).trim()
+      if (untracked) {
+        untrackedFile = true
+        const { resolved } = assertRealHeadPath(rootReal, cwd, relPath, instructionPaths)
+        const bytes = readFileSync(resolved)
+        assert(isUtf8(bytes) && !bytes.includes(0), `Binary or non-UTF-8 file cannot be diffed as text: ${relPath}`)
+        const text = bytes.toString('utf8')
+        assert(!secret.test(text), `Content redacted due to secret pattern in ${relPath}`)
+        patch = text.split('\n').map(line => '+' + line).join('\n')
+      }
+    }
+    assert(!secret.test(patch), `Diff redacted due to secret pattern in ${relPath}`)
+    const lines = patch ? patch.split('\n') : []
+    const sliced = sliceLinesWithByteBudget(lines, args.startLine, args.endLine)
+    audit('get_file_diff', { path: relPath, contextLines, lines: lines.length })
+    return { path: relPath, baseSha, untrackedFile, empty: lines.length === 0, ...sliced }
+  }
+
+  function readFile(args = {}) {
+    const relPath = normalizeRelPath(args.path)
+    const ref = args.ref === 'base' ? 'base' : 'head'
+    let bytes
+    if (ref === 'base') {
+      assertPolicyAllowed(relPath, instructionPaths)
+      assert(baseSha, 'No pinned baseSha is configured for base reads.')
+      try {
+        bytes = runGitBuffer(cwd, ['show', `${baseSha}:${relPath}`])
+      } catch {
+        throw new Error(`File not found at base ${baseSha.slice(0, 8)}: ${relPath}`)
+      }
+    } else {
+      const isHeadRequest = args.ref === undefined || args.ref === 'head'
+      const reviewPath = isHeadRequest && args.path === relPath && declaredPaths.includes(relPath) ? relPath : null
+      const { resolved } = assertRealHeadPath(rootReal, cwd, relPath, instructionPaths, reviewPath)
+      const stat = lstatSync(resolved)
+      assert(stat.size <= 2 * 1024 * 1024, `File exceeds 2 MiB read limit: ${relPath}`)
+      bytes = readFileSync(resolved)
+    }
+    assert(isUtf8(bytes) && !bytes.includes(0), `Binary or non-UTF-8 file cannot be read as text: ${relPath}`)
+    const text = bytes.toString('utf8')
+    assert(!secret.test(text), `Content redacted due to secret pattern in ${relPath}`)
+    const lines = text.split('\n')
+    const sliced = sliceLinesWithByteBudget(lines, args.startLine, args.endLine)
+    audit('read_file', { path: relPath, ref, startLine: sliced.startLine, endLine: sliced.endLine })
+    return { path: relPath, ref, ...(ref === 'base' ? { baseSha } : {}), ...sliced }
+  }
+
+  function searchCode(args = {}) {
+    assert(typeof args.query === 'string' && args.query.trim().length > 0 && args.query.length <= 200, 'Query must be a nonempty string up to 200 characters.')
+    const query = args.query
+    const maxMatches = Math.max(1, Math.min(MAX_SEARCH_MATCHES, Number.isInteger(args.maxMatches) ? args.maxMatches : 50))
+    let prefix = null
+    if (typeof args.pathPrefix === 'string' && args.pathPrefix.trim()) {
+      prefix = normalizeRelPath(args.pathPrefix)
+      assertPolicyAllowed(prefix, instructionPaths)
+    }
+    const gitArgs = ['grep', '--untracked', '-I', '-n', '-z', '-F', '-e', query, '--', ...(prefix ? [prefix] : ['.'])]
+    const raw = runGitReadOnly(cwd, gitArgs, { allowExit1: true })
+    const matches = []
+    let bytes = 0
+    for (const row of raw.split('\n')) {
+      if (!row) continue
+      const firstSep = row.indexOf('\0')
+      if (firstSep < 0) continue
+      const secondSep = row.indexOf('\0', firstSep + 1)
+      if (secondSep < 0) continue
+      const filePath = row.slice(0, firstSep)
+      const lineNo = Number(row.slice(firstSep + 1, secondSep))
+      const text = row.slice(secondSep + 1)
+      if (protectedPath.test(filePath) || isBlockedInstructionPath(filePath, instructionPaths)) continue
+      if (secret.test(text)) continue
+      const clipped = text.length > 300 ? text.slice(0, 300) + '…' : text
+      const entry = { path: filePath, line: lineNo, text: clipped }
+      const size = Buffer.byteLength(JSON.stringify(entry))
+      if (matches.length >= maxMatches || bytes + size > MAX_RESPONSE_BYTES) break
+      matches.push(entry)
+      bytes += size
+    }
+    audit('search_code', { query: query.slice(0, 60), pathPrefix: prefix, matches: matches.length })
+    return { query, pathPrefix: prefix, count: matches.length, truncated: matches.length >= maxMatches, matches }
+  }
+
+  function call(name, args) {
+    if (name==='read_instruction' && frozen.size) {
+      const path=normalizeRelPath(args?.path)
+      const text=frozen.get(path)
+      assert(typeof text==='string' && !secret.test(text),'Unavailable frozen instruction.')
+      const result=sliceLinesWithByteBudget(text.split('\n'),args.startLine,args.endLine)
+      assert(Buffer.byteLength(result.content)<=MAX_RESPONSE_BYTES,'Instruction exceeds response limit.')
+      audit(name,{path})
+      return {path,...result}
+    }
+    if (name === 'list_changed_files') return listChangedFiles(args)
+    if (name === 'get_file_diff') return getFileDiff(args)
+    if (name === 'read_file') return readFile(args)
+    if (name === 'search_code') return searchCode(args)
+    throw new Error(`Unknown read-only tool: ${name}`)
+  }
+
+  return { tools, call }
+}
+
+export function createReadOnlyMcpServer(config) {
+  const { tools, call } = createReadOnlyTools(config)
+  const server = new Server(
+    { name: 'factory-read', version: '1.0.0' },
+    { capabilities: { tools: {} } },
+  )
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }))
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    try {
+      const data = call(request.params.name, request.params.arguments || {})
+      return { content: [{ type: 'text', text: JSON.stringify(data) }] }
+    } catch (error) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: String(error?.message || 'Read-only MCP tool error.') }],
+      }
+    }
+  })
+  return server
+}
+
+const mcpEntrypoint = fileURLToPath(import.meta.url)
+
+export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null, frozenFiles = [] } = {}) {
+  if (!['gemini', 'claude', 'codex'].includes(provider) || !cwd) return null
+  if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return null
+  const dir = mkdtempSync(join(tmpdir(), 'factory-read-mcp-'))
+  const ownWorkspace = !workspace
+  const activeWorkspace = workspace || join(dir, 'workspace')
+  let pluginDir = null
+  const cleanup = () => {
+    if (pluginDir && !ownWorkspace) rmSync(pluginDir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+  try {
+    if (ownWorkspace) mkdirSync(activeWorkspace, { recursive: true, mode: 0o700 })
+    const configPath = join(dir, 'mcp-session.json')
+    const auditPath = join(dir, 'mcp-audit.jsonl')
+    writeFileSync(configPath, JSON.stringify({
+      cwd: resolve(cwd),
+      baseSha: baseSha && /^[a-f0-9]{40}$/.test(baseSha) ? baseSha : null,
+      paths: Array.isArray(paths) ? paths : [],
+      instructionPaths: Array.isArray(instructionPaths) ? instructionPaths : [],
+      auditPath,
+      ...(provider==='codex' && {frozenFiles:frozenFiles.map(({path,content})=>({path,content}))}),
+    }), { mode: 0o600 })
+    const serverEntry = { command: process.execPath, args: [mcpEntrypoint, configPath] }
+    let claudeMcpConfigPath = null
+    if (provider === 'gemini') {
+      pluginDir = join(activeWorkspace, '.agents', 'plugins', 'factory')
+      mkdirSync(pluginDir, { recursive: true, mode: 0o700 })
+      writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'factory' }), { mode: 0o600 })
+      writeFileSync(join(pluginDir, 'mcp_config.json'), JSON.stringify({ mcpServers: { read: serverEntry } }), { mode: 0o600 })
+    } else if(provider==='claude') {
+      claudeMcpConfigPath = join(dir, 'claude-mcp-config.json')
+      writeFileSync(claudeMcpConfigPath, JSON.stringify({ mcpServers: { factory_read: serverEntry } }), { mode: 0o600 })
+    }
+    const readAudit = () => {
+      if (!existsSync(auditPath)) return []
+      return readFileSync(auditPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    }
+    return { workspace: activeWorkspace, serverEntry, claudeMcpConfigPath, configPath, auditPath, readAudit, cleanup }
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}
+
+const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === mcpEntrypoint
+if (isEntrypoint) {
+  const configPath = process.argv[2]
+  if (!configPath) {
+    process.stderr.write('Missing MCP session config path.\n')
+    process.exit(1)
+  }
+  const config = JSON.parse(readFileSync(configPath, 'utf8'))
+  const server = createReadOnlyMcpServer(config)
+  await server.connect(new StdioServerTransport())
+}

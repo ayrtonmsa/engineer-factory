@@ -1,0 +1,29 @@
+#!/bin/bash
+set -eu
+umask 077
+cd /opt/engineer-factory
+export PATH="$PWD/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export ENGINEER_FACTORY_DATA="$HOME/.local/share/engineer-factory/desktop"
+if [[ ${1:-} == --updates ]]; then exec node factory/desktop-update.mjs; fi
+error() { zenity --error --no-markup --title="Engineer Factory" --text="$1"; exit 1; }
+if systemctl --user is-active --quiet engineer-factory-pilot.service; then error "Piloto ativo. Use o atalho do piloto. / Pilot running. Use the pilot launcher."; fi
+unit=engineer-factory-desktop.service
+systemctl --user daemon-reload || error "Falha no systemd / User service manager unavailable"
+if systemctl --user is-active --quiet "$unit" && ! node -e 'process.exit(require(process.env.ENGINEER_FACTORY_DATA+"/session.json").version===require("./package.json").version?0:1)' 2>/dev/null; then
+  node factory/cli.mjs factory.upgrade-status 2>/dev/null | grep -q '"idle": true' ||
+    error "Versão anterior ativa. Conclua as atividades, desative políticas e pare o serviço anterior. / Previous version active. Finish tasks, disable policies and stop the previous service."
+  zenity --question --no-markup --text="Reiniciar o serviço ocioso para atualizar? / Restart the idle service to update?" || exit 1
+  node factory/cli.mjs factory.upgrade-status | grep -q '"idle": true' || error "Serviço ocupado / Service busy"
+  systemctl --user restart "$unit" || error "Falha ao reiniciar / Restart failed"
+fi
+systemctl --user start engineer-factory-desktop.service || error "O serviço local não iniciou. / Local service failed to start."
+for attempt in {1..30}; do
+  if systemctl --user is-active --quiet engineer-factory-desktop.service && node -e 'process.exit(require(process.env.ENGINEER_FACTORY_DATA+"/session.json").version===require("./package.json").version?0:1)' 2>/dev/null && node factory/cli.mjs factory.selection >/dev/null 2>&1; then
+    if [[ -f $HOME/.config/engineer-factory/release-check.json ]]; then
+      node factory/desktop-update.mjs --automatic >/dev/null 2>&1 &
+    fi
+    exec node factory/desktop.mjs
+  fi
+  sleep .3
+done
+error "Verifique a porta 14328 e o serviço do usuário. / Check port 14328 and the user service."

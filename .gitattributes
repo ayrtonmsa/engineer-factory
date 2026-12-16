@@ -1,0 +1,3 @@
+scripts/install-guest.sh text eol=lf
+packaging/macos/Factory text eol=lf
+packaging/macos/*.sh text eol=lf

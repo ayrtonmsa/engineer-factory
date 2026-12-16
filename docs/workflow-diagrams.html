@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Engineer Factory · Workflow Diagrams</title>
+<style>
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: #ffffff; color: #0f172a; font: 15.5px/1.6 system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
+  main, header { max-width: 1200px; margin: auto; padding: 0 clamp(16px, 4vw, 48px); }
+  header { padding-top: 36px; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: clamp(28px, 4.2vw, 44px); letter-spacing: -0.03em; line-height: 1.15; }
+  header p, section > p { color: #475569; margin: 10px 0 18px; }
+  .pill-row { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0 18px; }
+  .pill { font: 600 12px/1 ui-monospace, SFMono-Regular, Menlo, monospace; padding: 6px 11px; border-radius: 999px; border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; }
+  .pill.ok { border-color: #86efac; background: #f0fdf4; color: #166534; }
+  .pill.warn { border-color: #fde68a; background: #fffbeb; color: #92400e; }
+  nav { display: flex; gap: 18px; flex-wrap: wrap; padding: 14px 0; border-block: 1px solid #e2e8f0; }
+  a { color: #1d4ed8; text-underline-offset: 4px; font-weight: 500; }
+  section { margin: 36px 0 48px; scroll-margin-top: 16px; }
+  h2 { font-size: clamp(21px, 2.8vw, 28px); letter-spacing: -0.02em; }
+  .canvas { overflow: auto; border: 1px solid #cbd5e1; border-radius: 14px; background-color: #ffffff; background-image: radial-gradient(#e2e8f0 1px, transparent 1px); background-size: 20px 20px; }
+  .canvas svg { width: 100%; min-width: 860px; display: block; }
+  svg text { fill: #0f172a; font: 600 15px system-ui, -apple-system, sans-serif; text-anchor: middle; }
+  svg .message, svg .caption { font-size: 13.5px; paint-order: stroke; stroke: #ffffff; stroke-width: 6px; stroke-linejoin: round; }
+  svg .caption { fill: #b45309; font-size: 13px; }
+  .note, details { color: #475569; font-size: 14.5px; margin: 14px 0; }
+  details { border-top: 1px solid #e2e8f0; padding: 13px 0; }
+  summary { cursor: pointer; color: #0f766e; font-weight: 650; }
+  .steps { margin-top: 14px; }
+  .step { display: flex; gap: 16px; padding: 12px 0; border-bottom: 1px solid #f1f5f9; }
+  .num, .tag { color: #1d4ed8; font: 600 12.5px ui-monospace, SFMono-Regular, monospace; }
+  .num { padding-top: 3px; }
+  .branch { margin-top: 6px; color: #92400e; background: #fffbeb; border-left: 3px solid #f59e0b; padding: 6px 10px; border-radius: 0 6px 6px 0; font-size: 13.5px; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(290px, 100%), 1fr)); gap: 0 28px; }
+  footer { padding-bottom: 36px; border-top: 1px solid #e2e8f0; padding-top: 20px; }
+  :focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+  @media print {
+    .canvas svg { min-width: 0; }
+    nav { display: none; }
+    section { break-before: page; }
+    section:first-child { break-before: auto; }
+  }
+</style>
+</head>
+<body>
+<header id="top">
+  <h1>How Engineer Factory Works</h1>
+  <p>From an engineering request or pull request to a verified, human-reviewed handoff.</p>
+  <div class="pill-row" aria-label="Provider validation status">
+    <span class="pill ok">Codex · validated</span>
+    <span class="pill ok">Gemini (agy) · validated</span>
+    <span class="pill ok">Claude Code · validated</span>
+    <span class="pill warn">Ollama / OpenAI-compatible · partial</span>
+  </div>
+  <nav aria-label="Diagrams">
+    <a href="#overview">Overview</a>
+    <a href="#sequence">Change sequence</a>
+    <a href="#review-cycle">Review cycle</a>
+    <a href="#profiles">Other profiles</a>
+  </nav>
+</header>
+<main>
+  <section id="overview">
+    <h2>Overview</h2>
+    <p>In a registered project, the activity profile determines whether the run stays read-only or enters a human-gated change flow.</p>
+    <div class="canvas" tabindex="0" role="region" aria-label="Simplified flow for read-only and change activities">
+      <svg viewBox="0 0 1100 404" role="img" aria-labelledby="title-overview">
+        <title id="title-overview">Simplified flow for read-only and change activities</title>
+        <defs>
+          <marker id="tip-overview" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#475569" d="M0 0L10 5L0 10Z"/></marker>
+        </defs>
+        <path d="M215 150H268" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#tip-overview)"/>
+        <path d="M460 131H486V72H518" fill="none" stroke="#0d9488" stroke-width="1.8" marker-end="url(#tip-overview)"/>
+        <path d="M460 169H486V232H518" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#tip-overview)"/>
+        <path d="M716 72H791" fill="none" stroke="#0d9488" stroke-width="1.8" marker-end="url(#tip-overview)"/>
+        <path d="M716 232H790" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#tip-overview)"/>
+        <path d="M899 262V308" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#tip-overview)"/>
+        <text class="caption" x="488" y="58">Read-only</text>
+        <text class="caption" x="488" y="218">Change</text>
+        <rect x="25" y="117" width="190" height="66" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="2"/>
+        <text x="120" y="145"><tspan x="120" dy="0">Define goal and</tspan><tspan x="120" dy="20">base revision</tspan></text>
+        <path d="M365 104l95 46-95 46-95-46Z" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+        <text x="365" y="155">Activity profile?</text>
+        <rect x="520" y="42" width="196" height="60" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="2"/>
+        <text x="618" y="77">Investigate or review</text>
+        <rect x="794" y="42" width="215" height="60" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+        <text x="901" y="67"><tspan x="901" dy="0">Deliver answer</tspan><tspan x="901" dy="20">or review report</tspan></text>
+        <rect x="520" y="202" width="196" height="60" rx="10" fill="#fff7ed" stroke="#ea580c" stroke-width="2"/>
+        <text x="618" y="227"><tspan x="618" dy="0">Plan and approve</tspan><tspan x="618" dy="20">scope</tspan></text>
+        <rect x="794" y="202" width="210" height="60" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+        <text x="899" y="227"><tspan x="899" dy="0">Propose, approve,</tspan><tspan x="899" dy="20">and apply diff</tspan></text>
+        <rect x="794" y="311" width="210" height="60" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+        <text x="899" y="336"><tspan x="899" dy="0">Review and explain</tspan><tspan x="899" dy="20">delivery</tspan></text>
+      </svg>
+    </div>
+  </section>
+
+  <section id="sequence">
+    <h2>Change sequence</h2>
+    <p>Read from top to bottom. Each column represents a participant. Dashed arrows return results to the caller.</p>
+    <div class="canvas" tabindex="0" role="region" aria-label="Interactions between Operator, Engineer Factory, Subscription Worker, and Local Project">
+      <svg viewBox="0 0 1100 915" role="img" aria-labelledby="title-seq">
+        <title id="title-seq">Interactions between Operator, Engineer Factory, Subscription Worker, and Local Project</title>
+        <defs>
+          <marker id="tip-seq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#475569" d="M0 0L10 5L0 10Z"/></marker>
+        </defs>
+        <path d="M138 67V842" stroke="#7c3aed" stroke-dasharray="4 4" opacity=".5"/>
+        <rect x="35" y="21" width="206" height="46" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+        <text x="138" y="49">Operator</text>
+        <rect x="35" y="842" width="206" height="46" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+        <text x="138" y="870">Operator</text>
+
+        <path d="M414 67V842" stroke="#0d9488" stroke-dasharray="4 4" opacity=".5"/>
+        <rect x="311" y="21" width="206" height="46" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="2"/>
+        <text x="414" y="49">Engineer Factory</text>
+        <rect x="311" y="842" width="206" height="46" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="2"/>
+        <text x="414" y="870">Engineer Factory</text>
+
+        <path d="M690 67V842" stroke="#2563eb" stroke-dasharray="4 4" opacity=".5"/>
+        <rect x="580" y="21" width="220" height="46" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+        <text x="690" y="49">Worker (Codex/Gemini/Claude)</text>
+        <rect x="580" y="842" width="220" height="46" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+        <text x="690" y="870">Worker (Codex/Gemini/Claude)</text>
+
+        <path d="M966 67V842" stroke="#d97706" stroke-dasharray="4 4" opacity=".5"/>
+        <rect x="863" y="21" width="206" height="46" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+        <text x="966" y="49">Local Project</text>
+        <rect x="863" y="842" width="206" height="46" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+        <text x="966" y="870">Local Project</text>
+
+        <path d="M138 110H414" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="276" y="100">Choose profile, base, goal, and worker</text>
+        <path d="M414 160H966" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="690" y="150">Freeze instructions and identify checkout</text>
+        <path d="M414 210H690" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="552" y="200">Request plan (read-only)</text>
+        <path d="M690 260H414" fill="none" stroke="#475569" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#tip-seq)"/><text class="message" x="552" y="250">Return scope and target files</text>
+        <path d="M414 310H138" fill="none" stroke="#475569" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#tip-seq)"/><text class="message" x="276" y="300">Display plan</text>
+        <path d="M138 360H414" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="276" y="350">Approve plan</text>
+        <path d="M414 410H690" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="552" y="400">Request implementation (read-only)</text>
+        <path d="M690 460H414" fill="none" stroke="#475569" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#tip-seq)"/><text class="message" x="552" y="450">Return diff proposal</text>
+        <path d="M414 510H138" fill="none" stroke="#475569" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#tip-seq)"/><text class="message" x="276" y="500">Display exact diff and digest</text>
+        <path d="M138 560H414" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="276" y="550">Approve displayed digest</text>
+        <path d="M414 610H966" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="690" y="600">Verify digest and apply diff to worktree</text>
+        <path d="M414 660H690" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="552" y="650">Request simplification and docs check</text>
+        <path d="M414 710H690" fill="none" stroke="#475569" stroke-width="1.7" marker-end="url(#tip-seq)"/><text class="message" x="552" y="700">Request Quality and Code Review</text>
+        <path d="M690 760H414" fill="none" stroke="#475569" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#tip-seq)"/><text class="message" x="552" y="750">Report findings and evidence</text>
+        <path d="M414 810H138" fill="none" stroke="#475569" stroke-width="1.7" stroke-dasharray="5 4" marker-end="url(#tip-seq)"/><text class="message" x="276" y="800">Present delivery explanation</text>
+      </svg>
+    </div>
+    <p class="note">This example follows a feature with an approved plan and proposal. If simplification or documentation generates another diff, it goes through the same digest-bound approval before any write occurs.</p>
+    <details>
+      <summary>Read stage-by-stage details</summary>
+      <div class="steps">
+        <div class="step"><span class="num">01</span><div><span class="tag">Setup</span><h3>Register the project</h3><p>The operator verifies the repository, instruction source, and worktree procedure. This registration is reused across activities.</p></div></div>
+        <div class="step"><span class="num">02</span><div><span class="tag">Context</span><h3>Create and start an activity</h3><p>The operator chooses the profile, goal, base ref, and worker selection (default or per-stage override). Factory freezes a snapshot of the selected instructions for that activity.</p><div class="branch">The code base and instruction source are independent. Features and hotfixes share <code>baseBranch</code>, which defaults to <code>develop</code>. A separate hotfix base requires setting <code>hotfixBaseBranch</code> to the exact branch name.</div></div></div>
+        <div class="step"><span class="num">03</span><div><span class="tag">Planning</span><h3>Approve the scope</h3><p>The selected worker examines the code in read-only mode and proposes a plan with target files and documentation impact. The operator reviews and approves that exact plan version.</p><div class="branch">Missing decisions pause the flow. Expanding scope requires revising and re-approving the plan.</div></div></div>
+        <div class="step"><span class="num">04</span><div><span class="tag">Proposal</span><h3>Inspect and apply the diff</h3><p>The worker prepares changes in read-only mode. The operator reviews the exact diff. On approval, Factory verifies the content digest and current file state before writing to the worktree.</p><div class="branch">If the proposal or target files changed, previous approval becomes stale. A rejected proposal requires revision before continuing.</div></div></div>
+        <div class="step"><span class="num">05</span><div><span class="tag">Simplification</span><h3>Re-examine changed code</h3><p>The worker checks for simplifications inside the approved scope, or confirms the code is already clean.</p><div class="branch">Any new edit returns to the digest-bound proposal approval step.</div></div></div>
+        <div class="step"><span class="num">06</span><div><span class="tag">Documentation</span><h3>Verify documentation impact</h3><p>Factory compares the result with the planned documentation impact and schedules OpenAPI or project doc updates when needed.</p><div class="branch">In-scope updates go through proposal approval; new documentation targets require an updated plan.</div></div></div>
+        <div class="step"><span class="num">07</span><div><span class="tag">Review</span><h3>Run Quality and independent Code Review</h3><p>Selected review stages inspect the delivery and record findings and validation gaps. The operator triages each actionable finding.</p><div class="branch">Authorized fixes produce a new proposal and repeat relevant verification stages after application.</div></div></div>
+        <div class="step"><span class="num">08</span><div><span class="tag">Handoff</span><h3>Review evidence and decide on Git delivery</h3><p>Factory explains the resulting behavior, decisions, and available evidence so the operator can inspect the worktree.</p><div class="branch">Commit preparation, hook execution, branch push, and PR publication each require separate operator decisions.</div></div></div>
+      </div>
+    </details>
+  </section>
+
+  <section id="review-cycle">
+    <h2>What happens when review finds an issue?</h2>
+    <p>The operator chooses which findings to fix. Each selected fix returns as a digest-bound proposal and runs through review again.</p>
+    <div class="canvas" tabindex="0" role="region" aria-label="Approval, review, and remediation cycle">
+      <svg viewBox="0 0 1100 330" role="img" aria-labelledby="title-rev">
+        <title id="title-rev">Approval, review, and remediation cycle</title>
+        <defs>
+          <marker id="tip-rev" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#475569" d="M0 0L10 5L0 10Z"/></marker>
+        </defs>
+        <path d="M207 110H282" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#tip-rev)"/>
+        <path d="M492 110H578" fill="none" stroke="#475569" stroke-width="1.8" marker-end="url(#tip-rev)"/>
+        <path d="M781 110H845" fill="none" stroke="#16a34a" stroke-width="1.8" marker-end="url(#tip-rev)"/>
+        <path d="M680 159V228" fill="none" stroke="#d97706" stroke-width="1.8" marker-end="url(#tip-rev)"/>
+        <path d="M579 263H421V144" fill="none" stroke="#2563eb" stroke-width="1.8" marker-end="url(#tip-rev)"/>
+        <text class="caption" x="535" y="98">Review</text>
+        <text class="caption" x="813" y="96">Proceed¹</text>
+        <text class="caption" x="752" y="202">Fix findings</text>
+        <text class="caption" x="500" y="249">New diff</text>
+        <rect x="21" y="79" width="186" height="62" rx="10" fill="#f8fafc" stroke="#3b82f6" stroke-width="2"/>
+        <text x="114" y="115">Approved plan</text>
+        <rect x="286" y="79" width="206" height="62" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+        <text x="389" y="105"><tspan x="389" dy="0">Approve and apply</tspan><tspan x="389" dy="20">proposal</tspan></text>
+        <path d="M680 61l101 49-101 49-101-49Z" fill="#fffbeb" stroke="#d97706" stroke-width="2"/>
+        <text x="680" y="105"><tspan x="680" dy="0">Decision after</tspan><tspan x="680" dy="20">review</tspan></text>
+        <rect x="850" y="79" width="210" height="62" rx="10" fill="#f0fdf4" stroke="#16a34a" stroke-width="2"/>
+        <text x="955" y="115">Explain delivery</text>
+        <rect x="579" y="232" width="202" height="62" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+        <text x="680" y="258"><tspan x="680" dy="0">Prepare selected</tspan><tspan x="680" dy="20">fix</tspan></text>
+      </svg>
+    </div>
+    <p class="note">¹ The activity proceeds when review clears or when the operator accepts a finding and records the rationale. Commit, push, and PR publication remain separate decisions.</p>
+  </section>
+
+  <section id="profiles">
+    <h2>Other activity profiles</h2>
+    <div class="cols">
+      <details><summary>Questions, discovery, and understanding</summary><p>Goal → read-only investigation → answer with evidence. Backlog triage compares imported cards against the repository to estimate remaining work.</p></details>
+      <details><summary>Audit and review</summary><p>Selected diff → Quality → independent Code Review → consolidated report. In review-and-fix mode, an initial review precedes the remediation plan.</p></details>
+      <details><summary>Feature or PR splitting</summary><p>Feature or diff → dependency analysis → split recommendation. When adopted, the parent activity coordinates child slices and aggregate verification.</p></details>
+      <details><summary>Instruction preparation and improvement</summary><p>Project instructions → diagnosis → proposed updates when needed → digest-bound approval before writing to the instruction source.</p></details>
+      <details><summary>PR draft</summary><p>Branch range → diff analysis → title and description for inspection. Publication remains a separate operator decision.</p></details>
+    </div>
+  </section>
+
+  <footer><a href="#top">Back to top ↑</a></footer>
+</main>
+</body>
+</html>

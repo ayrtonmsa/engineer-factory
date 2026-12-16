@@ -1,0 +1,26 @@
+{
+  "name": "engineer-factory",
+  "version": "0.2.0",
+  "license": "FSL-1.1-MIT",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node factory/server.mjs",
+    "cli": "node factory/cli.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "jsdom": "31.0.1"
+  },
+  "optionalDependencies": {
+    "@openai/codex-sdk": "0.177.1"
+  }
+}
