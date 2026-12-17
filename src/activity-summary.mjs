@@ -1,7 +1,7 @@
 import {reviewReport} from './review-report.mjs'
 import {budgetView} from './task-recovery.mjs'
 import {activityTiming} from './activity-progress.mjs'
-import {digest} from './files.mjs'
+import {assert,digest} from './files.mjs'
 
 export function activityLimits(profile, cap, rounds) {
   const feature = profile==='feature'
@@ -11,9 +11,89 @@ export function activityLimits(profile, cap, rounds) {
     tokenPolicy:'pause_before_call',tokenBasis:'uncached_output',autoRepair:false}
 }
 
+const bounds = {tokens:[1000,10000000],maxAttempts:[1,50],maxCallsPerProvider:[1,50],maxRemediationRounds:[0,5]}
+const creationProfiles = ['feature','code-review']
+
+function validateOverrides(values,profile) {
+  assert(values && typeof values==='object' && !Array.isArray(values),'Provide activity limits.')
+  for (const [key,value] of Object.entries(values)) {
+    assert(Object.hasOwn(bounds,key),'Unknown activity limit.')
+    const [minimum,maximum] = bounds[key]
+    assert(Number.isSafeInteger(value) && value>=minimum && value<=maximum,'Activity limit outside supported bounds.')
+    assert(profile!=='code-review' || key!=='maxRemediationRounds' || value===0,'Read-only reviews cannot remediate.')
+  }
+  return values
+}
+
+function limitDefaults(store) {
+  try { return store.get('settings','activity-limits') }
+  catch (error) {
+    if (error.code!=='ENOENT') throw error
+    return {id:'activity-limits',revision:0,entries:[]}
+  }
+}
+
+function checkScope(store,projectId,profile) {
+  if (projectId!==undefined) {
+    assert(typeof projectId==='string' && /^[a-zA-Z0-9_-]{1,128}$/.test(projectId),'Select a registered project.')
+    store.get('projects',projectId)
+  }
+  if (profile!==undefined) assert(creationProfiles.includes(profile),'Unsupported activity profile.')
+}
+
+export function configureActivityLimits(store,input,apply) {
+  assert(input && typeof input==='object' && !Array.isArray(input) && Object.keys(input).every(key=>
+    ['projectId','profile','limits',...(apply?['digest','confirm']:[])].includes(key)),'Invalid activity defaults.')
+  const {projectId,profile,limits} = input
+  assert(projectId!==undefined || profile!==undefined,'Choose a project or profile.')
+  checkScope(store,projectId,profile)
+  if (limits!==null) {
+    validateOverrides(limits,profile)
+    assert(Object.keys(limits).length,'Use null to remove defaults.')
+  }
+  const saved = limitDefaults(store)
+  const matches = entry=>entry.projectId===projectId && entry.profile===profile
+  const current = saved.entries.find(matches)?.limits ?? null
+  const packet = {projectId,profile,current,limits,revision:saved.revision}
+  const result = {...packet,digest:digest(packet)}
+  if (apply) {
+    assert(input.confirm===true && input.digest===result.digest,'Confirm the current activity defaults.')
+    const entries = saved.entries.filter(entry=>!matches(entry))
+    if (limits!==null) entries.push({projectId,profile,limits})
+    store.put('settings',{id:saved.id,revision:saved.revision+1,entries})
+  }
+  return result
+}
+
+export function resolveActivityLimits(store,input) {
+  assert(input && typeof input==='object' && !Array.isArray(input) &&
+    Object.keys(input).every(key=>['projectId','profile','overrides'].includes(key)),'Invalid activity limit request.')
+  const {projectId,profile,overrides={}} = input
+  assert(projectId && creationProfiles.includes(profile),'Select a project and supported profile.')
+  checkScope(store,projectId,profile)
+  validateOverrides(overrides,profile)
+  const saved = limitDefaults(store)
+  const selected = {}, origins = {}
+  const layers = [['profile',undefined,profile],['project',projectId,undefined],['project_profile',projectId,profile]]
+  for (const [origin,project,kind] of layers) {
+    const entry = saved.entries.find(value=>value.projectId===project && value.profile===kind)
+    if (!entry) continue
+    for (const [key,value] of Object.entries(validateOverrides(entry.limits,kind))) {
+      if (profile==='code-review' && key==='maxRemediationRounds') continue
+      selected[key]=value
+      origins[key]=origin
+    }
+  }
+  for (const [key,value] of Object.entries(overrides)) { selected[key]=value; origins[key]='activity' }
+  const limits = {...activityLimits(profile,selected.maxCallsPerProvider,selected.maxRemediationRounds),tokens:1000000,...selected}
+  for (const key of Object.keys(bounds)) origins[key] ??= 'legacy'
+  const packet = {projectId,profile,overrides,limits,origins,revision:saved.revision}
+  return {...packet,digest:digest(packet)}
+}
+
 export function activitySummary(store,task,locale='pt-BR') {
   const {id,status,stage,projectId,profile,createdAt,updatedAt,limits,attempts}=task
-  const budget=budgetView(task,store.stageUsageEvents(id))
+  const budget=budgetView(task,store.stageUsageEvents(id),store)
   const {projection}=budget
   const used=projection.used
   const attemptsLeft=Math.max(0,limits.maxAttempts-attempts)

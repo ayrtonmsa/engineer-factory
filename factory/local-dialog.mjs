@@ -39,22 +39,27 @@ async function command(command,input={}) {
   if (!response.ok) throw Error()
   return response.json()
 }
-export function providerDialog({mode,preview,locale,minutes},signal,launch=spawn) {
+export function providerDialog({mode,preview,locale,minutes,technicalAvailable=false},signal,launch=spawn) {
   signal.throwIfAborted()
   const tr = (pt,en)=>locale==='en'?en:pt
-  const resume = mode === 'resume'
+  const technicalResume = mode === 'technical-resume'
+  const resume = mode === 'resume' || technicalResume
+  const technical = mode==='offer' && technicalAvailable ? tr('Enviar e permitir uma recuperação técnica','Send and allow one technical recovery') : null
   const ordinary = tr('Enviar contexto uma vez','Send context once')
   const extra = mode === 'offer' ? tr('Enviar e autorizar uma retomada','Send and allow one resume')
     : resume ? tr('Revogar','Revoke') : null
   const label = resume ? tr('Retomar Quality','Resume Quality') : ordinary
   const notice = tr('O envio inclui objetivo, instruções, evidências, alterações e arquivos acessíveis na cópia exibida. Os limites são conferidos entre chamadas. Uma chamada em curso pode exceder o limite de tokens. O volume registrado não indica preço.',
     'Sending includes the goal, instructions, evidence, changes and accessible files in the displayed checkout. Limits are checked between calls. A running call can exceed the token limit. Recorded volume does not indicate price.')
-  const scope = resume ? tr('Retomar agora a mesma etapa Quality após falha de capacidade, consumindo a autorização única. Cancelar encerra a autorização.',
+  const scope = technicalResume ? tr('Retomar Quality uma vez após bloqueio local comprovado antes do envio. A reserva anterior permanece contabilizada. Cancelar encerra a autorização.',
+    'Resume Quality once after a verified local stop before sending. The earlier reservation remains counted. Cancelling ends authorization.')
+    : resume ? tr('Retomar agora a mesma etapa Quality após falha de capacidade, consumindo a autorização única. Cancelar encerra a autorização.',
     'Resume the same Quality stage now after a capacity failure, consuming the one-time authorization. Cancelling ends authorization.')
     : mode === 'offer' ? tr(`Opcional: após aprovação do plano e da delegação, permitir uma única retomada explícita de Quality nesta atividade durante ${minutes} minutos, nesta sessão, com a mesma conta local Codex, modelo, ambiente, entrada e limites. Sem repetição automática. Revogue no menu da atividade ou encerre o serviço.`,
       `Optional: after plan and delegation approval, allow one explicit Quality resume for this activity for ${minutes} minutes in this session, with the same local Codex account, model, workspace, input and limits. No automatic retry. Revoke from the activity menu or stop the service.`) : ''
   const args = ['/usr/bin/zenity','--title=Engineer Factory','--text-info','--width=900','--height=680',
-    '--ok-label='+label,'--cancel-label='+tr('Cancelar','Cancel'),...(extra?['--extra-button='+extra]:[])]
+    '--ok-label='+label,'--cancel-label='+tr('Cancelar','Cancel'),...(extra?['--extra-button='+extra]:[]),
+    ...(technical?['--extra-button='+technical]:[])]
   if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
     args.unshift('/usr/bin/systemd-run','--user','--quiet','--wait','--collect','--pipe','--property=RuntimeMaxSec=300')
   return new Promise((resolve,reject)=>{
@@ -66,11 +71,21 @@ export function providerDialog({mode,preview,locale,minutes},signal,launch=spawn
     child.stdin.once('error',reject)
     child.once('close',code=>{
       if (signal.aborted) return reject(new Closed())
+      if (code===1 && technical && output.trim()===technical) return resolve('technical')
       if (code===1 && extra && output.trim()===extra) return resolve(resume?'revoke':'allow')
       if (code===0 && !output.trim()) return resolve(resume?'resume':'send')
       resolve('cancel')
     })
-    child.stdin.end([notice,scope,JSON.stringify(preview,null,2)].filter(Boolean).join('\n\n'))
+    const forecast=preview.projection
+    const warning=forecast?.warning?tr('A previsão pode ultrapassar o orçamento. Revise os limites antes de enviar.','Projected usage may exceed the budget. Review the limits before sending.'):''
+    const estimate=forecast?tr('Tentativas acumuladas previstas','Projected cumulative attempts')+' '+forecast.minimumAttempts+'–'+forecast.projectedAttempts+
+      ' · '+tr('Tokens contabilizados','Counted tokens')+' '+forecast.countedTokens+
+      ' · '+tr('Tokens adicionais','Additional tokens')+' '+forecast.tokens.low+'–'+(forecast.tokens.high??tr('desconhecido','unknown'))+
+      ' · '+tr('Etapas com amostras','Sampled stages')+' '+forecast.rows.filter(row=>row.sample).length+'/'+forecast.rows.length+
+      (forecast.tokens.uncertain?' · '+tr('Estimativa incerta','Uncertain estimate'):''):''
+    const technicalScope=technical?tr(`A opção técnica permite uma retomada explícita durante ${minutes} minutos se a conferência final do cliente impedir o envio de Quality. Exige a mesma instalação, versão, conta, entrada, plano e orçamento. Revogue no menu da atividade.`,
+      `The technical option permits one explicit resume for ${minutes} minutes if final client verification prevents sending Quality. The installation, version, account, input, plan and budget must match. Revoke from the activity menu.`):''
+    child.stdin.end([warning,estimate,notice,scope,technicalScope,JSON.stringify(preview,null,2)].filter(Boolean).join('\n\n'))
   })
 }
 

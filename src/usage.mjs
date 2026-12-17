@@ -21,7 +21,7 @@ export function isStageUsageEvent(event) {
   if (event.type === 'runtime_selected') return Boolean(event.data?.attemptId)
   return event.type === 'stage_started' || finishedAttempts.includes(event.type) || failedAttempts.includes(event.type)
 }
-export function taskUsage(task, events = []) {
+export function taskUsage(task, events = [], projectionModels) {
   const outputs = [...(task.results || []), ...(task.invalidOutputs || []), ...(task.deliveryUsage || [])]
     .filter(record => !record.recoveredFrom)
   const attempts = new Map()
@@ -69,7 +69,7 @@ export function taskUsage(task, events = []) {
     .map(record => ({ ...record, stage: 'answer' }))
   const stages = [...calls, ...attempts.values(), ...byThread.values(), ...findingCalls].sort((a,b) => (a.at || '').localeCompare(b.at || '')).map(record => {
     const { provider, serviceTier, requestedServiceTier, serviceTierApplied } = record.requestedRuntime || {}
-    return {
+    const row = {
       stage:record.stage, at:record.at, promptCharacters:record.contextMetrics?.promptCharacters ?? null,
       seconds:record.seconds, reason:record.reason, threadId:record.threadId, usage:usageBreakdown(record.usage),
       ...(record.attemptId && { attemptId: record.attemptId }),
@@ -78,6 +78,8 @@ export function taskUsage(task, events = []) {
       ...(requestedServiceTier !== undefined && { requestedServiceTier }),
       ...(serviceTierApplied !== undefined && { serviceTierApplied }),
     }
+    projectionModels?.set(row,record.requestedRuntime?.model ?? null)
+    return row
   })
   const research = (task.questionCheckpoints || []).flatMap(question =>
     [...(question.research || []), ...(question.researchFailures || [])]
@@ -95,6 +97,38 @@ export function taskUsage(task, events = []) {
     budgetTokens:counted,
     tokenBasis:task.limits?.tokenBasis||'total'}
 }
+// Immutable task rows are replaced on save. Cache numeric evidence only.
+const historyByRow = new WeakMap()
+export function comparableHistory(store,task) {
+  if (!store?.taskRows || !task.projectId || !task.profile) return []
+  const rows = store.taskRows().filter(row=>row.id!==task.id && row.projectId===task.projectId &&
+    ['completed','ready_for_manual_review'].includes(row.status))
+    .sort((a,b)=>(b.updatedAt || '').localeCompare(a.updatedAt || '')).slice(0,8)
+  const history = []
+  for (const row of rows) {
+    let entry = historyByRow.get(row)
+    if (!entry) {
+      let prior
+      try { prior = store.get('tasks',row.id) }
+      catch { continue }
+      const samples = [], seen = new Set()
+      for (const result of prior.results || []) {
+        if (result.recoveredFrom || !result.attemptId || seen.has(result.attemptId)) continue
+        const usage = usageBreakdown(result.usage)
+        const runtime = result.requestedRuntime
+        if (!usage || !runtime?.provider || !runtime.model) continue
+        seen.add(result.attemptId)
+        samples.push({stage:result.stage,provider:runtime.provider,model:runtime.model,usage})
+      }
+      entry = {profile:prior.profile,projectId:prior.projectId,basis:prior.limits?.tokenBasis || 'total',samples}
+      historyByRow.set(row,entry)
+    }
+    if (entry.projectId===task.projectId && entry.profile===task.profile && entry.basis===(task.limits?.tokenBasis || 'total'))
+      history.push(...entry.samples)
+  }
+  return history
+}
+
 export const budgetTokens=task=>taskUsage(task).budgetTokens
 
 // A provider may report usage only after the call. Never estimate missing tokens or money.
@@ -108,9 +142,18 @@ export function stageCalls(events) {
   return counts
 }
 
-export function budgetStop(task, events = [], provider = task.budgetProvider) {
-  if (task.limits.maxCallsPerProvider && provider && stageCalls(events)[provider] >= task.limits.maxCallsPerProvider) return 'provider_calls'
-  if (task.attempts >= task.limits.maxAttempts) return 'attempts'
+// Check entry before reserving the stage. A forecast supplies a private copy of
+// the counters after its mandatory predecessors, never the live journal.
+export function stageCapacityStop(task, provider, counts = {}, precedingAttempts = 0) {
+  if (task.limits.maxCallsPerProvider && provider && (counts[provider] || 0) >= task.limits.maxCallsPerProvider) return 'provider_calls'
+  if ((task.attempts || 0) + precedingAttempts >= task.limits.maxAttempts) return 'attempts'
+  return null
+}
+
+export function budgetStop(task, events = [], provider = task.budgetProvider, {started = false} = {}) {
+  // A started attempt already occupies its own slot. Its provider reservation is still pending.
+  const stop = stageCapacityStop(task,provider,task.limits.maxCallsPerProvider ? stageCalls(events) : {},started ? -1 : 0)
+  if (stop) return stop
   if (task.limits.tokenPolicy==='pause_before_call' && taskUsage(task,events).budgetTokens>=task.limits.tokens) return 'tokens'
   return null
 }

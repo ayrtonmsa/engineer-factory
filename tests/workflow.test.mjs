@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { Store } from '../src/store.mjs'
 import { Projects } from '../src/projects.mjs'
 import { Workflows, approvedWorkflowRead } from '../src/workflows.mjs'
+import { localProviderConsent } from '../src/local-provider-consent.mjs'
 import { prepareProposal, decideProposal, proposalDigest } from '../src/proposals.mjs'
 import { createReadOnlyTools } from '../src/factory-read-mcp.mjs'
 import { assessActivityLint } from '../src/activity-lint.mjs'
@@ -18,6 +19,7 @@ import { taskUsage } from '../src/usage.mjs'
 import { validateTestRecipes } from '../src/focused-tests.mjs'
 import { ScopeDecisions } from '../src/scope-decisions.mjs'
 import { TaskRecovery } from '../src/task-recovery.mjs'
+import { productImprovements } from '../src/product-improvements.mjs'
 import { handoffSummary, reviewReport } from '../src/review-report.mjs'
 import { profiles } from '../src/profiles.mjs'
 import { digest, workspaceDigest } from '../src/files.mjs'
@@ -36,17 +38,18 @@ function makeSut(t, results, withSkill = true, stageResults = {}) {
   const store = new Store(join(root, 'data')), projects = new Projects(store)
   const project = projects.save({ repository, instructionsRoot: repository, instructionPaths: ['AGENTS.md', '.codex/skills'], skills: { propose: 'fixture-instruction-improvement' } })
   const workspace = projects.workspace(project.id, 'HEAD')
-  const prompts = []
+  const prompts = [], calls = []
   const model = { async run(input) {
     prompts.push(input.prompt)
     const stage = JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0]).stage
+    calls.push({stage,provider:input.project.provider,bytes:Buffer.byteLength(input.prompt,'utf8')})
     if (stageResults[stage]?.length) return { result: withContract(input, stageResults[stage].shift()), usage: null }
     if (stage === 'simplify') return { result: withContract(input,result({ summary: 'Current implementation has no evidenced redundant behavior.' })), usage: null }
     if (stage === 'understanding') return { result: result({ paths: ['file.txt'], understanding: explanation() }), usage: null }
     assert.ok(results.length, 'Unexpected model turn'); return { result: withContract(input,results.shift()), usage: null }
   } }
   const workflows = new Workflows(store, projects, model)
-  return { root, repository, store, project, workspace, workflows, prompts }
+  return { root, repository, store, project, workspace, workflows, prompts, calls }
 }
 const explanation = () => ({ objective: 'Bounded fixture change', changes: 'file.txt: updated content', decisions: 'The approved scope selects this file.', flow: 'Read file.txt', troubleshooting: 'Compare the approved content with file.txt', validation: 'Fixture execution only; project CI pending', risks: 'Real runtime unverified', questions: 'Where does the behavior live? file.txt' })
 const none = () => ({ status: 'not_applicable', reason: 'No affected documented contract', paths: [], targets: [], evidence: ['file.txt'] })
@@ -77,6 +80,40 @@ test('evidence submitted during quality survives completion and reaches code rev
   assert.equal(completed.validationEvidence.length,1)
   assert.match(sut.prompts[1],/Verified examples/)
 })
+
+for(const stage of ['quality','review'])for(const statuses of [['passed'],['failed'],['failed','passed'],['failed','pending']]){
+  test(`late ${statuses.join(' then ')} during ${stage} preserves evidence without repeating review`,async t=>{
+    const sut=makeSut(t,[result({questions:[],validationGaps:[]}),result({questions:[],validationGaps:[]})])
+    const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Review synthetic late evidence'})
+    const run=sut.workflows.model.run.bind(sut.workflows.model)
+    const observed=[]
+    sut.workflows.model.run=async input=>{
+      const current=sut.store.get('tasks',task.id)
+      observed.push(current.stage)
+      const outcome=await run(input)
+      if(current.stage===stage){
+        outcome.result.reviewAssessment.verdict='approved'
+        for(const status of statuses)sut.workflows.evidence(task.id,{digest:task.baseline,category:'manual',status,reference:'fixture-late'})
+      }
+      return outcome
+    }
+    sut.workflows.enqueue(task.id)
+    const done=await settled(sut,task.id,'completed')
+    assert.deepEqual(observed,['quality','review'])
+    assert.equal(done.attempts,2)
+    assert.deepEqual(done.validationEvidence.map(item=>item.status),statuses)
+    const record=done.results.find(item=>item.stage===stage)
+    const active=statuses.at(-1)==='failed'
+    assert.equal(record.result.validationGaps.length,Number(active))
+    assert.deepEqual(record.result.questions,[])
+    assert.equal(record.result.reviewAssessment.verdict,active?'approved_with_conditions':'approved')
+    assert.equal(done.results.length,2)
+    const measured=measureWorkflow(sut,done)
+    assert.deepEqual(measured.stages,['quality','review'])
+    assert.equal(measured.reservations,2)
+    assert.equal(measured.bytes,Buffer.byteLength(sut.prompts.join(''),'utf8'))
+  })
+}
 
 test('missing review coverage gets one targeted correction before stage completion',async t=>{
   const sut=makeSut(t,[result({}),result({}),result({})])
@@ -1255,6 +1292,160 @@ test('current documentation is verified at assessment and advances directly to q
   assert.deepEqual(done.results.map(r=>r.stage),['plan','execute','documentation-check','quality','review','understanding'])
 })
 
+function measureWorkflow(sut,task,events=sut.store.events(task.id)) {
+  const reservations=events.filter(event=>event.type==='runtime_selected').map(event=>event.data)
+  assert.equal(new Set(reservations.map(item=>item.attemptId)).size,reservations.length)
+  const recipients=sut.calls.map(({stage,provider})=>({stage,provider}))
+  assert.deepEqual(reservations.map(({stage,provider})=>({stage,provider})),recipients)
+  assert.equal(task.attempts,sut.calls.length)
+  assert.equal(sut.prompts.length,sut.calls.length)
+  const revisions=new Set()
+  let repeatedRevision=0
+  for(const record of task.results){
+    if(!record.attemptId || !record.baseline || record.recoveredFrom)continue
+    const identity=JSON.stringify([record.stage,record.baseline])
+    if(revisions.has(identity))repeatedRevision++
+    revisions.add(identity)
+  }
+  const decisions=events.filter(event=>['plan_approved','proposal_decided','findings_decided'].includes(event.type))
+  return {recipients,stages:recipients.map(item=>item.stage),reservations:reservations.length,
+    repeatedRevision,decisions:decisions.length,bytes:sut.calls.reduce((sum,item)=>sum+item.bytes,0)}
+}
+
+// The reference preserves all values but changes property order. This exercises
+// the full-evidence path without reconstructing a prompt or changing its meaning.
+async function measuredCorrection(t,{reference=false,stale=false,risk='green'}={}) {
+  const path='internal/value.js'
+  const before='function value() {\n  return 1\n}\n'
+  const after=before.replace('  return','    return')
+  const finding={title:'Align the internal return',rootCauseKey:'fixture-indentation',severity:'required',
+    remediationSkill:'repo-execute',repairPaths:[path],evidence:[path,'界'.repeat(1500)],recommendation:'Align the return statement'}
+  const clean=()=>result({questions:[],validationGaps:[],uncertainties:[]})
+  const sut=makeSut(t,[],true,{
+    plan:[result({paths:[path]})],execute:[result({paths:[path],proposals:[change(path,before)]})],
+    simplify:[clean(),clean()],
+    'documentation-check':[stale?result({validationGaps:['Prior assessment needs verification']}):clean(),clean()],
+    quality:[result({findings:[finding]}),clean()],review:[clean()],
+    remediate:[result({paths:[path],proposals:[anchoredChange(path,before,after)]})],
+  })
+  mkdirSync(join(sut.workspace.path,'internal'),{recursive:true})
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'feature',risk,
+    lintBeforeReview:false,testBeforeReview:false,splitPolicy:false,limits:{maxAttempts:20},goal:'Measure a synthetic internal correction'})
+  sut.workflows.enqueue(task.id)
+  const planned=await settled(sut,task.id,'awaiting_plan_approval')
+  sut.workflows.approvePlan(task.id,planned.plan.digest,'Approve the synthetic scope')
+  await approveNext(sut,task.id)
+  const held=await settled(sut,task.id,'awaiting_findings_decision')
+  const selected=held.results.at(-1).result.findings
+  assert.equal(selected.length,1)
+  const equivalent=selected.map(item=>Object.fromEntries(Object.entries(item).reverse()))
+  assert.deepEqual(equivalent,selected)
+  assert.notEqual(JSON.stringify(equivalent),JSON.stringify(selected))
+  sut.workflows.findings(task.id,'remediate','Align the internal return',reference?equivalent:selected)
+  await approveNext(sut,task.id)
+  const done=await settled(sut,task.id,'ready_for_manual_review')
+  const events=sut.store.events(task.id)
+  const measured=measureWorkflow(sut,done,events)
+  const reads=[]
+  const report=productImprovements({
+    tasksWhere:matches=>sut.store.tasksWhere(matches),
+    events:id=>{reads.push(id);assert.equal(id,task.id);return events},
+  },'en',{projectId:task.projectId,id:task.id})
+  assert.deepEqual(reads,[task.id])
+  assert.equal(report.totalActivities,1)
+  assert.equal(report.completion.calls,measured.reservations)
+  assert.equal(report.completion.repeatedRevision,measured.repeatedRevision)
+  assert.equal(report.completion.repeatedStages,measured.stages.length-new Set(measured.stages).size)
+  assert.equal(report.completion.repeatedDecisions,0)
+  assert.equal(report.completion.countedTokens,null)
+  assert.equal(report.completion.comparison.additional,null)
+  assert.equal(report.completion.comparison.uncertain,true)
+  assert.ok(done.initialProjection)
+  assert.equal(report.completion.comparison.projectedAttempts,done.initialProjection.projectedAttempts)
+  assert.doesNotMatch(JSON.stringify(report),/fixture-indentation|internal\/value\.js|Measure a synthetic internal correction/)
+  measured.historyReads=reads.length
+  const route=events.findLast(event=>event.type==='remediation_route').data
+  const start=measured.stages.lastIndexOf('remediate')+1
+  assert.deepEqual(measured.stages.slice(start),route.stages)
+  const reviewPrompts=sut.prompts.slice(start).map(prompt=>JSON.parse(prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0]))
+  const quality=reviewPrompts.find(packet=>packet.stage==='quality')
+  const supplied=quality.selectedFindings[0]
+  if(reference)assert.deepEqual(supplied,selected[0])
+  else {
+    assert(Number.isInteger(supplied.resultIndex))
+    assert.deepEqual(quality.results[supplied.resultIndex].findings.find(item=>item.id===supplied.id),selected[0])
+  }
+  for(const stage of ['quality','review']){
+    const record=done.results.findLast(item=>item.stage===stage)
+    assert.equal(record.baseline,done.baseline)
+    assert.equal(record.result.reviewAssessment.gates.length,7)
+    assert(record.result.reviewAssessment.coverage.some(item=>item.path===path))
+  }
+  assert.equal(readFileSync(join(task.cwd,path),'utf8'),after)
+  return {...measured,reason:route.reason,reviewBytes:sut.calls.slice(start).reduce((sum,item)=>sum+item.bytes,0)}
+}
+
+for(const exhausted of [false,true])test('the final provider check preserves the last valid attempt, exhausted='+exhausted,async t=>{
+  const sut=makeSut(t,[result({questions:[],validationGaps:[]})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',
+    goal:'Check the provider reservation boundary'})
+  task.limits={...task.limits,maxAttempts:1,maxCallsPerProvider:1,tokenPolicy:'pause_before_call'}
+  task.status='queued'
+  assert.equal(task.stage,'quality')
+  sut.store.put('tasks',task)
+  const consent=localProviderConsent({store:sut.store,workflows:sut.workflows,
+    account:()=>null,dialog:async()=>'cancel',probeVersion:async()=>null})
+  t.after(()=>consent.close())
+  const probe=t.mock.fn(async()=>{
+    if(exhausted)sut.store.event(task,'runtime_selected',{stage:'quality',provider:'codex',attemptId:'prior-reservation'})
+  })
+  sut.workflows.providerConsent={...consent,originalQualityProbe:()=>probe}
+  await sut.workflows.perform(task,new AbortController())
+  assert.equal(probe.mock.callCount(),1)
+  const current=sut.store.get('tasks',task.id)
+  const reservations=sut.store.events(task.id).filter(event=>event.type==='runtime_selected')
+  assert.equal(reservations.length,1)
+  assert.equal(reservations[0].data.attemptId==='prior-reservation',exhausted)
+  assert.equal(current.attempts,exhausted?0:1)
+  assert.equal(sut.calls.length,exhausted?0:1)
+  if(exhausted){
+    assert.equal(current.status,'blocked')
+    assert.equal(current.budgetProvider,'codex')
+    assert.equal(sut.store.events(task.id).filter(event=>event.type==='budget_paused').length,1)
+  }else assert.equal(current.stage,'review')
+})
+
+test('paired synthetic workflows measure complete prompts and actual reconciliation calls',async t=>{
+  const observations=[]
+  for(const options of [{},{stale:true},{risk:'red'}]){
+    const reference=await measuredCorrection(t,{...options,reference:true})
+    const current=await measuredCorrection(t,options)
+    const full=Boolean(options.stale || options.risk==='red')
+    assert.deepEqual(current.recipients,reference.recipients)
+    assert.equal(current.reservations,reference.reservations)
+    assert.equal(current.repeatedRevision,reference.repeatedRevision)
+    assert.equal(current.decisions,reference.decisions)
+    assert.equal(current.decisions,4)
+    assert.equal(current.historyReads,reference.historyReads)
+    assert.equal(current.historyReads,1)
+    assert.equal(current.reservations,full?11:9)
+    assert.equal(current.reason,full?'full_reconciliation':'verified_internal_indentation')
+    assert.equal(reference.reason,current.reason)
+    assert.deepEqual(current.stages.slice(current.stages.lastIndexOf('remediate')+1),
+      full?['simplify','documentation-check','quality','review','understanding']:['quality','review','understanding'])
+    assert(reference.reviewBytes-current.reviewBytes>3500)
+    assert(reference.bytes-current.bytes>3500)
+    observations.push(current)
+    t.diagnostic(JSON.stringify({scenario:options,reference,current,
+      contextBytesSaved:reference.bytes-current.bytes,reservationDifference:reference.reservations-current.reservations}))
+  }
+  const [eligible,stale,red]=observations
+  for(const control of [stale,red]){
+    assert.equal(control.reservations-eligible.reservations,2)
+    assert(control.bytes>eligible.bytes)
+  }
+})
+
 test('mixed fixes limited to tests and documentation return to independent reviews of the applied lines', async t => {
   const impact = {openApi:required('api.yaml'),other:none()}
   const finding = skill => ({title:skill,remediationSkill:skill,severity:'required',evidence:['api.yaml'],recommendation:'Correct coverage'})
@@ -1280,6 +1471,28 @@ test('mixed fixes limited to tests and documentation return to independent revie
   const contexts=sut.prompts.map(p=>JSON.parse(p.split('\n\nTASK\n')[1].trimStart().split('\n')[0]))
   const quality=contexts.findLast(c=>c.stage==='quality')
   assert.deepEqual(quality.reviewEdits.map(e=>e.added),[['corrected test'],['corrected docs']])
+  const events=sut.store.events(task.id)
+  const route=events.findLast(event=>event.type==='remediation_route').data
+  assert.deepEqual(route.stages,['quality','review','understanding'])
+  const measured=measureWorkflow(sut,done,events)
+  assert.deepEqual(measured.stages.slice(-5),['remediate','remediate','quality','review','understanding'])
+  assert.equal(measured.reservations,done.attempts)
+  assert.equal(route.reason,'test_or_openapi')
+  const afterCorrection=contexts.slice(contexts.findLastIndex(item=>item.stage==='remediate')+1)
+  assert.deepEqual(afterCorrection.map(item=>item.stage),route.stages)
+  assert.equal(done.results.filter(record=>record.stage==='quality').length,2)
+  assert.equal(done.results.filter(record=>record.stage==='review').length,1)
+  assert.equal(done.results.findLast(record=>record.stage==='quality').result.reviewAssessment.gates.length,7)
+  assert.equal(done.results.findLast(record=>record.stage==='review').result.reviewAssessment.gates.length,7)
+  const receipts=done.reviewDelta.proposalIds.map(id=>sut.store.get('proposals',id))
+  assert(receipts.every(item=>item.decision.digest===proposalDigest(item)))
+  assert.deepEqual(sut.workflows.verifiedReviewEdits(done,done.reviewDelta),quality.reviewEdits)
+  assert.equal(sut.workflows.verifiedReviewEdits(done,{...done.reviewDelta,paths:['file.test.ts']}),null)
+  const stale=structuredClone(receipts[0])
+  stale.decision.digest='stale'
+  sut.store.put('proposals',stale)
+  assert.equal(sut.workflows.verifiedReviewEdits(done,done.reviewDelta),null)
+  sut.store.put('proposals',receipts[0])
   assert.ok(quality.results.every(r=>r.stage==='quality'||r.stage==='review'))
   assert.equal(contexts.find(c=>c.stage==='review').reviewEdits, undefined)
 })

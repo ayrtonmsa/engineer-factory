@@ -1,4 +1,3 @@
-import {activityLimits} from '../src/activity-summary.mjs'
 import {expectsFindingBatches, pendingRequiredFindings} from '../src/task-recovery.mjs'
 import {assert,digest} from '../src/files.mjs'
 import {planApprovalStage} from '../src/checkpoints.mjs'
@@ -133,7 +132,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
     const provider = choose(tr('Provedor só desta atividade','Provider for this activity only'),[
       ['inherit',tr('Usar configuração atual','Use current routing')], ...options,
       ['mixed',tr('Escolher por etapa','Choose by stage')],
-      ...(allowLimit ? [['limit',tr('Limitar chamadas por provedor e escolher fluxo','Limit calls per provider and choose flow')]] : []),
+      ...(allowLimit ? [['limit',tr('Definir orçamento desta atividade e escolher fluxo','Set this activity budget and choose flow')]] : []),
       ...(allowTemplate?[['template',tr('Usar fluxo salvo','Use saved flow')]]:[]),
     ])
     if (provider === 'inherit') return {}
@@ -144,6 +143,21 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       stageProviders[stage] = choose(stage,options)
     }
     return {provider:primary,stageProviders}
+  }
+
+  function readLimits(profile) {
+    const values={}
+    for(const [key,label] of [
+      ['tokens',tr('Tokens contabilizados (1000–10000000)','Counted tokens (1000–10000000)')],
+      ['maxAttempts',tr('Tentativas totais (1–50)','Total attempts (1–50)')],
+      ['maxCallsPerProvider',tr('Chamadas por provedor (1–50)','Calls per provider (1–50)')],
+      ...(profile==='code-review'?[]:[['maxRemediationRounds',tr('Rodadas de correção (0–5)','Remediation rounds (0–5)')]])]){
+      const raw=entry(label+tr(' · vazio para herdar',' · blank to inherit')).trim()
+      if(!raw)continue
+      assert(/^\d+$/.test(raw),'Enter a whole number.')
+      values[key]=Number(raw)
+    }
+    return values
   }
 
   async function create(projectId, kind, supplied) {
@@ -160,14 +174,11 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
     }
     const goal = supplied?.goal ?? entry(tr('Objetivo da atividade','Activity goal'))
     assert(goal.trim(), 'Missing goal.')
-    const limits = activityLimits(profile,supplied?.maxCallsPerProvider,supplied?.maxRemediationRounds)
+    const overrides = Object.fromEntries(['tokens','maxAttempts','maxCallsPerProvider','maxRemediationRounds']
+      .filter(key=>supplied?.[key]!==undefined).map(key=>[key,supplied[key]]))
     let selection = supplied?.selection ?? routing(profile,true,true)
     if (selection.provider === 'limit') {
-      const cap = Number(entry(tr('Chamadas por provedor, sem correção automática de formato (1–50)','Stage calls per provider, no automatic format repair (1–50)')))
-      assert(Number.isSafeInteger(cap) && cap>=1 && cap<=50,'Invalid call limit.')
-      limits.maxAttempts=Math.max(12,cap)
-      limits.maxCallsPerProvider = cap
-      limits.autoRepair = false
+      Object.assign(overrides,readLimits(profile))
       selection = routing(profile)
     }
     if (selection.provider==='template') {
@@ -178,8 +189,8 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       if(!revision || !await confirm(tr('Usar esta versão','Use this revision'),revision)) return
       selection = {factoryTemplateId:key}
     }
-    let feedbackPreview
-    const input = {projectId,profile,goal,...selection,limits}
+    let feedbackPreview, pullReview
+    const input = {projectId,profile,goal,...selection}
     if (kind==='pr' || fix || kind==='issue') {
       const raw = supplied?.url ?? entry(kind!=='issue'?'GitHub PR URL':'Jira / Linear URL').trim()
       const url=kind==='issue'?raw:raw.replace(/\/$/,'')
@@ -209,7 +220,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
         if(['authentication_required','connection_missing'].includes(reason) &&
             choose(tr('Como continuar?','How to continue?'),[['stop',tr('Adiar','Later')],['connect',tr('Conectar e conferir o pedido novamente','Connect and review this request again')]])==='connect'){
           await connections(service)
-          const retry=await create(projectId,kind,{url,goal,selection,retried:true,maxCallsPerProvider:limits.maxCallsPerProvider})
+          const retry=await create(projectId,kind,{url,goal,selection,retried:true,...overrides})
           return retry?.id
         }
         return
@@ -249,11 +260,15 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
           input.workspaceBranch=supplied?.workspaceBranch || 'feature/PR-'+parsed.pathname.split('/').at(-1)+'-'+headSha.slice(0,8)
           Object.assign(input,{gitSnapshotId:snapshot.id,gitSnapshotDigest:digest,baseOrigin:'remote'})
         } else {
-        if (!await confirm(tr('Preparar cópia isolada para revisão','Prepare isolated review copy'),{projectId,links,baseBranch,baseSha,headBranch,headSha,digest,goal,limits,selection})) return
-        Object.assign(input,{gitSnapshotId:snapshot.id,gitSnapshotDigest:digest,isolatedPullReview:true})
+          pullReview={projectId,links,baseBranch,baseSha,headBranch,headSha,digest,goal}
+          Object.assign(input,{gitSnapshotId:snapshot.id,gitSnapshotDigest:digest,isolatedPullReview:true})
         }
       }
     }
+    const {limits,origins,digest:limitDigest} = await command('task.limits-preview',{projectId,profile,overrides})
+    Object.assign(input,{limits,limitSelection:{overrides,digest:limitDigest}})
+    if (pullReview && !await confirm(tr('Preparar cópia isolada para revisão','Prepare isolated review copy'),
+      {...pullReview,limits,origins,selection})) return
     if (profile === 'feature') {
       const revision = fix ? undefined : supplied?.revision ?? entry(tr('Branch ou SHA local de origem','Local starting branch or SHA'))
       const workspaceBranch = input.workspaceBranch || supplied?.workspaceBranch || entry(tr('Nova branch, por exemplo feature/DEMO-1','New branch, for example feature/DEMO-1'))
@@ -261,11 +276,11 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const requestedConduct=supplied?.conduct ?? (await command('factory.setup-status',{projectId})).conduct
       Object.assign(input,{...(fix?{}:{revision,baseOrigin:'local'}),workspaceBranch,requestedConduct,autoConduct:false,lintBeforeReview:true})
       const base = await command('task.base-preview',input)
-      if (!await confirm(tr('Criar ambiente isolado nesta revisão','Create isolated workspace at this revision'),{goal:input.goal,base,limits,selection,requestedConduct,feedback:input.feedbackSelection,selectedComments:input.sourceImportId && fix?feedbackPreview:undefined})) return
+      if (!await confirm(tr('Criar ambiente isolado nesta revisão','Create isolated workspace at this revision'),{goal:input.goal,base,limits,origins,selection,requestedConduct,feedback:input.feedbackSelection,selectedComments:input.sourceImportId && fix?feedbackPreview:undefined})) return
       input.baseChoiceDigest = base.digest
       if (base.conflicts.length) input.baseOverrideNote = fix?'Address the selected feedback on the displayed pull request HEAD.':entry(tr('Justifique a exceção de base','Explain this base exception'))
     }
-    if (supplied && profile!=='feature' && kind!=='pr' && !await confirm(tr('Criar rascunho desta atividade','Create this activity draft'),input)) return
+    if (profile!=='feature' && kind!=='pr' && !await confirm(tr('Criar rascunho desta atividade','Create this activity draft'),{...input,origins})) return
     const {id} = await command('task.create',input)
     if (supplied) {
       if(supplied.draftOnly)return {id,started:false,status:'draft_created'}
@@ -305,12 +320,30 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const result = await command('task.local-start',{id,projectId,startDigest:preview.startDigest})
       return result.started ? id : undefined
     }
+    return confirmStart(projectId,id,preview,(pt,en,packet)=>confirm(tr(pt,en),packet))
+  }
+
+  // A continuation must never enter manage(), which can offer to stop active work.
+  async function resume(projectId,id,preview,approve) {
+    assertStartPreview(projectId,id,preview)
+    return confirmStart(projectId,id,preview,approve)
+  }
+
+  function assertStartPreview(projectId,id,preview) {
+    assert(preview.selection?.id===id && preview.selection.projectId===projectId && preview.startDigest &&
+      Array.isArray(preview.blocked) && !preview.blocked.length,'Review the current start preview.')
+  }
+
+  async function confirmStart(projectId,id,preview,approve) {
     const counting=preview.selection?.limits?.tokenBasis==='uncached_output'
       ? tr('Entrada sem cache confirmado + saída. ','Input excluding confirmed cache plus output. ')
       : tr('Total com cache. ','Total including cache. ')
-    const notice = counting+tr('A Factory verifica tokens entre chamadas. Uma chamada em curso pode ultrapassar o limite. O uso registrado não informa o preço.',
+    const warning=preview.projection?.warning?tr('A rota prevista pode ultrapassar os limites. ','The projected route may exceed the limits. '):''
+    const uncertainty=preview.projection?.tokens?.uncertain?tr('Estimativa incerta. ','Uncertain estimate. '):''
+    const notice = warning+uncertainty+counting+tr('A Factory verifica tokens entre chamadas. Uma chamada em curso pode ultrapassar o limite. O uso registrado não informa o preço.',
       'Token limits are checked between calls. A running call may exceed the limit. Recorded usage does not indicate price.')
-    if (!await confirm(tr('Iniciar e enviar contexto aos provedores exibidos','Start and send context to the displayed providers'),{notice,...preview})) return
+    if (!await approve('Iniciar e enviar contexto aos provedores exibidos','Start and send context to the displayed providers',{notice,...preview})) return
+    assertStartPreview(projectId,id,preview)
     await command('task.start',{id,projectId,reviewDelegation:true,startDigest:preview.startDigest})
     return id
   }
@@ -594,6 +627,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       ['providers',tr('Provedores padrão da Factory','Factory provider defaults')],
       ['automation',tr('Automação do Jira','Jira automation')],
       ['usage',tr('Uso de tokens e cache por fluxo','Token usage and cache by workflow')],
+      ['activity-limits',tr('Padrões de orçamento para novas atividades','Budget defaults for new activities')],
       ['daily',tr('Limite diário de chamadas de etapas','Daily stage call limit')],
       ['restore',tr('Recuperar registro de atividade ausente','Restore missing activity record')],
       ['archive',tr('Compactar ou restaurar dependências recuperadas','Compress or restore recovered dependencies')],
@@ -657,6 +691,21 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const rows=await command('factory.usage',{projectId})
       return ui.show({note:tr('Apenas atividades com uso registrado. Cache desconhecido conta integralmente. Não indica preço.',
         'Measured activities only. Unknown cache counts in full. These figures do not indicate price.'),rows})
+    }
+    if(choice==='activity-limits'){
+      const scope=choose(tr('Aplicar os padrões a','Apply defaults to'),[
+        ['profile',tr('Perfil em todos os projetos','Profile across projects')],
+        ...(projectId?[[ 'project',tr('Projeto atual','Current project')],['both',tr('Perfil neste projeto','Profile in this project')]]:[])])
+      if(!['project','profile','both'].includes(scope))return
+      const profile=scope==='project'?undefined:choose(tr('Perfil','Profile'),[['feature','Feature'],['code-review','Code Review']])
+      if(scope!=='project' && !profile)return
+      const operation=choose(tr('Padrões locais','Local defaults'),[['set',tr('Substituir','Replace')],['clear',tr('Remover','Remove')]])
+      if(!['set','clear'].includes(operation))return
+      const request={...(scope!=='profile' && {projectId}),...(profile && {profile}),limits:operation==='clear'?null:readLimits(profile)}
+      const packet=await command('settings.activity-preview',request)
+      if(await confirm(tr('Revisar padrões para novas atividades','Review defaults for new activities'),packet))
+        ui.show(await command('settings.activity-apply',{...request,digest:packet.digest,confirm:true}))
+      return
     }
     if(choice==='daily'){
       const {current}=await command('settings.daily-preview',{})
@@ -794,5 +843,5 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       }
     }
   }
-  return {create,start,manage,bindSkill,settings,connect,connections,editCheck}
+  return {create,start,resume,manage,bindSkill,settings,connect,connections,editCheck}
 }

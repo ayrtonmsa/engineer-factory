@@ -10,10 +10,24 @@ import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const read = path => JSON.parse(readFileSync(path,'utf8'))
 
-export function compareInstalled({version,sessionVersion,self,selection,launcher,grant,scope,serverVersion,onboard},previous) {
+export function compareInstalled({version,sessionVersion,self,selection,launcher,grant,scope,serverVersion,onboard,catalog,capabilities},previous,phase='cold') {
   assert.match(version,/^\d+\.\d+\.\d+(?:-alpha\.\d+)?$/)
   assert.equal(sessionVersion,version,'Installed service version mismatch')
   assert.equal(serverVersion,version,'MCP version mismatch')
+  const required=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume'].map(name=>'factory_'+name)
+  assert.ok(Array.isArray(catalog) && catalog.includes('factory_onboard'),'Missing administrative onboarding')
+  // The previous package can predate recovery even when both payload versions match.
+  const legacy=phase==='before' && !required.some(name=>catalog.includes(name))
+  if(!legacy){
+    assert.ok(required.every(name=>catalog.includes(name)),'Incomplete administrative MCP catalog')
+    assert.ok(capabilities && !capabilities.isError && Array.isArray(capabilities.content),'Capabilities handshake failed')
+    const report=JSON.parse(capabilities.content[0].text)
+    assert.equal(report.compatible,true)
+    assert.equal(report.administrativeRevision,1)
+    assert.equal(report.mcpVersion,version)
+    assert.equal(report.serviceVersion,version)
+    assert.ok(Array.isArray(report.recovery) && required.every(name=>report.recovery.includes(name)))
+  }
   assert.equal(self.registered,true)
   assert.equal(self.ready,true)
   assert.deepEqual(self.missing,[])
@@ -55,8 +69,8 @@ export async function checkInstalled(phase,io,packageVersion) {
   assert.match(name,/^engineer-factory-[a-f0-9]{16}$/)
   const connection=io.connection(name)
   if(!first)assert.deepEqual(connection.launcher,previous.launcher,'Original launcher changed')
-  const {serverVersion,onboard}=await io.probe(name)
-  const state=compareInstalled({version,sessionVersion:io.sessionVersion(),self,selection,...connection,serverVersion,onboard},previous)
+  const {serverVersion,onboard,catalog,capabilities}=await io.probe(name)
+  const state=compareInstalled({version,sessionVersion:io.sessionVersion(),self,selection,...connection,serverVersion,onboard,catalog,capabilities},previous,phase)
   if(phase==='before')io.save(state)
   return state
 }
@@ -98,7 +112,11 @@ function guest() {
       try{
         await client.connect(new StdioClientTransport({command:join(dir(name),'mcp'),stderr:'ignore'}),{timeout:12000})
         const onboard=await client.callTool({name:'factory_onboard',arguments:{}},undefined,{timeout:12000})
-        return {serverVersion:client.getServerVersion()?.version,onboard}
+        const catalog=(await client.listTools({}, {timeout:12000})).tools.map(tool=>tool.name)
+        const capabilities=catalog.includes('factory_capabilities')
+          ? await client.callTool({name:'factory_capabilities',arguments:{}},undefined,{timeout:12000})
+          : undefined
+        return {serverVersion:client.getServerVersion()?.version,onboard,catalog,capabilities}
       }finally{await client.close()}
     }
   }

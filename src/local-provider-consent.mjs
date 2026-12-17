@@ -39,6 +39,12 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
   const grants = new Map()
   const decisions = new Map()
   const dispatches = new Map()
+  // A technical receipt can only originate in this process, before the adapter sends.
+  const unsent = new WeakSet()
+  function clientIdentity() {
+    try { return workflows.finalCodexIdentity?.() ?? null }
+    catch { return null }
+  }
   let closed = false
   const taskFor = id => store.get('tasks',id)
   const audit = (task,action,attemptId) => store.event(task,'local_provider_consent',
@@ -51,7 +57,7 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
   }
   function watchPreview(task) {
     const grant = grants.get(task.id)
-    if (grant?.phase !== 'failed' || decisions.has(task.id)) return
+    if (!['failed','unsent'].includes(grant?.phase) || decisions.has(task.id)) return
     const probe = Symbol()
     grant.probe = probe
     return () => {
@@ -116,7 +122,8 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
   }
   function eligible(task,grant,version) {
     try {
-      return grant?.phase === 'failed' && grant.sentVersion === version && grant.sentVersion === grant.version &&
+      return ['failed','unsent'].includes(grant?.phase) && grant.sentVersion === version && grant.sentVersion === grant.version &&
+        (!grant.technical || (grant.phase === 'unsent' && grant.client && clientIdentity() === grant.client)) &&
         task.status === 'failed' && same(task,grant,version) &&
         matchesContext(task,grant) && failedIdentity(task) === grant.failed &&
         journal(task.id) === grant.last &&
@@ -155,13 +162,15 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
         preview.selection.stages.some(item => item.stage === 'review')
       if (!retry) grants.delete(id)
       const last = journal(id)
-      const mode = retry ? 'resume' : offer ? 'offer' : 'ordinary'
+      const client = offer ? clientIdentity() : null
+      const mode = retry ? prior.technical ? 'technical-resume' : 'resume' : offer ? 'offer' : 'ordinary'
       const dailyLimit = preview.selection.dailyStageCalls?.limit ?? null
-      const choice = await dialog({mode,preview,locale,minutes:lifetime/60000},cancellation)
-      const expires = choice === 'allow' ? clock() + lifetime : null
+      const choice = await dialog({mode,preview,locale,minutes:lifetime/60000,technicalAvailable:Boolean(client)},cancellation)
+      const technical = choice === 'technical'
+      const expires = choice === 'allow' || technical ? clock() + lifetime : null
       cancellation.throwIfAborted()
       if (choice === 'revoke' || choice === 'cancel') return {started:false}
-      assert(retry ? choice === 'resume' : choice === 'send' || (offer && choice === 'allow'),changed)
+      assert(retry ? choice === 'resume' : choice === 'send' || (offer && (choice === 'allow' || (technical && client))),changed)
       const result = await start(cancellation,(latest,finalVersion) => {
         cancellation.throwIfAborted()
         assert(!closed && decisions.get(id) === controller && journal(id) === last &&
@@ -171,12 +180,13 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
           grants.delete(id)
           dispatches.set(id,{...prior,revoked:false})
           audit(latest,'resumed',prior.attemptId)
-        } else if (choice === 'allow') {
+        } else if (choice === 'allow' || technical) {
           assert(clock() < expires && dailyBudget(store).limit === dailyLimit,changed)
-          grants.set(id,{id,phase:'intent',expires,dailyLimit,version,
+          if (technical) assert(client && clientIdentity() === client && !cancellation.aborted,changed)
+          grants.set(id,{id,phase:'intent',expires,dailyLimit,version,technical,client,
             identity:selectionIdentity(latest,identity,version),quality:runtimeIdentity(quality[0]),
             baseline:latest.baseline,instructions:preview.selection.instructionDigest})
-          audit(latest,'allowed')
+          audit(latest,technical?'technical_allowed':'allowed')
         }
       })
       committed = true
@@ -286,11 +296,32 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
       beforeSend(input) {
         imagePaths(task)
         const fingerprint = digest(input)
+        const observed = grant.client ? clientIdentity() : null
+        const checkReservation = () => {
+          const latest = taskFor(task.id)
+          const events = store.stageUsageEvents(task.id)
+          const reservation = events.findLast(event=>event.type==='runtime_selected')
+          return reservation?.data.attemptId === attemptId && reservation.data.provider === runtime.provider &&
+            digest(latest.limits) === digest(task.limits) && latest.runtime?.digest === task.runtime?.digest &&
+            !budgetStop(latest,events.filter(event=>event!==reservation),runtime.provider,{started:true})
+        }
         if (retry) {
-          assert(valid() && fingerprint === retry.input,changed)
+          assert((!grant.client || observed === grant.client) && valid() && checkReservation() &&
+            fingerprint === retry.input && current(grant),changed)
           dispatches.delete(task.id)
           audit(task,'dispatched',attemptId)
-        } else if (valid()) {
+        } else if (grant.technical) {
+          assert(valid() && checkReservation() && current(grant),changed)
+          if (!observed) {
+            const error = new Error('Codex client verification unavailable before sending. Check the installation and resume locally.')
+            unsent.add(error)
+            Object.assign(grant,{input:fingerprint,context,sentVersion:version,attemptId,phase:'preflight',error})
+            throw error
+          }
+          assert(observed === grant.client,changed)
+          grants.delete(task.id)
+          audit(task,'technical_sent',attemptId)
+        } else if (valid() && (!grant.client || observed === grant.client)) {
           grant.input = fingerprint
           grant.context = context
           grant.sentVersion = version
@@ -308,14 +339,15 @@ export function localProviderConsent({store, workflows, account, dialog, probeVe
     const grant = grants.get(task.id)
     if (!grant) return
     try {
-      if (!signal.aborted && task.status === 'failed' && grant.phase === 'sent' &&
+      const technical = grant.technical && grant.phase === 'preflight' && unsent.has(error)
+      if (!signal.aborted && task.status === 'failed' && (technical || (!grant.technical && grant.phase === 'sent')) &&
           grant.error === error && grant.attemptId && grant.sentVersion && grant.sentVersion === grant.version &&
           same(task,grant,grant.sentVersion) && matchesContext(task,grant)) {
         delete grant.error
         grant.failed = failedIdentity(task)
-        audit(task,'capacity',grant.attemptId)
+        audit(task,technical?'verified_unsent':'capacity',grant.attemptId)
         grant.last = journal(task.id)
-        grant.phase = 'failed'
+        grant.phase = technical?'unsent':'failed'
         return
       }
     } catch {

@@ -2824,6 +2824,10 @@ function renderProjection(parent,task,projection,checkboxes=[]){
       el('p',copy('Chamadas previstas','Projected calls')+' · '+(providers.join(' · ')||'0')),
       el('p',copy('Tentativas acumuladas','Cumulative attempts')+' '+range(minimum,maximum)+' / '+(limits.maxAttempts??'—')+' · '+copy('Rodadas','Rounds')+' '+projection.rounds+' / '+(limits.maxRemediationRounds??'—')),
       el('p',copy('Tokens contabilizados','Counted tokens')+' '+projection.countedTokens+' / '+(limits.tokens??'—')+' · '+copy('Adicionais','Additional')+' '+(unknown?copy('desconhecidos','unknown')+' ('+unknown+' '+copy('etapas sem amostra','stages without samples')+')':range(low,high))))
+    const sampled=rows.filter(row=>row.sample)
+    panel.append(el('p',copy('Etapas com amostras comparáveis','Stages with comparable samples')+' '+sampled.length+'/'+rows.length+
+      ' · '+copy('Amostras por etapa','Samples per stage')+' '+rows.map(row=>row.sample?.count??0).join(' / ')+
+      (projection.tokens?.uncertain?' · '+copy('Estimativa incerta','Uncertain estimate'):''),'muted'))
     if(risks.length)panel.append(el('p',copy('Risco de limite insuficiente','Risk of insufficient limits')+' · '+risks.join(', '),'stop-reason'))
     panel.append(el('small',copy('* Etapas condicionais. Uma chamada por etapa. O histórico pode ser insuficiente. Novas correções, tentativas e mudanças de rota podem aumentar o consumo.','* Conditional stages. One call per stage. Historical data may be insufficient. Further corrections, retries and route changes can increase usage.')))
   }
@@ -3013,6 +3017,13 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
   next.append(el('p',validationCopy('Etapa atual','Current stage')+' · '+tr(currentStage||'—')+' · '+validationCopy('Resultados registrados','Recorded results')+' '+observed+' · '+validationCopy('Tentativas','Attempts')+' '+(task.attempts??'—'),'muted'))
   if(!finished && result.budget?.stopReason)next.append(el('p',validationCopy('Limite atingido. Confira o orçamento antes de retomar.','Limit reached. Review the budget before resuming.'),'stop-reason'))
   if(!finished && task.automaticHold)next.append(el('p',validationCopy('Condução pausada. Confira a decisão pendente.','Automatic conduct paused. Review the pending decision.'),'stop-reason'))
+  if(!finished && ['draft','failed','blocked','interrupted'].includes(task.status))renderProjection(next,task,projection)
+  if(finished && task.projectId)next.append(button(validationCopy('Analisar a conclusão','Analyze completion'),()=>{
+    improvementScope={projectId:task.projectId,id:task.id}
+    if(dialog.open)dialog.close()
+    if(location.hash==='#improvements')renderPage()
+    else location.hash='#improvements'
+  },'quiet'))
   if(!finished && ['awaiting_changes_approval','awaiting_findings_decision'].includes(task.status)){
     renderProjection(next,task,projection)
     const projectedAttempts=result.budget?.remediationEstimate?.projectedAttempts
@@ -3422,12 +3433,21 @@ function editProposal(proposal) {
   }))
 }
 
+let improvementScope={}
 function improvementsPage(){
   const copy=validationCopy
-  append(view,el('p',copy('Onde o Engineer Factory encontra dificuldades e o que melhorar no seu processo. A análise considera as atividades de todos os projetos.','Investigate local workflow difficulties and improvements across all projects.'),'muted'))
+  if(improvementScope.projectId && !improvementScope.id && improvementScope.projectId!==selected)improvementScope={}
+  const scope=improvementScope
+  const changeScope=value=>{improvementScope=value;renderPage()}
+  const choices=el('div',undefined,'actions')
+  choices.append(button(copy('Todos os projetos','All projects'),()=>changeScope({}),'quiet'))
+  if(selected)choices.append(button(copy('Projeto selecionado','Selected project'),()=>changeScope({projectId:selected}),'quiet'))
+  if(scope.id)choices.append(button(copy('Abrir atividade','Open activity'),()=>inspect(scope.id),'quiet'))
+  const label=scope.id?copy('Conclusão da atividade','Activity completion'):scope.projectId?copy('Projeto selecionado','Selected project'):copy('Todos os projetos','All projects')
+  append(view,el('p',copy('Análise local sob demanda','On-demand local analysis')+' · '+label,'muted'),choices)
   const holder=el('div',undefined,'section');view.append(holder)
   const generation=viewGeneration, requestedLocale=locale
-  const current=()=>generation===viewGeneration && requestedLocale===locale && location.hash==='#improvements' && holder.isConnected
+  const current=()=>generation===viewGeneration && requestedLocale===locale && scope===improvementScope && location.hash==='#improvements' && holder.isConnected
   guard(async()=>{
     const ready=await persistLocale(requestedLocale)
     if(!current())return
@@ -3435,8 +3455,27 @@ function improvementsPage(){
       holder.append(el('p',copy('Não foi possível salvar o idioma. Use Atualizar para tentar novamente.','Could not save the language. Use Refresh to try again.'),'error'))
       return
     }
-    const report=await api('product.improvements')
+    const report=await api('product.improvements',scope)
     if(!current())return
+    if(report.totals){
+      const totals=report.totals,unknown=copy('desconhecido','unknown')
+      const summary=el('article',undefined,'card section')
+      const coverage=count=>' ('+count+'/'+report.totalActivities+')'
+      const comparison=report.completion?.comparison
+      const estimate=comparison?(comparison.low??unknown)+'–'+(comparison.high??unknown):
+        totals.comparedActivities?totals.estimatedLow+'–'+totals.estimatedHigh:unknown
+      const actual=comparison?(comparison.additional??unknown):totals.comparedActivities?totals.actualAdditional:unknown
+      append(summary,el('h2',copy('Uso e interrupções','Usage and interruptions')),
+        el('p',copy('Reservas registradas','Recorded reservations')+' '+totals.calls+' · '+copy('Interrupções','Interruptions')+' '+totals.interruptions),
+        el('p',copy('Tempo observado','Elapsed time')+' '+(totals.timedActivities?totals.elapsedSeconds+' s':unknown)+coverage(totals.timedActivities)+' · '+copy('Tokens contabilizados','Counted tokens')+' '+(totals.measuredActivities?totals.countedTokens:unknown)+coverage(totals.measuredActivities)),
+        el('p',copy('Tokens adicionais previstos','Projected additional tokens')+' '+estimate+' · '+copy('Observados','Observed')+' '+actual),
+        el('p',copy('Atividades comparáveis','Comparable activities')+' '+totals.comparedActivities+'/'+report.totalActivities+' · '+copy('Estimativas incertas','Uncertain estimates')+' '+totals.uncertainActivities,'muted'))
+      if(totals.repeatedStages!==undefined)append(summary,
+        el('p',copy('Etapas repetidas','Repeated stages')+' '+totals.repeatedStages+' · '+copy('Na mesma revisão','On the same revision')+' '+totals.repeatedRevision),
+        el('p',copy('Decisões repetidas','Repeated decisions')+' '+totals.repeatedDecisions+' · '+copy('Ferramentas ausentes','Missing tools')+' '+totals.missingTools))
+      if(comparison)summary.append(el('p',copy('Tentativas previstas','Projected attempts')+' '+(comparison.minimumAttempts??unknown)+'–'+(comparison.projectedAttempts??unknown)))
+      holder.append(summary)
+    }
     append(holder,el('p',copy(`${report.affectedActivities} de ${report.totalActivities} atividades com sinais para investigar · ${report.activitiesWithHistory} com histórico disponível.`,`${report.affectedActivities} of ${report.totalActivities} activities with signals to investigate · ${report.activitiesWithHistory} with history.`)))
     const activities=new Map(data.tasks.map(task=>[task.id,task]))
     if(report.delivery?.handoffs || Object.keys(report.delivery?.operations || {}).length){
@@ -3456,9 +3495,12 @@ function improvementsPage(){
       }
       append(card,el('h3',copy('Melhoria sugerida','Suggested improvement')),el('p',item.suggestion),el('h3',copy('Como verificar','How to validate')),el('p',item.validation))
       const evidence=advanced(card,copy('Ver atividades relacionadas','View related activities'))
-      for(const reference of item.activities){
+      for(const [index,reference] of item.activities.entries()){
         const task=activities.get(reference.taskId)
-        if(task)evidence.append(button(task.title+' · '+reference.occurrences,()=>inspect(task.id),'quiet'))
+        if(!task || (scope.projectId && task.projectId!==scope.projectId) || (scope.id && task.id!==scope.id))continue
+        evidence.append(button(copy('Revisar atividade','Review activity')+' '+(index+1)+' · '+reference.occurrences,()=>inspect(task.id),'quiet'))
+        if(!scope.id && task.projectId)evidence.append(button(copy('Analisar atividade','Analyze activity')+' '+(index+1),
+          ()=>changeScope({projectId:task.projectId,id:task.id}),'quiet'))
       }
       holder.append(card)
     }

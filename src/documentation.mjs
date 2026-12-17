@@ -1,5 +1,7 @@
-import { assert, digest, git } from './files.mjs'
+import { assert, digest, safePath, textFile, workspaceDigest } from './files.mjs'
+import { changedReviewPaths } from './stage-contract.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
+import { reviewPolicy } from './project-pattern-review.mjs'
 
 export function documentationImpact(value, allowedPaths, assessing = false) {
   assert(value && typeof value === 'object', 'Classify OpenAPI and other documentation impact before continuing.')
@@ -54,7 +56,7 @@ export function proposalPaths(task) {
   const reserved = documentation ? [...documentation.openApi.paths, ...documentation.other.paths] : []
   const pendingArtifacts = (task.plan?.externalArtifacts || []).filter(item => !(task.externalArtifacts || []).some(record => record.path === item.path && record.status === 'applied')).map(item => item.path)
   if (task.stage === 'simplify') {
-    const changed = new Set((git(task.cwd, ['diff', '--name-only', task.baseSha, '--']) + '\n' + git(task.cwd, ['ls-files', '--others', '--exclude-standard'])).split('\n').filter(Boolean))
+    const changed = new Set(changedReviewPaths({cwd:task.cwd,baseSha:task.baseSha}))
     const generated = (task.plan?.externalArtifacts || []).map(item => item.path)
     return (task.plan?.paths || []).filter(path => changed.has(path) && !reserved.includes(path) && !generated.includes(path))
   }
@@ -72,14 +74,85 @@ export function findingOwner(plan, finding, path) {
   return /\.md$/i.test(path) ? 'documentation' : 'remediate'
 }
 
+export function internalPattern(plan, path) {
+  return Boolean(plan?.paths?.includes(path) && /(?:^|\/)internal\/[^/]+\.[cm]?[jt]s$/.test(path) &&
+    plan.details?.patternChecks?.some(item => item.path === path && item.classification === 'existing_pattern'))
+}
+
+export function internalPolicyAllows(store, task) {
+  try {
+    const frozen = store.get('snapshots',task.snapshotId)
+    const {approval,digest:recorded,...plan} = task.plan
+    const policy = reviewPolicy(frozen.files)
+    return approval.digest === recorded && digest(plan) === recorded &&
+      frozen.digest === plan.instructionDigest && !frozen.agentHooks &&
+      digest(frozen.files) === frozen.digest && !policy.verifier && !policy.lintRepairRules.length
+  } catch { return false }
+}
+
+export function reviewGatesAllowReuse(assessment) {
+  return ['security','contracts','architecture','reliability'].every(name => assessment.gates?.some(gate =>
+    gate.name === name && ['pass','not_applicable'].includes(gate.status)))
+}
+
+// A completed review must cover the same approved internal file that could change.
+export function coveredInternalPath(task, path) {
+  const baseline = task.reviewDelta?.fromBaseline
+  const review = task.results?.findLast(record => ['quality','review'].includes(record.stage))
+  const assessment = review?.result?.reviewAssessment
+  return Boolean(baseline && internalPattern(task.plan,path) && review?.baseline === baseline &&
+    assessment?.reviewedBaseline === baseline && ['pass','fail'].includes(assessment.objectiveGate) &&
+    assessment.remainingChecks?.length === 0 &&
+    assessment.coverage?.some(item => item.path === path && item.evidence?.length && item.gaps?.length === 0) &&
+    reviewGatesAllowReuse(assessment))
+}
+
+export function internalAssessmentCandidate(task, paths, scheduled = []) {
+  const plan = task.plan
+  if (task.risk !== 'green' || !plan?.instructionDigest || !plan.approval || plan.approval.digest !== plan.digest ||
+      task.hookRecovery || task.localLintRepair || task.continuationReview || task.customSteps?.length ||
+      task.documentationDecisions?.length || plan.externalArtifacts?.length || task.project?.agentHookDigest ||
+      task.projectChangeHooks?.length || task.patternReview || task.customActivity || task.factoryTemplateId ||
+      !task.stages.includes('simplify') || !task.stages.includes('documentation-check') ||
+      !paths.some(path => internalPattern(plan,path)) ||
+      !['openApi','other'].every(kind => plan.documentation?.[kind]?.status === 'not_applicable')) return false
+  const baseline = task.reviewDelta?.fromBaseline || task.baseline
+  for (const stage of ['simplify','documentation-check']) {
+    if (scheduled.includes(stage)) continue
+    const prior = task.results?.findLast(record => record.stage === stage)
+    if (!baseline || prior?.baseline !== baseline || !prior.result ||
+        ['questions','findings','uncertainties','validationGaps','proposals'].some(key => prior.result[key]?.length)) return false
+    if (stage === 'documentation-check' && (!prior.result.documentation || !task.documentation ||
+        digest(prior.result.documentation) !== digest(task.documentation) ||
+        !['openApi','other'].every(kind => task.documentation[kind]?.status === 'not_applicable' &&
+          task.documentation[kind].evidence?.length))) return false
+  }
+  return true
+}
+
+const unsafeInternalText = /[`\\]|\/\*|\*\/|[\r\u2028\u2029]/
+const internalLine = /^\s*(?:return|const|let|if|else|throw)\b/
+const internalSizeLimit = 16000
+
+export function internalSourceCandidate(before) {
+  if (typeof before !== 'string' || before.length > internalSizeLimit || unsafeInternalText.test(before)) return false
+  let minimum = before.length
+  let eligible = false
+  for (const line of before.split('\n')) {
+    if (!internalLine.test(line)) continue
+    eligible = true
+    minimum -= /^[ \t]*/.exec(line)[0].length
+  }
+  // With no removable indentation, at least one character must be added.
+  if (minimum === before.length) minimum++
+  return eligible && before.length + minimum <= internalSizeLimit
+}
+
 // Restrict reuse to indentation outside multiline literals, comments and continuations.
 export function internalCorrection(task, changes) {
   const delta = task.reviewDelta
-  if (!delta?.fromBaseline || !task.plan?.approval || task.plan.approval.digest !== task.plan.digest ||
-      !task.plan.instructionDigest || task.risk !== 'green' || task.hookRecovery || task.localLintRepair ||
-      task.continuationReview || task.customSteps?.length || task.documentationDecisions?.length ||
-      task.plan.externalArtifacts?.length || ![1,2].includes(changes.length) || !task.documentation ||
-      !task.stages.includes('simplify') || !task.stages.includes('documentation-check')) return false
+  if (!delta?.fromBaseline || ![1,2].includes(changes.length) || !task.documentation ||
+      !internalAssessmentCandidate(task,changes.map(change => change.path))) return false
   const paired = changes.length === 2
   if (paired) {
     const source = changes.find(change => !isTestPath(change.path))
@@ -87,8 +160,7 @@ export function internalCorrection(task, changes) {
     if (!source || !test || !['test','spec'].some(kind =>
         test.path === source.path.replace(/(\.[cm]?[jt]s)$/,`.${kind}$1`)) ||
         /consent|security|auth|permission|credential|secret|token|policy|access[-_]?control/i.test(source.path) ||
-        task.target !== 'workspace' || task.stage !== 'remediate' || task.project?.agentHookDigest ||
-        task.patternReview || task.projectChangeHooks?.length || task.customActivity || task.factoryTemplateId ||
+        task.target !== 'workspace' || task.stage !== 'remediate' ||
         task.pendingDocumentationRemediation || task.findingBatches?.length > 1 || task.remediationSkill ||
         task.externalArtifacts?.length || task.documentationOnlyRemediation ||
         delta.proposalIds?.length > 1 || !task.selectedFindings?.length ||
@@ -101,37 +173,51 @@ export function internalCorrection(task, changes) {
   }
   let length = 0
   for (const {path,before,after} of changes) {
-    if (!task.plan.paths.includes(path) || !/(?:^|\/)internal\/[^/]+\.[cm]?[jt]s$/.test(path) ||
-        !task.plan.details?.patternChecks?.some(item => item.path === path && item.classification === 'existing_pattern') ||
-        typeof before !== 'string' || typeof after !== 'string' || before === after ||
-        /[`\\]|\/\*|\*\/|[\r\u2028\u2029]/.test(before + after)) return false
+    if (!internalPattern(task.plan,path) ||
+        !internalSourceCandidate(before) || typeof after !== 'string' || before === after ||
+        unsafeInternalText.test(before + after)) return false
     length += before.length + after.length
-    if (length > 16000) return false
+    if (length > internalSizeLimit) return false
     const lines = before.split('\n'), updated = after.split('\n')
     if (lines.length !== updated.length || !lines.every((line,index) =>
-      line === updated[index] || /^\s*(?:return|const|let|if|else|throw)\b/.test(line) &&
+      line === updated[index] || internalLine.test(line) &&
       line.replace(/^[ \t]+/,'') === updated[index].replace(/^[ \t]+/,''))) return false
   }
-  const prior = stage => task.results.findLast(record => record.stage === stage)
-  const simplify = prior('simplify'), check = prior('documentation-check')
-  const review = task.results.findLast(record => ['quality','review'].includes(record.stage))
-  if (![simplify,check,review].every(record => record?.baseline === delta.fromBaseline) ||
-      !check.result.documentation || digest(check.result.documentation) !== digest(task.documentation) ||
-      !['openApi','other'].every(kind => task.documentation[kind]?.status === 'not_applicable' &&
-        task.plan.documentation[kind]?.status === 'not_applicable' && task.documentation[kind].evidence?.length) ||
-      [simplify,check].some(record => record.result.questions?.length || record.result.findings?.length ||
-        record.result.uncertainties?.length || record.result.validationGaps?.length || record.result.proposals?.length)) return false
-  const assessment = review.result.reviewAssessment
-  return assessment?.reviewedBaseline === delta.fromBaseline && ['pass','fail'].includes(assessment.objectiveGate) &&
-    assessment.remainingChecks?.length === 0 && changes.every(({path}) =>
-      assessment.coverage?.some(item => item.path === path && item.evidence?.length && item.gaps?.length === 0)) &&
-    ['security','contracts','architecture','reliability'].every(name => assessment.gates?.some(gate =>
-      gate.name === name && ['pass','not_applicable'].includes(gate.status)))
+  return changes.every(({path}) => coveredInternalPath(task,path))
+}
+
+export function shortCorrectionPath(task, path) {
+  return isTestPath(path) || Boolean(task.plan?.documentation?.openApi?.paths?.includes(path))
+}
+
+// Keep eligibility and coverage attached to the same candidate throughout prediction.
+export function internalCorrectionPaths(store, task, paths, scheduled = [], priorWrites = new Set()) {
+  if (!internalAssessmentCandidate(task,paths,scheduled) || (store && !internalPolicyAllows(store,task))) return []
+  const candidates = paths.filter(path => task.reviewDelta?.fromBaseline
+    ? coveredInternalPath(task,path) : internalPattern(task.plan,path))
+  if (!task.cwd || !task.baseline || !candidates.some(path=>!priorWrites.has(path))) return candidates
+  try {
+    // Only a current checkout can disprove a future indentation-only correction.
+    if (workspaceDigest(task.cwd) !== task.baseline) return candidates
+    return candidates.filter(path=>priorWrites.has(path) || internalSourceCandidate(textFile(safePath(task.cwd,path))))
+  } catch {
+    // Unavailable source must not narrow the possible recipient set.
+    return candidates
+  }
+}
+
+export function correctionKind(task, paths, verifiedInternal = false) {
+  if (!paths.length) return 'broad'
+  if (paths.every(isTestPath)) return 'test_only'
+  const documentation = task.plan?.documentation
+  if (paths.every(path => documentation?.openApi?.paths?.includes(path) || documentation?.other?.paths?.includes(path))) return 'docs_only'
+  if (verifiedInternal) return 'localized_implementation'
+  return 'broad'
 }
 
 export function remediationTail(task, paths = [], verifiedInternal = false) {
   const short = verifiedInternal || task.documentationOnlyRemediation || task.documentation && !task.hookRecovery &&
-    paths.length > 0 && paths.every(path => isTestPath(path) || task.plan.documentation?.openApi?.paths.includes(path))
+    paths.length > 0 && paths.every(path => shortCorrectionPath(task,path))
   const reviewBoundary = Math.max(task.stages.indexOf('execute'), task.stages.indexOf('documentation-check'))
   const start = short
     ? task.stages.findIndex((stage, index) => index > reviewBoundary && ['quality','review'].includes(stage))

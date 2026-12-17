@@ -26,6 +26,7 @@ function makeOperator(t,providerDialog,onProbe,path='file.txt') {
       const observed=onProbe && await onProbe(provider)
       return observed ?? {status:'ready',...(providerDialog && {version:'codex 1.0.0'})}
     },providerDialog)
+  sut.app.workflows.finalCodexIdentity=()=>digest('synthetic-client-1.0.0')
   const instructionsRoot=join(sut.root,'external')
   mkdirSync(instructionsRoot)
   writeFileSync(join(instructionsRoot,'AGENTS.md'),'External fixture instructions')
@@ -816,12 +817,28 @@ test('a locally confirmed template can be reused without changing saved routing 
     calls.push(name)
     if(name==='task.start-preview')return {blocked:[],selection:{},startDigest:'fixture'}
     return app.command(name,input)
-  },{...ui,confirm:(_,packet)=>packet.id===revision.id})
+  },{...ui,confirm:(label,packet)=>{
+    if(label==='Use this revision')return packet.id===revision.id
+    if(label==='Create this activity draft'){
+      assert.equal(packet.factoryTemplateId,revision.id)
+      assert.equal(packet.limits.maxCallsPerProvider,3)
+      assert.equal(packet.limits.maxRemediationRounds,0)
+      assert.equal(packet.limits.tokens,1000000)
+      assert.equal(packet.origins.tokens,'legacy')
+      assert.ok(packet.limitSelection.digest)
+      return true
+    }
+    assert.equal(label,'Start and send context to the displayed providers')
+    return false
+  }})
   choices.push('template',revision.id)
   await next.create(project.id,'code-review')
   const [draft]=app.store.list('tasks')
   assert.equal(draft.status,'draft')
   assert.equal(draft.project.providerPolicy.provider,'gemini')
+  assert.equal(draft.limits.maxCallsPerProvider,3)
+  assert.equal(calls.filter(name=>name==='task.limits-preview').length,1)
+  assert.equal(calls.filter(name=>name==='task.start-preview').length,1)
   assert.ok(!calls.includes('task.start'))
   assert.equal((await app.command('factory.selection')).routed,false)
 })
@@ -1573,6 +1590,125 @@ test('MCP issue uses supplied fields, local plan and proposal decisions and stop
   await settled(id,'ready_for_manual_review')
   assert.equal(app.store.list('publications').length,0)
 })
+
+test('activity defaults require fresh approval and resolve individual fields before draft creation',async t=>{
+  const {app,projectId,operator,task,calls}=makeOperator(t)
+  const configure=async input=>{
+    const preview=await app.command('settings.activity-preview',input)
+    await app.command('settings.activity-apply',{...input,digest:preview.digest,confirm:true})
+    return preview
+  }
+  const global={profile:'feature',limits:{tokens:2000000,maxAttempts:16,maxRemediationRounds:2}}
+  const old=await configure(global)
+  await configure({projectId,limits:{tokens:3000000,maxCallsPerProvider:18}})
+  await configure({projectId,profile:'feature',limits:{maxAttempts:24}})
+  await assert.rejects(app.command('settings.activity-apply',{...global,digest:old.digest,confirm:true}),/Confirm/)
+  await assert.rejects(app.command('settings.activity-preview',{projectId,limits:{maxAttempts:'30'}}),/bounds/)
+  await assert.rejects(app.command('settings.activity-preview',{projectId,limits:{unknown:1}}),/Unknown/)
+  await assert.rejects(app.command('settings.activity-preview',{profile:'code-review',limits:{maxRemediationRounds:1}}),/Read-only/)
+  const request={projectId,profile:'feature',overrides:{tokens:5000000}}
+  const preview=await app.command('task.limits-preview',request)
+  assert.equal(preview.limits.tokens,5000000)
+  assert.equal(preview.limits.maxAttempts,24)
+  assert.equal(preview.limits.maxRemediationRounds,2)
+  assert.equal(preview.limits.maxCallsPerProvider,18)
+  assert.deepEqual(preview.origins,{tokens:'activity',maxAttempts:'project_profile',maxRemediationRounds:'profile',maxCallsPerProvider:'project'})
+  const {id}=await operator().create(projectId,'feature',{goal:'Synthetic defaults',revision:'develop',workspaceBranch:'feature/DEMO-90',
+    draftOnly:true,tokens:5000000,selection:{provider:'codex'}})
+  const frozen=task(id).limits
+  assert.equal(frozen.maxAttempts,24)
+  assert.equal(frozen.tokens,5000000)
+  await configure({projectId,profile:'feature',limits:null})
+  assert.equal((await app.command('task.limits-preview',request)).limits.maxAttempts,16)
+  assert.deepEqual(task(id).limits,frozen)
+  const base={projectId,profile:'feature',baseOrigin:'local',revision:'develop',workspaceBranch:'feature/DEMO-92'}
+  const choice=await app.command('task.base-preview',base)
+  assert.equal(choice.origin,'local')
+  assert.deepEqual(choice.conflicts,[])
+  const workspaces=app.store.list('workspaces').map(item=>item.id).sort()
+  const activities=app.store.list('tasks').map(item=>item.id).sort()
+  await assert.rejects(app.command('task.create',{...base,baseChoiceDigest:choice.digest,goal:'Stale',limits:preview.limits,
+    limitSelection:{overrides:request.overrides,digest:preview.digest}}),/limits changed/)
+  assert.deepEqual(app.store.list('workspaces').map(item=>item.id).sort(),workspaces)
+  assert.deepEqual(app.store.list('tasks').map(item=>item.id).sort(),activities)
+  assert.equal(calls.length,0)
+})
+
+for(const scenario of ['resume','revoke','expiry','version','account','cancel','late-revoke','late-version','late-expiry']){
+  test('technical consent requires verified absence of sending: '+scenario,async t=>{
+    let time=Date.now(),account='synthetic-account',identity=digest('synthetic-client-1.0.0')
+    t.mock.method(Date,'now',()=>time)
+    t.mock.method(LocalIntegrations.prototype,'consentIdentity',()=>account)
+    t.mock.method(LocalIntegrations.prototype,'prepareCodex',()=>({env:{},cleanup(){}}))
+    const dialogs=[]
+    const sut=makeOperator(t,async ({mode,technicalAvailable})=>{
+      dialogs.push(mode)
+      if(mode==='offer'){assert.equal(technicalAvailable,true);return 'technical'}
+      if(mode==='technical-resume')return scenario==='cancel'?'cancel':'resume'
+      return 'cancel'
+    })
+    const {app,projectId,settled,ui}=sut
+    app.workflows.finalCodexIdentity=()=>identity
+    const operator=operatorActions((name,input)=>app.command(name,input),ui,{foreground:true})
+    const run=app.workflows.model.run.bind(app.workflows.model)
+    let quality=0,sent=0
+    t.mock.method(app.workflows.model,'run',async input=>{
+      const stage=JSON.parse(input.prompt.split('\n\nTASK\n')[1].split('\n')[0]).stage
+      if(stage==='quality'){
+        quality++
+        if(quality===1)identity=null
+        await Promise.resolve()
+        if(quality===2){
+          if(scenario==='late-revoke')await app.command('task.local-revoke',{id,projectId})
+          if(scenario==='late-version')identity=digest('changed-client')
+          if(scenario==='late-expiry')time+=31*60000
+        }
+        input.localAttempt.beforeSend({prompt:input.prompt,schema:input.schema,project:input.project,evidence:input.evidence})
+        sent++
+      }
+      return run(input)
+    })
+    const {id}=await operator.create(projectId,'feature',{tokens:5000000,maxAttempts:30,maxCallsPerProvider:30,maxRemediationRounds:5,
+      selection:{provider:'codex',activityModel:{model:'gpt-5'}},goal:'Synthetic technical recovery',revision:'develop',
+      workspaceBranch:'feature/DEMO-91',conduct:'automatic'})
+    const planned=await settled(id,'awaiting_plan_approval')
+    assert.equal(planned.limits.maxAttempts,30)
+    assert.equal(planned.limits.maxRemediationRounds,5)
+    assert.equal(planned.limits.tokens,5000000)
+    const initial=planned.initialProjection
+    assert(initial)
+    await operator.manage(projectId,id)
+    const failed=await settled(id,'failed')
+    assert.equal(failed.stage,'quality')
+    assert.equal(sent,0)
+    assert.equal(quality,1)
+    const events=()=>app.store.events(id)
+    const reservations=()=>events().filter(event=>event.type==='runtime_selected' && event.data.stage==='quality')
+    assert.equal(reservations().length,1)
+    assert(events().some(event=>event.type==='local_provider_consent' && event.data.action==='verified_unsent'))
+    identity=digest('synthetic-client-1.0.0')
+    if(scenario==='revoke')await app.command('task.local-revoke',{id,projectId})
+    if(scenario==='expiry')time+=31*60000
+    if(scenario==='version')identity=digest('changed-client')
+    if(scenario==='account')account='another-account'
+    const preview=await app.command('task.start-preview',{id,projectId,reviewDelegation:true})
+    const result=await app.command('task.local-start',{id,projectId,startDigest:preview.startDigest})
+    const retry=scenario==='resume' || scenario.startsWith('late-')
+    assert.equal(result.started,retry)
+    if(retry)await settled(id,scenario==='resume'?'ready_for_manual_review':'failed')
+    assert.equal(sent,Number(scenario==='resume'))
+    assert.equal(reservations().length,retry?2:1)
+    assert.equal(new Set(reservations().map(event=>event.data.attemptId)).size,reservations().length)
+    assert.deepEqual(sut.task(id).initialProjection,initial)
+    assert.equal(dialogs[0],'offer')
+    assert.equal(dialogs.at(-1),retry || scenario==='cancel'?'technical-resume':'ordinary')
+    if(scenario.startsWith('late-')){
+      const next=await app.command('task.start-preview',{id,projectId,reviewDelegation:true})
+      assert.deepEqual(await app.command('task.local-start',{id,projectId,startDigest:next.startDigest}),{started:false})
+      assert.equal(dialogs.at(-1),'ordinary')
+    }
+  })
+}
 
 for (const scenario of ['resume','revoke','account changed','cancel','race','ordinary',
   'evidence before send','evidence during send','locale during send','context during send',

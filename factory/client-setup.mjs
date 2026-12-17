@@ -77,6 +77,7 @@ test "$ready" = yes || exit 1
   }
   return launcher
 }
+class IncompatibleClient extends Error {}
 export async function probe(launcher){
   const client=new Client({name:'factory-connection-check',version:'1.0.0'})
   const transport=new StdioClientTransport({command:launcher,stderr:'ignore'})
@@ -84,6 +85,16 @@ export async function probe(launcher){
     await client.connect(transport,{timeout:12000})
     const result=await client.callTool({name:'factory_onboard',arguments:{}},undefined,{timeout:12000})
     assert(!result.isError && Array.isArray(JSON.parse(result.content[0].text).projects),'Handshake failed.')
+    const catalog=await client.listTools({}, {timeout:12000})
+    const required=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume'].map(name=>'factory_'+name)
+    if(client.getServerVersion()?.version!==manifest.version || !required.every(name=>catalog.tools.some(tool=>tool.name===name)))
+      throw new IncompatibleClient('Refresh the administrative MCP catalog.')
+    const response=await client.callTool({name:'factory_capabilities',arguments:{}},undefined,{timeout:12000})
+    if(response.isError)throw new IncompatibleClient('Check administrative service compatibility.')
+    const report=JSON.parse(response.content[0].text)
+    if(report.compatible!==true || report.administrativeRevision!==1 || report.mcpVersion!==manifest.version ||
+      report.serviceVersion!==manifest.version || !required.every(name=>report.recovery?.includes(name)))
+      throw new IncompatibleClient('Restart the service and reconnect the MCP client.')
   }finally{await client.close()}
 }
 function cli(bin,args){
@@ -193,7 +204,12 @@ export async function clientMenu(data,ui,first=false){
   const manual=kind==='manual'||kind==='openbot'
   let result
   try{result=await connectClient(data,name,bins)}
-  catch{
+  catch(error){
+    if(error instanceof IncompatibleClient){
+      info(tr('Catálogo MCP ou serviço incompatível. Conclua o trabalho ativo, reabra a Factory e reconecte a entrada existente. Atualize tools/list e confira factory_capabilities.',
+        'Incompatible MCP catalog or service. Finish active work, reopen Factory and reconnect the existing entry. Refresh tools/list and check factory_capabilities.')+' '+name)
+      return true
+    }
     info((manual?tr('Não foi possível confirmar o handshake MCP local. Abra a Factory, confira o comando sem argumentos e escolha Testar e reparar na entrada existente.','Could not confirm the local MCP handshake. Open Factory, check the command with no arguments and choose Test and repair on the existing entry.'):
       tr('Falha na verificação. Reabra Conectar ou gerenciar assistentes e escolha Testar e reparar.',
         'Verification failed. Reopen Connect or manage assistants and choose Test and repair.'))+' '+name)

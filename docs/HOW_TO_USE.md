@@ -92,7 +92,30 @@ A successful test can prefill the activity form. Review the fields before explic
 
 Choose **Another client or OpenBot · manual stdio MCP** in the desktop client setup. In OpenBot, use the generated launcher as the stdio command and leave its arguments empty. Reuse the existing entry when diagnosing a connection. Check that the command still points to the intended launcher and that the selected projects are authorized.
 
-A successful launcher handshake and `factory_onboard` response establish local MCP communication and show the authorized project scope. Open OpenBot separately, check its own sign-in and confirm that the configured server exposes `factory_onboard` there. If the local check passes but OpenBot cannot use the connection, inspect its account session and stdio configuration before considering launcher repair. If the local check fails, verify the launcher and local service first. Avoid creating duplicate entries or changing grants merely to retry a login.
+The local connection check initializes the launcher, calls `factory_onboard`, reads the tool catalog and calls `factory_capabilities`. Check OpenBot's own sign-in separately. A working launcher can still be paired with an older client catalog or service.
+
+#### Refresh the administrative tool catalog
+
+1. Reopen the existing client connection and refresh its tools. If it caches tools for the session, close and reopen the client. Check for `factory_capabilities`, `factory_diagnose`, `factory_revise_plan`, `factory_answer`, `factory_evidence`, `factory_budget` and `factory_resume`.
+2. Call `factory_capabilities` with `{}`. It needs no shared project. Look for `status: ready`, `compatible: true`, administrative revision 1 and matching MCP and service versions. Check that `recovery` lists all seven tools. An older process can have the same package version.
+3. If local verification succeeds but tools are missing in the client, check its selected server, launcher, empty argument list and account session. Refresh that entry before considering launcher repair. Avoid duplicate registrations.
+4. For `service_support_unavailable`, check the local service. For `unsupported_revision` or `version_mismatch`, compare the running processes with the intended installation. Finish active work before reopening Factory and reconnecting the existing entry. Repeat the read-only checks. A missing project in `factory_onboard` requires a separate sharing decision. Reconnecting must preserve existing grants.
+
+#### Recover an activity
+
+Use `factory_activities` to find the activity in the shared project. Send its `projectId` and `id` to `factory_diagnose`. Follow `next` and check `eligible` and `blockers`. The diagnosis can provide question IDs and validation item IDs with recipe digests. Read the actual questions and review the inputs in the trusted local dialog.
+
+- For a pending plan, request `factory_revise_plan` with a `note` and optionally the current `questionId`. Other unanswered questions remain open. Review the revised plan separately.
+- Use `factory_answer` with `text`. During discovery include one current `questionId`. After all discovery answers, resume can prepare a planning draft. An ordinary answer queues work immediately. Monitor it without sending another start.
+- Use `factory_evidence` with `category`, `status` and a credential-free `reference`. For a fully covered item include `validationItemId`, `coversItem: true` and the current `recipeDigest` when applicable. Check the tested revision, suite and environment locally. Evidence belongs to the displayed baseline.
+- Use `factory_budget` with `limits` and a `note` to request a supported increase or accounting change. Check consumption and proposed limits. Resume separately. A service-wide daily block requires waiting for the UTC reset or a separate local decision.
+- Use `factory_resume` only for eligible work. Already active work returns `started: false`. A failed feature plan retry requires a `note` and optionally `tokens`. Review the runner and cumulative limits. A prepared draft needs a separate start. Approved partial output recovery can queue retransmission. Resolve other delivery, scope and documentation holds locally.
+- Check the recipients shown in the local confirmation, including conditional stages. `verifyAfterApplication` means that the Factory must inspect the actual changes before it can determine some work. An uncertain prediction alone grants no permission to contact another provider. A listed conditional recipient can still require an availability check.
+- If execution stops with `execution_recipient_changed`, inspect the activity and request a fresh preview. Check `reconfirmation.stage`, `provider` and `reason` in the selection. For `pending_test_failure`, compare `attemptReportId` with the stored isolated test report. Confirm only if the pending work and current settings are acceptable. The Factory can resume unsent triage from the matching private report without rerunning the suite or replaying applied proposals. Never retry automatically after an uncertain send.
+- A manual isolated run can replace the pending report. For `test_result_replaced`, inspect the latest report and request a fresh start preview. Compare its `attemptReportId`, stage and provider. An untriaged failure requires confirmation for `test-triage` with `pending_test_failure`. A completed replacement requires confirmation for the review stage, such as `quality`, with `test_result_replaced`. A further replacement while queued invalidates that confirmation even if the provider is unchanged. Confirm the latest work locally. The Factory retains earlier reports and can continue without repeating the suite.
+- For `test_validation_changed`, restore the activity's recipe and compatible installation or run compatible isolated tests. Check the resulting evidence before requesting another preview. A stale preview cannot authorize the replacement.
+
+If a dialog closes, a request times out or the state changes, inspect the activity list, progress and diagnosis before making another decision. The earlier action may already have succeeded. Never resend automatically, switch providers, authorize paid fallback or expand sharing to bypass a blocker. Stop at human review.
 
 ### C. Add a manual connection
 
@@ -243,13 +266,32 @@ Check every entry in `results`, including `reason`, `recoveryId` and `recoveryRe
 
 ### Read progress before deciding
 
+#### Set budgets before creation
+
+Open **Budget defaults for new activities** in Settings or **New activity budgets** in guided setup. Choose a profile across projects, the current project or a profile in that project. Replace the selected defaults or remove them after reviewing the preview. Existing activities keep their limits.
+
+For a single draft, choose **Set this activity budget and choose flow**. Leave individual entries blank to inherit. Each field uses the activity override first, followed by the project and profile combination, project, profile and built-in defaults. Check the effective values and their origins before confirming. After a stale preview, review the current values again.
+
+| Setting | Accepted integer | Built-in value |
+| --- | --- | --- |
+| Counted tokens | 1,000–10,000,000 | 1,000,000 |
+| Total attempts | 1–50 | The greater of 12 and the provider call cap |
+| Calls per provider | 1–50 | 3 for reviews or 9 plus 3 per implementation correction round |
+| Correction rounds | 0–5 | 3 for features and 0 for read-only reviews |
+
+The guided limits use uncached input plus output, pause between calls and disable automatic format repair. A provider cap also suppresses automatic test triage and optional decision assessments. The service-wide daily counter remains separate. For a batch of PR reviews, check the limits for each draft and review the start previews separately from creation.
+
 #### Authorize one explicit Quality retry
 
 Start an eligible new feature from the interactive desktop. Review the displayed checkout, provider selection, limits and sharing details. Sending context can include the goal, instructions, evidence, changes and accessible checkout files. Limits are checked between calls, so a running call can exceed the token limit.
 
 Choose **Send context once** for ordinary confirmation. When available, **Send and allow one resume** grants optional permission in that same window. This choice requires a new workspace feature with assisted or automatic conduct, a verified local Codex account, an explicit Quality model, one Quality stage and a separate Code Review. The permission becomes usable only after approval of the matching plan and delegation. It lasts up to 30 minutes from the initial decision in the current service session.
 
-If Quality ends with a verified provider capacity failure, open the activity again from the interactive desktop and choose **Resume Quality**. This action consumes the one-time permission without another provider-send confirmation. The Factory never retries in the background. It rechecks the failed attempt, account, provider, model, effort, speed, runtime, project, workspace, frozen instructions, approved scope, shared input, validation evidence and limits. Subscription, included usage, zero-credit, readiness and budget checks still apply. A retry consumes another attempt.
+When offered, **Send and allow one technical recovery** is a separate choice. It permits one explicit Quality resume within 30 minutes in the same service session only when the final local client check prevented sending and the Factory retained private proof. Check for `verified_unsent` in the consent history. Restore client verification and use the same installation, account, version, approved input and limits. Review the technical resume dialog. The original reservation remains counted. Cancellation, revocation, expiry, a changed client or an uncertain send prevents reuse. A technical permission cannot authorize a retry after provider capacity failure.
+
+If the model or service tier changes while an authorized local Quality retry is queued, the retry fails with `Local authorization changed` before reservation. Inspect the activity and obtain fresh authorization. An ordinary protected start can instead pause for `activity_model_changed`. Review the scheduled settings before confirming again.
+
+If Quality ends with a verified provider capacity failure and you selected **Send and allow one resume**, open the activity again from the interactive desktop and choose **Resume Quality**. This action consumes the one-time permission without another provider-send confirmation. The Factory never retries in the background. It rechecks the failed attempt, account, provider, model, effort, speed, runtime, project, workspace, frozen instructions, approved scope, shared input, validation evidence and limits. Subscription, included usage, zero-credit, readiness and budget checks still apply. A retry consumes another attempt.
 
 Choose **Revoke authorized Quality resume** in the activity menu, or **Revoke** in the resume dialog, to withdraw permission. Cancelling the resume also ends permission. A decision expires after five minutes. A service restart, missing proof, changed context, intervention, rejection, cancellation or exhausted authorization prevents reuse. Request another start explicitly and use ordinary confirmation when available. Resolve any remaining blockers first. If a request fails during transport, inspect the activity before trying again.
 
@@ -267,6 +309,8 @@ Before approving the plan, compare the projected stages for the selected route. 
 
 Until the next documentation assessment finishes, later OpenAPI and documentation stages can appear or disappear. Count conditional stages when checking available capacity. The minimum estimate excludes them. A required documentation correction before the assessment still counts separately. Check the updated schedule after the assessment finishes.
 
+Review the start projection and any scheduled model settings before sending. When the activity lacks a sample, the Factory can use matching stage, provider, model, profile and accounting evidence from recent local project history. Check the sample count for each stage. An unknown upper bound means some stages lack measurements. The first draft start records an initial projection for later comparison. Estimates confer no execution permission.
+
 Compare calls by provider with the available reservations. Check attempts, correction rounds and counted tokens separately. A single round can include code, OpenAPI and other documentation. Unknown token usage and sparse samples make the estimate uncertain. Allow for additional findings and retries. A capacity warning leaves the limits unchanged.
 
 If you reach the round limit while an ordinary findings decision is pending, use the manual correction forecast even when delegation is enabled. Review the proposed limits and confirm the current budget digest only if you want to reserve another round. Cancelling keeps the existing limits. After confirmation, check the forecast again and select the findings separately to start correction. If a scope decision is required or correction groups have already started, check the owners and remaining groups shown for that route.
@@ -279,7 +323,9 @@ Review the remaining mandatory causes and their repair paths together. Earlier d
 
 With automatic conduct and proposal delegation enabled, eligible mandatory findings from `simplify` can proceed without another manual selection. After the last proposal is applied, the Factory verifies the approvals, workspace and proposal history and checks that the applied files do not overlap the repair paths. If verification fails, inspect the hold and decide the remaining findings manually. Assisted conduct still requires human triage. Resolve pending proposals, questions, scope and budget decisions separately. Automatic conduct stops at human review.
 
-Open **Factory Improvements** to investigate repeated stages, plan revisions, automatic holds, budget pauses and unusually long or high-volume activities. Start with the suggested validation step and use the separate local activity references to check the history. Compare equivalent activities before changing a workflow. The report runs on demand and makes no changes.
+Open **Factory Improvements** and choose **All projects** or **Selected project**. Use **Analyze completion** on an eligible finished activity for its individual report. The desktop also presents completion indicators when you open the result. Compare recorded reservations, interruptions, elapsed time, repeated stages on the same revision, repeated decisions and missing tools. Compare projected and observed additional tokens only for activities with compatible accounting and available bounds. Check the comparable and uncertain activity counts. Missing measurements stay unknown. Neutral activity links open the corresponding history without displaying private titles in the analysis.
+
+Use the report to investigate repeated stages, plan revisions, automatic holds, budget pauses and unusually long or high-volume activities. Start with the suggested validation step and use the separate local activity references to check the history. Compare equivalent activities before changing a workflow. The report runs on demand and makes no changes.
 
 Use **Refresh** to include recent activity. The activity monitor continues running without recalculating the report. When you switch languages, wait for the preference to be saved and the recommendations to reload. If the page reports that it could not save the language, use **Refresh** to retry. Recommendations remain unavailable until the selected language is confirmed.
 

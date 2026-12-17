@@ -4,6 +4,7 @@ import {checkInstalled} from '../packaging/ubuntu/check-installed.mjs'
 
 function makeSut(){
   const name='engineer-factory-'+'a'.repeat(16)
+  const recovery=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume'].map(name=>'factory_'+name)
   const fixture={version:'1.2.3',self:{registered:true,ready:true,missing:[],projectId:'fixture',
     skills:['a','b','c','d','e','f'],revision:'b'.repeat(64)},selection:{defaultProvider:'gemini',routed:false},
     launcher:{name,hash:'c'.repeat(64),inode:'1',device:'2',created:'3'},scope:['fixture'],
@@ -22,6 +23,11 @@ function makeSut(){
     create(projectId){assert.equal(projectId,'fixture');fixture.calls.push('create');return name},
     connection(key){assert.equal(key,name);return {launcher:fixture.launcher,scope:fixture.scope,grant:fixture.grant}},
     probe(key){assert.equal(key,name);fixture.calls.push('probe');return {serverVersion:fixture.serverVersion??fixture.version,
+      catalog:fixture.catalog??['factory_onboard',...recovery],
+      capabilities:(fixture.catalog??recovery).includes('factory_capabilities')?{
+        isError:fixture.capabilitiesRefused,content:[{text:JSON.stringify({compatible:fixture.compatible??true,
+          administrativeRevision:fixture.administrativeRevision??1,mcpVersion:fixture.version,
+          serviceVersion:fixture.capabilityVersion??fixture.version,recovery})}]}:undefined,
       onboard:{isError:fixture.refused,content:[{text:JSON.stringify({projects:fixture.projects})}]}}}
   }
   return {fixture,io,check:(phase,expected='1.2.3')=>checkInstalled(phase,io,expected)}
@@ -49,6 +55,41 @@ test('synthetic upgrade keeps the original payload version on both sides',async(
   assert.deepEqual(fixture.marker,original)
 })
 
+const legacyCatalog=['factory_onboard','factory_catalog','factory_create','factory_activities','factory_progress','factory_decision']
+
+for(const candidate of ['1.2.3','1.2.4'])test('upgrade accepts a legacy catalog only before installing '+candidate,async()=>{
+  const {fixture,check}=makeSut()
+  fixture.catalog=legacyCatalog
+  await assert.rejects(check('cold'),/Incomplete administrative MCP catalog/)
+  assert.equal(fixture.marker,undefined)
+  await check('before')
+  const original=structuredClone(fixture.marker)
+  assert.deepEqual(original.scope,['fixture'])
+  fixture.version=candidate
+  await assert.rejects(check('after',candidate),/Incomplete administrative MCP catalog/)
+  delete fixture.catalog
+  fixture.calls=[]
+  await check('after',candidate)
+  assert.deepEqual(fixture.calls,['factory.self-status','factory.selection','probe'])
+  assert.deepEqual(fixture.marker,original)
+})
+
+for(const [name,change] of [
+  ['missing onboarding',fixture=>fixture.catalog=['factory_catalog']],
+  ['partial recovery catalog',fixture=>fixture.catalog=[...legacyCatalog,'factory_resume']],
+  ['refused onboarding',fixture=>fixture.refused=true],
+  ['incorrect MCP identity',fixture=>fixture.serverVersion='0.0.1'],
+  ['revoked grant',fixture=>fixture.grant.active=false],
+  ['expanded scope',fixture=>fixture.scope.push('other')],
+  ['unexpected project',fixture=>fixture.projects.push({id:'other'})]
+])test('legacy upgrade preparation rejects '+name,async()=>{
+  const {fixture,check}=makeSut()
+  fixture.catalog=legacyCatalog
+  change(fixture)
+  await assert.rejects(check('before'))
+  assert.equal(fixture.marker,undefined)
+})
+
 test('installed checks normalize the Debian alpha version without accepting a synthetic control suffix',async()=>{
   const {check,fixture}=makeSut()
   fixture.version='1.2.3-alpha.4'
@@ -74,6 +115,9 @@ for(const [name,change] of [
   ['changed provider',s=>s.fixture.selection.defaultProvider='codex'],['launcher recreated',s=>s.fixture.launcher.inode='9'],
   ['launcher modified',s=>s.fixture.launcher.hash='e'.repeat(64)],['revoked grant',s=>s.fixture.grant.active=false],
   ['expanded scope',s=>s.fixture.scope.push('other')],['unexpected MCP project',s=>s.fixture.projects.push({id:'other'})],
+  ['missing recovery tools',s=>s.fixture.catalog=['factory_onboard','factory_capabilities']],
+  ['refused capabilities',s=>s.fixture.capabilitiesRefused=true],['unsupported revision',s=>s.fixture.administrativeRevision=0],
+  ['incompatible service',s=>s.fixture.compatible=false],['stale capability version',s=>s.fixture.capabilityVersion='0.0.1'],
   ['refused MCP',s=>s.fixture.refused=true],['missing handshake',s=>{s.io.probe=()=>{throw Error('unavailable')}}]
 ])test('upgrade refuses '+name,async()=>{
   const sut=makeSut();await sut.check('before');change(sut)

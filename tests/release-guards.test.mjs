@@ -406,6 +406,7 @@ test('a fresh administrative MCP launcher verifies on loopback and respects revo
   const {createServer}=await import('node:http')
   const {once}=await import('node:events')
   const {createClient,connectClient,revokeClient,probe}=await import('../factory/client-setup.mjs')
+  const {default:applicationManifest}=await import('../package.json',{with:{type:'json'}})
   const {root}=makeSut(t)
   const requests=[]
   const server=createServer(async(req,res)=>{
@@ -413,18 +414,19 @@ test('a fresh administrative MCP launcher verifies on loopback and respects revo
     for await(const chunk of req)body+=chunk
     const {command}=JSON.parse(body)
     requests.push(command)
-    res.end(JSON.stringify(command==='factory.projects'?[]:{defaultProvider:'codex'}))
+    res.end(JSON.stringify(command==='factory.projects'?[]:command==='factory.capabilities'?
+      {version:applicationManifest.version,administrativeRevision:1}:{defaultProvider:'codex'}))
   })
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>server.close())
-  writeFileSync(join(root,'session.json'),JSON.stringify({origin:'http://127.0.0.1:'+server.address().port,token:'temporary-test-only'}))
+  writeFileSync(join(root,'session.json'),JSON.stringify({origin:'http://127.0.0.1:'+server.address().port,token:'temporary-test-only',version:applicationManifest.version}))
   const name=createClient(root,'manual')
   const {launcher}=await connectClient(root,name,{})
-  assert.deepEqual(requests,['factory.projects','factory.setup-status','factory.selection'])
+  assert.deepEqual(requests,['factory.projects','factory.setup-status','factory.selection','factory.capabilities'])
   revokeClient(root,name,{})
   await assert.rejects(probe(launcher))
-  assert.equal(requests.length,3)
+  assert.equal(requests.length,4)
 })
 
 test('upgrade readiness refuses a running policy and exposes no policy details',async t=>{

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { productImprovements } from '../src/product-improvements.mjs'
+import { makeSut as makeApplicationSut } from './parity-fixture.mjs'
 
 function makeSut(histories = {}) {
   const calls = [], reads = []
@@ -12,7 +13,7 @@ function makeSut(histories = {}) {
     },
     events(id) { reads.push(id); return histories[id].map(type => typeof type === 'string' ? { type, data: { error: 'PRIVATE ERROR', questions: ['PRIVATE QUESTION'] } } : type) },
   }
-  return { inspect: locale => productImprovements(store,locale), calls, reads }
+  return { inspect: (locale,scope) => productImprovements(store,locale,scope), calls, reads, store }
 }
 
 test('product improvements rank operational signals across projects without reading findings or raw errors', () => {
@@ -62,6 +63,89 @@ test('recurring signals use one history read per task and aggregate only measure
   assert.deepEqual(report,makeSut(histories).inspect('en'))
   const reduced=makeSut({one:[start]}).inspect()
   assert.deepEqual(reduced.observations,[])
+})
+
+test('scoped analysis correlates revisions and decision digests without returning private fields',()=>{
+  const stage=(attemptId,baseline)=>[
+    {type:'stage_started',data:{baseline,stage:'PRIVATE STAGE'}},
+    {type:'runtime_selected',data:{attemptId,stage:'PRIVATE STAGE',provider:'codex'}},
+    {type:'stage_finished',data:{stage:'PRIVATE STAGE'}}]
+  const decision={type:'proposal_decided',data:{proposalId:'PRIVATE OBJECT',decision:{actor:'PRIVATE ACTOR',digest:'PRIVATE DIGEST',decision:'approve'}}}
+  const sut=makeSut({one:[...stage('first','PRIVATE BASE'),...stage('second','PRIVATE BASE'),...stage('third','PRIVATE OTHER'),
+    decision,decision,{...decision,data:{...decision.data,proposalId:'PRIVATE DIFFERENT'}},
+    {...decision,data:{...decision.data,decision:{...decision.data.decision,actor:'PRIVATE OTHER ACTOR'}}},
+    {...decision,data:{...decision.data,decision:{...decision.data.decision,digest:'PRIVATE OTHER DIGEST'}}},
+    'interrupted',{type:'workspace_validation_blocked',data:{checks:{eslint:{status:'missing_binary',path:'PRIVATE PATH'}}}}],foreign:['failed']})
+  const report=sut.inspect('en',{projectId:'one',id:'one'})
+  assert.deepEqual(sut.reads,['one'])
+  assert.equal(report.scope,'activity')
+  assert.equal(report.totalActivities,1)
+  assert.equal(report.completion.calls,3)
+  assert.equal(report.completion.repeatedStages,2)
+  assert.equal(report.completion.repeatedRevision,1)
+  assert.equal(report.completion.repeatedDecisions,1)
+  assert.equal(report.completion.missingTools,1)
+  assert.equal(report.completion.interruptions,1)
+  assert.equal(report.completion.countedTokens,null)
+  assert.equal(report.completion.comparison.high,null)
+  assert.doesNotMatch(JSON.stringify(report),/PRIVATE|foreign/)
+  const project=sut.inspect('pt-BR',{projectId:'one'})
+  assert.equal(project.scope,'project')
+  assert.equal(project.completion,null)
+  assert.deepEqual(project.totals,report.totals)
+  assert.deepEqual(sut.reads,['one','one'])
+  assert.match(project.observations.find(item=>item.id==='same-revision').title,/mesma revisão/)
+})
+
+test('the command rejects foreign and malformed scopes before reading activity histories',async t=>{
+  const {app,project,task,calls}=makeApplicationSut(t)
+  const foreign={...task,id:'foreign-activity',projectId:'foreign-project'}
+  app.store.put('tasks',foreign)
+  const events=app.store.events.bind(app.store),reads=[]
+  app.store.events=id=>{reads.push(id);return events(id)}
+  for(const input of [{id:task.id},{projectId:project.id,id:foreign.id},{projectId:'../private'},
+    {projectId:project.id,id:task.id,extra:true},{projectId:'unknown-project'}]){
+    await assert.rejects(app.command('product.improvements',input))
+  }
+  assert.deepEqual(reads,[])
+  const report=await app.command('product.improvements',{projectId:project.id,id:task.id})
+  assert.equal(report.scope,'activity')
+  assert.deepEqual(reads,[task.id])
+  assert.equal(report.totalActivities,1)
+  assert.equal(report.completion.calls,0)
+  assert.doesNotMatch(JSON.stringify(report),/Bounded fixture change|foreign-activity|foreign-project/)
+  assert.equal(calls.length,0)
+})
+
+for(const basis of ['uncached_output','total'])test('forecast comparison preserves zero and accounting compatibility for '+basis,()=>{
+  const sut=makeSut({one:[{type:'runtime_selected',data:{attemptId:'a',stage:'review',provider:'codex'}},
+    {type:'model',data:{type:'usage',usage:{input_tokens:100,cached_input_tokens:100,output_tokens:0}}}]})
+  const list=sut.store.list.bind(sut.store)
+  const forecast={basis:'uncached_output',countedTokens:0,minimumAttempts:1,projectedAttempts:2,tokens:{low:0,high:20,uncertain:false}}
+  sut.store.list=collection=>list(collection).map(task=>({...task,limits:{tokenBasis:basis},initialProjection:forecast}))
+  const report=sut.inspect('en',{projectId:'one',id:'one'})
+  const compatible=basis==='uncached_output'
+  assert.equal(report.totals.comparedActivities,compatible?1:0)
+  assert.equal(report.completion.countedTokens,compatible?0:100)
+  assert.equal(report.completion.comparison.additional,compatible?0:null)
+  assert.equal(report.completion.comparison.high,compatible?20:null)
+  assert.equal(report.completion.comparison.uncertain,!compatible)
+  assert.deepEqual(sut.reads,['one'])
+})
+
+test('only compatible measured overruns and known delivery operations enter the report',()=>{
+  const sut=makeSut({one:[{type:'delivery_check_measured',data:{operation:'PRIVATE PATH',status:'failed',durationMs:1}},
+    {type:'stage_finished',data:{status:'completed'}}]})
+  const list=sut.store.list.bind(sut.store)
+  sut.store.list=collection=>list(collection).map(task=>({...task,target:'workspace',tokens:150,
+    initialProjection:{basis:'total',countedTokens:10,tokens:{low:50,high:100,uncertain:true}}}))
+  const report=sut.inspect('en',{projectId:'one',id:'one'})
+  assert.equal(report.totals.actualAdditional,140)
+  assert.equal(report.totals.estimatedHigh,100)
+  assert.equal(report.totals.uncertainActivities,1)
+  assert.equal(report.observations.find(item=>item.id==='forecast-overrun').occurrences,1)
+  assert.deepEqual(report.delivery.operations,{})
+  assert.doesNotMatch(JSON.stringify(report),/PRIVATE/)
 })
 
 test('delivery measurements count each handoff once and separate batch from commit time',()=>{

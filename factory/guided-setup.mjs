@@ -104,6 +104,7 @@ export async function setup(command,ui,actions,grant,projectId) {
       ['github','GitHub · '+status.github],['jira','Jira · '+status.jira],
       ['notifications',tr('Avisos do desktop','Desktop alerts')+' · '+(status.notifications?'ON':'OFF')],
       ['conduct',tr('Autonomia após aprovação do plano','After plan approval')+' · '+status.conduct],
+      ['activity-limits',tr('Orçamento de novas atividades','New activity budgets')],
       ...(!projectId?[['projects',tr('Selecionar projetos e fontes','Choose projects and instruction sources')]]:[])])
     if(action==='done')return status
     try {
@@ -114,6 +115,7 @@ export async function setup(command,ui,actions,grant,projectId) {
       }else if(action==='projects')await registerFolders(command,ui,grant)
       else if(action==='provider')await actions.connect()
       else if(action==='notifications')await command('settings.notifications',{enabled:!status.notifications})
+      else if(action==='activity-limits')await actions.settings(projectId,'activity-limits')
       else if(action==='conduct'){
         const mode=choose(tr('Padrão para novas implementações','New implementation default'),[
           ['manual',tr('Decisões manuais','Manual decisions')],['assisted',tr('Assistida · delegar propostas e lint','Assisted · delegate proposals and lint')],

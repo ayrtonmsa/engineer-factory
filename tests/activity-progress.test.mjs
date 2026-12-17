@@ -2,7 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { activityProgress, activityTiming, timingTransition, objectiveMetrics, flowMetrics, inspectedFile, providerNotice, watchTask } from '../src/activity-progress.mjs'
 import { budgetView, remediationEstimate } from '../src/task-recovery.mjs'
-import { internalCorrection, remediationTail } from '../src/documentation.mjs'
+import { internalCorrection, internalSourceCandidate, remediationTail } from '../src/documentation.mjs'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { workspaceDigest } from '../src/files.mjs'
+import { makeSut as makeWorkspaceSut } from './parity-fixture.mjs'
 
 function makeSut() {
   const task = {status:'running',stage:'execute',limits:{minutes:45}}
@@ -10,6 +14,63 @@ function makeSut() {
   function record(type,data) { events.push({type,data,at:new Date(events.length * 60000).toISOString()}) }
   return { task, record, read:()=>activityProgress(task,events), metrics:()=>flowMetrics(task,events,[]) }
 }
+
+test('local history respects project, profile, model and accounting basis without changing approval identity',t=>{
+  const {app,task}=makeWorkspaceSut(t)
+  const current={...task,project:{...task.project,activityModel:{model:'gpt-5'}},stage:'plan',stages:['plan'],stageIndex:0}
+  const sample={stage:'plan',attemptId:'one',requestedRuntime:{provider:'codex',model:'gpt-5'},usage:{input_tokens:1200,cached_input_tokens:200,output_tokens:100}}
+  const before=budgetView(current,[],app.store)
+  assert.equal(before.projection.rows[0].sample,null)
+  for(const [id,patch] of [['other-project',{projectId:'foreign'}],['other-profile',{profile:'code-review'}],
+    ['other-basis',{limits:{...task.limits,tokenBasis:'total'}}],['other-model',{results:[{...sample,requestedRuntime:{provider:'codex',model:'gpt-4'}}]}]]){
+    app.store.put('tasks',{...current,id,status:'completed',results:[sample],...patch})
+  }
+  assert.equal(budgetView(current,[],app.store).projection.rows[0].sample,null)
+  app.store.put('tasks',{...current,id:'comparable',status:'completed',results:[sample,sample]})
+  const after=budgetView(current,[],app.store)
+  assert.equal(after.digest,before.digest)
+  assert.deepEqual(after.projection.rows[0].sample,{low:1100,high:1100,count:1,unknownCache:false,source:'local_history'})
+  assert.equal(after.projection.tokens.uncertain,true)
+  assert.equal(after.projection.countedTokens,0)
+  assert.deepEqual(app.store.events(task.id).filter(event=>event.type==='runtime_selected'),[])
+})
+
+for(const change of ['unchanged','scheduled','reset'])test('start forecast follows the selected model: '+change,async t=>{
+  const {app,task}=makeWorkspaceSut(t,[],async()=>({status:'ready'}))
+  await app.command('task.validation-check',{id:task.id})
+  const current=app.store.get('tasks',task.id)
+  const sample=(model,tokens,attemptId)=>({stage:'plan',attemptId,requestedRuntime:{provider:'codex',model},
+    usage:{input_tokens:tokens,cached_input_tokens:0,output_tokens:0}})
+  const project={...current.project,model:'gpt-inherited',activityModel:{model:'gpt-previous'}}
+  const configured={...current,project,status:'interrupted',stage:'plan',stageIndex:0,stages:['plan'],
+    limits:{...current.limits,tokens:5000},results:[sample('gpt-previous',1000,'own')]}
+  app.store.put('tasks',configured)
+  for(const [model,tokens] of [['gpt-previous',2000],['gpt-scheduled',8000],['gpt-inherited',3000]]){
+    app.store.put('tasks',{...configured,id:'history-'+model,status:'completed',results:[sample(model,tokens,'history')]})
+  }
+  const before=budgetView(configured,[],app.store)
+  if(change!=='unchanged')app.store.put('scheduled-models',{id:task.id,pending:true,
+    settings:change==='reset'?{}:{model:'gpt-scheduled'}})
+  const saved=app.store.get('tasks',task.id)
+  const pending=app.workflows.scheduledModel(task.id)
+  const events=app.store.events(task.id)
+  const preview=await app.command('task.start-preview',{id:task.id,projectId:task.projectId,reviewDelegation:true})
+  const expected=change==='unchanged'?['gpt-previous',1000]:change==='scheduled'?['gpt-scheduled',8000]:['gpt-inherited',3000]
+  assert.equal(preview.selection.stages[0].model,expected[0])
+  assert.equal(preview.projection.rows[0].sample.low,expected[1])
+  assert.equal(preview.projection.rows[0].sample.high,expected[1])
+  assert.equal(preview.projection.rows[0].sample.source,change==='unchanged'?undefined:'local_history')
+  assert.equal(preview.projection.tokens.uncertain,true)
+  assert.equal(preview.projection.countedTokens,1000)
+  assert.equal(preview.projection.risks.tokens,change==='scheduled')
+  assert.equal(preview.projection.warning,change==='scheduled')
+  const after=budgetView(saved,[],app.store)
+  assert.equal(after.digest,before.digest)
+  assert.deepEqual(after.projection,preview.projection)
+  assert.deepEqual(app.store.get('tasks',task.id),saved)
+  assert.deepEqual(app.workflows.scheduledModel(task.id),pending)
+  assert.deepEqual(app.store.events(task.id),events)
+})
 
 test('stage clock and last operation survive token events and reset on a new attempt',()=>{
   const { record,read }=makeSut()
@@ -287,6 +348,99 @@ test('mixed remediation keeps the first OpenAPI call mandatory before and after 
   }
 })
 
+test('active correction forecasts use actual owners and never inherit an earlier proposal',()=>{
+  const {task}=makeSut()
+  const stages=['plan','execute','simplify','documentation-check','quality','review','understanding']
+  const paths=['file.txt','fixture.test.js','api.yaml','guide.md']
+  Object.assign(task,{stage:'remediate',stageIndex:4,stages,status:'interrupted',target:'workspace',baseline:'current',
+    attempts:4,remediationRounds:1,limits:{maxAttempts:8,maxRemediationRounds:2,tokens:1000},risk:'yellow',
+    project:{providerPolicy:{provider:'codex',stages:{quality:'gemini'}}},results:[],documentation:{},
+    plan:{paths,documentation:{openApi:{status:'not_applicable',paths:['api.yaml']},other:{status:'not_applicable',paths:['guide.md']}}},
+    reviewDelta:{fromBaseline:'current',paths:[],proposalIds:[]},proposedRemediationPaths:['fixture.test.js']})
+  const full=['remediate','simplify','documentation-check','quality','review','understanding']
+  const check=(groups,minimum)=>{
+    task.findingBatches=groups
+    const before=structuredClone(task)
+    const {projection,remediationEstimate:estimate}=budgetView(task)
+    assert.deepEqual(estimate.confirmedStages??estimate.stages,minimum)
+    assert.equal(projection.minimumAttempts,task.attempts+minimum.length)
+    assert.equal(projection.tokens.high,null)
+    assert.equal(projection.tokens.unknownStages,projection.rows.length)
+    assert.deepEqual(task,before)
+  }
+  const implementation=paths=>({stage:'remediate',paths})
+  const short=['remediate','quality','review','understanding']
+  check([implementation(['file.txt'])],full)
+  check([implementation(['fixture.test.js'])],short)
+  check([implementation(['file.txt','fixture.test.js'])],short)
+  check([implementation(['file.txt']),{stage:'documentation',paths:['guide.md']}],['remediate','documentation',...full.slice(1)])
+  check([implementation(['fixture.test.js']),{stage:'openapi',paths:['api.yaml']}],['remediate','openapi',...short.slice(1)])
+  task.reviewDelta.paths=['file.txt']
+  task.reviewDelta.proposalIds=['applied']
+  check([implementation(['fixture.test.js'])],full)
+  task.status='awaiting_changes_approval'
+  check([implementation(['fixture.test.js'])],full.slice(1))
+  task.reviewDelta={fromBaseline:'current',paths:[],proposalIds:[]}
+  check([implementation(['fixture.test.js'])],short.slice(1))
+})
+
+test('active internal forecasts require a covered candidate with the approved pattern',t=>{
+  const {task}=makeSut()
+  const path='src/internal/format.js', other='file.txt'
+  const paths=[path,other]
+  const topic={status:'not_applicable',paths:[],targets:[],evidence:[path]}
+  const documentation={openApi:topic,other:topic}
+  const assessment={reviewedBaseline:'before',objectiveGate:'fail',remainingChecks:[],
+    gates:['security','contracts','architecture','reliability'].map(name=>({name,status:'pass'})),
+    coverage:[{path,evidence:['Inspect the source'],gaps:['Not yet covered']},{path:other,evidence:['Reviewed'],gaps:[]}]}
+  Object.assign(task,{stage:'remediate',stageIndex:4,status:'interrupted',target:'workspace',risk:'green',
+    stages:['plan','execute','simplify','documentation-check','quality','review','understanding'],
+    attempts:4,remediationRounds:1,limits:{maxAttempts:8,maxRemediationRounds:2,tokens:1000},
+    baseline:'before',project:{providerPolicy:{provider:'codex'}},documentation,
+    plan:{paths,documentation,digest:'approved',approval:{digest:'approved'},instructionDigest:'frozen',
+      details:{patternChecks:[{path,classification:'existing_pattern'},{path:other,classification:'existing_pattern'}]}},
+    findingBatches:[{stage:'remediate',paths}],reviewDelta:{fromBaseline:'before',paths:[],proposalIds:[]},
+    results:[{stage:'simplify',baseline:'before',result:{}},
+      {stage:'documentation-check',baseline:'before',result:{documentation}},
+      {stage:'quality',baseline:'before',result:{reviewAssessment:assessment}}]})
+  const check=short=>{
+    const before=structuredClone(task)
+    const {projection}=budgetView(task)
+    assert.deepEqual(projection.rows.filter(row=>row.conditional).map(row=>row.stage),short?['simplify','documentation-check']:[])
+    assert.equal(projection.minimumAttempts,short?8:10)
+    assert.equal(projection.projectedAttempts,10)
+    assert.deepEqual(task,before)
+  }
+  check(false)
+  assessment.coverage[0].gaps=[]
+  check(true)
+  delete assessment.coverage[0].gaps
+  check(false)
+  assessment.coverage[0].gaps=[]
+  task.plan.details.patternChecks[0].classification='boundary_change'
+  check(false)
+  task.plan.details.patternChecks[0].classification='existing_pattern'
+  const {workspace}=makeWorkspaceSut(t)
+  task.cwd=workspace.path
+  mkdirSync(join(task.cwd,'src/internal'),{recursive:true})
+  const source='function value() {\n  return 1\n}\n'
+  for(const [before,eligible] of [[source,true],['/* fixture */\n'+source,false],['const text = `value`\n'+source,false],
+    ['// '+'x'.repeat(8100)+'\n'+source,false],['export function value() {}\n',false],[source.replaceAll('\n','\r\n'),false]]){
+    writeFileSync(join(task.cwd,path),before)
+    const baseline=workspaceDigest(task.cwd)
+    task.baseline=baseline
+    task.reviewDelta.fromBaseline=baseline
+    assessment.reviewedBaseline=baseline
+    for(const result of task.results)result.baseline=baseline
+    assert.equal(internalSourceCandidate(before),eligible)
+    check(eligible)
+  }
+  // A changed checkout cannot prove that the recorded source was ineligible.
+  writeFileSync(join(task.cwd,path),'/* Different checkout */\n'+source)
+  assert.notEqual(workspaceDigest(task.cwd),task.baseline)
+  check(true)
+})
+
 test('active groups count queued and interrupted calls while excluding a running call',()=>{
   const {task}=makeSut()
   const tail=['simplify','documentation-check','quality','review','understanding']
@@ -341,6 +495,12 @@ for(const mixed of [false,true])test('manual Markdown retains implementation own
   assert.ok(projection.risks.providers.includes('gemini'))
   assert.equal(projection.risks.attempts,true)
   assert.deepEqual(task,before)
+  const queued={...task,status:'queued',stage:'remediate',remediationRounds:1,
+    selectedFindings:task.results.at(-1).result.findings,remediationSkill:null,
+    documentationOnlyRemediation:false,reviewDelta:{fromBaseline:task.baseline,paths:[],proposalIds:[]}}
+  assert.deepEqual(budgetView(queued,events).projection.rows,projection.rows)
+  assert.deepEqual(projection.rows.filter(row=>row.conditional),[])
+  assert.equal(projection.minimumAttempts,projection.projectedAttempts)
   task.automaticHold='Confirm ownership'
   task.automaticHoldContext={kind:'finding_scope',digest:'scope',message:task.automaticHold}
   const held=structuredClone(task)
@@ -607,8 +767,10 @@ for(const decision of ['accept','false_positive','out_of_scope'])test('partial '
   assert.deepEqual(estimate.stages,['remediate',...tail])
   assert.deepEqual(projection.rows.map(row=>row.stage),estimate.stages)
   assert.deepEqual(projection.calls,{gemini:1,codex:5})
-  assert.deepEqual(projection.minimumCalls,{gemini:1,codex:3})
-  assert.equal(projection.minimumAttempts,9)
+  // Manual implementation Markdown requires both reconciliation assessments.
+  assert.deepEqual(projection.minimumCalls,{gemini:1,codex:5})
+  assert(projection.rows.every(row=>!row.conditional))
+  assert.equal(projection.minimumAttempts,11)
   assert.equal(projection.projectedAttempts,11)
   assert.equal(estimate.additionalAttempts,1)
   assert.equal(projection.risks.rounds,true)

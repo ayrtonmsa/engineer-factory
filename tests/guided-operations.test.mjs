@@ -56,9 +56,14 @@ test('inline replies follow paginated thread state and stale selections are refu
 
 test('review batch stops before more imports on shared errors and avoids duplicated activity on retry',async()=>{
   const urls=[1,2,3].map(n=>'https://github.com/example/fixture/pull/'+n)
-  const input={projectId:'fixture',provider:'codex',urls,goal:'Review'}
+  const input={projectId:'fixture',provider:'codex',urls,goal:'Review',tokens:5000000,maxAttempts:30,maxCallsPerProvider:30}
   let fail=true,imports=0,approvals=0
   const command=async(name,args)=>{
+    if(name==='task.limits-preview'){
+      assert.equal(args.profile,'code-review')
+      assert.deepEqual(args.overrides,{tokens:5000000,maxAttempts:30,maxCallsPerProvider:30})
+      return {limits:{...args.overrides,maxRemediationRounds:0},origins:{tokens:'activity'},digest:'limits'}
+    }
     if(name==='source.import'){
       imports++
       assert.equal(args.followRelated,false)
@@ -66,10 +71,18 @@ test('review batch stops before more imports on shared errors and avoids duplica
     }
     if(name==='git.prepare-imported-pr')return {id:args.url,headSha:'head',digest:'fixture'}
     if(name==='factory.match-pr')return args.url===urls[0]?{id:'known'}:null
-    if(name==='task.create')return {id:args.gitSnapshotId}
-    if(name==='task.start-preview')return {blocked:[],startDigest:args.id}
+    if(name==='task.create'){
+      assert.equal(args.limitSelection.digest,'limits')
+      assert.equal(args.limits.tokens,5000000)
+      assert.equal(args.limits.maxAttempts,30)
+      return {id:args.gitSnapshotId}
+    }
+    assert.equal(args.projectId,input.projectId)
+    assert.equal(args.reviewDelegation,true)
+    assert(urls.slice(1).includes(args.id))
+    if(name==='task.start-preview')return {blocked:[],startDigest:'review-'+args.id}
     assert.equal(name,'task.start')
-    assert.equal(args.startDigest,args.id)
+    assert.equal(args.startDigest,'review-'+args.id)
     if(args.id===urls[1])throw Error('Review selection changed.')
   }
   const run=()=>reviewBatch({command,approve:()=>{approvals++}},input)

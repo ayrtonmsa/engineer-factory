@@ -163,7 +163,7 @@ async function main() {
         ['evidence',tr('Última verificação independente','Latest independent verification')]]:[]),
       ['replay',tr('Conferir histórico sem executar','Inspect history without running')],
       ['manage',tr('Iniciar, retomar, interromper ou responder à etapa','Start, resume, stop or respond to the current stage')],
-      ['revoke',tr('Revogar retomada autorizada de Quality','Revoke authorized Quality resume')],
+      ['revoke',tr('Revogar autorizações locais de retomada','Revoke local resume authorizations')],
     ])
     if(option==='evidence')return ui.show(await command('verification.report',{projectId,id}))
     if(option==='prepare'){
@@ -194,6 +194,23 @@ async function main() {
     await delay(1000)
   }
   const {reviewReport,usage,limits}=await command('task.report',{id})
+  const analysis=['completed','ready_for_manual_review','incomplete'].includes(progress.status)
+    ?await command('product.improvements',{projectId,id}):null
+  const completion=analysis?.completion
+  const unknown=tr('desconhecido','unknown')
+  const summary=completion?[
+    tr('Análise local da conclusão','Local completion analysis'),
+    tr('Reservas registradas','Recorded reservations')+' '+completion.calls+' · '+tr('Interrupções','Interruptions')+' '+completion.interruptions,
+    tr('Tempo observado','Elapsed time')+' '+(completion.elapsedSeconds===null?unknown:completion.elapsedSeconds+' s'),
+    tr('Etapas repetidas','Repeated stages')+' '+completion.repeatedStages+' · '+tr('Na mesma revisão','On the same revision')+' '+completion.repeatedRevision,
+    tr('Decisões repetidas','Repeated decisions')+' '+completion.repeatedDecisions+' · '+tr('Ferramentas ausentes','Missing tools')+' '+completion.missingTools,
+    tr('Tentativas previstas','Projected attempts')+' '+(completion.comparison.minimumAttempts??unknown)+'–'+(completion.comparison.projectedAttempts??unknown),
+    tr('Tokens adicionais previstos','Projected additional tokens')+' '+(completion.comparison.low??unknown)+'–'+(completion.comparison.high??unknown)+
+      ' · '+tr('Observados','Observed')+' '+(completion.comparison.additional??unknown),
+    ...(completion.comparison.uncertain?[tr('Estimativa incerta','Uncertain estimate')]:[]),
+    ...analysis.observations.slice(0,3).map(item=>item.title+' · '+item.occurrences+' · '+item.suggestion+' '+item.validation),
+    analysis.limitation,
+  ]:[]
   const recorded=usage && limits ? [
     tr('Tokens contabilizados','Counted tokens')+' '+usage.budgetTokens+' / '+limits.tokens+' ('+usage.tokenBasis+')',
     tr('Entrada em cache registrada','Recorded cached input')+' '+usage.cached,
@@ -201,7 +218,7 @@ async function main() {
       'Usage exceeded the limit. The check occurs between calls.')] : []),
     tr('Custo monetário indisponível.','Monetary cost unavailable.'),
   ] : []
-  dialog(['--text-info','--width=800','--height=600'],[id,progress.status,...recorded,reviewReport?.markdown || tr('Relatório indisponível. Reabra para acompanhar.','No report yet. Reopen to check progress.')].join('\n'))
+  dialog(['--text-info','--width=800','--height=600'],[id,progress.status,...recorded,...summary,reviewReport?.markdown || tr('Relatório indisponível. Reabra para acompanhar.','No report yet. Reopen to check progress.')].join('\n'))
 }
 try { await main() }
 catch (error) { if(error instanceof Closed) process.exit(0); dialog(['--error','--no-markup','--text='+tr('Operação indisponível. Confira o serviço, o Git, as instruções e o provedor.','Operation unavailable. Check the service, Git, instructions and provider.')]); process.exitCode=1 }

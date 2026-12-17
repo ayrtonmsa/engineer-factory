@@ -1,4 +1,5 @@
 import {dailyBudget,exhausted,reserveStage} from './daily-stage-budget.mjs'
+import { createRequire } from 'node:module'
 import {templateRevision} from '../factory/templates.mjs'
 import { applyApprovedStageSelection, checkAppliedDiffEscalation, recommendStageRoute } from './stage-routing.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
@@ -14,12 +15,13 @@ import { changeEvidence, operationIndex, skillSourceIndex } from './change-evide
 import { captureContinuation, continuationReview } from './continuation-review.mjs'
 import { assessActivityLint } from './activity-lint.mjs'
 import { WorkspaceDependencies } from './workspace-dependencies.mjs'
-import { focusedTestPaths, previewFocusedTests, runFocusedTests, saveTestReport } from './focused-tests.mjs'
+import { bindPendingTestReport, canTriageTestFailure, completeTestTriage, focusedTestPaths, previewFocusedTests, readPendingTestReport, runFocusedTests, saveTestReport, triageTestFailure } from './focused-tests.mjs'
 import { saveLintReport, validationLink, validationReference, validationText } from './merge-validation.mjs'
 import { preparationGuides } from './preparation-guides.mjs'
 import { reviewEdits } from './proposal-hunks.mjs'
 import { ScopeDecisions, findingBatches, startFindingBatches } from './scope-decisions.mjs'
-import { externalFailureBatches, pendingRequiredFindings } from './task-recovery.mjs'
+import { budgetView, externalFailureBatches, pendingRequiredFindings, scheduledActivityModel } from './task-recovery.mjs'
+import { resolveActivityLimits } from './activity-summary.mjs'
 import { stagePolicy, activityModelSettings } from './model-policy.mjs'
 import { acquireProcessLock } from './process-lock.mjs'
 import { skillCatalog, validateSkillInput, attachImages, imagePaths } from './inputs.mjs'
@@ -34,7 +36,7 @@ import { analysisSkills, validateFeatureAnalysis, splitCandidate } from './featu
 import { triageSchema, triagePrompt, triageResult } from './backlog-triage.mjs'
 import { stagePrompt, qualityFirstPassRules, reviewLifecycleRule, currentValidationFailures, analysisResultSchema, documentationCheckSchema, workspaceProposalSchema, reviewResultSchema } from './model.mjs'
 import { proposalBaseHashes, frozenBaseHashes, bindProposalBaseHashes, buildProposal, prepareProposal, decideProposal, assertProposalPath, proposalDigest } from './proposals.mjs'
-import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, internalCorrection, remediationTail } from './documentation.mjs'
+import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, internalCorrection, internalPolicyAllows, reviewGatesAllowReuse, correctionKind, remediationTail } from './documentation.mjs'
 import { runtimeIdentity } from './runtime.mjs'
 import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, separateQualityCorroboration } from './stage-contract.mjs'
 import { exportReviewHtml } from './review-html.mjs'
@@ -46,7 +48,7 @@ function reconcileDeliveryUsage(task, current) {
   for (const receipt of current.deliveryUsage || []) recordDeliveryUsage(task, receipt)
 }
 
-function assertWorkspaceBranch(input, profileId) {
+export function assertWorkspaceBranch(input, profileId) {
   const { workspaceBranch, workspaceId } = input
   assert(!workspaceBranch || typeof workspaceBranch === 'string' && workspaceBranch.length <= maxWorkspaceBranchLength &&
     ['feature','hotfix'].includes(profileId) && !workspaceId &&
@@ -54,17 +56,16 @@ function assertWorkspaceBranch(input, profileId) {
   'Use uma branch feature/CARD ou fix/CARD com descrição opcional em um novo ambiente compatível.')
 }
 
+export function mayRepairLint(task) {
+  return Boolean(task.lintBeforeReview && task.plan?.approval && task.risk !== 'red' && !task.attemptedLocalLint)
+}
+
+export function automaticTestTriageEnabled(task) {
+  return Boolean(task.testBeforeReview && task.project?.testRecipes?.isolated && !task.limits.maxCallsPerProvider)
+}
+
 function eligibleInternalCorrection(store, task, changes) {
-  if (!internalCorrection(task,changes)) return false
-  if (changes.length === 1) return true
-  try {
-    const frozen = store.get('snapshots',task.snapshotId)
-    const {approval,digest:recorded,...plan} = task.plan
-    const policy = reviewPolicy(frozen.files)
-    return approval.digest === recorded && digest(plan) === recorded &&
-      frozen.digest === plan.instructionDigest && !frozen.agentHooks &&
-      digest(frozen.files) === frozen.digest && !policy.verifier && !policy.lintRepairRules.length
-  } catch { return false }
+  return internalCorrection(task,changes) && internalPolicyAllows(store,task)
 }
 
 function proposedInternalCorrection(store, task, proposals) {
@@ -313,6 +314,14 @@ export class Workflows {
       if(selected.pipeline?.codeReview)assert(stages.includes('review'),'This skill requires Code Review.')
     }
     const dependencies = [...new Set(input.dependencies ?? [])]
+    if (input.limitSelection !== undefined) {
+      const selection = input.limitSelection
+      assert(selection && typeof selection==='object' && !Array.isArray(selection) &&
+        Object.keys(selection).every(key=>['overrides','digest'].includes(key)),'Invalid activity limit selection.')
+      const confirmed = resolveActivityLimits(this.store,{projectId:project.id,profile:spec.id,overrides:selection.overrides})
+      assert(confirmed.digest===selection.digest && input.limits && digest(confirmed.limits)===digest(input.limits),
+        'Activity limits changed. Review the current defaults.')
+    }
     const limits = { maxAttempts: 12, maxRemediationRounds: spec.id === 'hotfix' ? 1 : 2, minutes: 45, tokens: 1_000_000, tokenBasis: input.limits?.tokens===undefined?'uncached_output':'total', ...(input.limits || {}) }
     assert(Object.keys(limits).every(key => ['maxAttempts', 'maxRemediationRounds', 'minutes', 'tokens', 'tokenBasis','tokenPolicy','maxCallsPerProvider','autoRepair'].includes(key)), 'Unknown task limit.')
     assert(limits.tokenPolicy===undefined || ['warning_only','pause_before_call'].includes(limits.tokenPolicy),'Invalid token policy.')
@@ -483,26 +492,169 @@ export class Workflows {
     this.save(task,'budget_paused',{reason:'daily_stage_calls',stage:task.stage})
     return true
   }
-  pauseForBudget(task) {
-    if(exhausted(dailyBudget(this.store)))return this.pauseDaily(task)
+  pauseForBudget(task, {started = false, provider} = {}) {
+    // reserveStage performs the final synchronous daily check for a started attempt.
+    if (!started && exhausted(dailyBudget(this.store))) return this.pauseDaily(task)
     if (task.limits.tokenPolicy !== 'pause_before_call') return false
-    const provider = stagePolicy(task.project,task.stage,task.risk,{},task).provider
-    const reason = budgetStop(task,this.store.stageUsageEvents(task.id),provider)
+    provider ??= stagePolicy(task.project,task.stage,task.risk,{},task).provider
+    const reason = budgetStop(task,this.store.stageUsageEvents(task.id),provider,{started})
     if (!reason) return false
+    if (started) task.attempts--
     task.status = 'blocked'
     if (reason === 'provider_calls') task.budgetProvider = provider
     task.error = reason==='provider_calls' ? 'Stage call limit reached for ' + provider + '. Review the activity budget.' : reason==='tokens' ? 'Recorded token limit reached. Review the activity budget.' : 'Stage attempt limit reached. Review the activity budget.'
     this.save(task,'budget_paused',{reason,stage:task.stage})
     return true
   }
-  enqueue(key, resumeOutput = false, beforeQueue) {
+  requiresDecisionsRouting(task, stages, config) {
+    return Boolean(!task.limits.maxCallsPerProvider && config?.enabled &&
+      config.operations?.includes('model_routing') && config.escalatedModel &&
+      (task.decisionCalls || 0) < config.maxCallsPerTask && stages.some(item=>
+        item?.provider === 'codex' && !item.model && !['plan','backlog-triage','test-triage'].includes(item.stage)))
+  }
+  subscriptionGrants = new Map()
+  subscriptionPolicy(task) {
+    const {activityModel,...project} = task.project
+    return digest([project,task.risk,task.snapshotId,task.runtime?.digest])
+  }
+  bindSubscriptionStart(task, start) {
+    const pending = this.pendingExecution(task)
+    if (pending) {
+      const stage = task.pendingTriage ? 'test-triage' : pending.stage
+      assert(start?.recipients?.some(item=>item.stage === stage &&
+        (!pending.attemptReportId || (item.reportDigest === pending.reportDigest &&
+          (task.pendingTriage || (item.attemptReportId === pending.attemptReportId && item.baseline === task.baseline))))),
+        'Confirm the pending execution recipient in a fresh start preview.')
+    }
+    assert(!task.subscriptionGrantDigest || !start?.grantDigest || task.subscriptionGrantDigest === start.grantDigest,
+      'Confirm recovery with the originating administrative connection.')
+    delete task.pendingRecipient
+    this.subscriptionGrants.delete(task.id)
+    delete task.subscriptionGrantDigest
+    if (start?.verifyGrant) {
+      assert(start.grantDigest,'Confirm administrative access again.')
+      this.subscriptionGrants.set(task.id,{digest:start.grantDigest,verify:start.verifyGrant})
+      task.subscriptionGrantDigest = start.grantDigest
+    }
+    // Automatic transitions retain these restrictions until a new explicit start.
+    if (start) {
+      assert(start.startDigest && start.modelDigest, 'Confirm the execution settings before starting.')
+      task.subscriptionStartDigest = start.startDigest
+      task.subscriptionModelDigest = start.modelDigest
+      task.subscriptionRecipients = start.recipients
+      task.subscriptionPolicyDigest = this.subscriptionPolicy(task)
+    } else {
+      delete task.subscriptionStartDigest
+      delete task.subscriptionModelDigest
+      delete task.subscriptionRecipients
+      delete task.subscriptionPolicyDigest
+    }
+  }
+  pauseForModelChange(task, {scheduled,started = false} = {}) {
+    if (!task.subscriptionStartDigest) return false
+    const pending = scheduled === undefined ? this.scheduledModel(task.id) : scheduled
+    const settings = pending ? pending.settings : task.project.activityModel ?? {}
+    if (settings && digest(settings) === task.subscriptionModelDigest) return false
+    // A queued local retry has stricter consent than an ordinary protected start.
+    // Its live authorization must fail before the generic settings hold.
+    if (task.status === 'queued' && task.stage === 'quality') {
+      this.providerConsent?.checkQueuedRetry(task,task.workspaceValidation)
+    }
+    return this.blockSubscriptionDispatch(task,started,'activity_model_changed',
+      'Activity model settings changed. Review the execution preview before resuming.')
+  }
+  verifyProtectedExecution(task) {
+    if (!task.subscriptionStartDigest && !task.subscriptionGrantDigest) return
+    assert(task.subscriptionStartDigest,'Confirm the current execution preview.')
+    if (task.subscriptionGrantDigest) {
+      const grant = this.subscriptionGrants.get(task.id)
+      assert(grant?.digest===task.subscriptionGrantDigest,'Refresh administrative access.')
+      grant.verify(task)
+    }
+    this.assertReservationHistory(task.id)
+    this.assertRuntime(task)
+    const current = this.store.get('tasks',task.id)
+    assert(current.subscriptionStartDigest===task.subscriptionStartDigest &&
+      current.subscriptionGrantDigest===task.subscriptionGrantDigest &&
+      current.subscriptionModelDigest===task.subscriptionModelDigest &&
+      current.subscriptionPolicyDigest===task.subscriptionPolicyDigest &&
+      digest(current.subscriptionRecipients ?? null)===digest(task.subscriptionRecipients ?? null) &&
+      this.subscriptionPolicy(current)===this.subscriptionPolicy(task) &&
+      current.projectId===task.projectId && current.cwd===task.cwd && current.stage===task.stage &&
+      current.baseline===task.baseline && current.runtime?.digest===task.runtime?.digest &&
+      digest(current.limits)===digest(task.limits) && digest(current.plan || null)===digest(task.plan || null) &&
+      workspaceDigest(task.cwd)===task.baseline && !this.instructionStatus(task).changed,
+      'Protected execution changed.')
+  }
+  confirmedReviewReport(task) {
+    if (!task.subscriptionStartDigest) return
+    return task.subscriptionRecipients?.find(item => item.stage === task.stage &&
+      item.attemptReportId && item.baseline === task.baseline)
+  }
+  pendingExecution(task) {
+    // A replacement supersedes the queued confirmation. Until review consumes
+    // it, a completed report survives interruptions and settings holds.
+    if (task.pendingTriage) return task.pendingTriage
+    if (task.pendingRecipient?.attemptReportId) return task.pendingRecipient
+    return this.confirmedReviewReport(task) ?? task.pendingRecipient
+  }
+  blockTestValidation(task, started = false) {
+    const confirmed = this.confirmedReviewReport(task)
+    if (confirmed) task.pendingRecipient = confirmed
+    return this.blockSubscriptionDispatch(task,started,'test_validation_changed',
+      'Workspace validation changed. Restore the activity recipe and installation or run compatible isolated tests before resuming.')
+  }
+  pauseForRecipient(task, stage, provider, started = false) {
+    try { this.verifyProtectedExecution(task) }
+    catch {
+      return this.blockSubscriptionDispatch(task,started,'administrative_access_changed',
+        'Access or execution scope changed. Confirm the current activity again.')
+    }
+    if (!task.subscriptionStartDigest) return false
+    const confirmed = task.subscriptionRecipients?.find(item => item.stage === stage && item.provider === provider)
+    // A manual replacement keeps its own marker until the operator confirms it.
+    const reviewReport = this.confirmedReviewReport(task)
+    if (task.pendingRecipient?.attemptReportId || (reviewReport && task.pendingTriage) ||
+        (stage === 'test-triage' && confirmed?.reportDigest && confirmed.reportDigest !== task.pendingTriage?.reportDigest)) {
+      return this.blockSubscriptionDispatch(task,started,'test_result_replaced',
+        'The isolated test result changed after confirmation. Review the current report and confirm the remaining work.')
+    }
+    if (reviewReport && !this.currentTestReport({...task,pendingRecipient:reviewReport})) {
+      return this.blockTestValidation(task,started)
+    }
+    if (confirmed && task.subscriptionPolicyDigest === this.subscriptionPolicy(task)) return false
+    task.pendingRecipient = {stage,provider}
+    return this.blockSubscriptionDispatch(task,started,'execution_recipient_changed',
+      `Confirm ${stage} with ${provider} in a fresh execution preview before resuming.`)
+  }
+  pauseForDecisions(task, runtime, started = false) {
+    if (!task.subscriptionStartDigest || !this.decisions ||
+        !this.requiresDecisionsRouting(task,[runtime],this.decisions.config())) return false
+    return this.blockSubscriptionDispatch(task,started,'decisions_routing',
+      'Decisions routing changed. Review the execution recipients before resuming.')
+  }
+  blockSubscriptionDispatch(task, started, reason, message) {
+    if (started) task.attempts--
+    task.status = 'blocked'
+    task.error = message
+    this.save(task,'blocked',{reason,stage:task.stage,...(task.pendingRecipient && {recipient:task.pendingRecipient})})
+    return true
+  }
+  reservationHistoryIntact(key) {
+    // Refresh the stream and its independent head even when usage was already cached.
+    return this.store.journal(key,true).integrity?.intact !== false
+  }
+  assertReservationHistory(key) {
+    assert(this.reservationHistoryIntact(key),'Activity history changed. Inspect the event journal before resuming.')
+  }
+  enqueue(key, resumeOutput = false, beforeQueue, subscriptionStart) {
     const task = this.store.get('tasks', key)
     this.assertRuntime(task)
     if (stagePolicy(task.project, task.stage, task.risk, {}, task).provider === 'codex') this.decisions?.assertReady()
     assert(['draft', 'interrupted', 'blocked', 'failed'].includes(task.status) || (resumeOutput && task.status === 'revision_required'), 'Task cannot be started in this state.')
     assert(!this.active.has(key), 'Task is still stopping.')
     assert(!exhausted(dailyBudget(this.store)),'Daily stage call limit reached. Resume manually after 00:00 UTC.')
-    assert(this.store.journal(key,true).integrity?.intact!==false,'Activity history changed. Inspect the event journal before resuming.')
+    this.assertReservationHistory(key)
     if (task.limits.tokenPolicy==='pause_before_call') {
       assert(!budgetStop(task,this.store.stageUsageEvents(key),stagePolicy(task.project,task.stage,task.risk,{},task).provider), 'Activity budget exhausted. Review the current limits.')
     }
@@ -511,7 +663,18 @@ export class Workflows {
     if (['documentation-check','openapi','documentation','quality','review','understanding'].includes(task.stage) && task.target === 'workspace') this.assertArtifacts(task)
     assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed. Create a continuation with the new baseline.')
     this.verifyHookRecovery(task)
+    subscriptionStart?.verifyGrant?.(task)
+    if (this.pendingExecution(task)) {
+      assert(subscriptionStart,'Review the pending work and confirm its execution preview.')
+    }
     beforeQueue?.(task)
+    this.bindSubscriptionStart(task,subscriptionStart)
+    if (!task.initialProjection && !task.attempts && task.status==='draft') {
+      const {projection} = budgetView(task,this.store.stageUsageEvents(task.id),this.store)
+      task.initialProjection = {basis:task.limits.tokenBasis || 'total',minimumAttempts:projection.minimumAttempts,
+        projectedAttempts:projection.projectedAttempts,countedTokens:projection.countedTokens,tokens:projection.tokens,
+        samples:projection.rows.map(row=>row.sample?.count || 0)}
+    }
     if (task.limits.tokenPolicy === 'pause_before_call') delete task.budgetProvider
     task.status = 'queued'; task.error = null; this.save(task, 'queued'); this.pump(); return task
   }
@@ -555,6 +718,14 @@ export class Workflows {
     return changed.length > 0 && new Set(changed).size === changed.length &&
       workspaceDigest(task.cwd,changed) === proof.unchangedScope
   }
+  supportsAutomaticFindings(task,stage) {
+    // Only these output schemas can supply the repair paths required by conduct.
+    return Boolean(task.causalReview && (stage === 'simplify' ||
+      (task.contractVersion >= 2 && ['quality','review'].includes(stage))))
+  }
+  blocksAutomaticFindings(task) {
+    return task.proposalIds.some(id => ['pending','applying','deferred','rejected','recovery_required'].includes(this.store.get('proposals',id).status))
+  }
   conduct(task) {
     if (this.closing) return
     const persisted = this.store.get('tasks',task.id)
@@ -575,6 +746,7 @@ export class Workflows {
         for (const p of pending) this.decide(p.id, {decision:'approve', delegated:true,
           digest:p.digest, planDigest:task.plan.digest, note:'Server applied the verified proposal within the approved plan.'})
       } else if (task.autoConduct && task.status === 'awaiting_findings_decision' && task.remediationRounds < task.limits.maxRemediationRounds) {
+        if (task.subscriptionStartDigest && !this.supportsAutomaticFindings(task,task.stage)) return
         const record = task.results.at(-1)
         const required = pendingRequiredFindings(task)
         const {approval,digest:recorded,...plan} = task.plan
@@ -582,7 +754,7 @@ export class Workflows {
             task.target !== 'workspace' || task.questions?.length || task.hookRecovery || task.nativeHookCheckpoint ||
             task.pendingOutput || task.organization?.state === 'closed' || record.result.questions?.length ||
             record.result.reviewAssessment?.objectiveGate === 'partial' || record.result.reviewAssessment?.remainingChecks?.length ||
-            task.proposalIds.some(id => ['pending','applying','deferred','rejected','recovery_required'].includes(this.store.get('proposals',id).status)) ||
+            this.blocksAutomaticFindings(task) ||
             exhausted(dailyBudget(this.store)) || task.attempts >= task.limits.maxAttempts ||
             workspaceDigest(task.cwd) !== task.baseline) return
         if (plan.instructionDigest && plan.instructionDigest !== this.store.get('snapshots',task.snapshotId).digest) return
@@ -700,9 +872,150 @@ export class Workflows {
   promptLocale(task) {
     return task.locale || factoryLocale(this.store)
   }
+  verifiedReviewEdits(task, delta) {
+    try {
+      const proposals = delta.proposalIds.map(key => this.store.get('proposals',key))
+      const contents = new Map()
+      if (new Set(delta.proposalIds).size !== proposals.length) return null
+      for (const proposal of proposals) {
+        if (!task.proposalIds.includes(proposal.id) || proposal.taskId !== task.id || proposal.root !== task.cwd ||
+            proposal.target !== 'workspace' || proposal.status !== 'applied' || proposal.decision?.decision !== 'approve' ||
+            proposal.digest !== proposalDigest(proposal) || proposal.decision.digest !== proposal.digest) return null
+        for (const {path,before,after} of proposal.changes) {
+          if (!delta.paths.includes(path) || !proposal.appliedPaths?.includes(path) ||
+              typeof before !== 'string' || typeof after !== 'string' ||
+              contents.has(path) && contents.get(path) !== before) return null
+          contents.set(path,after)
+        }
+      }
+      if (contents.size !== delta.paths.length || [...contents].some(([path,after]) => textFile(safePath(task.cwd,path)) !== after)) return null
+      return reviewEdits(proposals)
+    } catch { return null }
+  }
+  privateRenameSource(task,path,before) {
+    if (!path.endsWith('.ts') || path.endsWith('.d.ts')) return false
+    const filename = safePath(task.cwd,path)
+    if (before === undefined) before = textFile(filename)
+    if (!before) return false
+    // Only original-source prerequisites are knowable before the proposed edit.
+    // The applied proposal still requires complete token and reference verification.
+    const ts = createRequire(import.meta.url)('typescript')
+    const source = ts.createSourceFile(filename,before,ts.ScriptTarget.Latest,true)
+    if (!ts.isExternalModule(source) || source.parseDiagnostics.length) return false
+    function candidate(node) {
+      if (node.name && ts.isIdentifier(node.name)) {
+        if (ts.isMethodDeclaration(node) && node.modifiers?.some(item=>item.kind===ts.SyntaxKind.PrivateKeyword)) return true
+        if (ts.isVariableDeclaration(node)) {
+          const statement = node.parent.parent
+          if (ts.isVariableStatement(statement) && statement.parent === source && !statement.modifiers?.length &&
+              (statement.declarationList.flags & ts.NodeFlags.Const)) return true
+        }
+        if (ts.isPropertySignature(node)) {
+          const alias = node.parent.parent
+          if (ts.isTypeAliasDeclaration(alias) && !alias.modifiers?.length) return true
+        }
+      }
+      return ts.forEachChild(node,candidate)
+    }
+    return Boolean(candidate(source))
+  }
+  verifiedPrivateRename(task) {
+    if (task.profile !== 'feature' || !task.lintBeforeReview || task.proposalIds.length !== 1 ||
+        !task.plan?.digest || task.plan.approval?.digest !== task.plan.digest || task.plan.paths.length !== 1) return null
+    const path = task.plan.paths[0]
+    if (!path.endsWith('.ts') || path.endsWith('.d.ts')) return null
+    const proposal = this.store.get('proposals',task.proposalIds[0])
+    const change = proposal.changes[0]
+    if (proposal.taskId !== task.id || proposal.status !== 'applied' || proposal.decision?.decision !== 'approve' ||
+        proposal.decision.digest !== proposal.digest || proposal.digest !== proposalDigest(proposal) ||
+        proposal.changes.length !== 1 || change.path !== path ||
+        !this.privateRenameSource(task,path,change.before)) return null
+    // Node 24 can synchronously load this ESM verifier only when a candidate exists.
+    const {privateRenameEvidence} = createRequire(import.meta.url)('./private-renames.mjs')
+    const evidence = privateRenameEvidence(path,change.before,change.after,task.cwd)
+    return evidence && {...evidence,baseline:task.baseline,proposalDigest:proposal.digest}
+  }
+  reviewFocus(task, index = task.stageIndex) {
+    if (task.fullReviewReason || task.remediationRounds || !task.continuationAnchor) return null
+    const documentation = task.stages[index] === 'documentation-check'
+    if (documentation && !task.continuationAnchor.parentDocumentation) return null
+    const quality = index + Number(documentation)
+    if (task.stages[quality] !== 'quality' || task.stages[quality+1] !== 'review' ||
+        (task.deferredDocumentation && task.deferredDocumentation.baseline !== task.baseline)) return null
+    return continuationReview(this.store,task)
+  }
+  canReuseParentDocumentation(task, possiblePaths = []) {
+    const evidence = task.parentDocumentation
+    if (!evidence || task.remediationRounds || !task.plan || !Array.isArray(evidence.tests) ||
+        evidence.parentBaseline !== task.plan.baseline || task.plan.externalArtifacts?.length ||
+        (evidence.sources && (evidence.instructionDigest !== task.plan.instructionDigest || !evidenceCurrent(task.cwd,evidence.sources))) ||
+        workspaceDigest(task.cwd,evidence.tests) !== evidence.unchangedScope) return false
+    const applied = task.proposalIds.map(key => this.store.get('proposals',key)).filter(item => item.status === 'applied')
+    return (applied.length > 0 || possiblePaths.some(path => evidence.tests.includes(path))) &&
+      applied.every(item => item.changes.every(change => evidence.tests.includes(change.path)))
+  }
+  currentTestReport(task) {
+    try {
+      const current = this.store.get('tasks',task.id)
+      if (current.baseline !== task.baseline || current.cwd !== task.cwd || current.stage !== task.stage) return null
+      const readiness = current.workspaceValidation
+      if (readiness && (readiness.baseline !== task.baseline || readiness.checks?.isolated?.status !== 'ready')) return null
+      // The preview digest includes the freshly resolved executable and dependency identity.
+      // The report identity also binds the readiness checks performed for this run.
+      const context = readiness ? this.workspaceDependencies.context(current) : null
+      const preview = previewFocusedTests(current,'isolated',context)
+      if (task.pendingTriage && (!automaticTestTriageEnabled(task) || !preview.paths.length)) return null
+      const pendingRecipient = this.pendingExecution(task)
+      return readPendingTestReport(this.store,{...task,pendingRecipient},preview,readiness?.identity || preview.digest)
+    } catch { return null }
+  }
+  async triageRecordedFailure(task,controller) {
+    let report
+    const pending = task.pendingTriage
+    const provider = stagePolicy(task.project,'test-triage',task.risk,{},task).provider
+    const check = () => {
+      controller.signal.throwIfAborted()
+      // Only a verified pre-send hold may restore the pending marker.
+      task.pendingTriage = pending
+      if (this.pauseForModelChange(task) || this.pauseForBudget(task) ||
+          this.pauseForRecipient(task,'test-triage',provider)) return false
+      if (this.scheduledModel(task.id)) {
+        this.blockSubscriptionDispatch(task,false,'activity_model_changed',
+          'Review the current triage settings before resuming.')
+        return false
+      }
+      assert(workspaceDigest(task.cwd) === task.baseline && !this.instructionStatus(task).changed,
+        'The workspace or instructions changed before test triage.')
+      report = this.currentTestReport(task)
+      if (!report) {
+        this.blockTestValidation(task)
+        return false
+      }
+      delete task.pendingTriage
+      return true
+    }
+    if (!check()) return false
+    // Consume the marker before entering the adapter. An interrupted or uncertain
+    // send must not become a retry of the same test failure.
+    this.save(task,'focused_test_triage_started',{attemptReportId:report.attemptReportId,provider})
+    const model = {run:input=>{
+      assert(input.project.provider === provider,'Test triage routing changed.')
+      return this.model.run({...input,localAttempt:{capacity:()=>{},beforeSend:()=>{
+        if (!check()) throw new Error(task.error)
+      }}})
+    }}
+    const result = await triageTestFailure(task,report,{model,signal:controller.signal,
+      locale:task.locale || factoryLocale(this.store)})
+    if (task.status === 'blocked') return false
+    controller.signal.throwIfAborted()
+    assert(workspaceDigest(task.cwd) === task.baseline,'Workspace changed during test triage.')
+    task.testEvidence = completeTestTriage(this.store,report,result)
+    this.save(task,'focused_tests_assessed',{evidence:task.testEvidence})
+    return true
+  }
   async perform(task, controller) {
     this.assertRuntime(task)
-    if (this.pauseForBudget(task)) return
+    if (this.pauseForBudget(task) || this.pauseForModelChange(task)) return
     const release = this.resourceLock(task.target === 'instructions' ? task.project.instructionsRoot : task.cwd)
     const timer = setTimeout(() => controller.abort(), task.limits.minutes * 60_000)
     try {
@@ -715,32 +1028,22 @@ export class Workflows {
       }
       this.verifyHookRecovery(task)
       delete task.nativeHookCheckpoint
-      if (task.stage === 'simplify' && task.profile === 'feature' && task.lintBeforeReview &&
-          task.proposalIds.length === 1 && task.plan?.approval?.digest === task.plan?.digest) {
-        const proposal = this.store.get('proposals',task.proposalIds[0])
-        const change = proposal.changes[0]
-        if (proposal.status === 'applied' && proposal.decision?.digest === proposalDigest(proposal) &&
-            proposal.changes.length === 1 && task.plan.paths.length === 1 && task.plan.paths[0] === change.path) {
-          const {privateRenameEvidence} = await import('./private-renames.mjs')
-          const evidence = privateRenameEvidence(change.path, change.before, change.after, task.cwd)
-          if (evidence) {
-            this.next(task)
-            this.save(task, 'private_renames_verified', {...evidence,baseline:task.baseline,proposalDigest:proposal.digest})
-            return
-          }
+      if (task.stage === 'simplify') {
+        const evidence = this.verifiedPrivateRename(task)
+        if (evidence) {
+          this.next(task)
+          this.save(task,'private_renames_verified',evidence)
+          return
         }
       }
-      let documentationFocus
-      if (task.stage === 'documentation-check' && task.stages[task.stageIndex + 1] === 'quality' &&
-          task.stages[task.stageIndex + 2] === 'review' && !task.fullReviewReason &&
-          task.continuationAnchor?.parentDocumentation) {
-        documentationFocus = continuationReview(this.store, task)
-      }
+      const documentationFocus = task.stage === 'documentation-check' && this.reviewFocus(task)
       if (documentationFocus) {
         task.deferredDocumentation = {parentId: task.parentTaskId, baseline: task.baseline}
         task.stage = task.stages[++task.stageIndex]
         this.save(task, 'documentation_deferred_to_review', task.deferredDocumentation)
+        if (this.pauseForBudget(task)) return
       }
+      if (this.pauseForRecipient(task,task.stage,stagePolicy(task.project,task.stage,task.risk,{},task).provider)) return
       const frozen = this.store.get('snapshots', task.snapshotId)
       const policyForReview = reviewPolicy(frozen.files)
       const reviewStages = ['quality','review']
@@ -764,7 +1067,10 @@ export class Workflows {
           }
         }
         if (task.lintEvidence?.validationIdentity !== identity) delete task.lintEvidence
-        if (task.testEvidence?.validationIdentity !== identity) delete task.testEvidence
+        if (!task.pendingTriage && task.testEvidence?.validationIdentity !== identity) {
+          if (this.confirmedReviewReport(task)) return this.blockTestValidation(task)
+          delete task.testEvidence
+        }
       }
       if (task.lintBeforeReview && isReviewStage && task.lintEvidence?.baseline !== task.baseline) {
         const lintStart = performance.now()
@@ -785,7 +1091,7 @@ export class Workflows {
           return
         }
         const localErrors = evidence.diagnostics.filter(item => item.changed && item.severity === 2)
-        if (!task.attemptedLocalLint && task.plan?.approval && task.risk !== 'red' && localErrors.length &&
+        if (mayRepairLint(task) && localErrors.length &&
             localErrors.every(item => policyForReview.lintRepairRules.includes(item.rule) &&
               proposalPaths(task).includes(item.path))) {
           task.attemptedLocalLint = true
@@ -801,11 +1107,18 @@ export class Workflows {
       }
       // Automatic test triage is the first model call of this stage.
       const scheduled = this.scheduledModel(task.id)
+      // Validate the exact record consumed below, after workspace and lint preparation.
+      if (this.pauseForModelChange(task,{scheduled})) return
       if (scheduled) {
         this.saveActivityModel(task, scheduled.settings)
         this.store.put('scheduled-models', { ...scheduled, pending: false })
       }
-      if (task.testBeforeReview && task.project?.testRecipes?.isolated && isReviewStage && task.testEvidence?.baseline !== task.baseline) {
+      if (task.subscriptionStartDigest && this.pauseForDecisions(task,stagePolicy(task.project,task.stage,task.risk,{},task))) return
+      if (task.pendingTriage) {
+        assert(isReviewStage && automaticTestTriageEnabled(task) && task.subscriptionStartDigest && this.model,
+          'Review the pending test triage and current execution policy.')
+        if (!await this.triageRecordedFailure(task,controller)) return
+      } else if (task.testBeforeReview && task.project?.testRecipes?.isolated && isReviewStage && task.testEvidence?.baseline !== task.baseline) {
         const preview = previewFocusedTests(task,'isolated',prepared?.context)
         const readiness = prepared?.report.checks.isolated
         const hasTestPaths = preview.paths.length > 0
@@ -828,33 +1141,46 @@ export class Workflows {
         } else {
           const testStart = performance.now()
           const testLocale = task.locale || factoryLocale(this.store)
+          // Protected execution records the deterministic result before model selection.
           outcome = await runFocusedTests(
             task,
-            { mode: 'isolated', digest: preview.digest, runTriage: !task.limits.maxCallsPerProvider, locale: testLocale },
-            { model: this.model, signal: controller.signal, runner: this.focusedTestRunner, includeFullReport: true, prepared:prepared?.context }
+            { mode:'isolated', digest:preview.digest, runTriage:!task.subscriptionStartDigest && automaticTestTriageEnabled(task), locale:testLocale },
+            { model:this.model, signal:controller.signal, runner:this.focusedTestRunner, includeFullReport:true, prepared:prepared?.context }
           )
           assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during isolated tests.')
           this.store.event(task, 'delivery_check_measured', { operation: 'tests', durationMs: Math.round(performance.now() - testStart), status: outcome.status })
         }
-        const evidence = saveTestReport(this.store,task,outcome,prepared?.report.identity || preview.digest)
+        const identity = prepared?.report.identity || preview.digest
+        const protectedTriage = task.subscriptionStartDigest && this.model && automaticTestTriageEnabled(task) && canTriageTestFailure(outcome)
+        const evidence = saveTestReport(this.store,task,outcome,identity,{includeExcerpt:!protectedTriage})
         task.testEvidence = evidence
-        this.save(task, 'focused_tests_assessed', { evidence })
+        if (protectedTriage) {
+          bindPendingTestReport(this.store,task)
+          if (!await this.triageRecordedFailure(task,controller)) return
+        } else this.save(task, 'focused_tests_assessed', { evidence })
       }
       if (task.stage === 'quality' && task.stages[task.stageIndex + 1] === 'review' && !task.fullReviewReason) {
-        const focus = documentationFocus || continuationReview(this.store, task)
-        if (focus && (!task.deferredDocumentation || task.deferredDocumentation.baseline === task.baseline)) {
+        const focus = documentationFocus || this.reviewFocus(task)
+        if (focus) {
           if (task.deferredDocumentation) focus.documentationToVerify = task.continuationAnchor.parentDocumentation
+          const confirmed = this.confirmedReviewReport(task)
           task.continuationReview = focus
           task.stages.splice(task.stageIndex, 1)
           task.stage = 'review'
+          // A focused review has a different recipient from the confirmed Quality stage.
+          if (confirmed) bindPendingTestReport(this.store,task)
           this.save(task, 'continuation_review_selected', { paths: focus.paths, fromBaseline: focus.fromBaseline })
+          if (this.pauseForBudget(task)) return
         } else if (task.deferredDocumentation) {
           this.expandContinuationReview(task, 'Applied edits no longer match the reviewed documentation scope.')
           return
         }
       }
+      const actual = stagePolicy(task.project,task.stage,task.risk,{},task)
+      if (this.pauseForModelChange(task) || this.pauseForDecisions(task,actual) ||
+          this.pauseForRecipient(task,task.stage,actual.provider) || this.pauseForBudget(task,{provider:actual.provider})) return
       const startStage = () => {
-        task.status = 'running'; task.attempts++; this.save(task, 'stage_started', { stage: task.stage })
+        task.status = 'running'; task.attempts++; this.save(task, 'stage_started', { stage: task.stage, baseline: task.baseline })
       }
       if (!queuedRetry) startStage()
       if (['documentation-check','openapi','documentation','quality','review','understanding'].includes(task.stage) && task.target === 'workspace') this.assertArtifacts(task)
@@ -872,6 +1198,9 @@ export class Workflows {
       const { project: effectiveProject, escalation: _, ...selectedRuntime } = stagePolicy(task.project, task.stage, task.risk, undefined, task)
       task.context = sources.context
       const triage = task.stage === 'backlog-triage'
+      // Tests and project verification can yield after the first check. Keep this check adjacent to route().
+      if (this.pauseForModelChange(task,{started:!queuedRetry}) || this.pauseForDecisions(task,selectedRuntime,!queuedRetry) ||
+          this.pauseForRecipient(task,task.stage,selectedRuntime.provider,!queuedRetry)) return
       const routing = this.decisions && !triage && effectiveProject.provider === 'codex' ? await this.decisions.route(task, controller.signal, effectiveProject) : { project: effectiveProject, assessment: null }
       task.decisionAssessments ||= []
       if (routing.assessment) { task.decisionAssessments.push(routing.assessment); this.save(task, 'decision_assessed', routing.assessment) }
@@ -917,13 +1246,29 @@ export class Workflows {
           promptTask.repositoryPrecedents = collectRepositoryPrecedents(task,focus.paths,promptTask.requiredReviewPaths)
           promptTask.requiredReviewPaths = focus.paths
         }
+        const scopeDigest = baseline => digest({baseline,plan:task.plan?.digest,instructions:frozen.digest,
+          baseSha:task.baseSha,goal:task.goal,paths:[...promptTask.requiredReviewPaths].sort(),feedback:task.feedbackIds,
+          risk:task.risk,hooks:task.project.agentHookDigest,policy:policyForReview})
+        reviewScopeDigest = scopeDigest(task.baseline)
         const delta = task.reviewDelta
-        if (delta?.toBaseline === task.baseline && delta.proposalIds?.length &&
-            task.results.some(record => record.stage === task.stage && record.baseline === delta.fromBaseline && ['pass','fail'].includes(record.result.reviewAssessment?.objectiveGate))) {
-          promptTask.reviewEdits = reviewEdits(delta.proposalIds.map(key => this.store.get('proposals', key)))
+        if (!focus && delta?.toBaseline === task.baseline && delta.fromBaseline && delta.proposalIds?.length &&
+            !task.hookRecovery && !task.project.agentHookDigest && !task.projectChangeHooks?.length &&
+            !task.plan?.externalArtifacts?.length && task.risk !== 'red' && !policyForReview.verifier &&
+            !policyForReview.lintRepairRules.length && !task.fullReviewReason) {
+          const previous = task.results.findLast(record => record.stage === task.stage && record.baseline === delta.fromBaseline)
+          const {approval,digest:recorded,...plan} = task.plan || {}
+          const assessment = previous?.result.reviewAssessment
+          if (recorded && approval?.digest === recorded && digest(plan) === recorded && plan.instructionDigest === frozen.digest &&
+              !frozen.agentHooks && digest(frozen.files) === frozen.digest && previous?.reviewScopeDigest === scopeDigest(delta.fromBaseline) &&
+              assessment?.reviewedBaseline === delta.fromBaseline && ['pass','fail'].includes(assessment.objectiveGate) &&
+              assessment.remainingChecks?.length === 0 && delta.paths?.length &&
+              delta.paths.every(path => plan.paths.includes(path) && plan.details?.patternChecks?.some(item =>
+                item.path === path && item.classification === 'existing_pattern')) &&
+              reviewGatesAllowReuse(assessment)) {
+            const edits = this.verifiedReviewEdits(task,delta)
+            if (edits) promptTask.reviewEdits = edits
+          }
         }
-        reviewScopeDigest = digest({ baseline:task.baseline, plan:task.plan?.digest, instructions:frozen.digest,
-          baseSha:task.baseSha, goal:task.goal, paths:[...promptTask.requiredReviewPaths].sort(), feedback:task.feedbackIds })
         if (task.stage === 'review') {
           const quality = task.results.findLast(record => record.stage === 'quality')
           if (quality?.reviewScopeDigest === reviewScopeDigest) {
@@ -965,6 +1310,7 @@ export class Workflows {
       if (reviewing) task.validationEvidence = this.store.get('tasks',task.id).validationEvidence
       promptTask = { ...promptTask, locale: activeLocale, validationEvidence:task.validationEvidence }
       const promptedFailures = reviewing ? new Set(currentValidationFailures(promptTask).map(item => digest(item))) : null
+      const reviewedEvidenceBaseline = reviewing ? task.baseline : null
       const packedReview = task.repeatedReviewId && effectiveProject.provider==='gemini'
       const snapshotPath = effectiveProject.provider === 'codex' ? this.store.path('snapshots', frozen.id) : null
       const diagnosis = !packedReview && !triage ? diagnose({ ...task.project, repository: task.cwd }, frozen.files) : null
@@ -981,8 +1327,8 @@ export class Workflows {
       const documentationCheck = task.stage === 'documentation-check'
       const checkExecution = workspaceWriteStage && task.contractVersion >= 2 &&
         task.plan?.approval && task.plan.approval.digest === task.plan.digest
-      const recovered = task.stage === 'execute' && checkExecution && !task.pendingOutput && !task.proposalIds.length
-        ? this.recoverRepeatedDeletions(task) : null
+      const recovered = this.repeatedDeletionCandidate(task)
+      if (recovered) this.store.event(task,'execution_output_recovered',recovered.recoveredFrom)
       for (let repair = 0; repair < 2; repair++) {
         const reusedOutcome = repair === 0 ? recovered : null
         const attemptPrompt = prompt + correction
@@ -1013,12 +1359,36 @@ export class Workflows {
           queuedRetry.verify(version,requestedRuntime,sources,activeLocale)
           startStage()
         }
+        // Routing and version probes can yield. Recheck before reserving any attempt.
+        if (attemptId && (this.pauseForModelChange(task,{started:true}) ||
+            this.pauseForDecisions(task,requestedRuntime,true) ||
+            this.pauseForRecipient(task,task.stage,routing.project.provider,true) ||
+            this.pauseForBudget(task,{started:true,provider:requestedRuntime.provider}))) return
         if (attemptId && !reserveStage(this.store)) {
           task.attempts--
           return this.pauseDaily(task)
         }
         if (attemptId) this.store.event(task, 'runtime_selected', { ...requestedRuntime, attemptId })
-        const localAttempt = this.providerConsent?.attempt(task,attemptId,requestedRuntime,repair,controller.signal,sources,activeLocale,originalVersion)
+        const consentAttempt = this.providerConsent?.attempt(task,attemptId,requestedRuntime,repair,controller.signal,sources,activeLocale,originalVersion)
+        const localAttempt = task.subscriptionStartDigest ? {
+          capacity:()=>{},
+          ...consentAttempt,
+          beforeSend: input => {
+            controller.signal.throwIfAborted()
+            // This attempt already owns its reservation. A late hold retains it.
+            if (this.pauseForRecipient(task,task.stage,requestedRuntime.provider) ||
+                this.pauseForDecisions(task,requestedRuntime) || this.pauseForModelChange(task)) throw new Error(task.error)
+            assert(!this.scheduledModel(task.id),'Execution selection changed.')
+            const latest = this.store.get('tasks',task.id)
+            const events = this.store.stageUsageEvents(task.id)
+            const reservation = events.findLast(item=>item.type==='runtime_selected')
+            assert(reservation?.data.attemptId===attemptId && latest.status==='running' &&
+              latest.attempts===task.attempts && digest(latest.project.activityModel ?? {})===task.subscriptionModelDigest &&
+              !budgetStop(latest,events.filter(item=>item!==reservation),requestedRuntime.provider,{started:true}),
+              'Review the current execution budget and settings.')
+            consentAttempt?.beforeSend(input)
+          },
+        } : consentAttempt
         outcome = reusedOutcome ?? await this.model.run({ localAttempt, project: routing.project,
           workflowRead: approvedWorkflowRead(this.store, task, frozen, reviewPaths, promptTask.proposalBaseHashes), evidence:{...(snapshotPath && {frozenFiles:frozen.files}),packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
           prompt: attemptPrompt, onEvent: event => {
@@ -1034,12 +1404,14 @@ export class Workflows {
           } })
         if (attemptId) outcome = { ...outcome, attemptId, requestedRuntime }
         } catch (error) {
+          if (task.status === 'blocked') return
           if (!(error instanceof InvalidReviewJson) || !['quality','review'].includes(task.stage)) throw error
           assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Review baseline changed.')
           const artifactId = id()
           this.store.put('invalid-review-answers', {id:artifactId, taskId:task.id, baseline:task.baseline, stage:task.stage, raw:error.raw})
           this.save(task, 'invalid_review_output', {artifactId, reason:error.message})
-          if (this.pauseForBudget(task)) return
+          if (this.pauseForBudget(task) || this.pauseForModelChange(task) ||
+              this.pauseForRecipient(task,task.stage,requestedRuntime.provider) || this.pauseForDecisions(task,requestedRuntime)) return
           if (repair || task.limits.autoRepair===false || task.attempts >= task.limits.maxAttempts) throw error
           task.attempts++
           this.save(task, 'review_response_retry', {attempt:task.attempts})
@@ -1108,7 +1480,8 @@ export class Workflows {
           task.invalidOutputs.push({ stage: task.stage, baseline: task.baseline, at: now(), ...outcome, ...(checkExecution && {planDigest:task.plan.digest, claimedPaths:[...new Set([...priorClaims,...outcome.result.paths].filter(path => proposalPaths(task).includes(path)))]}), validationError: error.message })
           this.save(task, coverageCheck ? 'invalid_review_output' : planning ? 'invalid_plan_output' : documentationCheck ? 'invalid_documentation_output' : 'invalid_execution_output', { reason: error.message })
           if (checkExecution) throw new Error(error.message + ' Automatic full-stage retry stopped. Inspect invalid_execution_output and correct the proposal before restarting.')
-          if (this.pauseForBudget(task)) return
+          if (this.pauseForBudget(task) || this.pauseForModelChange(task) ||
+              this.pauseForRecipient(task,task.stage,requestedRuntime.provider) || this.pauseForDecisions(task,requestedRuntime)) return
           if (repair || task.limits.autoRepair===false || task.attempts >= task.limits.maxAttempts) throw error
           task.attempts++
           this.save(task, coverageCheck ? 'review_response_retry' : planning ? 'plan_response_retry' : documentationCheck ? 'documentation_response_retry' : 'execution_response_retry', { attempt: task.attempts })
@@ -1191,7 +1564,21 @@ export class Workflows {
       identifyFindings(task, result)
       assert(typeof result.summary === 'string' && Array.isArray(result.paths) && Array.isArray(result.proposals) && Array.isArray(result.findings), 'Invalid stage output.')
       task.results.push({ stage: task.stage, baseline: task.baseline, at: now(), ...outcome, ...(reviewScopeDigest && {reviewScopeDigest}) })
-      if (reviewing) task.validationEvidence = this.store.get('tasks',task.id).validationEvidence
+      if (reviewing) {
+        const current = this.store.get('tasks',task.id)
+        assert(current.baseline === reviewedEvidenceBaseline && task.baseline === reviewedEvidenceBaseline,
+          'Review baseline changed while reconciling validation evidence.')
+        task.validationEvidence = current.validationEvidence
+        const confirmed = this.confirmedReviewReport(task)
+        if (confirmed) {
+          // Keep the stage permission but retire the completed report binding.
+          task.subscriptionRecipients = task.subscriptionRecipients.map(item =>
+            item.stage === task.stage && item.attemptReportId === confirmed.attemptReportId
+              ? {stage:item.stage,provider:item.provider} : item)
+        }
+      }
+      // Reconcile the latest effective result per identity. A superseded failure
+      // remains in history without creating a second review or clearing a gate.
       const newFailures = reviewing && currentValidationFailures(task).some(item => !promptedFailures.has(digest(item)))
       if (newFailures) {
         const message = activeLocale === 'en'
@@ -1425,6 +1812,11 @@ export class Workflows {
     return { parentId: parent.id, parentBaseline: parent.finalDigest, tests, sources, instructionDigest:task.plan.instructionDigest, unchangedScope: workspaceDigest(task.cwd, tests) }
   }
 
+  canSkipEmptyStage(task, stage) {
+    return task.target === 'workspace' && task.plan?.approval && task.plan.paths.length > 0 &&
+      ['execute','simplify'].includes(stage)
+  }
+
   next(task) {
     if (task.stage === 'remediate' && task.localLintRepair) {
       task.stage = task.localLintRepair.returnStage
@@ -1480,6 +1872,7 @@ export class Workflows {
         } catch { verifiedInternal = false }
       }
       const tail = remediationTail(task, appliedPaths, verifiedInternal)
+      if (delta && appliedPaths.length) delta.kind = correctionKind(task,appliedPaths,verifiedInternal)
       const reason = verifiedInternal ? 'verified_internal_indentation' : task.documentationOnlyRemediation ? 'documentation_only' :
         ['quality','review'].includes(tail[0]) && appliedPaths.length ? 'test_or_openapi' : 'full_reconciliation'
       delete task.proposedInternalCorrection
@@ -1500,9 +1893,7 @@ export class Workflows {
       // Later stages can reuse this evidence only while the applied baseline still matches.
       if (!appliedPaths.length) task.reviewDelta = null
       task.hookRecovery=null;task.remediationSkill=null
-      const nextIdx = task.stages.includes('simplify')
-        ? task.stages.indexOf('simplify')
-        : task.stages.findIndex((stage, index) => index > task.stages.indexOf('execute') && ['documentation-check','quality','review'].includes(stage))
+      const nextIdx = tail.length ? task.stages.length - tail.length : -1
       task.stageIndex = nextIdx
       assert(task.stageIndex >= 0, 'Remediation requires a simplification or review stage.')
       task.understanding = null
@@ -1534,37 +1925,24 @@ export class Workflows {
     const stages = task.stages
     task.stage = stages[task.stageIndex] || 'done'
     // A reserved documentation or generator output cannot be written by either stage.
-    while (task.target === 'workspace' && task.plan?.approval && task.plan.paths.length &&
-      ['execute','simplify'].includes(task.stage) && !proposalPaths(task).length) {
+    while (this.canSkipEmptyStage(task,task.stage) && !proposalPaths(task).length) {
       this.store.event(task, 'stage_skipped', {stage:task.stage, reason:'no_writable_paths', baseline:task.baseline, planDigest:task.plan.digest})
       task.stage = stages[++task.stageIndex] || 'done'
     }
     task.status = task.stage === 'done' ? task.target === 'read' ? 'completed' : 'ready_for_manual_review' : 'queued'
-    const evidence = task.parentDocumentation
-    if (task.stage === 'documentation-check' && evidence && !task.remediationRounds &&
-        (!evidence.sources || evidence.instructionDigest === task.plan.instructionDigest && evidenceCurrent(task.cwd,evidence.sources)) &&
-        evidence.parentBaseline === task.plan.baseline && !task.plan.externalArtifacts?.length &&
-        workspaceDigest(task.cwd, evidence.tests) === evidence.unchangedScope) {
-      const applied = task.proposalIds.map(key => this.store.get('proposals', key)).filter(item => item.status === 'applied')
-      if (applied.length && applied.every(item => item.changes.every(change => evidence.tests.includes(change.path)))) {
-        task.documentation = task.plan.documentation
-        task.documentationReuse = { ...evidence, baseline: task.baseline }
-        this.store.event(task, 'documentation_reused', { parentId: evidence.parentId, paths: evidence.tests, baseline: task.baseline })
-        task.stage = stages[++task.stageIndex] || 'done'
-      }
+    if (task.stage === 'documentation-check' && this.canReuseParentDocumentation(task)) {
+      const evidence = task.parentDocumentation
+      task.documentation = task.plan.documentation
+      task.documentationReuse = { ...evidence, baseline: task.baseline }
+      this.store.event(task, 'documentation_reused', { parentId: evidence.parentId, paths: evidence.tests, baseline: task.baseline })
+      task.stage = stages[++task.stageIndex] || 'done'
     }
     if (task.stage === 'documentation-check' && (task.plan?.externalArtifacts || []).some(item=>!task.externalArtifacts?.some(record=>record.path===item.path&&record.status==='applied'))) task.status = 'awaiting_artifacts'
     if (task.stage === 'done' && task.target === 'read' && task.results.some(record => record.baseline === task.baseline && record.result.reviewAssessment?.objectiveGate === 'partial')) task.status = 'incomplete'
     if (task.stage === 'done') task.finalDigest = task.baseline
   }
   scheduledModel(key) {
-    try {
-      const record = this.store.get('scheduled-models', key)
-      return record.pending ? record : null
-    } catch (error) {
-      if (error.code === 'ENOENT') return null
-      throw error
-    }
+    return scheduledActivityModel(this.store,key)
   }
 
   configureActivityModel(key, value) {
@@ -1578,6 +1956,8 @@ export class Workflows {
       return task
     }
     if (this.scheduledModel(key)) this.store.put('scheduled-models', { id: key, pending: false })
+    // An explicit idle edit is a new operator choice. Scheduling never updates consent.
+    if (task.subscriptionStartDigest) task.subscriptionModelDigest = digest(settings)
     return this.saveActivityModel(task, settings)
   }
 
@@ -1588,7 +1968,10 @@ export class Workflows {
     return task
   }
 
-  recoverRepeatedDeletions(task) {
+  repeatedDeletionCandidate(task) {
+    if (task.stage !== 'execute' || task.target !== 'workspace' || !(task.contractVersion >= 2) ||
+        !task.plan?.approval || task.plan.approval.digest !== task.plan.digest || task.pendingOutput ||
+        task.proposalIds.length || (!task.reusedPlanFrom && !task.invalidOutputs?.length)) return null
     const source = task.reusedPlanFrom ? this.store.get('tasks', task.reusedPlanFrom) : task
     if (source.workspaceId !== task.workspaceId || source.cwd !== task.cwd || source.baseline !== task.baseline ||
         source.plan?.approval?.digest !== task.plan.digest || source.proposalIds.length || source.pendingOutput) return null
@@ -1605,17 +1988,16 @@ export class Workflows {
         for (const proposal of result.proposals) buildProposal(task, task.project, task.cwd, proposal, allowed)
       } catch { continue }
       const recoveredFrom = {taskId:source.id, at:item.at, threadId:item.threadId}
-      this.store.event(task, 'execution_output_recovered', recoveredFrom)
       return {result, originalResult:item.result, recoveredFrom, ...(item.requestedRuntime && {requestedRuntime:item.requestedRuntime})}
     }
     return null
   }
 
-  resumeOutput(key, planDigest) {
+  resumeOutput(key, planDigest, subscriptionStart) {
     const task = this.store.get('tasks', key)
     assert(task.stage === 'execute' && task.status === 'revision_required' && task.error === 'Restam arquivos da proposta para transmitir.' &&
       task.pendingOutput?.planDigest === planDigest && task.plan.approval?.digest === planDigest, 'Select the current incomplete delivery.')
-    return this.enqueue(key, true)
+    return this.enqueue(key, true, undefined, subscriptionStart)
   }
 
   approvePlan(key, expectedDigest, note, activityModel, runnerChange, stageSelection, policyDigest, conduct) {
@@ -1655,15 +2037,19 @@ export class Workflows {
       task.delegateLintFixes=task.lintBeforeReview && conduct!=='manual'
       task.plan.approval.conduct=conduct
     }
+    if (activityModel && task.subscriptionStartDigest) task.subscriptionModelDigest = digest(task.project.activityModel)
     this.next(task); this.save(task, 'plan_approved', task.plan.approval); this.pump(); return task
   }
-  answer(key, text) {
+  answer(key, text, subscriptionStart) {
     const task = this.store.get('tasks', key)
     this.assertRuntime(task)
     assert(task.status === 'awaiting_answers' && typeof text === 'string' && text.trim(), 'Provide answers for the pending questions.')
     assert(task.baseline === workspaceDigest(task.cwd), 'Workspace changed. Create a continuation.')
+    this.assertReservationHistory(key)
+    subscriptionStart?.verifyGrant?.(task)
     for(const question of task.questionCheckpoints||[])if(question.status==='open'&&task.questions.includes(question.text)){question.status='resolved';question.resolution={kind:'operator_decision',note:text,at:now(),actor:'local_operator',baseline:task.baseline}}
     task.answers.push({ questions: task.questions, text, at: now() }); task.questions = []; task.status = 'queued'
+    this.bindSubscriptionStart(task,subscriptionStart)
     this.save(task, 'questions_answered'); this.pump(); return task
   }
   // Deterministic ESLint fixes on changed lines of approved paths, pre-authorized by the operator for this activity.
@@ -1685,12 +2071,25 @@ export class Workflows {
     }
     return true
   }
+  onlyRevokesDelegation(task, input) {
+    const permissions = [
+      [!!task.delegateProposals,input.enabled],
+      [!!task.assistedConduct,input.assistedConduct ?? false],
+      [!!task.autoConduct,input.enabled === false ? false : input.autoConduct ?? !!task.autoConduct],
+      [!!task.delegateLintFixes,input.lintFixes ?? !!task.delegateLintFixes]
+    ]
+    return permissions.every(([current,next]) => typeof next === 'boolean' && (!next || current)) &&
+      permissions.some(([current,next]) => current && !next)
+  }
   configureDelegation(input) {
     const task = this.store.get('tasks',input.id)
     this.assertRuntime(task)
     assert(task.target==='workspace' && typeof input.enabled==='boolean' && task.plan?.approval &&
       task.plan.digest===input.planDigest && !['completed','ready_for_manual_review'].includes(task.status) &&
       !this.active.has(task.id), 'Select the current idle implementation plan.')
+    const protectedQueue = task.status === 'queued' && task.subscriptionStartDigest
+    assert(!protectedQueue || this.onlyRevokesDelegation(task,input),
+      'Review execution recipients before expanding queued delegation.')
     if (input.autoConduct !== undefined) {
       assert(typeof input.autoConduct === 'boolean', 'Invalid automatic activity setting.')
       task.autoConduct = input.autoConduct
@@ -1702,8 +2101,10 @@ export class Workflows {
     if(input.assistedConduct!==undefined)assert(typeof input.assistedConduct==='boolean','Invalid assisted conduct mode.')
     task.assistedConduct=!!(input.enabled && !task.autoConduct && input.assistedConduct)
     if (!input.enabled) task.autoConduct = false
-    delete task.automaticHold
-    delete task.automaticHoldContext
+    if (!protectedQueue) {
+      delete task.automaticHold
+      delete task.automaticHoldContext
+    }
     task.delegateProposals = input.enabled
     this.save(task,'proposal_delegation_changed',{enabled:input.enabled,autoConduct:!!task.autoConduct,lintFixes:!!task.delegateLintFixes,planDigest:input.planDigest}); queueMicrotask(() => this.conduct(this.store.get('tasks',task.id)))
     return task
@@ -1969,6 +2370,8 @@ export class Workflows {
     this.store.put('tasks', task)
     this.store.event(task, event, data, true)
     if (event !== 'failed') this.providerConsent?.observe(task,event)
+    if (['completed','ready_for_manual_review','incomplete','failed','interrupted'].includes(task.status))
+      this.subscriptionGrants.delete(task.id)
     if (task.status === 'ready_for_manual_review') this.onReviewed?.(task)
     if (event === 'stage_finished' && task.profile === 'code-review' && ['completed','incomplete'].includes(task.status)) {
       try { exportReviewHtml(this.store,task,false,task.locale || factoryLocale(this.store)) }

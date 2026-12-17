@@ -3426,6 +3426,60 @@ test('Engineer Factory improvements are global and available without registered 
   assert.equal(sut.document.querySelector('#project').hidden, false)
 })
 
+for(const locale of ['pt-BR','en'])test('improvement links use neutral labels and scoped metrics in '+locale,async t=>{
+  const en=locale==='en'
+  const scopes=[]
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'product.improvements':input=>{
+      scopes.push(input)
+      return {totalActivities:1,activitiesWithHistory:1,affectedActivities:1,limitation:'Local history',
+        totals:{calls:4,interruptions:1,timedActivities:1,elapsedSeconds:42,measuredActivities:1,countedTokens:1200,
+          comparedActivities:1,estimatedLow:1000,estimatedHigh:1500,actualAdditional:1200,uncertainActivities:0,
+          repeatedStages:2,repeatedRevision:1,repeatedDecisions:1,missingTools:0},
+        ...(input.id && {completion:{comparison:{minimumAttempts:3,projectedAttempts:5,low:1000,high:1500,additional:1200}}}),
+        observations:[{title:en?'Repeated stages':'Etapas repetidas',suggestion:'Compare',validation:'Verify',occurrences:2,
+          affectedActivities:1,activities:[{taskId:'task',occurrences:2}]}]}
+    }}})
+  sut.task.title='PRIVATE ACTIVITY TITLE'
+  sut.task.goal='PRIVATE ACTIVITY GOAL'
+  sut.state.tasks=[sut.task]
+  const timers=sut.timers.length
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  await sut.navigate('improvements');await flush()
+  const view=sut.document.querySelector('#view')
+  assert.doesNotMatch(view.textContent,/PRIVATE ACTIVITY|Fixture project|\/fixture\//)
+  assert.match(view.textContent,en?/Review activity 1/:/Revisar atividade 1/)
+  assert.match(view.textContent,/1000–1500/)
+  assert.match(view.textContent,/42 s/)
+  assert.deepEqual(scopes,[{}])
+  await sut.click(en?'Selected project':'Projeto selecionado');await flush()
+  assert.deepEqual(scopes.at(-1),{projectId:'project'})
+  await sut.click(en?'Analyze activity 1':'Analisar atividade 1');await flush()
+  assert.deepEqual(scopes.at(-1),{projectId:'project',id:'task'})
+  assert.match(view.textContent,en?/Activity completion/:/Conclusão da atividade/)
+  assert.match(view.textContent,/3–5/)
+  assert.doesNotMatch(view.textContent,/PRIVATE ACTIVITY/)
+  await sut.click(en?'All projects':'Todos os projetos');await flush()
+  assert.deepEqual(scopes,[{},{projectId:'project'},{projectId:'project',id:'task'},{}])
+  assert.equal(sut.timers.length,timers)
+  assert.equal(sut.calls.some(item=>item.command==='task.create'),false)
+})
+
+test('a late global improvement response cannot replace the selected project report',async t=>{
+  let release
+  const pending=new Promise(resolve=>{release=resolve})
+  const report=limitation=>({totalActivities:0,activitiesWithHistory:0,affectedActivities:0,observations:[],limitation})
+  const sut=await makeSut(t,{commands:{'product.improvements':input=>input.projectId?report('Current scoped report'):pending}})
+  const flush=()=>new Promise(resolve=>setImmediate(resolve))
+  await sut.navigate('improvements');await flush()
+  await sut.click('Projeto selecionado');await flush()
+  release(report('Obsolete global report'));await flush()
+  const content=sut.document.querySelector('#view').textContent
+  assert.match(content,/Current scoped report/)
+  assert.doesNotMatch(content,/Obsolete global report/)
+  assert.equal(sut.calls.filter(item=>item.command==='product.improvements').length,2)
+})
+
 for(const locale of ['pt-BR','en'])test('operational evidence stays local and localized in '+locale,async t=>{
   const en=locale==='en'
   const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
@@ -3509,8 +3563,8 @@ for(const locale of ['pt-BR','en'])test('plan projection follows unsaved stage c
   assert.equal(sut.calls.some(call=>['task.approve-plan','task.budget'].includes(call.command)),false)
 })
 
-test('product improvements display recommendations and open existing activity evidence', async t => {
-  const sut = await makeSut(t, { commands: {
+for(const locale of ['pt-BR','en'])test('product improvements open neutral activity evidence in '+locale, async t => {
+  const sut = await makeSut(t, { state:{settings:{locale,concurrency:2}},commands: {
     'product.improvements': () => ({ totalActivities: 1, activitiesWithHistory: 1, affectedActivities: 1, limitation: 'Observations are not causes.', observations: [
       { title: 'Falhas de execução', affectedActivities: 1, occurrences: 2, suggestion: 'Improve recovery', validation: 'Reproduce interruption', activities: [{ taskId: 'task', occurrences: 2 }] },
     ] }),
@@ -3518,10 +3572,14 @@ test('product improvements display recommendations and open existing activity ev
   sut.state.tasks = [sut.task]
   await sut.navigate('improvements')
   await new Promise(resolve => setImmediate(resolve))
-  assert.match(sut.document.querySelector('#view').textContent, /Improve recovery/)
-  await sut.click('Fixture task · 2')
-  assert.ok(sut.calls.some(call => call.command === 'task.inspect'))
-  assert.equal(sut.calls.some(call => call.command === 'task.create'), false)
+  const view=sut.document.querySelector('#view')
+  assert.match(view.textContent,/Improve recovery/)
+  assert.doesNotMatch(view.textContent,/Fixture task|Change a bounded file|owned-workspace/)
+  const before=sut.calls.length
+  await sut.click(locale==='en'?'Review activity 1 · 2':'Revisar atividade 1 · 2')
+  const opened=sut.calls.slice(before).filter(call=>call.command==='task.inspect')
+  assert.deepEqual(opened.map(call=>call.input.id),[sut.task.id])
+  assert.equal(sut.calls.some(call=>['task.create','task.start'].includes(call.command)),false)
 })
 
 

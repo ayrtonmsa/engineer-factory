@@ -1,3 +1,4 @@
+import manifest from '../package.json' with {type:'json'}
 import {configureDaily,dailyBudget,exhausted} from './daily-stage-budget.mjs'
 import {activityReplay,restoreActivity} from './activity-replay.mjs'
 import { factoryLocale, normalizeLocale, proseLanguage, validateLocale } from './locale.mjs'
@@ -6,26 +7,34 @@ import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { builtInCustomStages, customActivityFromSkill, validateCustomActivities, validateCustomActivity } from './custom-activities.mjs'
 import { isDeepStrictEqual } from 'node:util'
 import { factoryProvider, factoryRouting, providerPolicy } from './provider-policy.mjs'
-import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting, saveFactoryProvider, probeAvailableProviders } from './provider-routing.mjs'
+import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting, saveFactoryProvider, probeAvailableProviders, SUBSCRIPTION_PROVIDERS } from './provider-routing.mjs'
 import { openaiCompatibleTarget, readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
-import { appendTestEvidence, previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
+import { appendTestEvidence, bindPendingTestReport, focusedTestPaths, previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
+import { activityLintPaths } from './activity-lint.mjs'
+import { changedReviewPaths } from './stage-contract.mjs'
 import { MergeValidation, recordedReviewBaseline } from './merge-validation.mjs'
 import { buildAgentContext } from './agent-context.mjs'
 import { DashboardCache, dashboardTask } from './dashboard-cache.mjs'
 import { ScopeDecisions } from './scope-decisions.mjs'
 import { lintPreflight } from './lint-preflight.mjs'
+import { reviewPolicy } from './project-pattern-review.mjs'
 import { calculateSkill } from './skill-calculator.mjs'
 import { resolveSkill } from './skill-routing.mjs'
 import { deliveryOverview } from './delivery-overview.mjs'
 import { proposalHunks } from './proposal-hunks.mjs'
+import { buildProposal } from './proposals.mjs'
+import { createHash } from 'node:crypto'
 import { ActivityUpdates, activityProgress, providerNotice, activityTiming, flowMetrics, objectiveFamily, objectiveMetrics } from './activity-progress.mjs'
 import { transferPreview, applyTransfer } from './proposal-transfer.mjs'
 import { projectReadiness } from './project-readiness.mjs'
 import { ProjectSetup } from './project-setup.mjs'
 import { SplitWorkflows } from './split-workflows.mjs'
+import { analysisSkills } from './feature-analysis.mjs'
+import { findingOwner, internalCorrectionPaths, isTestPath, omittedDocumentationPaths, proposalPaths, remediationTail } from './documentation.mjs'
+import { checkAppliedDiffEscalation } from './stage-routing.mjs'
 import { DeliveryPlanning } from './delivery-planning.mjs'
-import { taskUsage,usageDistribution } from './usage.mjs'
-import { canReuseDocumentationAssessment, TaskRecovery, budgetView } from './task-recovery.mjs'
+import { budgetStop,stageCalls,stageCapacityStop,taskUsage,usageDistribution } from './usage.mjs'
+import { canReuseDocumentationAssessment, TaskRecovery, budgetView, correctionCandidates, remediationEstimate, remediationWorkflow, projectForStart } from './task-recovery.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { handoffSummary, reviewReport, recordReviewResponse } from './review-report.mjs'
 import { organizeTask } from './task-organization.mjs'
@@ -35,30 +44,30 @@ import { promoteTriagedCards, triageCards, updateTriageEffort } from './backlog-
 import { importedCard } from './imported-card.mjs'
 import { LocalIntegrations } from './local-integrations.mjs'
 import { providerRuntimes } from './provider-runtimes.mjs'
-import { modelPreview, stagePolicy } from './model-policy.mjs'
+import { modelPreview, stagePolicy, stageProvider } from './model-policy.mjs'
 import { PullRequests } from './pull-requests.mjs'
 import { GitDelivery } from './git-delivery.mjs'
 import { Checkpoints, planApprovalStage } from './checkpoints.mjs'
 import { Artifacts } from './artifacts.mjs'
 import { imagePaths, skillCatalog } from './inputs.mjs'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { loginPresentation } from './login-presentation.mjs'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { Decisions } from './decisions.mjs'
 import {selectedFeedback,feedbackDigest,annotateThreads} from './pull-feedback.mjs'
-import {activitySummary} from './activity-summary.mjs'
+import {activitySummary,configureActivityLimits,resolveActivityLimits} from './activity-summary.mjs'
 import { activityAlert, sendDesktopAlert } from './desktop-notifications.mjs'
 import { Store } from './store.mjs'
 import { Projects, defaultStageSkills, inspectProjectHooks, diagnose, snapshot, checkoutReference } from './projects.mjs'
 import { Model, intentSchema } from './model.mjs'
-import { Workflows } from './workflows.mjs'
+import { Workflows, automaticTestTriageEnabled, mayRepairLint } from './workflows.mjs'
 import { Connectors } from './connectors.mjs'
 import { fields as connectionFields } from './connection-profiles.mjs'
 import { profiles } from './profiles.mjs'
 import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
-import { assert, id, now, digest, workspaceDigest } from './files.mjs'
+import { assert, id, now, digest, git, safePath, textFile, workspaceDigest } from './files.mjs'
 
 export function application({ root, origin, model, providerDialog, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
   const store = new Store(root)
@@ -139,6 +148,27 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
   }
   const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
+  // beforeSend is synchronous. Use the SDK-resolved launcher, never a PATH lookup.
+  workflows.finalCodexIdentity = () => {
+    const file = realpathSync(runtimes.codexCli())
+    const marker = '/node_modules/'
+    const boundary = file.indexOf(marker)
+    assert(boundary > 0,'Unrecognized Codex installation.')
+    const modules = file.slice(0,boundary+marker.length-1)
+    const identity = () => {
+      const {dev,ino,size,mtimeMs,ctimeMs} = statSync(file)
+      return digest([file,dev,ino,size,mtimeMs,ctimeMs])
+    }
+    const before = identity()
+    const output = execFileSync('/usr/bin/bwrap',['--die-with-parent','--unshare-all','--new-session','--clearenv',
+      '--ro-bind','/usr','/usr','--ro-bind-try','/lib','/lib','--ro-bind-try','/lib64','/lib64',
+      '--dev','/dev','--proc','/proc','--tmpfs','/tmp','--ro-bind',process.execPath,'/node','--ro-bind',modules,modules,
+      '--setenv','HOME','/tmp','--setenv','PATH','/usr/bin','--setenv','LANG','C','--chdir','/tmp','--','/node',file,'--version'],
+      {encoding:'utf8',env:{},cwd:'/',timeout:5000,maxBuffer:4096,killSignal:'SIGKILL',shell:false,stdio:['ignore','pipe','pipe']}).trim()
+    assert(/^codex-cli\s+\d+\.\d+\.\d+$/i.test(output) && before===identity() && realpathSync(runtimes.codexCli())===file,
+      'Codex installation changed.')
+    return digest([before,output])
+  }
   const consent = providerDialog && localProviderConsent({
     store,workflows,dialog:providerDialog,account:()=>local.consentIdentity(),
     async probeVersion(signal) {
@@ -193,16 +223,6 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     for (const task of participants) {
       assert(!unavailableCheckout(task,undefined,removedTaskIds(task.id,history)), checkoutError)
     }
-  }
-  function onlyRevokesDelegation(task, input) {
-    const permissions = [
-      [!!task.delegateProposals,input.enabled],
-      [!!task.assistedConduct,input.assistedConduct ?? false],
-      [!!task.autoConduct,input.enabled === false ? false : input.autoConduct ?? !!task.autoConduct],
-      [!!task.delegateLintFixes,input.lintFixes ?? !!task.delegateLintFixes]
-    ]
-    return permissions.every(([current,next]) => typeof next === 'boolean' && (!next || current)) &&
-      permissions.some(([current,next]) => current && !next)
   }
   function checkoutHistory() {
     const removedTasks = removedTaskIds()
@@ -316,6 +336,884 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
   }
   const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
     [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
+  function hasActiveRecoveryOperation(task) {
+    return [workflows.active,checkpoints.active,workspaceDependencies.approvals,workspaceDependencies.checks,mergeValidation.active]
+      .some(map=>map.has(task.id)) || workflows.reserved.has(task.cwd)
+  }
+  function dependenciesReady(task) {
+    if (!task.dependencies?.length) return true
+    try { workflows.checkDependencies(task); return true }
+    catch { return false }
+  }
+  const usesSubscriptionProvider = stage => SUBSCRIPTION_PROVIDERS.includes(stage?.provider)
+  const isSubscriptionRoute = stages => stages.length > 0 && stages.every(usesSubscriptionProvider)
+  const conditionalLintRepair = stages => stages.find(item=>item?.trigger === 'eslint')
+  function conditionalBudgetBlocks(task,stages,events) {
+    if (!task.limits.maxCallsPerProvider) return []
+    // The ordinary start and recovery paths already check the current provider.
+    const checked = new Set([stageProvider(task.project,task.stage,task)])
+    const blocked = []
+    for (const item of stages) {
+      if (!item?.conditional || checked.has(item.provider)) continue
+      checked.add(item.provider)
+      events ??= store.stageUsageEvents(task.id)
+      const reason = budgetStop(task,events,item.provider)
+      if (reason === 'provider_calls') blocked.push({stage:item.stage,provider:item.provider,reason})
+    }
+    return blocked
+  }
+  function canRestorePaths(task,paths,writable,base = task.baseSha) {
+    if (!paths.length) return true
+    const changes = git(task.cwd,['diff','--no-ext-diff','--no-renames','--raw','-z',base,'--']).split('\0')
+    const tracked = new Set(), irreversible = new Set()
+    for (let index=0;index+1<changes.length;index+=2) {
+      const match = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])/.exec(changes[index])
+      if (!match) continue
+      const [,before,after,status] = match, path = changes[index+1]
+      if (status === 'M' || status === 'D') tracked.add(path)
+      // Existing modes survive text replacement. New files are created as 0644.
+      if ((status === 'M' && before !== after) || (status === 'D' && before !== '100644')) irreversible.add(path)
+    }
+    const deletable = new Set(task.plan?.details?.deletionPaths || [])
+    const fixed = paths.filter(path=>irreversible.has(path) || !writable.has(path) ||
+      (!tracked.has(path) && !deletable.has(path)))
+    if (!fixed.length) return true
+    // Restoring an ignore rule can remove an untracked file from the inventory
+    // without granting permission to edit or delete that file.
+    const rules = [...writable].filter(path=>ignoreRule(path) &&
+      (tracked.has(path) || deletable.has(path)))
+    if (!rules.length || fixed.some(path=>tracked.has(path))) return false
+    const untracked = new Set(git(task.cwd,['ls-files','--others','--exclude-standard','-z']).split('\0'))
+    if (fixed.some(path=>!untracked.has(path))) return false
+    const visible = new Set(fixed)
+    const exact = new Set(rules)
+    for (const rule of rules) {
+      const root = rule.slice(0,-'.gitignore'.length)
+      for (const path of visible) {
+        // Only a confirmed exclusion can establish an empty inventory here.
+        if (path.startsWith(root) && restoredVisibility(task,path,exact,base) === false) visible.delete(path)
+      }
+    }
+    return visible.size === 0
+  }
+  const ignoreRule = path => path === '.gitignore' || path.endsWith('/.gitignore')
+  const ignorePatterns = source => (source ?? '').replace(/^\uFEFF/,'').split(/\r?\n/)
+    .filter(line=>line && !line.startsWith('#'))
+  const exclusionPatternsChanged = (task,rule,after) =>
+    !isDeepStrictEqual(ignorePatterns(after),ignorePatterns(textFile(safePath(task.cwd,rule))))
+  // Evaluate one coherent restoration using Git's own exclusion matcher. A rule
+  // absent from the base disappears only after an authorized deletion.
+  function restoredVisibility(task,path,restored,base=task.baseSha,retained) {
+    try {
+      const directories = path.split('/').slice(0,-1)
+      const patterns = []
+      let root = ''
+      // Git reads global excludes before repository and directory rules. Let Git
+      // expand configured paths and parse exclusion files without exposing their contents.
+      let global
+      try {
+        const configured = git(task.cwd,['config','--null','--path','--get','core.excludesFile'])
+        if (!configured.endsWith('\0')) return null
+        global = configured.slice(0,-1)
+      } catch (error) {
+        if (error.status !== 1) throw error
+        const config = process.env.XDG_CONFIG_HOME || (process.env.HOME && join(process.env.HOME,'.config'))
+        if (config) global = join(config,'git','ignore')
+      }
+      const excludes = git(task.cwd,['rev-parse','--git-path','info/exclude'])
+      for (const source of [global,excludes]) {
+        if (!source) continue
+        const file = source.startsWith('/') ? source : join(task.cwd,source)
+        const stat = statSync(file,{throwIfNoEntry:false})
+        if (!stat) continue
+        if (!stat.isFile() || stat.size > 1024 * 1024) return null
+        patterns.push('--exclude-from='+file)
+      }
+      for (let depth=0;depth<=directories.length;depth++) {
+        const rule = root+'.gitignore'
+        if (rule === path || /[\\*?\[]/.test(root)) return null
+        let source
+        if (retained?.has(rule)) source = retained.get(rule) ?? ''
+        else if (restored.has(rule)) {
+          const entry = git(task.cwd,['ls-tree','-z',base,'--',':(literal)'+rule])
+          source = entry ? git(task.cwd,['cat-file','blob',base+':'+rule]) : ''
+        } else source = textFile(safePath(task.cwd,rule)) || ''
+        for (const line of ignorePatterns(source)) {
+          const negative = line.startsWith('!')
+          const pattern = negative ? line.slice(1) : line
+          const anchored = pattern.startsWith('/') || pattern.replace(/\/$/,'').includes('/')
+          const value = root && anchored ? '/'+root+pattern.replace(/^\//,'') : pattern
+          patterns.push('--exclude='+(negative?'!':'')+value)
+        }
+        if (depth<directories.length) root += directories[depth]+'/'
+      }
+      if (!patterns.length) return true
+      const hidden = git(task.cwd,['ls-files','--others','--ignored','-z',...patterns,'--',':(literal)'+path])
+      return !hidden.split('\0').includes(path)
+    } catch { return null }
+  }
+  function ignoredReviewPaths(task,rules) {
+    const roots = rules.includes('.gitignore') ? [] : rules.map(path=>':(literal)'+path.slice(0,-'.gitignore'.length))
+    return git(task.cwd,['ls-files','--others','--ignored','--exclude-standard','-z','--',...roots])
+      .split('\0').filter(Boolean)
+  }
+  // Keep the exact short-route inventory separate from unrestricted future writes.
+  // Unknown visibility allows either outcome, but never proves a mandatory change.
+  function restoredReviewInventory(task,restored,implementation,operations) {
+    const retained = operations?.retained ?? new Map()
+    const rules = [...new Set([...restored,...retained.keys()])].filter(ignoreRule)
+    const visible = new Set(changedReviewPaths(task).filter(path=>!restored.has(path)))
+    const required = new Set(visible)
+    const inventory = {restored,visible,required,unknown:false}
+    if (!rules.length) return inventory
+    const deletable = new Set(task.plan.details?.deletionPaths || [])
+    const roots = rules.map(rule=>rule.slice(0,-'.gitignore'.length))
+    try {
+      const untracked = new Set(git(task.cwd,['ls-files','--others','--exclude-standard','-z']).split('\0'))
+      const ignored = ignoredReviewPaths(task,rules)
+      let inspected = 0
+      const visibility = path => {
+        const present = ++inspected<=64 ? restoredVisibility(task,path,restored,task.baseSha,retained) : null
+        if (present === null) inventory.unknown = true
+        return present === true
+      }
+      for (const path of visible) {
+        if (!untracked.has(path) || !roots.some(root=>path.startsWith(root))) continue
+        if (!visibility(path)) {
+          required.delete(path)
+          visible.delete(path)
+        }
+      }
+      for (const path of ignored) {
+        if (restored.has(path) || retained.get(path) === null) continue
+        if (!visibility(path)) continue
+        if (implementation?.has(path)) {
+          // A visible implementation change cannot coexist with skipped simplify.
+          // An authorized deletion can remove it unless a retained edit fixes its contents.
+          if (deletable.has(path) && (!operations || operations.missing.has(path))) {
+            restored.add(path)
+            continue
+          }
+          return null
+        }
+        visible.add(path)
+        required.add(path)
+      }
+    } catch {
+      // Do not infer a reveal or an empty inventory from a failed inspection.
+      inventory.unknown = true
+      for (const path of visible) {
+        if (!roots.some(root=>path.startsWith(root))) continue
+        try {
+          if (git(task.cwd,['ls-tree','-z',task.baseSha,'--',':(literal)'+path])) continue
+        } catch { /* Verify unresolved paths after application. */ }
+        visible.delete(path)
+        required.delete(path)
+      }
+    }
+    return inventory
+  }
+  function mayRevealTests(task,rules,matcher,removed) {
+    if (!rules.length) return false
+    try {
+      return ignoredReviewPaths(task,rules).some(path=>!removed?.has(path) && (!matcher || matcher.test(path)))
+    } catch { return false }
+  }
+  // Cache only observations of the current checkout. Each route separately
+  // determines whether its authorized writes can change an exclusion rule.
+  function writeVisibility(task) {
+    const observed = new Map()
+    const reviewBase = task.reviewProvenance?.mergeBase || task.baseSha
+    return (path,entry) => {
+      if (observed.has(path)) return observed.get(path)
+      if (entry === undefined && observed.size >= 64) return null
+      const observation = {visible:null,tracked:null}
+      try {
+        const literal = ':(literal)'+path
+        const original = entry ?? git(task.cwd,['ls-tree','-z',task.baseSha,'--',literal])
+        const indexed = !original && git(task.cwd,['ls-files','--cached','-z','--',literal])
+        const reviewed = reviewBase !== task.baseSha && !original && !indexed &&
+          git(task.cwd,['ls-tree','-z',reviewBase,'--',literal])
+        // A review-only entry can establish a review difference without making
+        // an ignored creation visible to implementation simplification.
+        observation.tracked = Boolean(original || indexed || reviewed)
+        if (original || indexed) observation.visible = true
+        else {
+          try {
+            git(task.cwd,['check-ignore','-q','--',path])
+            observation.visible = false
+          } catch (error) {
+            if (error.status === 1) observation.visible = true
+          }
+        }
+      } catch {
+        // An inconclusive inspection proves neither exclusion nor persistence.
+      }
+      observed.set(path,observation)
+      return observation
+    }
+  }
+  function conditionalReviewChecks(task,writes,implementationPaths,canApply,canReturnFromRepair,inventory,visibility) {
+    const restored = inventory?.restored
+    const base = task.reviewProvenance?.mergeBase || task.baseSha
+    const writableRules = [...writes].filter(ignoreRule)
+    const canChangeVisibility = path => writableRules.some(rule=>affectsVisibility(rule,path))
+    const mayBeVisible = path => {
+      if (canChangeVisibility(path)) return true
+      const observed = visibility(path)
+      if (observed?.tracked) return true
+      if (inventory?.changedRestoredRules?.some(rule=>affectsVisibility(rule,path))) {
+        // An absent untracked creation must wait for the applied inventory.
+        return inventory.visible?.has(path) === true
+      }
+      return observed?.visible === true
+    }
+    const pending = workflows.pendingExecution(task)
+    const reusable = evidence => !writes.size && !restored?.size && !inventory?.fixed?.size && !inventory?.removed?.size &&
+      evidence?.baseline === task.baseline && (!task.workspaceValidation ||
+        (evidence === task.testEvidence && pending?.attemptReportId &&
+          pending.attemptReportId === evidence.attemptReportId))
+    const allowed = new Set(implementationPaths)
+    const lintPaths = new Set()
+    if (task.lintBeforeReview && task.plan?.approval && !reusable(task.lintEvidence)) {
+      // Both restored and mutable exclusions can reveal an existing file
+      // without a write to that file. Share the inventory with focused tests.
+      if (inventory?.visible) {
+        for (const path of allowed) {
+          if (!/\.[cm]?[jt]sx?$/.test(path)) continue
+          if (inventory.restoredFiles?.has(path)) {
+            // The retained operation supplies a regular file even when it is absent now.
+            if (inventory.restoredFiles.get(path) !== false) lintPaths.add(path)
+            continue
+          }
+          if (restored?.has(path)) continue
+          if (!inventory.visible.has(path) && !canChangeVisibility(path)) continue
+          if (inventory.removed?.has(path)) continue
+          let file
+          try { file = safePath(task.cwd,path) }
+          catch { continue } // Unsupported paths and symbolic links cannot be lint targets.
+          try {
+            if (!statSync(file,{throwIfNoEntry:false})?.isFile()) continue
+          } catch {
+            // The applied checkout must establish eligibility for unreadable paths.
+            continue
+          }
+          if (inventory.visible.has(path) || (canChangeVisibility(path) && visibility(path)?.visible === false)) {
+            lintPaths.add(path)
+          }
+        }
+      } else {
+        for (const path of activityLintPaths(task)) {
+          if (allowed.has(path) && !restored?.has(path)) lintPaths.add(path)
+        }
+      }
+      // A future implementation file may not exist yet, so it cannot pass the current stat check.
+      for (const path of writes) {
+        if (allowed.has(path) && /\.[cm]?[jt]sx?$/.test(path) && mayBeVisible(path)) lintPaths.add(path)
+      }
+    }
+    const includeLintRepair = lintPaths.size > 0 && mayRepairLint(task) &&
+      reviewPolicy(store.get('snapshots',task.snapshotId).files).lintRepairRules.length > 0
+    const autofix = lintPaths.size > 0 && !task.automaticHold && (!task.lintVerification || writes.size > 0) &&
+      (task.delegateLintFixes || canApply) && task.plan.approval.digest === task.plan.digest
+    const mayFix = Boolean(autofix || (includeLintRepair && canReturnFromRepair))
+    let includeTriage = false
+    if (automaticTestTriageEnabled(task) && (mayFix || !reusable(task.testEvidence))) {
+      const recipe = task.project.testRecipes.isolated
+      const possible = new Set(writes)
+      if (mayFix) for (const path of lintPaths) possible.add(path)
+      if (!inventory && !possible.size) {
+        includeTriage = focusedTestPaths(task,recipe).length > 0
+      } else {
+        const matcher = recipe.pathPattern ? new RegExp(recipe.pathPattern) : null
+        const matches = path => !matcher || matcher.test(path)
+        const visible = inventory?.visible ?? new Set(changedReviewPaths(task))
+        const required = inventory?.required ?? visible
+        // Only an empty resulting inventory selects the plan. A later authorized
+        // write can introduce a new candidate or clear a remaining change.
+        // A mandatory creation survives text-only simplification. A later
+        // authorized deletion or a writable ancestor rule can still hide it.
+        const persistent = inventory?.creations?.some(path=>
+          (base === task.baseSha || visibility(path)?.tracked === false) &&
+          !(possible.has(path) && task.plan.details?.deletionPaths?.includes(path)) &&
+          !canChangeVisibility(path))
+        const possibleMatch = path => matches(path) && mayBeVisible(path)
+        // Deferred writes require the applied diff before an empty inventory can select planned tests.
+        const fallback = !inventory?.unknown && !inventory?.verifyAfterApplication && !persistent &&
+          (!required.size || (possible.size > 0 && canRestorePaths(task,[...required],possible,base)))
+        includeTriage = Boolean([...visible].some(matches) || [...possible].some(possibleMatch) ||
+          (fallback && task.plan?.paths.some(matches)) || mayRevealTests(task,writableRules,matcher,inventory?.removed))
+      }
+    }
+    return {includeLintRepair,includeTriage,mayFix}
+  }
+  const regularBlobId = entry => /^100[0-7]{3} blob ([0-9a-f]+)\t/.exec(entry)?.[1]
+  function unconvertedPath(task,path) {
+    try {
+      const attributes = git(task.cwd,['check-attr','-z','text','eol','crlf','filter','ident','working-tree-encoding','--',path]).split('\0')
+      if (attributes.length !== 19) return false
+      for (let index=2;index<attributes.length;index+=3) {
+        if (!['unspecified','unset'].includes(attributes[index])) return false
+      }
+      const autocrlf = git(task.cwd,['config','--default','false','--get','core.autocrlf'])
+      return /^(false|no|off|0)$/i.test(autocrlf)
+    } catch {
+      // Unknown conversion settings keep restoration conditional.
+      return false
+    }
+  }
+  function mandatoryTrackedEdit(task,path,entry) {
+    const blob = regularBlobId(entry)
+    if (!blob) return false
+    try {
+      const file = safePath(task.cwd,path)
+      const stat = statSync(file,{throwIfNoEntry:false})
+      if (!stat?.isFile() || stat.size>1024*1024) return false
+      // A different original can be restored. Only exact, unconverted bytes
+      // establish that every effective edit must leave a Git change.
+      return git(task.cwd,['hash-object','--no-filters','--',path]) === blob && unconvertedPath(task,path)
+    } catch { return false }
+  }
+  function restoredTrackedFile(task,path,entry) {
+    try {
+      const stat = statSync(safePath(task.cwd,path),{throwIfNoEntry:false})
+      if (stat && !stat.isFile()) return false
+      // A normal stage-zero entry establishes tracking and the mode Git uses
+      // when executable-bit changes are disabled. Keep ambiguous indexes conditional.
+      const index = git(task.cwd,['ls-files','-v','--stage','-z','--',':(literal)'+path])
+      const match = /^H (100644|100755) ([0-9a-f]+) 0\t/.exec(index)
+      if (!match || index !== match[0]+path+'\0' || match[2] !== regularBlobId(entry)) return false
+      const fileMode = git(task.cwd,['config','--type=bool','--default','true','--get','core.fileMode'])
+      if (fileMode !== 'true' && fileMode !== 'false') return false
+      const mode = fileMode === 'false' ? match[1] : stat?.mode & 0o100 ? '100755' : '100644'
+      return entry.startsWith(mode+' blob ')
+    } catch { return false }
+  }
+  function transmissionOperations(task) {
+    const pending = task.pendingOutput
+    if (!pending || task.stage !== 'execute' || pending.baseline !== task.baseline ||
+        pending.planDigest !== task.plan?.digest || task.plan.approval?.digest !== task.plan.digest) return null
+    const executePaths = proposalPaths({...task,stage:'execute'})
+    const allowed = new Set(executePaths)
+    const missing = new Set(pending.missing.filter(path=>allowed.has(path)))
+    const retained = new Map()
+    for (const index of pending.records) {
+      const record = task.results[index]
+      if (record?.stage !== 'execute' || record.baseline !== pending.baseline) continue
+      // Rebuild exact operations without persisting a proposal or extending the retry scope.
+      for (const suggestion of record.result.proposals) {
+        const proposal = buildProposal(task,task.project,task.cwd,suggestion,executePaths)
+        for (const {path,after} of proposal.changes) {
+          if (allowed.has(path) && !missing.has(path)) retained.set(path,after)
+        }
+      }
+    }
+    const writable = new Set([...missing,...retained.keys()])
+    return {missing,retained,writable}
+  }
+  const affectsVisibility = (rule,path) => rule !== path && path.startsWith(rule.slice(0,-'.gitignore'.length))
+  function transmissionOutcome(task,operations,implementation,visibility) {
+    const creations = []
+    const restoredRules = new Map()
+    const restoredFiles = new Map()
+    const removed = new Set()
+    const base = task.reviewProvenance?.mergeBase || task.baseSha
+    let mandatoryChange = false
+    const {missing,retained} = operations
+    const freeRules = [...missing].filter(ignoreRule)
+    const fixedRules = [...retained.keys()].filter(ignoreRule)
+    const attributes = [...operations.writable].filter(path=>path === '.gitattributes' || path.endsWith('/.gitattributes'))
+    const conversionPending = path => attributes.some(rule=>rule !== path &&
+      path.startsWith(rule.slice(0,-'.gitattributes'.length)))
+    // A shortcut that depends on unapplied rules is not an additional consent request.
+    // The executor checks the actual implementation diff after proposal application.
+    let verifyAfterApplication = false
+    const changedRules = fixedRules.filter(rule=>exclusionPatternsChanged(task,rule,retained.get(rule)))
+    const recordUntracked = (path,retainedEdit) => {
+      // Existing untracked files follow the same exclusions as new files.
+      // Their current changes are already considered by canRestorePaths.
+      const visible = visibility(path,'')?.visible
+      const exists = existsSync(safePath(task.cwd,path))
+      const visibilityPending = changedRules.some(rule=>affectsVisibility(rule,path))
+      if (!exists && visibilityPending) {
+        verifyAfterApplication = true
+        return
+      }
+      if (visible !== true || freeRules.some(rule=>affectsVisibility(rule,path))) return
+      if (!exists) creations.push(path)
+      else if (retainedEdit && !visibilityPending) mandatoryChange = true
+    }
+    // Completion requires an operation for every missing path, including an empty first batch.
+    for (const path of missing) {
+      if (!implementation.has(path)) continue
+      const entry = git(task.cwd,['ls-tree','-z',task.baseSha,'--',':(literal)'+path])
+      if (!entry) recordUntracked(path,false)
+      else if (conversionPending(path)) verifyAfterApplication = true
+      else if (mandatoryTrackedEdit(task,path,entry)) mandatoryChange = true
+    }
+    for (const [path,after] of retained) {
+      if (!implementation.has(path)) continue
+      const entry = git(task.cwd,['ls-tree','-z',task.baseSha,'--',':(literal)'+path])
+      if (entry) {
+        if (after === null) {
+          mandatoryChange = true
+          continue
+        }
+        const blob = regularBlobId(entry)
+        // Raw bytes establish neither a change nor a restoration when Git may
+        // convert them. Keep both routes possible without running clean filters.
+        if (conversionPending(path)) {
+          verifyAfterApplication = true
+          continue
+        }
+        if (!blob || !unconvertedPath(task,path)) continue
+        // Compare exact Git blob bytes, including trailing whitespace and newlines.
+        const bytes = Buffer.from(after)
+        const hash = createHash(blob.length === 64 ? 'sha256' : 'sha1')
+          .update('blob '+bytes.length+'\0').update(bytes).digest('hex')
+        if (hash !== blob) mandatoryChange = true
+        else if (restoredTrackedFile(task,path,entry)) {
+          // Simplify compares against the implementation base. The review may
+          // compare against a different tree, even for an exact restoration.
+          let reviewChanged = false
+          if (base !== task.baseSha) {
+            try { reviewChanged = git(task.cwd,['ls-tree','-z',base,'--',':(literal)'+path]) !== entry }
+            catch { reviewChanged = null }
+          }
+          restoredFiles.set(path,reviewChanged)
+          if (ignoreRule(path)) restoredRules.set(path,after)
+        }
+        continue
+      }
+      if (after !== null) recordUntracked(path,true)
+      else {
+        // The implementation tree has no entry. A cached path or a different
+        // review base can still leave a tracked deletion in the review diff.
+        try {
+          if (git(task.cwd,['ls-files','--cached','-z','--',':(literal)'+path])) continue
+          if (ignoreRule(path)) restoredRules.set(path,null)
+          if (base !== task.baseSha && git(task.cwd,['ls-tree','-z',base,'--',':(literal)'+path])) continue
+          removed.add(path)
+        } catch { /* An uncertain index or tree cannot prove permanent removal. */ }
+      }
+    }
+    // Build the full-route inventory even without an exact rule restoration.
+    // Mutable rules can reveal approved files outside the transmission itself.
+    const fixed = new Set([...restoredFiles.keys(),...restoredRules.keys(),...removed])
+    const inventory = restoredReviewInventory(task,new Set(fixed),null,{retained:restoredRules})
+    const outcome = {creations,verifyAfterApplication:verifyAfterApplication || inventory.unknown,
+      requiresSimplify:mandatoryChange || creations.length > 0,
+      changedRestoredRules:changedRules.filter(rule=>restoredRules.has(rule)),
+      restoredFiles,fixed,removed,visible:inventory.visible,required:inventory.required,unknown:inventory.unknown}
+    applyRetainedInventory(outcome,outcome)
+    return outcome
+  }
+  function applyRetainedInventory(inventory,outcome) {
+    inventory.removed = outcome.removed
+    inventory.restoredFiles = outcome.restoredFiles
+    for (const path of outcome.removed) {
+      inventory.visible.delete(path)
+      inventory.required.delete(path)
+    }
+    for (const [path,changed] of outcome.restoredFiles) {
+      if (changed === false) inventory.visible.delete(path)
+      else inventory.visible.add(path)
+      if (changed === true) inventory.required.add(path)
+      else inventory.required.delete(path)
+    }
+  }
+  function conditionalStartStages(task,route,forecast) {
+    let simplifyPaths
+    const current = () => simplifyPaths ??= proposalPaths({...task,stage:'simplify'})
+    const operations = route[0] === 'execute' ? transmissionOperations(task) : null
+    const implementation = operations || (route[0] === 'execute' && task.plan?.approval?.digest === task.plan?.digest && task.plan?.digest)
+      ? new Set(proposalPaths({...task,stage:'execute'})) : new Set()
+    for (const artifact of task.plan?.externalArtifacts || []) implementation.delete(artifact.path)
+    const visibility = writeVisibility(task)
+    const outcome = operations ? transmissionOutcome(task,operations,implementation,visibility) : null
+    // A retained restoration is already determined at execute and cannot be
+    // rewritten by simplify. A later delegated repair has its own write scope.
+    const subsequent = outcome ? () => current().filter(path=>!outcome.fixed.has(path)) : current
+    const full = conditionalRoute(task,route,forecast,subsequent,outcome,operations,visibility)
+    if (outcome?.verifyAfterApplication) {
+      // Keep explicit recipients on the scheduled route. Do not merge recipients
+      // reachable only by assuming how Git will interpret a future edit.
+      full.verifyAfterApplication = true
+      return full
+    }
+    if (route[0] !== 'execute' || route[1] !== 'simplify' || !workflows.canSkipEmptyStage(task,'simplify') ||
+        task.plan.approval.digest !== task.plan.digest) return full
+
+    // Workflows.next checks the resulting diff. A new implementation file costs
+    // a simplification call, while reverting every candidate can remove that call.
+    const restored = new Set(current())
+    const writable = operations?.writable ?? implementation
+    if (outcome?.requiresSimplify || !canRestorePaths(task,[...restored],writable)) return full
+    const inventory = restoredReviewInventory(task,restored,implementation,operations)
+    if (!inventory) return full
+    if (inventory.unknown) {
+      full.verifyAfterApplication = true
+      return full
+    }
+    if (outcome) applyRetainedInventory(inventory,outcome)
+    const empty = conditionalRoute(task,route.toSpliced(1,1),null,()=>[],inventory,operations,visibility)
+    for (const [stage,trigger] of empty.extra) {
+      if (!route.includes(stage) && !full.extra.has(stage)) full.extra.set(stage,trigger)
+    }
+    full.includeLintRepair ||= empty.includeLintRepair
+    full.includeTriage ||= empty.includeTriage
+    return full
+  }
+  function conditionalRoute(task,route,forecast,currentSimplifyPaths,inventory,operations,visibility) {
+    const restored = inventory?.restored
+    const extra = new Map()
+    if (task.target !== 'workspace') return {extra}
+    const has = stage => route.includes(stage) || extra.has(stage)
+    const hasReview = () => has('quality') || has('review')
+    const include = (stage,trigger) => { if (!has(stage)) extra.set(stage,trigger) }
+    let reviewTask = task
+    const plan = task.plan
+    const approved = Boolean(plan?.digest && plan.approval?.digest === plan.digest)
+    // Check the largest permitted diff on a copy. Never change the approved route.
+    if (approved && has('execute') && task.stageSelection) {
+      const candidate = {...task,stageSelection:structuredClone(task.stageSelection)}
+      const change = checkAppliedDiffEscalation(candidate,plan.paths)
+      if (change?.escalated) {
+        reviewTask = candidate
+        for (const stage of change.restoredStages) include(stage,'stage_selection')
+      }
+    }
+    if (has('review') && task.continuationReview) include('quality','full_review')
+    if (task.deferredDocumentation && hasReview()) include('documentation-check','full_review')
+    // A delivery hook correction clears only on the full reconciliation path.
+    // Native checkpoints have already been verified by startModels and clear in perform.
+    const clearsHook = task.hookRecovery && task.stage === 'remediate' && !task.localLintRepair &&
+      !task.documentationOnlyRemediation && remediationTail(task)[0] === 'simplify'
+    if (clearsHook) reviewTask = {...reviewTask,hookRecovery:null}
+    const canApply = approved && (task.autoConduct || task.assistedConduct) && task.delegateProposals &&
+      !task.automaticHold && !workflows.blocksAutomaticFindings(task)
+    const delegated = canApply && task.autoConduct && !reviewTask.hookRecovery &&
+      task.remediationRounds < task.limits.maxRemediationRounds
+    const implementationPaths = approved ? proposalPaths({...task,stage:'execute'}) : []
+    const generated = new Set(plan?.externalArtifacts?.map(item=>item.path))
+    const repairable = implementationPaths.filter(path=>!generated.has(path))
+    // Restorations change the baseline but leave no implementation diff for lint or tests.
+    const deliverable = operations ? implementationPaths.filter(path=>operations.writable.has(path)) : implementationPaths
+    const executeWrites = restored ? deliverable.filter(path=>generated.has(path)) :
+      deliverable.filter(path=>!inventory?.fixed?.has(path))
+    const executeChanges = operations ? deliverable : restored ? [...restored,...executeWrites] : implementationPaths
+    const reviewPaths = repairable.filter(path=>findingOwner(plan,{remediationSkill:'repo-execute'},path)==='remediate')
+    const cap = task.limits.maxCallsPerProvider
+    const used = cap ? stageCalls(store.stageUsageEvents(task.id)) : {}
+    // Each possible path starts with the same recorded reservations. Never add
+    // mutually exclusive repairs or optional specialists to another path's cost.
+    const recoveredExecution = cap && task.stage === 'execute' && workflows.repeatedDeletionCandidate(task)
+    function fits(calls,reportExhausted = false) {
+      const counts = {...used}
+      let attempts = 0
+      for (const [index,step] of calls.entries()) {
+        // An internal transition checks entry without starting a provider call.
+        const stage = typeof step === 'string' ? step : step.entry
+        const provider = stageProvider(task.project,stage,task)
+        const stop = stageCapacityStop(task,provider,counts,attempts)
+        if (stop) {
+          return stop === 'provider_calls' && reportExhausted && index === calls.length-1 &&
+            used[provider] >= cap && !stageCapacityStop(task,null,{},attempts)
+        }
+        if (typeof step !== 'string') continue
+        attempts++
+        if (stage === 'execute' && recoveredExecution) continue
+        counts[provider] = (counts[provider] || 0) + 1
+      }
+      return true
+    }
+    const verifiedRename = approved && workflows.verifiedPrivateRename(reviewTask)
+    const futureRename = approved && !task.proposalIds.length && reviewTask.lintBeforeReview &&
+      task.profile === 'feature' && plan.paths.length === 1 && repairable.some(path =>
+        workflows.privateRenameSource(reviewTask,path))
+    const candidates = approved && forecast ? correctionCandidates(task,store) : null
+    const focus = new Map()
+    function mayFocus(stage) {
+      if (focus.has(stage)) return focus.get(stage)
+      const index = reviewTask.stages.indexOf(stage)
+      const anchor = reviewTask.continuationAnchor
+      let eligible = index >= 0 && Boolean(workflows.reviewFocus(reviewTask,index))
+      // Before the first edit, only an existing file in the captured scope can qualify.
+      if (!eligible && index >= 0 && anchor && !task.proposalIds.length && !task.remediationRounds &&
+          !task.fullReviewReason && task.baseline === anchor.baseline && plan?.baseline === anchor.baseline &&
+          route.includes('execute') && executeChanges.some(path => !generated.has(path) && anchor.files?.[path]?.hash)) {
+        const quality = index + Number(stage === 'documentation-check')
+        eligible = (stage !== 'documentation-check' || Boolean(anchor.parentDocumentation)) &&
+          reviewTask.stages[quality] === 'quality' && reviewTask.stages[quality+1] === 'review'
+      }
+      focus.set(stage,eligible)
+      return eligible
+    }
+    const reuseDocumentation = approved && route.indexOf('documentation-check') > 0 &&
+      workflows.canReuseParentDocumentation(task,route.includes('execute') ? executeChanges : [])
+    function through(stage,steps = forecast?.confirmedStages?.includes(stage) ? forecast.confirmedStages : route) {
+      const index = steps.indexOf(stage)
+      if (index < 0) return [task.stage,stage]
+      const prefix = []
+      for (const [position,item] of steps.slice(0,index).entries()) {
+        if (item === 'documentation-check' && position > 0 && reuseDocumentation) continue
+        if ((item === 'simplify' && (verifiedRename || (position > 0 && futureRename))) ||
+            (item === 'documentation-check' && mayFocus(item)) ||
+            (item === 'quality' && stage === 'review' && mayFocus(item))) {
+          prefix.push({entry:item})
+        } else prefix.push(item)
+      }
+      return [...prefix,stage]
+    }
+    const specialist = plan?.documentation
+    const openApi = specialist?.openApi?.status === 'required' && specialist.openApi.paths.length > 0
+    const otherPaths = specialist?.other?.status === 'required' ? specialist.other.paths : []
+    const omitted = omittedDocumentationPaths(task)
+    const currentOtherPaths = otherPaths.filter(path=>!omitted.has(path))
+    // Workflows.next replaces the specialist suffix at each assessment. Only
+    // preceding writes can invalidate omissions for that particular assessment.
+    const check = route.indexOf('documentation-check')
+    const beforeCheck = check < 0 ? route : route.slice(0,check)
+    const precedingWrite = approved && beforeCheck.some(stage=>{
+      if (stage === 'execute') return executeChanges.length > 0
+      if (stage === 'simplify') return currentSimplifyPaths().length > 0
+      if (stage === 'remediate') return !task.localLintRepair || Boolean(task.localLintRepair.paths?.length)
+      if (stage === 'openapi') return openApi || Boolean(task.findingBatches?.some(batch=>batch.stage === stage))
+      if (stage === 'documentation') return currentOtherPaths.length > 0 || Boolean(task.findingBatches?.some(batch=>batch.stage === stage))
+      return false
+    })
+    const assessmentOtherPaths = precedingWrite ? otherPaths : currentOtherPaths
+    const checks = {includeLintRepair:false,includeTriage:false}
+    let mayWrite = false
+    // Evaluate each entry independently. A later correction cannot invalidate evidence
+    // at an earlier review, and the review itself has not reserved a call yet.
+    function reviewEntry(calls,paths,assessmentPaths = null) {
+      if (!fits(calls)) return
+      const stage = calls.at(-1)
+      const prefix = calls.slice(0,-1)
+      const writes = new Set(paths)
+      if (assessmentPaths) {
+        if (openApi && fits([...prefix,'openapi',stage])) for (const path of specialist.openApi.paths) writes.add(path)
+        if (assessmentPaths.length && fits([...prefix,'documentation',stage])) for (const path of assessmentPaths) writes.add(path)
+      }
+      const local = conditionalReviewChecks(reviewTask,writes,implementationPaths,canApply,
+        fits([...prefix,'remediate',stage]),inventory,visibility)
+      checks.includeLintRepair ||= Boolean(local.includeLintRepair && fits([...prefix,'remediate'],true))
+      checks.includeTriage ||= local.includeTriage
+      mayWrite ||= writes.size > 0 || Boolean(restored?.size || inventory?.fixed?.size) || local.mayFix
+      if (!plan && has('execute') && automaticTestTriageEnabled(reviewTask)) checks.includeTriage = true
+    }
+    function inspectRoute(steps,short = false) {
+      const stage = steps.find(item => item === 'quality' || item === 'review')
+      if (!stage) return
+      const calls = through(stage,steps)
+      if (!fits(calls)) return
+      const before = steps.slice(0,steps.indexOf(stage))
+      const paths = new Set()
+      const add = items => { for (const path of items || []) paths.add(path) }
+      if (approved) {
+        if (before.includes('execute')) add(executeWrites)
+        if (candidates) add((short ? candidates.short : candidates.paths) ?? implementationPaths)
+        else if (before.includes('remediate')) add(proposalPaths({...task,stage:'remediate'}))
+        if (calls.includes('simplify')) add(currentSimplifyPaths())
+        if (!candidates && before.includes('openapi')) add(specialist?.openApi?.paths)
+        if (!candidates && before.includes('documentation')) add(currentOtherPaths)
+      }
+      reviewEntry(calls,paths,calls.includes('documentation-check') ? assessmentOtherPaths : null)
+    }
+    inspectRoute(route)
+    if (forecast?.confirmedStages) inspectRoute(forecast.confirmedStages,true)
+    if (reviewTask.stages !== task.stages && has('execute')) inspectRoute(reviewTask.stages.slice(task.stageIndex))
+    function specialistsAfter(calls,writable) {
+      if (openApi && fits([...calls,'openapi'])) include('openapi','documentation-check')
+      if (writable && fits([...calls,'documentation'])) include('documentation','documentation-check')
+    }
+    // A pending assessment is independent of any future delegated correction.
+    if (approved && has('documentation-check')) specialistsAfter(through('documentation-check'),assessmentOtherPaths.length > 0)
+    function reconcile(calls,short,paths) {
+      const tail = remediationTail({...remediationWorkflow(reviewTask),documentationOnlyRemediation:short})
+      const prefix = [...calls]
+      const writes = new Set(paths)
+      let assessed = false
+      for (const stage of tail) {
+        // The assessment replaces these stages. Either specialist can be omitted.
+        if (stage === 'documentation' || stage === 'openapi') continue
+        const next = [...prefix,stage]
+        if (!fits(next)) break
+        include(stage,'delegated_findings')
+        if (stage === 'simplify') {
+          if (verifiedRename || futureRename) {
+            prefix.push({entry:stage})
+            continue
+          }
+          for (const path of currentSimplifyPaths()) writes.add(path)
+        }
+        if (stage === 'documentation-check') {
+          assessed = true
+          specialistsAfter(next,otherPaths.length > 0)
+        }
+        if (stage === 'quality' || stage === 'review') reviewEntry(next,writes,assessed ? otherPaths : null)
+        prefix.push(stage)
+      }
+    }
+    if (delegated) {
+      // Capture the reporting stages before adding any reconciliation recipients.
+      const reporters = ['simplify','quality','review'].filter(stage=>has(stage) &&
+        !(stage === 'simplify' && task.stage === 'simplify' && verifiedRename) && workflows.supportsAutomaticFindings(task,stage))
+      for (const reporter of reporters) {
+        const prefix = through(reporter)
+        const grouped = reporter !== 'simplify'
+        // Simplification delegates implementation paths directly. Grouped reviews
+        // must also agree with the owner selected by ScopeDecisions.previewFor.
+        const paths = grouped ? reviewPaths : repairable
+        const owners = []
+        if (paths.length) owners.push('remediate')
+        if (grouped && openApi && specialist.openApi.paths.some(path=>!generated.has(path))) owners.push('openapi')
+        if (grouped && assessmentOtherPaths.some(path=>!generated.has(path))) owners.push('documentation')
+        for (const owner of owners) {
+          const calls = [...prefix,owner]
+          if (!fits(calls,true)) continue
+          include(owner,'delegated_findings')
+          if (!fits(calls)) continue
+          if (owner !== 'remediate') {
+            reconcile(calls,true,owner === 'openapi' ? specialist.openApi.paths : assessmentOtherPaths)
+            continue
+          }
+          reconcile(calls,false,paths)
+          if (grouped && (task.documentation || has('documentation-check'))) {
+            const priorWrites = new Set()
+            if (prefix.includes('execute')) for (const path of executeChanges) priorWrites.add(path)
+            if (prefix.includes('remediate')) for (const path of candidates?.paths ?? implementationPaths) priorWrites.add(path)
+            if (prefix.includes('simplify')) for (const path of currentSimplifyPaths()) priorWrites.add(path)
+            const short = [...paths.filter(isTestPath),...internalCorrectionPaths(store,{...reviewTask,reviewDelta:null},paths,route,priorWrites)]
+            if (short.length) reconcile(calls,true,short)
+          }
+        }
+      }
+    }
+    if (task.profile === 'feature' && task.splitPolicy && !task.splitParentId) {
+      const files = store.get('snapshots',task.snapshotId).files
+      for (const [stage,kind] of [['plan','feature-decompose'],['review','feature-split-prs']]) {
+        if (!has(stage) || (stage === 'review' && !approved)) continue
+        if ((stage === 'plan' || !mayWrite) && task.splitChecks?.some(item=>item.kind === kind && item.baseline === task.baseline)) continue
+        // The recommendation and the analysis each require their own attempt and reservation.
+        if (!fits([...through(stage),kind])) continue
+        const path = resolveSkillPath(files,task.project.skills?.[kind] || analysisSkills[kind])
+        if (files.some(file=>file.path === path)) include(kind,'split_assessment')
+      }
+    }
+    return {extra,...checks}
+  }
+  function startModels(task) {
+    // A superseded or incompatible test report cannot select a provider for a probe.
+    const work = workflows.pendingExecution(task)
+    if (work?.attemptReportId && !workflows.currentTestReport(task)) {
+      return {stages:[],validationChanged:true}
+    }
+    if (task.nativeHookCheckpoint) {
+      // Recheck the original receipts on every preview and after asynchronous probes.
+      // Only the executor consumes the checkpoint.
+      workflows.verifyHookRecovery(task)
+      if (task.target === 'workspace' && !['intake','plan','feature-decompose'].includes(task.stage)) {
+        const {approval,digest:recorded,...plan} = task.plan || {}
+        assert(recorded && approval?.digest === recorded && digest(plan) === recorded &&
+          (!plan.instructionDigest || plan.instructionDigest === store.get('snapshots',task.snapshotId).digest),
+          'Review the approved plan before hook recovery.')
+      }
+    }
+    const scheduledModel = workflows.scheduledModel(task.id)?.settings
+    const project = projectForStart(task.project,scheduledModel)
+    const decisionStatus = decisions.status()
+    const preview = modelPreview(project,task.risk,decisionStatus,task)
+    // Resolving a question can leave an active correction in draft status.
+    const forecast = remediationEstimate(task.status === 'draft' ? {...task,status:'interrupted'} : task,store)
+    const remaining = forecast?.stages ?? task.stages.slice(task.stageIndex)
+    if (remaining[0] !== task.stage) remaining.unshift(task.stage)
+    const check = remaining.indexOf('documentation-check')
+    // Keep active correction groups. Recompute only specialists after a pending assessment.
+    const route = task.target === 'workspace' && task.plan?.approval && check >= 0
+      ? remaining.filter((stage,index)=>index <= check || !['openapi','documentation'].includes(stage))
+      : remaining
+    const {extra,includeLintRepair,includeTriage,verifyAfterApplication} = conditionalStartStages(task,route,forecast)
+    const stages = route.map(stage=>preview.find(item=>item.stage===stage))
+    for (const [stage,trigger] of extra) {
+      const row = preview.find(item=>item.stage===stage)
+      stages.push({...row,conditional:true,trigger})
+    }
+    const review = stages.findIndex(item=>['quality','review'].includes(item?.stage))
+    if (review >= 0) {
+      const conditional = []
+      if (includeLintRepair) {
+        const context = {...task,stage:'remediate',localLintRepair:{returnStage:stages[review].stage}}
+        const {project:_,...repair} = stagePolicy(project,'remediate',task.risk,decisionStatus,context)
+        conditional.push({...repair,conditional:true,trigger:'eslint'})
+      }
+      if (includeTriage || task.pendingTriage) {
+        const triage = preview.find(item=>item.stage === 'test-triage')
+        conditional.push(task.pendingTriage ? {...triage,trigger:'pending_test_failure'} : {...triage,conditional:true})
+      }
+      stages.splice(review,0,...conditional)
+    }
+    // Shadow routing can send the same context as active routing without an escalation.
+    const decisionsRouting = workflows.requiresDecisionsRouting(task,stages,decisionStatus)
+    const pending = task.pendingTriage ? 'test-triage' : work?.stage
+    const next = pending && stages.find(item=>item.stage === pending)
+    return {stages,...(scheduledModel && {scheduledModel}),...(decisionsRouting && {decisionsRouting:true}),
+      ...(verifyAfterApplication && {verifyAfterApplication:true}),
+      ...(next && {reconfirmation:{stage:next.stage,provider:next.provider,
+        reason:task.pendingTriage ? 'pending_test_failure' : work?.attemptReportId
+          ? 'test_result_replaced' : 'execution_recipient_changed',
+        ...(work?.attemptReportId && {attemptReportId:work.attemptReportId})}})}
+  }
+  const selectedDailyBudget = record => record.limit === null ? null : record
+  const dailyUnchanged = selection => digest(selectedDailyBudget(dailyBudget(store))) === digest(selection.dailyStageCalls ?? null)
+  function assertStartPolicy(task,selection) {
+    assert(dailyUnchanged(selection), 'Daily budget changed. Review again.')
+    const {stages,scheduledModel,decisionsRouting,verifyAfterApplication,reconfirmation} = startModels(task)
+    assert(digest([stages,scheduledModel,decisionsRouting,verifyAfterApplication,reconfirmation]) ===
+      digest([selection.stages,selection.scheduledModel,selection.decisionsRouting,selection.verifyAfterApplication,selection.reconfirmation]),
+      'Execution settings changed. Review the current preview.')
+  }
+  function assistantAccess(name,input) {
+    if (!input || !Object.hasOwn(input,'assistantClient')) return undefined
+    const {assistantClient:client,projectId} = input
+    const continuing = ['task.approve-plan','findings.select'].includes(name) ||
+      (name === 'proposal.decide' && input.decision === 'approve')
+    const taskId = continuing ? input.operatorTaskId : input.id
+    const start = ['task.start-preview','task.start'].includes(name) && input.reviewDelegation === true &&
+      !Object.hasOwn(input,'reviewDigest') && (name === 'task.start-preview' || Boolean(input.startDigest))
+    const recovery = ['task.answer','task.resume-output'].includes(name) && Boolean(input.recoveryDigest)
+    assert((start || recovery || (continuing && input.operatorDigest)) &&
+      typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client) &&
+      typeof projectId === 'string' && projectId && typeof taskId === 'string' && taskId, 'Invalid administrative execution request.')
+    const verify = task => {
+      let active = false
+      try {
+        const read = file => JSON.parse(textFile(safePath(root,join('clients',client,file))))
+        const grant = read('grant.json')
+        const shared = read('projects.json')
+        active = grant?.active === true && grant.name === client && Array.isArray(shared) && shared.includes(projectId)
+      } catch { /* Missing, malformed or unsafe grant records cannot authorize execution. */ }
+      assert(active && task.id === taskId && task.projectId === projectId &&
+        (!task.subscriptionGrantDigest || task.subscriptionGrantDigest === digest([client,projectId])),
+        'Administrative connection or project access changed.')
+    }
+    return {client,grantDigest:digest([client,projectId]),verify,continuing}
+  }
+  function verifiedSubscriptionStart(task,selection,startDigest,access) {
+    assertStartPolicy(task,selection)
+    assert(selection.assistantGrant === access?.grantDigest, 'Administrative execution selection changed.')
+    // An explicitly scheduled empty object authorizes clearing the override.
+    const settings = selection.scheduledModel ?? task.project.activityModel ?? {}
+    // The verifier stays in service memory. A restarted service requires fresh consent.
+    // Keep the displayed report bound to its recipient after the queue consumes the marker.
+    const completed = !task.pendingTriage && workflows.pendingExecution(task)
+    const recipients = selection.stages.map(({stage,provider})=>({stage,provider,
+      ...(stage === 'test-triage' && task.pendingTriage && {reportDigest:task.pendingTriage.reportDigest}),
+      ...(completed?.attemptReportId && stage === completed.stage && {
+        attemptReportId:completed.attemptReportId,reportDigest:completed.reportDigest,baseline:task.baseline})}))
+    return {startDigest,modelDigest:digest(settings),recipients,verifyGrant:access?.verify,grantDigest:access?.grantDigest}
+  }
   async function command(name, input = {}, policyDigest, requestSignal, authorizeStart) {
     if (name === 'task.local-revoke' || name === 'task.local-start') {
       const starting = name === 'task.local-start'
@@ -342,6 +1240,22 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         'Provide a nonempty search query of at most 200 UTF-16 code units.')
     }
     if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
+    if (name === 'factory.capabilities') {
+      assert(input && typeof input === 'object' && !Array.isArray(input) && !Object.keys(input).length, 'Capabilities require an empty input.')
+      return {version:manifest.version,administrativeRevision:1}
+    }
+    const access = assistantAccess(name,input)
+    let recoveryStart
+    if (['task.answer','task.resume-output'].includes(name) && Object.hasOwn(input,'recoveryDigest')) {
+      assert(input.operatorDigest && input.operatorTaskId === input.id && input.projectId && input.recoveryDigest,
+        'Confirm the current recovery preview.')
+      const preview = await command('task.start-preview',{id:input.id,projectId:input.projectId,reviewDelegation:true,recoveryAction:name,
+        ...(access && {assistantClient:access.client})},undefined,requestSignal)
+      assert(!preview.selection.decisionsRouting && !preview.blocked.length && preview.startDigest === input.recoveryDigest && preview.selection.stateDigest === input.operatorDigest,
+        'Recovery availability or selection changed.')
+      recoveryStart = verifiedSubscriptionStart(store.get('tasks',input.id),preview.selection,preview.startDigest,access)
+      requestSignal?.throwIfAborted()
+    }
     let affectedTask = name === 'task.stop' ? input.id : input.taskId || input.id
     const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : ['pr.publish','pr.reconcile'].includes(name) ? 'pull-requests' : null
     const related = name === 'git.publish-plan' ? store.get('deliveries',input.deliveryId)
@@ -350,10 +1264,38 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       : collection && input.id ? store.get(collection,input.id) : null
     if (related) affectedTask = related.taskId
     if (Object.hasOwn(input,'operatorDigest')) {
-      assert(['task.stop','task.approve-plan','proposal.decide','task.answer','split.approve','split.advance'].includes(name), 'Unsupported operator decision.')
+      const recoveryDecision = ['task.revise-plan','task.evidence','task.budget','task.resume-output'].includes(name) ||
+        (access?.continuing && name === 'findings.select')
+      assert(recoveryDecision || ['task.stop','task.approve-plan','proposal.decide','task.answer','split.approve','split.advance'].includes(name), 'Unsupported operator decision.')
+      if (recoveryDecision || name === 'task.answer') {
+        const key = ['task.revise-plan','task.budget','findings.select'].includes(name) ? input.taskId : input.id
+        assert(key && key === input.operatorTaskId && (!Object.hasOwn(input,'id') || input.id === key) &&
+          (!Object.hasOwn(input,'taskId') || input.taskId === key), 'Conflicting activity identifiers.')
+        affectedTask = key
+      }
       const current = store.get('tasks', affectedTask)
+      if (recoveryDecision || Object.hasOwn(input,'recoveryDigest')) {
+        assert(!['running','queued'].includes(current.status) && !current.currentResearch &&
+          !hasActiveRecoveryOperation(current), 'Wait for the current activity operation.')
+        assert(!unavailableCheckout(current) && workspaceDigest(current.cwd) === current.baseline, 'Activity workspace changed.')
+        workflows.assertRuntime(current)
+        if (name === 'task.revise-plan') assert(input.digest && input.digest === current.plan?.digest && input.continue === undefined, 'Confirm the displayed plan without starting.')
+        if (name === 'task.resume-output') assert(input.recoveryDigest && current.pendingOutput?.baseline === current.baseline && current.plan?.digest === input.digest, 'Confirm the current transmission.')
+        if (Object.hasOwn(input,'recoveryDigest')) {
+          assert(dependenciesReady(current), 'Review dependency integration before resuming.')
+          const provider = stagePolicy(current.project,current.stage,current.risk,{},current).provider
+          assert(!exhausted(dailyBudget(store)) && !budgetStop(current,store.stageUsageEvents(current.id),provider), 'Review the current stage budget.')
+        }
+      }
       assert(current.projectId === input.projectId && current.id === input.operatorTaskId &&
         digest(current) === input.operatorDigest, 'Activity changed. Review the current activity again.')
+      if (access?.continuing) {
+        access.verify(current)
+        assert(current.subscriptionStartDigest && current.subscriptionGrantDigest === access.grantDigest &&
+          current.subscriptionPolicyDigest === workflows.subscriptionPolicy(current),
+          'Confirm the execution with the originating administrative connection.')
+        workflows.verifyProtectedExecution(current)
+      }
       if (name !== 'task.stop') {
         if(name.startsWith('split.'))workflows.assertRuntime(current)
         assert(!workflows.instructionStatus(current).changed, 'Instructions changed. Review a new activity.')
@@ -365,7 +1307,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           !current.questions?.length && !input.conduct && !input.runnerChange && !input.activityModel &&
           input.selectedStages === undefined && input.useRecommended === undefined &&
           input.lintBeforeReview === undefined && input.testBeforeReview === undefined
-        assert(name==='task.answer' || revisedPlan || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
+        assert(name==='task.answer' || recoveryDecision || revisedPlan || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
       }
       if (name === 'task.approve-plan') {
         const {digest:recorded,...plan} = current.plan || {}
@@ -421,7 +1363,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       const taskId = usesRecordForCheckout ? related?.taskId : usesTaskIdForCheckout ? input.taskId : input.id
       const task = store.get('tasks',taskId)
       const taskIds = new Set([task.id])
-      if (checksDependencies && !(name === 'task.delegation' && onlyRevokesDelegation(task,input))) {
+      if (checksDependencies && !(name === 'task.delegation' && workflows.onlyRevokesDelegation(task,input))) {
         for (const id of task.dependencies || []) taskIds.add(id)
         if (name === 'dependencies.approve') {
           for (const id of Object.keys(related.predecessors)) taskIds.add(id)
@@ -715,9 +1657,18 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
             (!prepared || workspaceDependencies.context(workspaceDependencies.withCurrentTestRecipes(latest)).identity === prepared.identity),
           'Workspace validation inputs changed during focused tests. Generate a new preview.')
           const canReuseForReview = mode === 'isolated' && observedBaseline === activityBaseline
-          const compact = saveTestReport(store,observedTask,outcome,(canReuseForReview && readinessIdentity) || outcome.digest)
+          const replacing = canReuseForReview && Boolean(workflows.pendingExecution(latest)?.attemptReportId)
+          const compact = saveTestReport(store,observedTask,outcome,(canReuseForReview && readinessIdentity) || outcome.digest,
+            {includeExcerpt:!replacing})
           const history = appendTestEvidence(latest.focusedTests, compact, task, completedReceiptFor(latest))
-          store.put('tasks', { ...latest, focusedTests: history, ...(canReuseForReview ? { testEvidence: compact } : {}), updatedAt: now() })
+          if (canReuseForReview) latest.testEvidence = compact
+          if (replacing) {
+            bindPendingTestReport(store,latest)
+            latest.error = workflows.currentTestReport(latest)
+              ? 'Review the replacement isolated test result and confirm the remaining work.'
+              : 'Workspace validation changed. Restore the activity recipe and installation or run compatible isolated tests before resuming.'
+          }
+          store.put('tasks', { ...latest, focusedTests: history, updatedAt: now() })
           const {scope, status, exitCode, durationMs, paths, reportId, attemptReportId, validationIdentity, failureKind, reason} = compact
           store.event(latest, 'focused_tests', {mode, scope, status, exitCode, durationMs, paths, reportId,
             attemptReportId, baseline:observedBaseline, validationIdentity, failureKind, reason})
@@ -974,6 +1925,9 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         configureNotifications()
         return settings
       }
+      case 'settings.activity-preview': return configureActivityLimits(store,input,false)
+      case 'settings.activity-apply': return configureActivityLimits(store,input,true)
+      case 'task.limits-preview': return resolveActivityLimits(store,input)
       case 'settings.daily-preview': return configureDaily(store,input,false)
       case 'settings.daily-apply': return configureDaily(store,input,true)
       case 'settings.save': {
@@ -991,7 +1945,19 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       }
       case 'project.readiness': return { ...projectReadiness(store.get('projects', input.id), true), connections: local.connectionStatus(), connectors: store.list('connectors').map(item=>({name:item.name,kind:item.kind,connection:item.connection})) }
       case 'project.diagnose': return diagnose(store.get('projects', input.id))
-      case 'product.improvements': return productImprovements(store,settings.locale)
+      case 'product.improvements': {
+        assert(input && typeof input==='object' && !Array.isArray(input) &&
+          Object.keys(input).every(key=>['projectId','id'].includes(key)),'Invalid improvement scope.')
+        if (Object.hasOwn(input,'projectId')) {
+          assert(typeof input.projectId==='string' && /^[a-zA-Z0-9_-]{1,128}$/.test(input.projectId),'Select a registered project.')
+          store.get('projects',input.projectId)
+        }
+        if (Object.hasOwn(input,'id')) {
+          assert(input.projectId && typeof input.id==='string' && /^[a-zA-Z0-9_-]{1,128}$/.test(input.id) &&
+            store.get('tasks',input.id).projectId===input.projectId,'Select an activity in this project.')
+        }
+        return productImprovements(store,settings.locale,input)
+      }
       case 'project.metrics': return improvementMetrics(store, input.id)
       case 'workspace.create': return projects.workspace(input.projectId, input.revision)
       case 'source.import': {
@@ -1051,10 +2017,13 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         return workflows.create(input)
       }
       case 'task.model': return workflows.configureActivityModel(input.id, input.activityModel)
-      case 'task.resume-output': return workflows.resumeOutput(input.id, input.digest)
+      case 'task.resume-output': return workflows.resumeOutput(input.id, input.digest, recoveryStart)
       case 'task.review-preview':
       case 'task.start-preview':
       case 'task.start': {
+        const recoveryAction = input.recoveryAction
+        if (recoveryAction !== undefined) assert(name === 'task.start-preview' && !Object.hasOwn(input,'reviewDigest') &&
+          ['task.answer','task.resume-output'].includes(recoveryAction), 'Unsupported recovery preview.')
         const legacyReview = name === 'task.review-preview' || Object.hasOwn(input,'reviewDigest')
         if (name === 'task.start' && !legacyReview && !Object.hasOwn(input,'startDigest')) {
           return workflows.enqueue(input.id,false,consent?.ordinaryStart)
@@ -1063,24 +2032,32 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         const review = task.profile === 'code-review' && task.target === 'read'
         if (legacyReview) assert(review && task.status === 'draft', 'Select a draft read-only review.')
         else {
+          const eligible = recoveryAction === 'task.answer'
+            ? task.status === 'awaiting_answers' && task.stage !== 'intake' && task.questions?.length
+            : recoveryAction === 'task.resume-output'
+              ? task.status === 'revision_required' && task.stage === 'execute' && task.pendingOutput?.baseline === task.baseline &&
+                task.pendingOutput?.planDigest && task.pendingOutput.planDigest === task.plan?.digest && task.plan.approval?.digest === task.plan.digest
+              : ['draft','interrupted','failed','blocked'].includes(task.status)
           assert(task.projectId === input.projectId && (review || (task.target === 'workspace' && task.profile === 'feature')) &&
-            ['draft','interrupted','failed','blocked'].includes(task.status), 'Select a resumable activity in this project.')
+            eligible && !['closed','archived'].includes(task.organization?.state), 'Select a resumable activity in this project.')
           assert(input.reviewDelegation===true || (!task.autoConduct && !task.delegateProposals && !task.delegateLintFixes), 'Delegated activity requires separate review.')
         }
         workflows.assertRuntime(task)
         const instructions = workflows.instructionStatus(task)
         assert(!instructions.changed && workspaceDigest(task.cwd) === task.baseline, 'Review input changed. Create a new draft.')
-        const preview = modelPreview(task.project,task.risk,decisions.status(),task)
-        const stages = task.stages.slice(task.stageIndex).map(stage=>preview.find(item=>item.stage===stage))
-        assert(stages.length && stages.every(item => ['codex','claude','gemini'].includes(item?.provider)),
+        access?.verify(task)
+        if (access || recoveryAction) workflows.assertReservationHistory(task.id)
+        const models = startModels(task)
+        assert(!models.validationChanged,
+          'Workspace validation changed. Restore the activity recipe and installation or run compatible isolated tests before resuming.')
+        const {stages} = models
+        assert(isSubscriptionRoute(stages),
           'Desktop activities require subscription providers.')
         const daily=dailyBudget(store)
-        const budgetSelection = record => record.limit === null ? {} : {dailyStageCalls:record}
-        const selectedBudget = budgetSelection(daily)
-        const budgetUnchanged = () => digest(budgetSelection(dailyBudget(store))) === digest(selectedBudget)
+        const selectedBudget = selectedDailyBudget(daily) ? {dailyStageCalls:daily} : {}
         const selection = {id:task.id,projectId:task.projectId,goal:task.goal,repository:task.cwd,revision:task.baseSha,
-          ...selectedBudget,
-          baseline:task.baseline,instructionDigest:instructions.digest,stages,
+          ...selectedBudget, ...(recoveryAction && {recoveryAction}), ...(access && {assistantGrant:access.grantDigest}),
+          baseline:task.baseline,instructionDigest:instructions.digest,...models,
           ...(!legacyReview && {profile:task.profile,status:task.status,sourceLinks:task.source?.items?.map(item=>item.url),
             comparisonBase:task.reviewProvenance?.baseSha,reviewHead:task.reviewProvenance?.headSha,branch:task.branch,attempts:task.attempts,
             lintBeforeReview:Boolean(task.lintBeforeReview),testBeforeReview:Boolean(task.testBeforeReview),limits:task.limits,stateDigest:digest(task),conduct:task.requestedConduct||'manual',delegation:{automatic:!!task.autoConduct,assisted:!!task.assistedConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes}})}
@@ -1091,7 +2068,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           if (!authorizeStart) consent?.assertIdle(task.id)
         }
         requestSignal?.throwIfAborted()
-        const unavailable = name === 'task.start-preview' && !legacyReview && task.profile === 'feature'
+        const unavailable = name === 'task.start-preview' && !legacyReview && !recoveryAction && task.profile === 'feature'
           ? consent?.watchPreview(task) : undefined
         const providers = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal:requestSignal,required:stages.map(item=>item.provider)})
         requestSignal?.throwIfAborted()
@@ -1100,22 +2077,49 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
             const {reason,resetsAt}=providers.find(entry=>entry.provider===provider) || {}
             return {stage,provider,reason,...(resetsAt && {resetsAt})}
           })
-        if(exhausted(daily))blocked.push({stage:stages[0].stage,provider:stages[0].provider,reason:'daily_stage_calls'})
+        const primary = stages.find(item=>!item.conditional) ?? stages[0]
+        if (access || recoveryAction) workflows.assertReservationHistory(task.id)
+        access?.verify(task)
+        const conditionalBlocks = conditionalBudgetBlocks(task,stages)
+        if(exhausted(daily))blocked.push({stage:primary.stage,provider:primary.provider,reason:'daily_stage_calls'})
+        if (!legacyReview && name === 'task.start-preview') {
+          assert(dependenciesReady(task), 'Review dependency integration before resuming.')
+        }
+        if (recoveryAction) {
+          const reason=budgetStop(task,store.stageUsageEvents(task.id),primary.provider)
+          if(reason)blocked.push({stage:primary.stage,provider:primary.provider,reason})
+          assert(digest(store.get('tasks',task.id)) === digest(task), 'Recovery state changed.')
+          assertStartPolicy(task,selection)
+        }
+        if (name === 'task.start-preview' && !legacyReview && !recoveryAction && !blocked.length) {
+          assertStartPolicy(task,selection)
+        }
         const localVersion = providers.find(item=>item.provider==='codex')?.version || null
         if (name !== 'task.start') {
-          if (blocked.length && unavailable && budgetUnchanged()) unavailable()
-          return {selection,[key]:expected,blocked,...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
+          if (blocked.length && unavailable && dailyUnchanged(selection)) unavailable()
+          // A provider reservation limit must not revoke existing local consent as a failed probe.
+          blocked.push(...conditionalBlocks)
+          const {projection} = budgetView(task,store.stageUsageEvents(task.id),store,models.scheduledModel ?? null)
+          return {selection,[key]:expected,blocked,projection,...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
         }
+        assert(!conditionalBlocks.length, 'Activity budget exhausted. Review the current limits.')
         assert(!blocked.length, 'Review provider unavailable. Check login and quota.')
         const current = store.get('tasks',task.id)
         assert(digest(current) === digest(task) && workspaceDigest(task.cwd) === task.baseline &&
           !workflows.instructionStatus(current).changed, 'Review input changed. Create a new draft.')
         requestSignal?.throwIfAborted()
-        if (authorizeStart) {
-          assert(budgetUnchanged(), 'Daily budget changed. Review again.')
-          return workflows.enqueue(task.id,false,latest=>authorizeStart(latest,localVersion))
+        const protectedStart = !legacyReview && input.reviewDelegation === true && !models.decisionsRouting
+        assert(!access || protectedStart, 'Review the administrative execution recipients again.')
+        const subscriptionStart = protectedStart ? verifiedSubscriptionStart(current,selection,expected,access) : undefined
+        if (!protectedStart) assertStartPolicy(current,selection)
+        if (!legacyReview && !authorizeStart) {
+          assert(!current.currentResearch && !hasActiveRecoveryOperation(current), 'Wait for the current activity operation.')
         }
-        return workflows.enqueue(task.id,false,consent?.ordinaryStart)
+        if (authorizeStart) {
+          return workflows.enqueue(task.id,false,latest=>authorizeStart(latest,localVersion),subscriptionStart)
+        }
+        // Direct administrative starts share the operator's digest-bound start command.
+        return workflows.enqueue(task.id,false,consent?.ordinaryStart,subscriptionStart)
       }
       case 'task.stop': {
         const stopped = mergeValidation.active.has(input.id) ? mergeValidation.stop(input.id) : workflows.stop(input.id)
@@ -1142,12 +2146,45 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         const delivery = deliveryOverview(task, tasks, proposals)
         const unavailable = unavailableCheckout(task)
         const handoff = handoffFor(task,unavailable)
+        let recoveryState
+        if (Object.hasOwn(input,'recoveryProjectId')) {
+          assert(input.recoveryProjectId === task.projectId, 'Select an activity in this project.')
+          const active = hasActiveRecoveryOperation(task)
+          let current = false
+          if (!unavailable && !active && !['running','queued'].includes(task.status)) {
+            try { current = workspaceDigest(task.cwd) === task.baseline } catch { current = false }
+          }
+          const provider = stageProvider(task.project,task.stage,task)
+          recoveryState = {active,current,runtimeCurrent:task.runtime?.digest === workflows.runtime.digest,
+            dailyExhausted:exhausted(dailyBudget(store)),budgetExhausted:Boolean(budgetStop(task,events,provider))}
+          if (current && task.dependencies?.length) recoveryState.dependenciesReady = dependenciesReady(task)
+          if (current && ['draft','interrupted','failed','blocked','awaiting_answers','revision_required'].includes(task.status) &&
+              ((task.profile === 'feature' && task.target === 'workspace') || (task.profile === 'code-review' && task.target === 'read'))) {
+            recoveryState.historyChanged = !workflows.reservationHistoryIntact(task.id)
+            const {stages,decisionsRouting,validationChanged} = startModels(task)
+            const repair = conditionalLintRepair(stages)
+            recoveryState.lintRepairRequiresReview = Boolean(repair && !usesSubscriptionProvider(repair))
+            recoveryState.triageRequiresReview = Boolean(validationChanged ||
+              stages.some(item=>item?.stage === 'test-triage' && !usesSubscriptionProvider(item)))
+            recoveryState.providerRequiresReview = !validationChanged && !isSubscriptionRoute(stages)
+            recoveryState.decisionsRequiresReview = Boolean(decisionsRouting)
+            recoveryState.budgetExhausted ||= conditionalBudgetBlocks(task,stages,events).length > 0
+          }
+          if (current && task.profile === 'feature' && task.status === 'failed' && task.stage === 'plan' && !task.plan) {
+            // Check the smallest viable budget without approving or changing any limit.
+            const tokens = Math.max(task.limits.tokens,taskUsage(task,events).budgetTokens + 1)
+            try {
+              const preview = recovery.planRetryPreview({taskId:task.id,projectId:task.projectId,tokens})
+              recoveryState.planRetryMinimumTokens = preview.limits.tokens
+            } catch { recoveryState.planRetryMinimumTokens = null }
+          }
+        }
         const pendingModel = workflows.scheduledModel(task.id)?.settings
         const { serviceTierConfigured, serviceTier, ...pendingSettings } = pendingModel ?? {}
         const scheduledModel = pendingModel && {
           ...pendingSettings, ...(serviceTierConfigured === true ? { serviceTier } : {}),
         }
-        return { operatorDigest:digest(task), ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
+        return { operatorDigest:digest(task), ...(recoveryState && {recoveryState}), ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events,store), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)
@@ -1163,7 +2200,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           if (task.status === 'awaiting_findings_decision') checkpoint = {findings:task.results.at(-1).result.findings.map(({id,title,severity,rootCauseKey}) => ({id,title,severity,rootCauseKey}))}
         }
         const budget = ['awaiting_plan_approval','awaiting_findings_decision','awaiting_changes_approval'].includes(task.status)
-          ? budgetView(task,store.stageUsageEvents(task.id)) : null
+          ? budgetView(task,store.stageUsageEvents(task.id),store) : null
         return { lintBeforeReview:task.lintBeforeReview,activityRevision:updates.current(task.id), status:task.status, stage:task.stage, attempts:task.attempts, tokens:task.tokens, checkpoint, remediationEstimate:budget?.remediationEstimate ?? null,
           ...(budget && {projection:budget.projection}), progress, lastEvent,
           ...(task.workspaceValidation ? {workspaceValidation:task.workspaceValidation,workspaceInstall:task.workspaceInstall ?? null} : {}) }
@@ -1172,7 +2209,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
           ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, testBeforeReview: input.testBeforeReview, useRecommended: input.useRecommended }
           : undefined,policyDigest,input.conduct)
-      case 'task.answer': return workflows.answer(input.id, input.text)
+      case 'task.answer': return workflows.answer(input.id, input.text, recoveryStart)
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
       case 'task.integrate': return workflows.integrate(input.id, input.note)
       case 'task.evidence': return workflows.evidence(input.id, input)

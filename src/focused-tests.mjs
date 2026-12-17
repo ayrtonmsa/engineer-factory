@@ -655,6 +655,49 @@ export function saveTestReport(store, task, outcome, validationIdentity = outcom
   return compactTestEvidence(report, baseline, reportId, compactOptions)
 }
 
+function needsTestTriage(report) {
+  return !report.triage && !report.triageMeta && canTriageTestFailure(report)
+}
+
+export function bindPendingTestReport(store,task) {
+  const {attemptReportId} = task.testEvidence
+  const report = store.get('test-reports',attemptReportId)
+  const pending = {stage:task.stage,attemptReportId,reportDigest:digest(report)}
+  delete task.pendingRecipient
+  delete task.pendingTriage
+  if (needsTestTriage(report)) task.pendingTriage = pending
+  else {
+    // A completed replacement still requires a protected start for the review.
+    const {provider} = stagePolicy(task.project,task.stage,task.risk,{},task)
+    task.pendingRecipient = {...pending,provider}
+  }
+}
+
+export function readPendingTestReport(store,task,preview,validationIdentity) {
+  const pending = task.pendingTriage || task.pendingRecipient
+  const report = store.get('test-reports',pending.attemptReportId)
+  assert(task.testEvidence?.attemptReportId === pending.attemptReportId &&
+    task.testEvidence.validationIdentity === validationIdentity &&
+    pending.stage === task.stage && report.taskId === task.id && report.baseline === task.baseline &&
+    report.mode === 'isolated' && report.attemptReportId === pending.attemptReportId &&
+    report.reportId === digest([task.id,task.baseline,'isolated']) && digest(report) === pending.reportDigest &&
+    report.digest === preview.digest && report.validationIdentity === validationIdentity &&
+    report.recipeDigest === focusedTestRecipeDigest(task.project.testRecipes.isolated) &&
+    Boolean(task.pendingTriage) === needsTestTriage(report) &&
+    store.get('test-reports',report.reportId).attemptReportId === report.attemptReportId,
+    'The pending test result changed. Review the current validation evidence before resuming.')
+  return report
+}
+
+export function completeTestTriage(store,report,result) {
+  const updated = {...report,...result}
+  store.put('test-reports',updated)
+  if (store.get('test-reports',report.reportId).attemptReportId === report.attemptReportId) {
+    store.put('test-reports',{...updated,id:report.reportId})
+  }
+  return compactTestEvidence(updated,report.baseline,report.reportId)
+}
+
 export function matchesAttemptTarget(item, mode, baseline) {
   return item.mode === mode && item.baseline === baseline &&
     (!mergeOnlyRecipe(mode) || (item.validationItemId === mode && item.source === 'factory'))
@@ -724,9 +767,42 @@ export async function runValidationRecipe(task, input = {}, { model = null, sign
   const passed = raw.exitCode === 0 && !raw.failureKind
   const failure = passed ? {} : testFailure(raw, stdout, stderr)
 
+  const outcome = {
+    status: passed ? 'passed' : 'failed',
+    ...failure,
+    mode: preview.mode,
+    scope: preview.scope,
+    command: preview.command,
+    args: preview.args,
+    paths: preview.paths,
+    exitCode: raw.exitCode,
+    durationMs: raw.durationMs,
+    digest: preview.digest,
+    confirmedDependencies: mode === 'integration' ? true : false,
+    ranAt: now(),
+    triage: null,
+    triageMeta: null,
+    excerpt: passed ? '' : [stderr, stdout].filter(Boolean).join('\n').slice(0, 4000),
+  }
+  if (triageEnabled && model && canTriageTestFailure(outcome)) {
+    Object.assign(outcome,await triageTestFailure(task,{...outcome,stdout,stderr},
+      {model,signal,locale:input.locale,overrideProvider,overrideReasoning}))
+  }
+  return includeFullReport ? { ...outcome, fullReport: { stdout, stderr } } : outcome
+}
+
+export function canTriageTestFailure(result) {
+  return focusedModes.includes(result.mode) && result.status === 'failed' &&
+    !['not_started','environment'].includes(result.failureKind)
+}
+
+// The caller supplies only bounded, redacted output from the deterministic run.
+export async function triageTestFailure(task,report,{model,signal,locale,overrideProvider,overrideReasoning}) {
+  assert(canTriageTestFailure(report) && model,'Select an eligible failed test report.')
+  const {stdout,stderr} = report
   let triage = null
   let triageMeta = null
-  if (focusedModes.includes(mode) && !passed && !['not_started','environment'].includes(failure.failureKind) && triageEnabled && model) {
+  {
     const currentPolicy = task.project.providerPolicy || { provider: 'codex', stages: {} }
     const baseProject = overrideProvider
       ? { ...task.project, providerPolicy: withStageProviders(currentPolicy, { 'test-triage': overrideProvider }) }
@@ -743,14 +819,14 @@ export async function runValidationRecipe(task, input = {}, { model = null, sign
       serviceTierApplied: policy.serviceTierApplied,
     }
     const prompt = [
-      `You are a read-only test failure triage stage. Write the summary and failure causes in ${proseLanguage(input.locale || task.locale)}.`,
+      `You are a read-only test failure triage stage. Write the summary and failure causes in ${proseLanguage(locale || task.locale)}.`,
       'Extract only failing tests and concise actionable causes from the redacted deterministic test output below.',
       'Do not invent passing or failing tests that are not present in the output.',
       '',
-      `MODE: ${preview.scope}`,
-      `COMMAND: ${preview.command} ${preview.args.join(' ')}`,
-      `EXIT_CODE: ${raw.exitCode}`,
-      `TOUCHED_PATHS: ${preview.paths.join(', ') || '(none)'}`,
+      `MODE: ${report.scope}`,
+      `COMMAND: ${report.command} ${report.args.join(' ')}`,
+      `EXIT_CODE: ${report.exitCode}`,
+      `TOUCHED_PATHS: ${report.paths.join(', ') || '(none)'}`,
       '',
       'STDOUT:',
       stdout || '(empty)',
@@ -793,22 +869,5 @@ export async function runValidationRecipe(task, input = {}, { model = null, sign
     }
   }
 
-  const outcome = {
-    status: passed ? 'passed' : 'failed',
-    ...failure,
-    mode: preview.mode,
-    scope: preview.scope,
-    command: preview.command,
-    args: preview.args,
-    paths: preview.paths,
-    exitCode: raw.exitCode,
-    durationMs: raw.durationMs,
-    digest: preview.digest,
-    confirmedDependencies: mode === 'integration' ? true : false,
-    ranAt: now(),
-    triage,
-    triageMeta,
-    excerpt: passed ? '' : [stderr, stdout].filter(Boolean).join('\n').slice(0, 4000),
-  }
-  return includeFullReport ? { ...outcome, fullReport: { stdout, stderr } } : outcome
+  return {triage,triageMeta}
 }

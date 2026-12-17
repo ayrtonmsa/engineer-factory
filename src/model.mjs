@@ -157,6 +157,8 @@ export class Model {
           prompt.slice(0,boundary) + advisory + context + prompt.slice(boundary)
         let result, usage
         try {
+          signal?.throwIfAborted()
+          localAttempt?.beforeSend({input:packet,schema,images:omittedImages ? [] : images,project,evidence,agentHooks,readAccess:!!mcpSession})
           result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,model:project.model || undefined,reasoning:project.reasoning})
           session?.verify()
         } finally {
@@ -319,33 +321,57 @@ export function pendingReviewContext(task) {
       if (!key) continue
       let cause = causes.get(key)
       if (!cause) {
-        cause = {rootCauseKey:key,title:finding.title,paths:new Set(),stages:new Set()}
+        cause = {rootCauseKey:key,title:finding.title,paths:new Set(),occurrences:new Map()}
         causes.set(key,cause)
       }
-      cause.stages.add(record.stage)
-      for (const path of finding.repairPaths || []) cause.paths.add(path)
+      let occurrence = cause.occurrences.get(record.stage)
+      if (!occurrence) {
+        occurrence = {stage:record.stage,count:0,paths:new Set(),dispositions:new Set(),attributions:new Set()}
+        cause.occurrences.set(record.stage,occurrence)
+      }
+      occurrence.count++
+      if (finding.disposition) occurrence.dispositions.add(finding.disposition)
+      if (finding.attribution?.kind) occurrence.attributions.add(finding.attribution.kind)
+      for (const path of finding.repairPaths || []) {
+        cause.paths.add(path)
+        occurrence.paths.add(path)
+      }
     }
   }
   const context = {findings:[],failures:[],omittedFindings:0,omittedPaths:0,omittedFailures:0}
   const fits = () => Buffer.byteLength(JSON.stringify(context)) <= 7900
   for (const failure of currentValidationFailures(task).reverse()) {
-    if (context.failures.length >= 12) { context.omittedFailures++; continue }
     const entry = {...failure,note:failure.note?.slice(0,300),noteTruncated:failure.note?.length > 300 || undefined}
     context.failures.push(entry)
     if (!fits() || Buffer.byteLength(JSON.stringify(context.failures)) > 3000) {
       context.failures.pop(); context.omittedFailures++
     }
   }
-  for (const {rootCauseKey,title,paths,stages} of causes.values()) {
-    const entry = {rootCauseKey,title:title?.slice(0,200),titleTruncated:title?.length > 200 || undefined,stages:[...stages],paths:[]}
+  for (const {rootCauseKey,title,paths,occurrences} of causes.values()) {
+    const entry = {rootCauseKey,title:title?.slice(0,200),titleTruncated:title?.length > 200 || undefined,stages:[...occurrences.keys()],paths:[]}
+    const details = [...occurrences.values()]
+    const classified = details.length > 1 || details.some(item => item.count > 1 || item.dispositions.size || item.attributions.size)
+    // Reserve space for an explicit omission marker before filling the path list.
+    if (classified) entry.occurrencesTruncated = true
     context.findings.push(entry)
-    if (context.findings.length > 32 || !fits()) {
+    if (!fits()) {
       context.findings.pop(); context.omittedFindings++; context.omittedPaths += paths.size
       continue
     }
     for (const path of paths) {
       entry.paths.push(path)
-      if (entry.paths.length > 32 || !fits()) { entry.paths.pop(); context.omittedPaths++ }
+      if (!fits()) { entry.paths.pop(); context.omittedPaths++ }
+    }
+    // Historical single occurrences without classification retain their compact form.
+    if (classified) {
+      delete entry.occurrencesTruncated
+      entry.occurrences = details.map(item => ({stage:item.stage,count:item.count,
+        paths:[...item.paths].filter(path => entry.paths.includes(path)),
+        dispositions:[...item.dispositions],attributions:[...item.attributions]}))
+      if (!fits()) {
+        delete entry.occurrences
+        entry.occurrencesTruncated = true
+      }
     }
   }
   return context
@@ -445,7 +471,7 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const activeDocumentationFindings = documentationStage && activeBatch?.stage === stage ? activeBatch.findings : undefined
   // A new correction round replaces the selection inherited from the approved plan.
   const resumedDocumentation = documentationStage && !activeBatch && task.reusedPlanFrom && task.plan?.approval && !task.remediationRounds
-  const selectedFindings = !documentationStage || resumedDocumentation ? task.selectedFindings : activeDocumentationFindings
+  let selectedFindings = !documentationStage || resumedDocumentation ? task.selectedFindings : activeDocumentationFindings
   const rules = [
     task.testEvidence?.baseline === task.baseline && ['quality','review','remediate','understanding'].includes(stage) ? 'TASK.testEvidence contains deterministic isolated unit-test execution evidence collected by the host for the current baseline (without raw logs). When status is passed, treat those touched-path isolated unit tests as executed and passing (do not list them as unexecuted validationGaps); integration tests or untested suites remain pending if applicable. When status is failed, rely on TASK.testEvidence.triage to identify failing tests and causes without claiming to have executed commands yourself.' : '',
     task.patternReview?.baseline === task.baseline && ['quality','review'].includes(stage) ? 'Use TASK.projectPatternReview as advisory evidence. Verify each structural signal against project precedents and the reviewed change. An unsupported or failed check is an evidence gap.' : '',
@@ -611,6 +637,27 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
     }
     return { stage: record.stage, baseline: record.baseline || null, summary: record.stage === 'plan' && record.result.summary === task.plan?.summary ? 'See the current approved TASK.plan.summary.' : record.result.summary, findings: record.result.findings, questions: record.result.questions, reviewAssessment: record.result.reviewAssessment, validationGaps: record.result.validationGaps }
   })
+  // A reviewer already receives the full finding in the retained assessment.
+  // Reference only byte-identical duplicates. Writers always retain full repair instructions.
+  if (reviewStage && selectedFindings?.length) {
+    const indexed = new Map()
+    for (const [index,record] of results.entries()) {
+      for (const finding of record.findings || []) {
+        if (finding.id) indexed.set(finding.id,{index,finding})
+      }
+    }
+    selectedFindings = selectedFindings.map(finding => {
+      const match = indexed.get(finding.id)
+      if (!match) return finding
+      const serialized = JSON.stringify(finding)
+      if (JSON.stringify(match.finding) !== serialized) return finding
+      const reference = {id:finding.id,rootCauseKey:finding.rootCauseKey,resultIndex:match.index}
+      return JSON.stringify(reference).length < serialized.length ? reference : finding
+    })
+    if (selectedFindings.some(item => item.resultIndex !== undefined)) {
+      stageRules.push('A selected finding with resultIndex refers to the complete identical finding by id in TASK.results[resultIndex].findings. Preserve its evidence, disposition and resolution history.')
+    }
+  }
   const diagnosticSummary = snapshotPath && Array.isArray(diagnosis.instructionFiles)
     ? {...diagnosis,instructionFiles:{count:diagnosis.instructionFiles.length,digest:frozen.digest,source:snapshotPath}}
     : diagnosis
