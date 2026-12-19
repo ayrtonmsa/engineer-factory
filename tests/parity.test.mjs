@@ -2669,6 +2669,30 @@ test('a missing single-file output can be restored only against its recorded has
   assert.equal(readFileSync(join(task.cwd, 'file.txt'), 'utf8'), 'before')
 })
 
+test('retained delivery recovery preserves unlimited accounting and rejects a lower threshold',async t=>{
+  const sut=makeSut(t),task=retainedDelivery(sut)
+  task.limits.tokens='unlimited'
+  task.limits.tokenPolicy='pause_before_call'
+  task.tokens=12000000
+  sut.app.store.put('tasks',task)
+  const packet=await sut.app.command('task.recovery-preview',{taskId:task.id})
+  const input=recoveryInput(task,packet)
+  await assert.rejects(sut.app.command('task.recover-delivery',input),/only increase/)
+  await assert.rejects(sut.app.command('task.recover-delivery',{...input,digest:'expired',limits:{}}),/preview changed/)
+  assert.equal(sut.app.store.get('tasks',task.id).status,'revision_required')
+  const recovered=await sut.app.command('task.recover-delivery',{...input,limits:{}})
+  assert.equal(recovered.status,'awaiting_changes_approval')
+  assert.equal(recovered.limits.tokens,'unlimited')
+  assert.equal(recovered.tokens,12000000)
+  assert.equal(recovered.attempts,task.attempts)
+  assert.deepEqual(recovered.results,task.results)
+  assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
+  const view=await sut.app.command('task.inspect',{id:task.id})
+  assert.equal(view.usage.warningMilestone,0)
+  assert.equal(view.budget.projection.risks.tokens,false)
+  assert.equal(view.budget.exhausted,false)
+})
+
 test('retained delivery recovery preserves activity, evidence and counters and requires separate file approval',async t=>{
   const sut=makeSut(t),task=retainedDelivery(sut)
   task.runtime={digest:'older-runner'}

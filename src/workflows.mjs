@@ -1,4 +1,5 @@
 import {dailyBudget,exhausted,reserveStage} from './daily-stage-budget.mjs'
+import { fullAutoReceipt, verifyFullAutoProposal } from './full-auto.mjs'
 import { createRequire } from 'node:module'
 import {templateRevision} from '../factory/templates.mjs'
 import { applyApprovedStageSelection, checkAppliedDiffEscalation, recommendStageRoute } from './stage-routing.mjs'
@@ -39,12 +40,12 @@ import { analysisSkills, validateFeatureAnalysis, splitCandidate } from './featu
 import { triageSchema, triagePrompt, triageResult } from './backlog-triage.mjs'
 import { stagePrompt, qualityFirstPassRules, reviewLifecycleRule, currentValidationFailures, analysisResultSchema, documentationCheckSchema, workspaceProposalSchema, reviewResultSchema, feedbackResultSchema } from './model.mjs'
 import { proposalBaseHashes, frozenBaseHashes, bindProposalBaseHashes, buildProposal, prepareProposal, decideProposal, assertProposalPath, proposalDigest } from './proposals.mjs'
-import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, internalPattern, internalCorrection, internalPolicyAllows, reviewGatesAllowReuse, correctionKind, remediationTail } from './documentation.mjs'
+import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, internalPattern, internalCorrection, internalPolicyAllows, reviewGatesAllowReuse, correctionKind, remediationTail, guideInventory, hasUnusedGuideConsent, selectedGuides, isDocumentationScopeHold } from './documentation.mjs'
 import { runtimeIdentity } from './runtime.mjs'
 import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, validateFeedbackAssessment, separateQualityCorroboration } from './stage-contract.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { isReadOnlyReview, reviewReport } from './review-report.mjs'
-import { recordDeliveryUsage, budgetStop } from './usage.mjs'
+import { recordDeliveryUsage, budgetStop, unlimitedTokens, validTokenLimit } from './usage.mjs'
 
 function reconcileDeliveryUsage(task, current) {
   // Early commit planning can finish while review still holds an older task record.
@@ -61,6 +62,7 @@ export function assertWorkspaceBranch(input, profileId) {
 
 // A delegated decision is valid only for a proposal produced by a checked feedback stage.
 const feedbackPermit=Symbol('verified feedback decision')
+const fullAutoPermit=Symbol('verified Full Auto decision')
 export function recurringFindings(task,required) {
   const prior=(task.findingDecisions || []).filter(item=>item.decision==='remediate')
   const keys=new Set(prior.flatMap(item=>item.rootCauses || []).filter(Boolean))
@@ -224,12 +226,12 @@ export class Workflows {
         lintFixes: input.lintBeforeReview !== false && input.delegateLintFixes === true } }
     return { ...packet, digest: digest(packet) }
   }
-  confirmImplementationBase(input, project) {
+  confirmImplementationBase(input, project, fullAuto) {
     const packet = this.implementationBase(input, project)
     assert(input.baseChoiceDigest === packet.digest, 'The base selection changed. Confirm the displayed base again.')
     const note = typeof input.baseOverrideNote === 'string' ? input.baseOverrideNote.trim() : ''
     assert(!packet.conflicts.length || note.length > 0 && note.length <= 4000, 'Explain the base exception for the displayed selection.')
-    return { ...packet, actor: 'local_operator', at: now(), ...(packet.conflicts.length ? { note } : {}) }
+    return { ...packet, ...(fullAuto ? fullAutoReceipt({fullAuto}) : {actor:'local_operator'}), at: now(), ...(packet.conflicts.length ? { note } : {}) }
   }
   activityProviderPolicy(input, parent) {
     const inherited = parent?.project.providerPolicy
@@ -243,7 +245,7 @@ export class Workflows {
     })
     return policy
   }
-  create(input, taskId = id(), replay = null) {
+  create(input, taskId = id(), replay = null, fullAuto = null) {
     const project = replay?.original.project ?? this.store.get('projects', input.projectId)
     project.activityModel = input.activityModel === undefined ? {} : activityModelSettings(input.activityModel)
     const customActivityId = input.customActivityId || (typeof input.profile === 'string' && input.profile.startsWith('custom:') ? input.profile.slice('custom:'.length) : null)
@@ -294,7 +296,7 @@ export class Workflows {
     if (newImplementation && spec.id === 'hotfix' && gitSnapshot?.pullUrl) {
       assert(requestsBaseConfirmation, 'Confirm the base selection for this hotfix.')
     }
-    const implementationBase = requestsBaseConfirmation ? this.confirmImplementationBase(input, project) : null
+    const implementationBase = requestsBaseConfirmation ? this.confirmImplementationBase(input, project, fullAuto) : null
     assert(!input.mergeRevision || implementationBase?.merge,'Confirm the merge preview first.')
     // Keep the snapshot policy of older activities and exact review replays.
     if (!replay && spec.target === 'workspace') project.includeInstructionReferences = true
@@ -355,12 +357,13 @@ export class Workflows {
     if (input.limitSelection !== undefined) {
       const selection = input.limitSelection
       assert(selection && typeof selection==='object' && !Array.isArray(selection) &&
-        Object.keys(selection).every(key=>['overrides','digest'].includes(key)),'Invalid activity limit selection.')
-      const confirmed = resolveActivityLimits(this.store,{projectId:project.id,profile:spec.id,overrides:selection.overrides})
-      assert(confirmed.digest===selection.digest && input.limits && digest(confirmed.limits)===digest(input.limits),
+        Object.keys(selection).every(key=>['overrides','digest','tokenOnly'].includes(key)),'Invalid activity limit selection.')
+      const confirmed = resolveActivityLimits(this.store,{projectId:project.id,profile:spec.id,overrides:selection.overrides,tokenOnly:selection.tokenOnly})
+      const submitted = selection.tokenOnly ? {tokens:input.limits?.tokens} : input.limits
+      assert(confirmed.digest===selection.digest && input.limits && digest(confirmed.limits)===digest(submitted),
         'Activity limits changed. Review the current defaults.')
     }
-    const limits = { maxAttempts: 12, maxRemediationRounds: spec.id === 'hotfix' ? 1 : 2, minutes: 45, tokens: 1_000_000, tokenBasis: input.limits?.tokens===undefined?'uncached_output':'total', ...(input.limits || {}) }
+    const limits = { maxAttempts: 12, maxRemediationRounds: spec.id === 'hotfix' ? 1 : 2, minutes: 45, tokens: 1_000_000, tokenBasis: input.limits?.tokens===undefined || unlimitedTokens(input.limits.tokens)?'uncached_output':'total', ...(input.limits || {}) }
     assert(Object.keys(limits).every(key => ['maxAttempts', 'maxRemediationRounds', 'minutes', 'tokens', 'tokenBasis','tokenPolicy','maxCallsPerProvider','autoRepair'].includes(key)), 'Unknown task limit.')
     assert(limits.tokenPolicy===undefined || ['warning_only','pause_before_call'].includes(limits.tokenPolicy),'Invalid token policy.')
     assert(limits.autoRepair===undefined || typeof limits.autoRepair==='boolean','Choose whether to allow automatic format repairs.')
@@ -373,7 +376,7 @@ export class Workflows {
     assert(spec.id !== 'hotfix' || limits.maxRemediationRounds <= 1, 'Correções de problema permitem no máximo uma rodada automática de ajustes; amplie o trabalho em uma continuação.')
     assert(Number.isInteger(limits.minutes) && limits.minutes >= 1 && limits.minutes <= 180, 'Stage timeout must be between 1 and 180 minutes.')
     assert(['total','uncached_output'].includes(limits.tokenBasis), 'Invalid token budget basis.')
-    assert(Number.isInteger(limits.tokens) && limits.tokens >= 1000 && limits.tokens <= 10_000_000, 'Token budget must be between 1000 and 10000000.')
+    assert(validTokenLimit(limits.tokens), 'Token budget must be between 1000 and 10000000 or unlimited.')
     assert(dependencies.length < 20, 'Too many dependencies.')
     for (const key of dependencies) assert(this.store.get('tasks', key).projectId === project.id, 'Dependencies must belong to the project.')
     const parent = input.parentTaskId ? this.store.get('tasks', input.parentTaskId) : null
@@ -431,6 +434,7 @@ export class Workflows {
     if(input.requestedConduct) assert(['manual','assisted','automatic'].includes(input.requestedConduct) && spec.id==='feature','Invalid conduct preference.')
     const task = {
       ...(implementationBase?.merge && {kind:'merge-conflict',merge:implementationBase.merge}),
+      ...(fullAuto && {fullAuto,kind:'full-auto'}),
       ...(input.feedbackSelection && {kind:'pr-fix'}),
       ...(input.retryIncomplete===true && spec.target==='workspace' && {retryIncomplete:true}),
       ...(input.batchId && spec.id==='code-review' && {batchId:input.batchId}), ...(input.requestedConduct && {requestedConduct:input.requestedConduct}), ...(flow && {factoryTemplateId:input.factoryTemplateId}), ...(autoConduct && {autoConduct:true}), ...(spec.target === 'workspace' && {lintBeforeReview:input.lintBeforeReview !== false,formatBeforeLint:true}), ...(testBeforeReview && {testBeforeReview:true}), ...(input.delegateLintFixes === true && spec.target === 'workspace' && {delegateLintFixes:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
@@ -570,6 +574,7 @@ export class Workflows {
     return digest([project,task.risk,task.snapshotId,task.runtime?.digest])
   }
   bindSubscriptionStart(task, start) {
+    if (task.fullAuto) assert(start?.fullAuto && start.verifyGrant && task.status === 'draft','Full Auto requires a fresh policy-bound activity.')
     const pending = this.pendingExecution(task)
     if (pending) {
       const stage = task.pendingTriage ? 'test-triage' : pending.stage
@@ -615,13 +620,20 @@ export class Workflows {
     return this.blockSubscriptionDispatch(task,started,'activity_model_changed',
       'Activity model settings changed. Review the execution preview before resuming.')
   }
-  verifyProtectedExecution(task) {
+  verifyProtectedExecution(task, access) {
+    if (task.fullAuto) assert(task.subscriptionStartDigest && task.subscriptionGrantDigest,'Full Auto authorization is unavailable.')
     if (!task.subscriptionStartDigest && !task.subscriptionGrantDigest) return
     assert(task.subscriptionStartDigest,'Confirm the current execution preview.')
+    let restored
     if (task.subscriptionGrantDigest) {
       const grant = this.subscriptionGrants.get(task.id)
-      assert(grant?.digest===task.subscriptionGrantDigest,'Refresh administrative access.')
-      grant.verify(task)
+      if (!grant && access?.grantDigest === task.subscriptionGrantDigest && access.continuing) {
+        access.verify(task)
+        restored = {digest:access.grantDigest,verify:access.verify}
+      } else {
+        assert(grant?.digest===task.subscriptionGrantDigest,'Refresh administrative access.')
+        grant.verify(task)
+      }
     }
     this.assertReservationHistory(task.id)
     this.assertRuntime(task)
@@ -637,6 +649,8 @@ export class Workflows {
       digest(current.limits)===digest(task.limits) && digest(current.plan || null)===digest(task.plan || null) &&
       workspaceDigest(task.cwd)===task.baseline && !this.instructionStatus(task).changed,
       'Protected execution changed.')
+    // Restore only the original verifier after every protected execution check succeeds.
+    if (restored) this.subscriptionGrants.set(task.id,restored)
   }
   confirmedReviewReport(task) {
     if (!task.subscriptionStartDigest) return
@@ -659,6 +673,7 @@ export class Workflows {
   pauseForRecipient(task, stage, provider, started = false) {
     try { this.verifyProtectedExecution(task) }
     catch {
+      if (task.fullAuto) task.fullAutoBlock = 'full_auto_authorization_changed'
       return this.blockSubscriptionDispatch(task,started,'administrative_access_changed',
         'Access or execution scope changed. Confirm the current activity again.')
     }
@@ -751,9 +766,11 @@ export class Workflows {
   // patch, a current isolated run and downstream Quality can use this route.
   async verifyAppliedTests(task,record,required) {
     try {
+      if (task.fullAuto) this.verifyProtectedExecution(task)
       const preview=await this.isolatedDecision(task)
       const paths=required.flatMap(item=>item.repairPaths)
       assert(preview && (preview.scope==='project' || paths.every(path=>preview.paths.includes(path))), 'Missing test coverage.')
+      if (task.fullAuto) this.verifyProtectedExecution(this.store.get('tasks',task.id))
       const run=await this.isolatedDecision(task,preview.digest)
       const current=this.store.get('tasks',task.id)
       const report=this.store.get('test-reports',run.attemptReportId)
@@ -775,6 +792,10 @@ export class Workflows {
         decision:'resolved_by_proposal',note:'Approved test fixes verified by isolated tests. Quality remains mandatory.',
         baseline:current.baseline,at:now(),proposals:current.simplificationProof.proposals,attemptReportId:run.attemptReportId}
       current.findingDecisions ||= []
+      if (current.fullAuto) {
+        this.verifyProtectedExecution(current)
+        Object.assign(resolution,fullAutoReceipt(current))
+      }
       current.findingDecisions.push(resolution)
       current.simplificationDecision=current.results.length
       this.next(current)
@@ -859,12 +880,35 @@ export class Workflows {
         persisted.plan?.digest !== task.plan?.digest || persisted.autoConduct !== task.autoConduct ||
         persisted.delegateProposals !== task.delegateProposals || persisted.assistedConduct !== task.assistedConduct) return
     task = persisted
+    if (task.fullAuto && ['awaiting_plan_approval','awaiting_changes_approval','awaiting_findings_decision'].includes(task.status)) {
+      if (this.active.has(task.id) || this.reserved.has(task.cwd) || task.automaticHold) return
+      try {
+        this.verifyProtectedExecution(task)
+        if (task.status === 'awaiting_plan_approval') {
+          assert(!task.plan.approval && !task.proposalIds.length && !task.pendingOutput && !task.stageSelection,
+            'Full Auto requires the original pending plan.')
+          this.approvePlan(task.id,task.plan.digest,'Authorized by Full Auto policy '+task.fullAuto.policyDigest,
+            undefined,undefined,undefined,undefined,'automatic',undefined,undefined,undefined,fullAutoPermit)
+          return
+        }
+      } catch (error) {
+        task.fullAutoBlock = 'full_auto_decision_blocked'
+        task.automaticHold = error.message
+        this.save(task,'automatic_action_held',{reason:task.fullAutoBlock})
+        return
+      }
+    }
     // A path or model classification alone cannot establish semantic equivalence of a new diff.
     if (task.feedbackProtocol && task.status==='awaiting_changes_approval') {
       if(task.plan?.feedback?.allowDelegation && task.plan.approval?.conduct==='automatic' && task.autoConduct &&
         task.delegateProposals && !task.automaticHold && !task.questions?.length && !this.active.has(task.id) &&
         !this.reserved.has(task.cwd) && !['closed','archived'].includes(task.organization?.state))
         void this.applyVerifiedFeedback(task)
+      return
+    }
+    if (task.status === 'revision_required' && task.stage === 'documentation-check' && isDocumentationScopeHold(task.error) &&
+        hasUnusedGuideConsent(task) && !task.automaticHold && !this.active.has(task.id) && !this.reserved.has(task.cwd)) {
+      this.conductDocumentation?.(task)
       return
     }
     if (this.conductLintFixes(task)) return
@@ -877,7 +921,7 @@ export class Workflows {
         const pending = task.proposalIds.map(id => this.store.get('proposals', id)).filter(p => p.status === 'pending')
         if (!pending.every(p => p.target === 'workspace' && p.digest === proposalDigest(p) &&
             p.changes.every(change => task.plan.paths.includes(change.path)))) return
-        for (const p of pending) this.decide(p.id, {decision:'approve', delegated:true,
+        for (const p of pending) this.decide(p.id, {decision:'approve', delegated:true, ...(task.fullAuto && {[fullAutoPermit]:true}),
           digest:p.digest, planDigest:task.plan.digest, note:'Server applied the verified proposal within the approved plan.'})
       } else if (task.autoConduct && task.status === 'awaiting_findings_decision') {
         if (task.subscriptionStartDigest && !this.supportsAutomaticFindings(task,task.stage)) return
@@ -947,14 +991,17 @@ export class Workflows {
               return
             }
             if (!batches.length || !hasBudget(batches[0].stage)) return
+            if (current.fullAuto) this.verifyProtectedExecution(current)
             startFindingBatches(current,preview,batches,note)
-            this.save(current,'findings_decided',{decision:'remediate',note,routes:preview.routes})
+            const authorization = current.fullAuto ? {...fullAutoReceipt(current),findingDigest:preview.digest} : {}
+            if (current.fullAuto) Object.assign(current.findingDecisions.at(-1),authorization)
+            this.save(current,'findings_decided',{decision:'remediate',note,routes:preview.routes,...authorization})
             this.pump()
           } else if (hasBudget('remediate')) {
             if (task.stage === 'simplify') {
               if (!this.verifiedSimplification(task,record,required)) return
             } else if (record.baseline !== task.baseline) return
-            this.findings(task.id, 'remediate', note, required)
+            this.findings(task.id, 'remediate', note, required, task.fullAuto ? fullAutoPermit : undefined)
           }
         }
       }
@@ -1200,7 +1247,9 @@ export class Workflows {
     this.assertRuntime(task)
     if (this.pauseForBudget(task) || this.pauseForModelChange(task)) return
     const release = this.resourceLock(task.target === 'instructions' ? task.project.instructionsRoot : task.cwd)
-    const timer = setTimeout(() => controller.abort(), task.limits.minutes * 60_000)
+    const stageTimeout = task.limits.minutes * 60_000
+    const stageDeadline = performance.now() + stageTimeout
+    const timer = setTimeout(() => controller.abort(), stageTimeout)
     let reservedAttempts = task.attempts
     try {
       assert(task.attempts < task.limits.maxAttempts, 'Task stage limit exhausted.')
@@ -1269,6 +1318,7 @@ export class Workflows {
       if (task.lintBeforeReview && isReviewStage && task.lintEvidence?.baseline !== task.baseline) {
         const lintStart = performance.now()
         const {evidence:outcome,changes} = await this.assessActivityLint(task,controller.signal,undefined,prepared)
+        if (task.fullAuto) this.verifyProtectedExecution(task)
         outcome.validationIdentity = prepared?.report.identity || digest([task.baseline, outcome.paths, outcome.installation])
         assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline,'Workspace changed during lint.')
         this.store.event(task,'delivery_check_measured',{operation:'lint',durationMs:Math.round(performance.now()-lintStart),status:outcome.status})
@@ -1282,6 +1332,7 @@ export class Workflows {
           task.proposalIds.push(proposal.id)
           if(task.feedbackProtocol)task.feedbackReceipts={plan:task.plan.digest,baseline:task.baseline,
             proposals:[{id:proposal.id,digest:proposal.digest}]}
+          if (task.fullAuto) task.fullAutoProposals = [{id:proposal.id,digest:proposal.digest,planDigest:task.plan.digest}]
           task.lintProposalId = proposal.id
           task.status = 'awaiting_changes_approval'
           this.save(task,'lint_fixes_proposed',{proposalId:proposal.id,evidence,delegated:!!task.delegateLintFixes})
@@ -1620,7 +1671,13 @@ export class Workflows {
             consentAttempt?.beforeSend(input)
           },
         } : consentAttempt
-        outcome = reusedOutcome ?? await this.model.run({ localAttempt, beforeDispatch, project: routing.project,
+        outcome = reusedOutcome ?? await this.model.run({ localAttempt,
+          beforeDispatch:task.fullAuto ? async () => {
+            controller.signal.throwIfAborted()
+            this.verifyProtectedExecution(task)
+            assert(!this.pauseForDecisions(task,requestedRuntime),'Full Auto routing changed.')
+          } : beforeDispatch, project: routing.project,
+          ...(task.stage === 'quality' && routing.project.provider === 'gemini' && { qualityDeadline: stageDeadline }),
           workflowRead: approvedWorkflowRead(this.store, task, frozen, reviewPaths, promptTask.proposalBaseHashes), evidence:{planning,...(snapshotPath && {frozenFiles:frozen.files}),packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.mergeBase || task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
           prompt: attemptPrompt, onEvent: event => {
             this.store.event(task, 'model', event)
@@ -1867,6 +1924,7 @@ export class Workflows {
       }
       this.save(task, 'stage_output_recorded', { stage: task.stage })
       assert(!controller.signal.aborted, 'Operation interrupted.')
+      if (task.fullAuto) this.verifyProtectedExecution(task)
       if (analysisSkills[task.stage]) {
         assert(result.proposals.length === 0, 'Feature analysis is read-only.')
         validateFeatureAnalysis(result.featureAnalysis)
@@ -1961,6 +2019,16 @@ export class Workflows {
           const sha256 = proposalBaseHashes(task, [workflowPath])[workflowPath]
           if (sha256) task.plan.workflowSha256 = sha256
         }
+        const guides = guideInventory(task,frozen)
+        if (guides.length) {
+          const {provider} = stagePolicy(task.project,'documentation',task.risk,{},task)
+          const permitted = task.subscriptionStartDigest
+            ? task.subscriptionRecipients?.some(row => row.stage === 'documentation' && row.provider === provider)
+            : provider === stagePolicy(task.project,'documentation-check',task.risk,{},task).provider
+          if (permitted && ['codex','claude','gemini'].includes(provider)) {
+            task.plan.guideOffer = {stage:'documentation',provider,files:guides}
+          }
+        }
         task.plan.digest = digest(task.plan); task.status = 'awaiting_plan_approval'
         task.recommendedStageRoute = recommendStageRoute(task, task.plan)
         if (task.plan.feedback && task.recommendedStageRoute) {
@@ -2025,8 +2093,13 @@ export class Workflows {
             }
           }
         }
+        if (task.stage === 'documentation' && task.guideAmendment && !task.guideAmendment.proposals &&
+            task.guideAmendment.planDigest === task.plan.digest) {
+          task.guideAmendment.proposals = proposals.map(({id,digest}) => ({id,digest}))
+        }
         if(feedbackStage)task.feedbackReceipts={plan:task.plan.digest,baseline:task.baseline,
           proposals:proposals.map(({id,digest})=>({id,digest}))}
+        if (task.fullAuto) task.fullAutoProposals = proposals.map(({id,digest}) => ({id,digest,planDigest:task.plan.digest}))
         task.proposalIds.push(...proposals.map(value => value.id))
         task.status = proposals.length ? 'awaiting_changes_approval' : task.target === 'instructions' ? 'completed' : 'queued'
         if (!proposals.length && task.target !== 'instructions') this.next(task)
@@ -2315,8 +2388,13 @@ export class Workflows {
     return this.enqueue(key, true, undefined, subscriptionStart)
   }
 
-  approvePlan(key, expectedDigest, note, activityModel, runnerChange, stageSelection, policyDigest, conduct, contractDecision) {
+  approvePlan(key, expectedDigest, note, activityModel, runnerChange, stageSelection, policyDigest, conduct, contractDecision, guideSelection, guideSource = 'local_operator', permit) {
     const task = this.store.get('tasks', key)
+    if (task.fullAuto) {
+      assert(permit === fullAutoPermit && conduct === 'automatic' && !activityModel && !runnerChange && !stageSelection && !policyDigest,
+        'Full Auto requires its original policy decision.')
+      this.verifyProtectedExecution(task)
+    }
     if (activityModel) task.project.activityModel = activityModelSettings(activityModel)
     if (runnerChange) {
       // Only a never-approved plan can cross runners at its first operator approval.
@@ -2347,7 +2425,7 @@ export class Workflows {
     task.continuationAnchor = captureContinuation(this.store, task)
     task.parentDocumentation = this.parentDocumentationEvidence(task)
     const selectedRoute = applyApprovedStageSelection(task, stageSelection)
-    task.plan.approval = { digest: expectedDigest, at: now(), note, ...(policyDigest?{actor:'jira_policy',policyDigest}:{actor:'local_operator'}), ...(activityModel ? { activityModel: task.project.activityModel } : {}), ...(runnerChange ? { runnerChange } : {}), ...(selectedRoute ? { stageSelection: selectedRoute } : {}) }
+    task.plan.approval = { digest: expectedDigest, at: now(), note, ...(task.fullAuto ? fullAutoReceipt(task) : policyDigest?{actor:'jira_policy',policyDigest}:{actor:'local_operator'}), ...(activityModel ? { activityModel: task.project.activityModel } : {}), ...(runnerChange ? { runnerChange } : {}), ...(selectedRoute ? { stageSelection: selectedRoute } : {}) }
     const prior=task.planRevisions?.at(-1)?.plan
     if(compatibleReviewedPlan(task,prior) && task.results.some(row=>row.baseline===task.baseline &&
         ['review','quality'].includes(row.stage) && ['pass','fail'].includes(row.result.reviewAssessment?.objectiveGate) && !row.result.reviewAssessment.remainingChecks?.length)){
@@ -2374,6 +2452,30 @@ export class Workflows {
       task.delegateProposals=conduct!=='manual'
       task.delegateLintFixes=task.lintBeforeReview && conduct!=='manual'
       task.plan.approval.conduct=conduct
+    }
+    if (guideSelection !== undefined) {
+      const {approval,digest:recorded,...body} = task.plan
+      const frozen = this.store.get('snapshots',task.snapshotId)
+      const {provider} = stagePolicy(task.project,'documentation',task.risk,{},task)
+      assert(!previouslyApproved && !policyDigest && !runnerChange && !activityModel && task.autoConduct &&
+        task.delegateProposals && !task.assistedConduct && !task.questions?.length && !task.automaticHold &&
+        task.stage === 'plan' && task.stages.slice(task.stageIndex+1).includes('documentation-check') &&
+        task.stages.slice(task.stageIndex+1).includes('review') && !task.proposalIds.length &&
+        recorded === digest(body) && body.baseline === task.baseline && body.instructionDigest === frozen.digest &&
+        !this.instructionStatus(task).changed && !this.scheduledModel(key) && body.guideOffer?.provider === provider &&
+        (task.subscriptionStartDigest ? task.subscriptionPolicyDigest === this.subscriptionPolicy(task) &&
+          task.subscriptionModelDigest === digest(task.project.activityModel ?? {}) &&
+          task.subscriptionRecipients?.some(row => row.stage === 'documentation' && row.provider === provider)
+          : provider === stagePolicy(task.project,'documentation-check',task.risk,{},task).provider),
+        'Review the automatic documentation route and the current plan.')
+      this.checkDependencies(task)
+      this.projects.assertWorkspace(task.projectId,task.workspaceId)
+      this.verifyProtectedExecution(this.store.get('tasks',key))
+      const files = selectedGuides(task,frozen,guideSelection)
+      approval.conduct = 'automatic'
+      approval.guideConsent = {taskId:key,planDigest:recorded,baseline:task.baseline,instructionDigest:frozen.digest,
+        files,provider,policy:this.subscriptionPolicy(task),model:digest(task.project.activityModel ?? {}),
+        grant:task.subscriptionGrantDigest ?? null,source:guideSource,at:approval.at}
     }
     if (activityModel && task.subscriptionStartDigest) task.subscriptionModelDigest = digest(task.project.activityModel)
     this.next(task)
@@ -2423,6 +2525,7 @@ export class Workflows {
     const proposal = pending[0]
     try {
       this.decide(proposal.id, {decision:'approve', delegated:'lint', digest:proposal.digest, planDigest:task.plan.digest,
+        ...(task.fullAuto && {[fullAutoPermit]:true}),
         note:'Server applied deterministic ESLint fixes on changed lines under the operator lint delegation.'})
     } catch (error) {
       const current = this.store.get('tasks', task.id)
@@ -2466,6 +2569,7 @@ export class Workflows {
       delete task.automaticHold
       delete task.automaticHoldContext
     }
+    if ((!input.enabled || !task.autoConduct) && (task.plan.approval.guideConsent || task.guideAmendment)) task.guideRevoked = true
     task.delegateProposals = input.enabled
     this.save(task,'proposal_delegation_changed',{enabled:input.enabled,autoConduct:!!task.autoConduct,lintFixes:!!task.delegateLintFixes,planDigest:input.planDigest}); queueMicrotask(() => this.conduct(this.store.get('tasks',task.id)))
     return task
@@ -2539,6 +2643,11 @@ export class Workflows {
     const proposal = this.store.get('proposals', key)
     const task = this.store.get('tasks', proposal.taskId)
     this.assertRuntime(task)
+    if (task.fullAuto && input.decision === 'approve') {
+      assert(input[fullAutoPermit] && input.delegated && !policyDigest,'Full Auto requires a verified server decision.')
+      this.verifyProtectedExecution(task)
+      verifyFullAutoProposal(task,proposal)
+    }
     assert(!this.active.has(task.id) && task.status === 'awaiting_changes_approval', 'Task is not waiting for proposal decisions.')
     if (task.target !== 'instructions') {
       this.checkDependencies(task)
@@ -2559,6 +2668,10 @@ export class Workflows {
           'Confirm that this exact proposal matches the approved feedback behavior. Revise the plan for a new contract change.')
         proposal.feedbackMatch={confirmed:true,planDigest:task.plan.digest,proposalDigest:proposal.digest,
           selection:task.plan.feedback.selection,actor:delegated?'delegated_agent':'local_operator',at:now()}
+      }
+      if (input.delegated && task.guideAmendment && proposal.changes.some(change => task.guideAmendment.added.includes(change.path))) {
+        assert(this.verifyGuideProposal, 'Review the documentation proposal manually.')
+        this.verifyGuideProposal(task,proposal)
       }
       if (input.delegated === 'lint') {
         assert(input.decision==='approve' && task.delegateLintFixes && task.target==='workspace' && proposal.target==='workspace' &&
@@ -2585,7 +2698,13 @@ export class Workflows {
       const verifiedTransition = proof && proof.appliedBaseline === task.baseline && proposal.status === 'pending' &&
         proof.planDigest === task.plan?.digest && proof.record === digest(task.results.at(-1)) &&
         proof.proposals.some(item => item.id === proposal.id && item.digest === proposal.digest)
-      const result = decideProposal(this.store, proposal, input.decision, input.digest, input.note, policyDigest?'jira_policy':input.delegated==='lint'?'delegated_lint':input.delegated?'delegated_agent':'local_operator')
+      const authorization = task.fullAuto && input.decision === 'approve' ? {...fullAutoReceipt(task),lint:input.delegated === 'lint'} : undefined
+      const result = decideProposal(this.store, proposal, input.decision, input.digest, input.note,
+        authorization?.actor || (policyDigest?'jira_policy':input.delegated==='lint'?'delegated_lint':input.delegated?'delegated_agent':'local_operator'),authorization)
+      if (task.fullAuto && input.decision !== 'approve') {
+        task.fullAutoBlock = 'full_auto_proposal_'+result.status
+        task.automaticHold = 'Full Auto stopped at a rejected or deferred proposal.'
+      }
       if (result.status === 'applied' && task.target === 'workspace' && task.project.agentHookDigest) {
         const pkg = this.store.get('snapshots',task.snapshotId).agentHooks
         const evidence = pkg && projectChangeHook(pkg,task.cwd,this.store.root,result)
@@ -2638,8 +2757,12 @@ export class Workflows {
       return result
     } finally { release() }
   }
-  findings(key, decision, note, selected = null) {
+  findings(key, decision, note, selected = null, permit) {
     const task = this.store.get('tasks', key)
+    if (task.fullAuto) {
+      assert(permit === fullAutoPermit && decision === 'remediate' && selected?.length,'Full Auto requires verified in-scope findings.')
+      this.verifyProtectedExecution(task)
+    }
     this.assertRuntime(task)
     assert(task.status === 'awaiting_findings_decision' && note?.trim(), 'A finding decision and reason are required.')
     assert(task.baseline === workspaceDigest(task.cwd), 'Reviewed diff changed.')
@@ -2697,7 +2820,9 @@ export class Workflows {
     } else { assert(decision === 'accept', 'Unknown finding decision.');if(task.profile==='review-fix'&&task.stageIndex===0)task.initialReviewDecision='accept';this.next(task) }
     task.findingDecisions ||= []
     task.findingDecisions.push({ ids: decided.map(item => item.id), rootCauses: decided.map(item => item.rootCauseKey), paths:decided.flatMap(item=>item.repairPaths || []), decision, note, baseline: task.baseline, at: now() })
-    this.save(task, 'findings_decided', { decision, note }); this.pump(); return task
+    const authorization = task.fullAuto ? {...fullAutoReceipt(task),findingDigest:digest(decided)} : {}
+    if (task.fullAuto) Object.assign(task.findingDecisions.at(-1),authorization)
+    this.save(task, 'findings_decided', { decision, note, ...authorization }); this.pump(); return task
   }
   stop(key) {
     const cancelledInstall = this.workspaceDependencies.cancel(key)

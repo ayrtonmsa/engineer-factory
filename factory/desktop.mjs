@@ -218,9 +218,9 @@ async function main() {
     analysis.limitation,
   ]:[]
   const recorded=usage && limits ? [
-    tr('Tokens contabilizados','Counted tokens')+' '+usage.budgetTokens+' / '+limits.tokens+' ('+usage.tokenBasis+')',
+    tr('Tokens contabilizados','Counted tokens')+' '+usage.budgetTokens+' / '+(limits.tokens==='unlimited'?tr('Sem limite de tokens da atividade','No activity token limit'):limits.tokens)+' ('+usage.tokenBasis+')',
     tr('Entrada em cache registrada','Recorded cached input')+' '+usage.cached,
-    ...(usage.budgetTokens>limits.tokens ? [tr('O uso ultrapassou o limite. A verificação ocorre entre chamadas.',
+    ...(limits.tokens!=='unlimited' && usage.budgetTokens>limits.tokens ? [tr('O uso ultrapassou o limite. A verificação ocorre entre chamadas.',
       'Usage exceeded the limit. The check occurs between calls.')] : []),
     tr('Custo monetário indisponível.','Monetary cost unavailable.'),
   ] : []

@@ -32,6 +32,8 @@ async function makeSut(t, overrides = {}) {
       baseSha: 'a'.repeat(40), headSha: input.gitSnapshotId === 'git-snapshot' ? 'bbb' : 'b'.repeat(40), profile: input.profile,
       expectedBranch: input.baseBranch || input.revision, workspaceBranch: input.workspaceBranch, conflicts: [], digest: 'base-choice-digest' }),
     'task.continuation-model-previews': () => ({}),
+    'task.limits-preview': input => ({...input,limits:{tokens:input.overrides?.tokens??1000000},
+      origins:{tokens:input.overrides?.tokens===undefined?'legacy':'activity'},revision:0,digest:'token-preview'}),
     'task.create': input => { Object.assign(task, input, { status: 'draft' }); state.tasks = [task]; return task },
     'task.inspect': () => ({ task, proposals: [proposal], events: [], instructions: { source: project.instructionsRoot, digest: 'frozen', changed: false } }),
     'proposal.decide': input => { proposal.status = input.decision === 'approve' ? 'applied' : 'rejected'; return proposal },
@@ -53,6 +55,8 @@ async function makeSut(t, overrides = {}) {
   await new AsyncFunction('document','window','localStorage','location','fetch','setInterval','clearInterval','setTimeout', readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'))(
     dom.window.document,dom.window,dom.window.localStorage,dom.window.location,fetch,callback=>{timers.push(callback);return timers.length},()=>{},overrides.timeout||setTimeout)
   const click = async text => {
+    // Browser click events run after pending preview microtasks.
+    if(['Criar atividade','Create activity'].includes(text))await new Promise(resolve=>setImmediate(resolve))
     const node = [...dom.window.document.querySelectorAll('button')].find(node => node.textContent === text || node.getAttribute('aria-label') === text)
     assert.ok(node, 'Missing button: ' + text); await node.onclick()
   }
@@ -61,6 +65,38 @@ async function makeSut(t, overrides = {}) {
 }
 
 for (const locale of ['pt-BR','en']) {
+  test('Full Auto requires the displayed policy and invalidates edited previews in '+locale,async t=>{
+    const en=locale==='en'
+    const policy={projectId:'project',client:'engineer-factory-0123456789abcdef',paths:['file.txt'],
+      digest:'displayed-full-auto-digest',branch:'develop',sha:'a'.repeat(40),routes:[{stage:'plan',provider:'codex'}]}
+    let status='disabled'
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'full-auto.status':()=>({status,policy:status==='disabled'?null:{...policy,...(status==='revoked'&&{revokedAt:'now'})}}),
+      'full-auto.preview':input=>{assert.deepEqual(input.paths,['file.txt']);return policy},
+      'full-auto.enable':input=>{assert.deepEqual(input,{projectId:'project',digest:policy.digest,confirm:true});status='active';return {status,policy}},
+      'full-auto.disable':input=>{assert.deepEqual(input,{projectId:'project',digest:policy.digest});status='revoked';return {status,policy}},
+    }})
+    await sut.navigate('projects');await sut.click('Full Auto')
+    const dialog=sut.document.querySelector('dialog[open]')
+    const client=dialog.querySelector('input'),paths=dialog.querySelector('textarea')
+    client.value=policy.client;paths.value='file.txt'
+    const preview=en?'Preview policy':'Ver política'
+    const authorize=en?'Authorize Full Auto':'Autorizar Full Auto'
+    await sut.click(preview)
+    assert.ok(dialog.textContent.includes(policy.digest))
+    assert.ok(dialog.textContent.includes(policy.client))
+    assert.equal([...dialog.querySelectorAll('button')].find(node=>node.textContent===authorize).disabled,true)
+    paths.value='other.txt';paths.dispatchEvent(new sut.dom.window.Event('input'))
+    assert.ok(!dialog.textContent.includes(policy.digest))
+    assert.ok(!sut.calls.some(item=>item.command==='full-auto.enable'))
+    paths.value='file.txt';await sut.click(preview)
+    dialog.querySelector('input[type=checkbox]').click()
+    await sut.click(authorize)
+    assert.equal(status,'active')
+    await sut.click(en?'Revoke Full Auto':'Revogar Full Auto')
+    assert.equal(status,'revoked')
+    assert.ok(dialog.textContent.includes(en?'Revoked':'Revogado'))
+  })
   test('optional cleanup requires a fresh selection and explicit confirmation in '+locale,async t=>{
     const en=locale==='en',title=en?'Clean up worktrees':'Limpar worktrees',apply=en?'Remove selected':'Remover selecionadas'
     const preview={projectId:'project',digest:'displayed-digest',candidates:[
@@ -504,7 +540,7 @@ test('starting and cancelling a custom flow synchronizes the floor with its owni
   assert.equal(station.isConnected,true)
   await station.onclick()
   assert.deepEqual(displayedActivities(sut),['second','third'])
-  assert.ok(sut.calls.every(call=>['overview','project.custom-activities'].includes(call.command)))
+  assert.ok(sut.calls.every(call=>['overview','task.limits-preview','project.custom-activities'].includes(call.command)))
 })
 
 test('search combines immediate literal titles and debounced goal IDs with status and station filters', async t => {
@@ -544,6 +580,103 @@ test('search combines immediate literal titles and debounced goal IDs with statu
   assert.equal(field.value,'');assert.equal(sut.document.activeElement,field)
   assert.deepEqual(displayedActivities(sut),['goal','review','title'])
   assert.ok(sut.calls.every(call=>['overview','task.search-goals'].includes(call.command)))
+})
+
+for(const locale of ['pt-BR','en'])test('Kanban preserves filtered cards, history, preferences and live focus in '+locale,async t=>{
+  const en=locale==='en'
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{'task.search-goals':()=>({ids:['queued','archive']})}})
+  const item=(id,status,extra={})=>({...sut.task,id,title:'Fixture '+id,objectiveId:id,status,progress:null,...extra})
+  const queued=item('queued','queued',{usage:{lastProvider:'gemini'},timing:{executionSeconds:90},tokens:1234})
+  sut.state.tasks=[queued,item('current','running',{objectiveId:'previous',parentTaskId:'previous'}),
+    item('previous','failed',{organization:{group:'Fixture group'}}),item('decision','awaiting_plan_approval'),
+    item('review','ready_for_manual_review'),item('done','completed'),item('draft','draft'),
+    item('blocked','blocked'),item('recovery','recovery_required'),item('incomplete','incomplete'),
+    item('interrupted','interrupted'),item('parts','awaiting_parts'),item('unknown','new_fixture_status'),
+    item('closed','failed',{organization:{state:'closed'}}),item('archive','awaiting_answers',{organization:{state:'archived'}})]
+  const {document,dom}=sut
+  const storage=dom.window.localStorage
+  const list=()=>document.querySelector('#activity-list')
+  const mode=name=>document.querySelector('[data-activity-view="'+name+'"]')
+  const card=id=>list().querySelector('[data-activity-id="'+id+'"]')
+  const lane=id=>card(id).closest('[data-activity-lane]').dataset.activityLane
+  const filter=name=>document.querySelector('[data-filter="'+name+'"]').onclick()
+  storage.setItem('engineer-factory-activity-view','invalid')
+  await sut.navigate('tasks')
+  assert.equal(mode('list').textContent,en?'List':'Lista')
+  assert.equal(mode('list').getAttribute('aria-pressed'),'true')
+  const ids=displayedActivities(sut),original=card('queued')
+  assert.equal(ids.includes('archive'),false)
+  assert.ok(list().querySelector('.previous-attempts'))
+  const before=sut.calls.length
+  await mode('kanban').onclick()
+  assert.equal(sut.calls.length,before)
+  assert.equal(storage.getItem('engineer-factory-activity-view'),'kanban')
+  assert.equal(mode('kanban').getAttribute('aria-pressed'),'true')
+  assert.deepEqual(displayedActivities(sut),ids)
+  assert.equal(card('queued'),original)
+  assert.equal(list().querySelector('[draggable=true]'),null)
+  for(const [id,expected] of Object.entries({queued:'queued',current:'running',previous:'attention',decision:'decision',review:'review',done:'completed',draft:'draft',blocked:'attention',recovery:'attention',incomplete:'attention',interrupted:'attention',parts:'parts',unknown:'other',closed:'attention'}))assert.equal(lane(id),expected)
+  assert.equal(list().querySelector('[data-activity-lane=queued] h2').textContent,en?'Queued (1)':'Na fila (1)')
+  assert.match(card('queued').textContent,en?/Last recorded provider · gemini/:/Último provedor registrado · gemini/)
+  assert.ok(card('queued').textContent.includes((1234).toLocaleString(locale)+' tokens'))
+  assert.match(card('queued').textContent,/90 s/)
+  assert.equal(card('draft').textContent.includes('gemini'),false)
+  assert.match(card('previous').textContent,en?/Previous attempt/:/Tentativa anterior/)
+  assert.equal(card('current').closest('[data-activity-group]').firstChild.textContent,'Fixture group')
+  assert.equal(card('previous').closest('[data-activity-group]').firstChild.textContent,'Fixture group')
+  assert.equal(card('queued').querySelector('[data-card-action=organize]').disabled,true)
+  assert.match(card('decision').textContent,en?/Review the plan and authorize execution/:/Confira o plano e autorize a execução/)
+  assert.match(card('closed').textContent,en?/Closed activity/:/Atividade encerrada/)
+  const room=document.querySelector('.activity-tools > [aria-controls=activity-list]')
+  await room.onclick()
+  assert.equal(list().classList.contains('pixel-rooms'),false)
+  assert.equal(mode('kanban').getAttribute('aria-pressed'),'true')
+  await sut.navigate('projects');await sut.navigate('tasks')
+  assert.equal(list().classList.contains('activity-kanban'),true)
+  assert.equal(list().classList.contains('pixel-rooms'),false)
+  const open=card('queued').querySelector('[data-card-action=open]')
+  open.focus();await sut.timers[0]()
+  assert.equal(document.activeElement,open)
+  queued.status='awaiting_changes_approval';queued.progress={pendingFiles:2}
+  await sut.timers[0]()
+  assert.equal(lane('queued'),'decision')
+  assert.equal(document.activeElement,card('queued').querySelector('[data-card-action=open]'))
+  assert.equal(document.activeElement.textContent,en?'Review changes':'Revisar alterações')
+  assert.match(card('queued').textContent,en?/Review proposed changes and decide/:/Confira as alterações e decida/)
+  assert.equal(list().querySelector('[data-activity-lane=queued]'),null)
+  assert.match(list().querySelector('[data-activity-lane=decision] h2').textContent,/\(2\)$/)
+  await filter('archived');assert.deepEqual(displayedActivities(sut),['archive'])
+  await filter('closed');assert.deepEqual(displayedActivities(sut),['closed','done'])
+  await filter('all')
+  const clock=searchClock(sut),field=clock.type('no title match')
+  field.focus();assert.deepEqual(displayedActivities(sut),[])
+  await clock.run();assert.deepEqual(displayedActivities(sut),['queued'])
+  assert.equal(document.activeElement,field)
+  assert.match(list().querySelector('[data-activity-lane=decision] h2').textContent,/\(1\)$/)
+  await mode('list').onclick();assert.deepEqual(displayedActivities(sut),['queued'])
+  assert.equal(card('queued').querySelector('.kanban-facts'),null)
+  assert.equal(storage.getItem('engineer-factory-activity-view'),'list')
+  field.dispatchEvent(new dom.window.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+  assert.deepEqual(displayedActivities(sut),ids)
+  assert.ok(list().querySelector('.previous-attempts'))
+  assert.ok(sut.calls.every(call=>['overview','task.search-goals'].includes(call.command)))
+  assert.equal(sut.calls.filter(call=>call.command==='task.search-goals').length,1)
+})
+
+test('Kanban shares station filtering and opens the existing activity dialog',async t=>{
+  const sut=await makeSut(t)
+  Object.assign(sut.task,{status:'draft',progress:null,proposalIds:[]})
+  sut.state.tasks=[sut.task,{...sut.task,id:'review',objectiveId:'review',stage:'review'}]
+  await sut.navigate('projects')
+  await sut.document.querySelector('[data-station=implementation]').onclick()
+  await sut.document.querySelector('[data-activity-view=kanban]').onclick()
+  assert.deepEqual(displayedActivities(sut),['task'])
+  await sut.document.querySelector('[data-card-action=open]').onclick()
+  assert.equal(sut.document.querySelector('dialog').open,true)
+  assert.deepEqual(sut.calls.filter(call=>call.command==='task.inspect').map(call=>call.input),[{id:'task'}])
+  sut.document.querySelector('dialog').close()
+  await sut.document.querySelector('#station-filter').onclick()
+  assert.deepEqual(displayedActivities(sut),['review','task'])
 })
 
 test('activity search scans groups once and preserves their order, focus and earlier attempts', async t => {
@@ -811,6 +944,44 @@ for(const locale of ['pt-BR','en']){
     await sut.click(approveLabel)
     const decision=sut.calls.find(call=>call.command==='proposal.decide')
     assert.deepEqual(decision.input.feedbackMatch,{confirmed:true,planDigest:'plan',proposalDigest:'reviewed-digest'})
+  })
+
+  test('optional documentation guides start unchecked and bind the displayed plan in '+locale,async t=>{
+    const {app,project,task:{id}}=makeWorkflowSut(t)
+    await app.command('task.validation-check',{id})
+    const initial=app.store.get('tasks',id)
+    const none={status:'not_applicable',reason:'Fixture',paths:[],targets:[],evidence:['file.txt']}
+    const plan={summary:'Fixture automatic plan',paths:['file.txt'],baseline:initial.baseline,
+      instructionDigest:app.store.get('snapshots',initial.snapshotId).digest,externalArtifacts:[],documentation:{openApi:none,other:none},
+      guideOffer:{stage:'documentation',provider:'gemini',files:[{path:'docs/HOW_TO_USE.md',sha256:'a'.repeat(64)},
+        {path:'docs/OTHER.md',sha256:'b'.repeat(64)}]}}
+    Object.assign(initial,{stage:'plan',stageIndex:initial.stages.indexOf('plan'),status:'awaiting_plan_approval',
+      requestedConduct:'automatic',plan:{...plan,digest:digest(plan)}})
+    app.store.put('tasks',initial)
+    let changed=false
+    const sut=await makeSut(t,{state:{projects:[project],tasks:[initial],settings:{locale,concurrency:2}},commands:{
+      'task.inspect':async input=>{
+        const view=await app.command('task.inspect',input)
+        return changed?{...view,operatorDigest:'changed'}:view
+      },
+      'task.approve-plan':()=>initial,
+    }})
+    await sut.navigate('tasks')
+    await sut.document.querySelector('[data-activity-id="'+id+'"] [data-card-action="open"]').onclick()
+    const panel=sut.document.querySelector('#dialog [data-next-action]')
+    assert.match(panel.textContent,en?/Optional documentation extension/:/Ampliação documental opcional/)
+    assert.match(panel.textContent,/documentation · gemini/)
+    const guides=[...panel.querySelectorAll('[name=approvedGuide]')]
+    assert.equal(guides.length,2)
+    assert(guides.every(node=>!node.checked))
+    guides[0].checked=true
+    changed=true
+    await sut.click('Aprovar este plano')
+    assert.equal(sut.calls.some(call=>call.command==='task.approve-plan'),false)
+    changed=false
+    await sut.click('Aprovar este plano')
+    const approval=sut.calls.find(call=>call.command==='task.approve-plan')
+    assert.deepEqual(approval.input.guideSelection,{digest:initial.plan.digest,paths:['docs/HOW_TO_USE.md']})
   })
 
   test('revised plan approval preserves current delegation and rejects stale decisions in '+locale,async t=>{
@@ -1417,6 +1588,52 @@ test('empty goal shows a Portuguese modal error, focuses the field and creates n
   assert.equal(sut.document.querySelector('#dialog').open, false)
 })
 
+for(const locale of ['pt-BR','en'])test('activity token choices preserve independent browser limits in '+locale,async t=>{
+  const en=locale==='en'
+  for(const mode of ['inherit','finite','unlimited']){
+    const inherited=mode==='unlimited'?2000:'unlimited'
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'task.limits-preview':input=>({...input,limits:{tokens:input.overrides.tokens??inherited},
+        origins:{tokens:input.overrides.tokens===undefined?'project':'activity'},revision:3,digest:'current-tokens'})
+    }})
+    await sut.navigate('tasks');await sut.click(en?'New feature':'Nova funcionalidade')
+    const select=sut.document.querySelector('[name=tokenMode]')
+    assert.equal(select.value,'inherit')
+    assert.equal(select.querySelector('[value=unlimited]').textContent,en?'No activity token limit':'Sem limite de tokens da atividade')
+    const amount=sut.document.querySelector('[name=activityTokens]')
+    amount.value='5000';select.value=mode;await select.onchange()
+    assert.equal(amount.parentElement.hidden,mode!=='finite')
+    sut.document.querySelector('[name=minutes]').value='17'
+    sut.document.querySelector('[name=goal]').value='Synthetic token selection'
+    await sut.click(en?'Fetch base and review commits':'Buscar base e conferir SHAs')
+    await sut.click(en?'Create activity':'Criar atividade')
+    const created=sut.calls.find(call=>call.command==='task.create').input
+    assert.equal(created.limits.tokens,mode==='finite'?5000:'unlimited')
+    assert.equal(created.limits.minutes,17)
+    assert.equal(created.limits.tokenBasis,'uncached_output')
+    assert.equal(created.limits.maxAttempts,18)
+    assert.deepEqual(created.limitSelection,{tokenOnly:true,overrides:mode==='inherit'?{}:{tokens:created.limits.tokens},digest:'current-tokens'})
+  }
+})
+
+test('project token preference preserves existing fields and waits for the displayed digest',async t=>{
+  let saved
+  const sut=await makeSut(t,{commands:{
+    'settings.activity-preview':input=>({...input,current:{maxAttempts:21,tokens:2000},revision:4,digest:'project-tokens'}),
+    'settings.activity-apply':input=>{saved=input;return input}
+  }})
+  await sut.navigate('tasks');await sut.click('Nova funcionalidade')
+  const mode=sut.document.querySelector('[name=tokenMode]')
+  mode.value='unlimited';await mode.onchange()
+  await sut.click('Revisar padrão de tokens do projeto')
+  assert.equal(saved,undefined)
+  assert.match(sut.document.querySelector('dialog').textContent,/project-tokens/)
+  await sut.click('Confirmar padrão do projeto')
+  assert.deepEqual(saved,{projectId:'project',limits:{maxAttempts:21,tokens:'unlimited'},digest:'project-tokens',confirm:true})
+  assert.equal(mode.value,'inherit')
+  assert(!sut.calls.some(call=>call.command==='task.create'))
+})
+
 test('invalid limits and missing link connection are rejected before creation', async t => {
   const sut = await makeSut(t)
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
@@ -1466,7 +1683,7 @@ test('late action failure cannot leak into another view', async t => {
   await sut.navigate('tasks'); await sut.click('Nova funcionalidade')
   sut.document.querySelector('[name=goal]').value = 'Bounded goal'
   await sut.click('Buscar base e conferir SHAs')
-  const pending=sut.click('Criar atividade'); await sut.navigate('projects')
+  const pending=sut.click('Criar atividade'); await new Promise(resolve=>setImmediate(resolve)); assert.equal(typeof fail,'function'); await sut.navigate('projects')
   fail(new Error('Old failure')); await pending
   assert.equal(sut.document.querySelector('#notice').hidden,true)
   assert.equal(sut.document.querySelector('[data-action-error]'),null)
@@ -2004,7 +2221,7 @@ test('new activity ranks project history by identity and keeps search and goal f
   assert.equal(dialog.querySelector('[name=profile]').value,'custom:inspect')
   assert.equal(dialog.querySelector('[name=profile]').closest('details').open,false)
   assert.match(dialog.querySelector('.selected-flow').textContent,/Análise renovada/)
-  assert.equal(sut.calls.some(call=>call.command.startsWith('task.')),false)
+  assert.equal(sut.calls.some(call=>call.command!=='task.limits-preview' && call.command.startsWith('task.')),false)
   goal.value='Inspect the fixture';await sut.click('Criar atividade')
   const input=sut.calls.find(call=>call.command==='task.create').input
   assert.deepEqual([input.projectId,input.profile,input.customActivityId],['project','custom','inspect'])
@@ -2425,7 +2642,7 @@ test('activity choice opens the selected profile without creating or starting wo
     assert.equal(sut.document.querySelector('[name=profile]').value,option.dataset.profile)
     sut.document.querySelector('#dialog').close()
   }
-  assert.equal(sut.calls.some(call=>call.command.startsWith('task.')),false)
+  assert.equal(sut.calls.some(call=>call.command!=='task.limits-preview' && call.command.startsWith('task.')),false)
   await sut.click('Perguntar ao projeto')
   sut.document.querySelector('[name=goal]').value='Explain why saving fails'
   assert.match(sut.document.querySelector('.task-context').textContent,/somente de leitura/)
@@ -3116,6 +3333,21 @@ test('rejected documentation continues the same task only after an explicit dige
   await sut.click('Confirmar dispensa e continuar')
   assert.equal(saved.taskId,sut.task.id);assert.equal(saved.digest,'shown-omission');assert.equal(saved.acceptRuntime,true)
   assert.equal(sut.calls.some(call=>['task.create','task.start','proposal.decide'].includes(call.command)),false)
+})
+
+test('unlimited usage shows measured volume without a milestone or required token increase',async t=>{
+  const usage={stages:[],total:12000000,cached:0,budgetTokens:12000000,warningMilestone:0}
+  const sut=await makeSut(t,{commands:{'task.inspect':()=>({task:sut.task,usage,proposals:[],events:[],instructions:{source:'/instructions'},budget:{digest:'unlimited-budget'}})}})
+  Object.assign(sut.task,{status:'failed',limits:{tokens:'unlimited',maxAttempts:12,minutes:45,tokenPolicy:'pause_before_call'},tokens:12000000,attempts:2})
+  sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade')
+  const panel=sut.document.querySelector('[data-usage]')
+  assert.match(panel.textContent,/12.000.000/)
+  assert.match(panel.textContent,/Sem limite de tokens da atividade/)
+  assert.doesNotMatch(panel.textContent,/Aviso de consumo/)
+  await sut.click('Ajustar limites e avisos')
+  assert.equal(sut.document.querySelector('[name=budgetTokenMode]'),null)
+  assert.equal(sut.document.querySelector('[name=increasedTokenLimit]'),null)
+  assert.ok(sut.document.querySelector('[name=maxAttempts]'))
 })
 
 test('budget dialog saves an explicit increase without restarting the task',async t=>{
@@ -4635,7 +4867,7 @@ for(const outcome of ['registered','new','failed','closed','missing'])test('repo
   if(dialog.open)dialog.close()
   await station().onclick()
   assert.deepEqual(displayedActivities(sut),success?['second','third']:['first'])
-  assert.ok(sut.calls.every(call=>['overview','project.prepare'].includes(call.command)))
+  assert.ok(sut.calls.every(call=>['overview','task.limits-preview','project.prepare'].includes(call.command)))
 })
 
 test('first-use button opens an onboarding request for the registered checkout', async t => {

@@ -134,12 +134,19 @@ export function prepareProposal(store, task, project, root, suggestion, allowedP
 }
 export function proposalDigest(proposal) { return digest([proposal.taskId, proposal.root, proposal.target, proposal.title, proposal.reason, proposal.evidence, proposal.cause, proposal.changes]) }
 
-export function decideProposal(store, proposal, decision, expectedDigest, note, actor = 'local_operator') {
+export function decideProposal(store, proposal, decision, expectedDigest, note, actor = 'local_operator', authorization) {
   assert(proposal.status === 'pending' || proposal.status === 'deferred', 'Proposal is no longer pending.')
   assert(['approve', 'reject', 'defer'].includes(decision), 'Unknown decision.')
   assert(expectedDigest === proposal.digest && proposalDigest(proposal) === expectedDigest, 'Proposal changed. Review the new diff.')
   assert(typeof note === 'string' && note.trim(), 'Record the human decision reason.')
-  proposal.decision = { decision, note: note.trim(), at: now(), digest: expectedDigest, actor }
+  if (actor === 'full_auto_policy') {
+    assert(decision === 'approve' && authorization?.actor === actor && authorization.policyDigest &&
+      authorization.planDigest && authorization.runId && proposal.changes.every(change => typeof change.after === 'string'),
+      'Full Auto requires non-destructive changes and a complete authorization receipt.')
+  }
+  proposal.decision = { decision, note: note.trim(), at: now(), digest: expectedDigest, actor,
+    ...(actor === 'full_auto_policy' && {policyDigest:authorization.policyDigest,planDigest:authorization.planDigest,
+      runId:authorization.runId,lint:authorization.lint === true}) }
   if (decision !== 'approve') {
     proposal.status = decision === 'reject' ? 'rejected' : 'deferred'
     return store.put('proposals', proposal)

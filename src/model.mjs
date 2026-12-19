@@ -131,7 +131,7 @@ export class Model {
     mkdirSync(this.home, { recursive: true, mode: 0o700 })
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
   }
-  async run({ project, evidence, workflowRead = null, agentHooks, cwd, prompt, schema = resultSchema, signal, onEvent, images = [], localAttempt, beforeDispatch }) {
+  async run({ project, evidence, workflowRead = null, agentHooks, cwd, prompt, schema = resultSchema, signal, onEvent, images = [], localAttempt, beforeDispatch, qualityDeadline }) {
     if (project.provider && project.provider !== 'codex') {
       const omittedImages = ['gemini', 'openai-compatible'].includes(project.provider) ? images.length : 0
       const snapshotStage = Boolean(evidence?.packedReview || evidence?.snapshotQuestion || evidence?.snapshotProposal || evidence?.snapshotValidation || evidence?.snapshotStage)
@@ -168,7 +168,8 @@ export class Model {
           if (beforeDispatch) await beforeDispatch()
           signal?.throwIfAborted()
           localAttempt?.beforeSend({input:packet,schema,images:omittedImages ? [] : images,project,evidence,agentHooks,readAccess:!!mcpSession})
-          result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,model:project.model || undefined,reasoning:project.reasoning})
+          result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,model:project.model || undefined,reasoning:project.reasoning,
+            ...(project.provider==='gemini' && qualityDeadline!==undefined && {qualityDeadline})})
           session?.verify()
         } finally {
           usage = normalizeUsage(receipt.usage, project.provider)

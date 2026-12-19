@@ -122,7 +122,15 @@ const geminiStderrTailBytes=8192
 const geminiLimitReached=/\b(?:(?<!\bdisk\s+)quota(?: limit)?|usage limit)\s*:?\s*(?:(?:is|has been)\s+)?(?:exhausted|exceeded|reached|depleted)\b|\b(?:hit|reached|exceeded|exhausted)\s+(?:(?:your|the)\s+)?(?:(?:weekly|daily|monthly)\s+)?(?:quota|usage limit)\b|\bhit your limit\b|\bout of quota\b/i
 
 // Stream NDJSON events line by line so multi-turn MCP tool reads never hit execFile maxBuffer.
-async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
+async function invokeGeminiStream(args,env,cwd,signal,input,onEvent,qualityDeadline){
+  if (qualityDeadline!==undefined) {
+    signal?.throwIfAborted()
+    if (!Number.isFinite(qualityDeadline)) throw Error('Invalid Gemini Quality deadline.')
+    const remaining=qualityDeadline-performance.now()
+    if (remaining<2000) throw Error('Insufficient time remaining for Gemini Quality.')
+    const reserve=Math.min(30000,Math.max(1000,remaining*0.1))
+    args[args.lastIndexOf('--print-timeout')+1]=Math.floor((remaining-reserve)/1000)+'s'
+  }
   const child=spawn(nativeExecutable('gemini'),args,{env,cwd,signal,stdio:['pipe','pipe','pipe']})
   let stderrTail=Buffer.alloc(0)
   child.stderr.on('data',chunk=>{
@@ -130,7 +138,8 @@ async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
     const overflow=Math.max(0,stderrTail.length+tail.length-geminiStderrTailBytes)
     stderrTail=Buffer.concat([stderrTail.subarray(overflow),tail])
   })
-  const timer=setTimeout(()=>child.kill('SIGKILL'),510000)
+  const watchdog=qualityDeadline===undefined ? 510000 : Math.max(0,qualityDeadline-performance.now())
+  const timer=setTimeout(()=>child.kill('SIGKILL'),watchdog)
   const closed=new Promise(resolve=>{
     child.once('error',err=>resolve({ok:false,code:err?.code}))
     child.once('close',code=>resolve({ok:code===0,code}))
@@ -160,6 +169,10 @@ async function invokeGeminiStream(args,env,cwd,signal,input,onEvent){
     throw error
   } finally {
     clearTimeout(timer)
+  }
+  if (qualityDeadline!==undefined) {
+    signal?.throwIfAborted()
+    if (performance.now()>=qualityDeadline) throw Error('Gemini Quality deadline exceeded.')
   }
   if (!status.ok) {
     const limited=Number.isInteger(status.code) && geminiLimitReached.test(stderrTail.toString('utf8'))
@@ -299,7 +312,7 @@ export async function readiness(provider,cwd,signal,home,root,codexConnection){
     return {provider,status:'blocked',reason:error.allowanceReason || (error.code==='ENOENT'?'cli_missing':'personal_login_or_quota_unverified')}
   }
 }
-export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,serviceTier,endpointIdentity,mcpRead=null,onEvent=null}={}){
+export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,serviceTier,endpointIdentity,mcpRead=null,onEvent=null,qualityDeadline}={}){
   if(!providers.includes(provider))throw Error('Unknown provider.')
   const env=personalEnv()
   if(home)env.HOME=home
@@ -332,10 +345,16 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         const permissions=mcpRead
           ? {allow:['mcp(factory_read/*)'],deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)']}
           : {deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','mcp(*)']}
-        const out=await invokeGeminiStream(['--settings',JSON.stringify({useG1Credits:false,permissions}),...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),'--mode','plan','--sandbox','--disable-slash-commands','--print-timeout','8m','--input-format','stream-json','--output-format','stream-json','--json-schema',JSON.stringify(schema)],env,cwd,signal,JSON.stringify({event:'user',message:{content:prompt}})+'\n',onEvent)
+        const out=await invokeGeminiStream(['--settings',JSON.stringify({useG1Credits:false,permissions}),...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),'--mode','plan','--sandbox','--disable-slash-commands','--print-timeout','8m','--input-format','stream-json','--output-format','stream-json','--json-schema',JSON.stringify(schema)],env,cwd,signal,JSON.stringify({event:'user',message:{content:prompt}})+'\n',onEvent,qualityDeadline)
         if(out?.status!=='SUCCESS')throw Error('Incomplete provider result')
         record.model=out.model||'unknown'
         record.usage=out.usage
+        if(qualityDeadline!==undefined && out.structured_output==null &&
+          (out.response==null || (typeof out.response==='string' && !out.response.trim()))) {
+          const error=Error('GEMINI_NO_OUTPUT: Gemini returned no Quality output.')
+          error.code='GEMINI_NO_OUTPUT'
+          throw error
+        }
         answer=out.structured_output ?? (typeof out.response==='string'?parseFinalAnswer(out.response):out.response)
       }else if(provider==='openai-compatible'){
         const cfg=reviewEndpoint(root,endpointIdentity)

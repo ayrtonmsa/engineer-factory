@@ -8,6 +8,8 @@ import {join} from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {git,digest,workspaceDigest} from '../src/files.mjs'
 import {operatorActions} from '../factory/operator-actions.mjs'
+import {Store} from '../src/store.mjs'
+import {resolveActivityLimits} from '../src/activity-summary.mjs'
 import {makeSut} from './parity-fixture.mjs'
 
 import {LocalIntegrations} from '../src/local-integrations.mjs'
@@ -67,12 +69,13 @@ test('external validation after handoff offers a digest-bound correction budget 
   const sut=makeOperator(t)
   const {app,projectId,operator,settled,ui}=sut
   const {id}=await operator().create(projectId,'feature',{selection:{provider:'gemini'},goal:'Update fixture',
-    revision:'develop',workspaceBranch:'feature/DEMO-3',conduct:'assisted',maxRemediationRounds:1,maxCallsPerProvider:12})
+    revision:'develop',workspaceBranch:'feature/DEMO-3',conduct:'assisted',maxRemediationRounds:1,maxCallsPerProvider:12,tokens:'unlimited'})
   await settled(id,'awaiting_plan_approval')
   await operator().manage(projectId,id)
   const done=await settled(id,'ready_for_manual_review')
   assert.equal(done.stage,'done')
   done.remediationRounds=1
+  done.tokens=12000000
   app.store.put('tasks',done)
   const inspect=()=>app.command('task.inspect',{id})
   const reviewed=await inspect()
@@ -88,6 +91,10 @@ test('external validation after handoff offers a digest-bound correction budget 
   assert.deepEqual(before.budget.projection.rows.map(row=>row.stage),expected)
   assert.equal(before.budget.projection.minimumAttempts,done.attempts+expected.length)
   assert.equal(before.budget.projection.risks.rounds,true)
+  assert.equal(before.budget.projection.risks.tokens,false)
+  assert.equal(before.budget.projection.warning,true)
+  assert.equal(before.usage.warningMilestone,0)
+  assert.equal(before.task.limits.tokens,'unlimited')
   const calls=sut.calls.length
   const stored=sut.task(id)
   let packet
@@ -1589,6 +1596,46 @@ test('MCP issue uses supplied fields, local plan and proposal decisions and stop
   await dispatch(ctx,'factory_decision',{projectId,id})
   await settled(id,'ready_for_manual_review')
   assert.equal(app.store.list('publications').length,0)
+})
+
+test('unlimited defaults persist and token-only previews freeze only the displayed token selection',async t=>{
+  const {app,projectId,operator,task}=makeOperator(t)
+  const configure=async limits=>{
+    const request={projectId,limits}
+    const preview=await app.command('settings.activity-preview',request)
+    await app.command('settings.activity-apply',{...request,digest:preview.digest,confirm:true})
+  }
+  const scope={projectId,profile:'code-review'}
+  for(const limits of [{tokens:null},{tokens:'Unlimited'},{tokens:0},{tokens:10000001},{maxAttempts:'unlimited'},{maxCallsPerProvider:'unlimited'}])
+    await assert.rejects(app.command('settings.activity-preview',{projectId,limits}),/bounds/)
+  await configure({tokens:'unlimited',maxAttempts:25})
+  const reopened=new Store(app.store.root)
+  assert.equal(resolveActivityLimits(reopened,scope).limits.tokens,'unlimited')
+  const inherited=await operator().create(projectId,'code-review',{goal:'Inherited fixture',draftOnly:true,selection:{provider:'codex'}})
+  assert.equal(task(inherited.id).limits.tokens,'unlimited')
+  assert.equal(task(inherited.id).limits.maxAttempts,25)
+  const finite=await operator().create(projectId,'code-review',{goal:'Finite fixture',draftOnly:true,tokens:2000,selection:{provider:'codex'}})
+  assert.equal(task(finite.id).limits.tokens,2000)
+  const preview=await app.command('task.limits-preview',{...scope,tokenOnly:true})
+  assert.deepEqual(preview.limits,{tokens:'unlimited'})
+  assert.equal(preview.origins.tokens,'project')
+  const input={...scope,goal:'Browser fixture',limits:{tokens:'unlimited',minutes:17,maxAttempts:4},
+    limitSelection:{tokenOnly:true,overrides:{},digest:preview.digest}}
+  await assert.rejects(app.command('task.create',{...input,limits:{...input.limits,tokens:2000}}),/limits changed/)
+  await assert.rejects(app.command('task.create',{...input,limitSelection:{digest:preview.digest}}),/limits changed/)
+  await assert.rejects(app.command('task.limits-preview',{...scope,tokenOnly:true,overrides:{maxAttempts:2}}),/only the token/)
+  const created=await app.command('task.create',input)
+  assert.equal(created.limits.minutes,17)
+  assert.equal(created.limits.maxAttempts,4)
+  assert.equal(created.limits.tokenBasis,'uncached_output')
+  await configure({tokens:3000})
+  await assert.rejects(app.command('task.create',input),/limits changed/)
+  const explicit=await operator().create(projectId,'code-review',{goal:'Unlimited fixture',draftOnly:true,tokens:'unlimited',selection:{provider:'codex'}})
+  assert.equal(task(explicit.id).limits.tokens,'unlimited')
+  await configure(null)
+  assert.equal((await app.command('task.limits-preview',scope)).limits.tokens,1000000)
+  assert.equal(task(inherited.id).limits.tokens,'unlimited')
+  assert.equal(task(finite.id).limits.tokens,2000)
 })
 
 test('activity defaults require fresh approval and resolve individual fields before draft creation',async t=>{

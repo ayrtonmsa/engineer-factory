@@ -1,18 +1,46 @@
 import {secret} from '../src/workspace-context.mjs'
 import {digest} from '../src/files.mjs'
 import {Closed} from './local-dialog.mjs'
+import {defaultsPrompt,defaultsTools} from './assistant-defaults.mjs'
 
 export const formTimeout=15*60*1000
 const startTools=['factory_create','factory_resume','factory_decision']
 
+const pinned=value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
+function activityPrompt(tool,d){
+  if(!d)return false
+  if(['factory_create','factory_decision'].includes(tool) && d.details?.status==='workspace_validation' && pinned(d.plan?.digest))return true
+  const bound=d.id && pinned(d.operatorDigest)
+  if(tool==='factory_budget')return bound && d.input?.taskId===d.id && pinned(d.input.digest) && d.input.limits && d.proposed
+  if(tool==='factory_evidence')return bound && d.input?.id===d.id && pinned(d.baseline) && d.input.digest===d.baseline && d.input.reference
+  if(tool==='factory_answer')return bound && d.status==='awaiting_answers' &&
+    (d.stage==='intake' ? d.questionId && d.question && d.text : d.questions?.length && d.text && pinned(d.preview?.startDigest))
+  if(tool==='factory_resume')return bound && (pinned(d.preview?.digest) || d.planDigest && pinned(d.preview?.startDigest))
+  if(tool==='factory_delegation')return d.request?.id && pinned(d.plan?.digest) && d.request.planDigest===d.plan.digest
+  if(tool==='factory_verify')return d.id && pinned(d.digest) && d.network===false && d.checks?.length
+  if(tool==='factory_acknowledge')return d.id && d.revision
+  if(tool==='factory_review_batch')return Array.isArray(d)?d.length && d.every(item=>item.row?.id &&
+    item.preview?.selection?.id===item.row.id && item.preview.startDigest===digest(item.preview.selection) && !item.preview.blocked?.length):
+    d.projectId && (d.sources?.length || d.batchId && d.prepared?.length && d.limits)
+  if(tool==='factory_create')return d.projectId && (d.url || d.profile && d.goal && d.limits || d.headSha && pinned(d.digest))
+  if(tool==='factory_decision')return bound && (['queued','running'].includes(d.status) ||
+    d.stage==='intake' && d.question && d.note || d.limits && (pinned(d.current?.digest) || pinned(d.budgetDigest)) ||
+    d.status==='awaiting_findings_decision' && d.required?.length) ||
+    d.stage==='plan' && pinned(d.digest) && (d.stateDigest || d.answers)
+  return false
+}
 export function mobilePrompt(tool,details){
+  if(defaultsTools.includes(tool))return defaultsPrompt(tool,details)
   return Boolean(details && (
+    activityPrompt(tool,details) ||
     tool==='factory_change_model' && details.modelChange ||
     tool==='factory_create' && details.base?.digest ||
     startTools.includes(tool) && details.startDigest && details.notice ||
     tool==='factory_answer' && details.stage==='plan' && details.status==='awaiting_answers' ||
     tool==='factory_revise_plan' && details.plan?.digest && details.input?.digest===details.plan.digest ||
-    tool==='factory_decision' && (details.interactive==='contract' && details.status==='awaiting_plan_approval' && details.digest && details.feedback || details.plan && details.status==='awaiting_plan_approval' ||
+    tool==='factory_decision' && (details.interactive==='scope' && details.status==='revision_required' &&
+      details.stage==='documentation-check' && details.preview?.digest ||
+      details.interactive==='contract' && details.status==='awaiting_plan_approval' && details.digest && details.feedback || details.plan && details.status==='awaiting_plan_approval' ||
       (details.proposal || details.interactive==='proposals') && details.status==='awaiting_changes_approval' ||
       details.interactive==='triage' && details.status==='awaiting_findings_decision')))
 }
@@ -32,7 +60,7 @@ function displayChange(change){
 function decisionMessage(label,packet,tr,reopened){
   const {projectId,details}=packet
   const selected=details.selection || details.preview?.selection || details
-  const limits=selected.limits || details.limits
+  const limits=selected.limits || details.limits || details.proposed || details.preview?.limits
   const stages=Array.isArray(selected.stages)?selected.stages:[]
   const providers=[...new Set(stages.filter(stage=>stage?.provider).map(stage=>
     stage.provider+(stage.serviceTier==='fast'?' /fast':'')))]
@@ -50,7 +78,9 @@ function decisionMessage(label,packet,tr,reopened){
     providers.length && tr('Provedores','Providers')+' · '+providers.join(', '),
     selected.conduct && tr('Condução','Conduct')+' · '+selected.conduct,
     limits?.maxCallsPerProvider && tr('Chamadas por provedor','Calls per provider')+' · '+limits.maxCallsPerProvider,
-    limits?.tokens && tr('Limite de tokens','Token limit')+' · '+limits.tokens,
+    limits?.tokens && (limits.tokens==='unlimited'
+      ? tr('Sem limite de tokens da atividade','No activity token limit')
+      : tr('Limite de tokens','Token limit')+' · '+limits.tokens),
     selected.lintBeforeReview && tr('Lint antes da revisão','Lint before review'),
     selected.testBeforeReview && tr('Testes isolados antes da revisão','Isolated tests before review'),
     tr('Confira os detalhes antes de autorizar. Prazo de 15 minutos.','Review details before authorizing. 15 minute limit.'),
@@ -83,6 +113,7 @@ function pagesOf(message,tr){
 // No approval argument is accepted from the model or persisted between sessions.
 export function mobileDecisions(server,clock=Date.now) {
   const grants=new Map()
+  const revisions=new Map()
   const drafts=new Map()
   const expired=new Map()
   function forget(projectId) {
@@ -109,26 +140,59 @@ export function mobileDecisions(server,clock=Date.now) {
       throw error
     }
   }
-  const supported=()=>Boolean(server.getClientCapabilities()?.elicitation?.form)
+  const supported=()=>Boolean(server.getClientCapabilities?.()?.elicitation?.form)
   function status(projectId){
-    const until=grants.get(projectId)?.until
+    const grant=grants.get(projectId)
+    const until=grant?.until
     const pending=expired.get(projectId)
     if(pending && pending.until<=clock())expired.delete(projectId)
-    const enabled=supported() && until>clock()
-    return {supported:supported(),enabled,...(until>clock() && {until}),
+    const persistent=grant?.persistent===true
+    const enabled=supported() && (persistent || until>clock())
+    return {supported:supported(),enabled,persistent,...(!persistent && until>clock() && {until}),
+      ...(!supported() && {next:'Use an authorized interactive MCP connection with elicitation.form. Protected activities require the originating connection. Reads and already delegated work remain available.'}),
       ...(enabled && expired.has(projectId) && {reopen:{tool:pending.tool,until:pending.until}})}
   }
-  function set(projectId,enabled){
-    expired.delete(projectId)
-    if(enabled && supported())grants.set(projectId,{until:clock()+8*3600000})
-    else {grants.delete(projectId);forget(projectId)}
+  function sync(projectId,preview){
+    if(!preview?.revision || !preview.projects?.some(item=>item.id===projectId))throw new Closed()
+    if(revisions.get(projectId)!==preview.revision){
+      grants.delete(projectId)
+      revisions.set(projectId,preview.revision)
+      expired.delete(projectId)
+      forget(projectId)
+    }
+    if(preview.trusted.includes(projectId) && !grants.get(projectId)?.persistent)
+      grants.set(projectId,{persistent:true,until:Infinity})
     return status(projectId)
   }
-  async function confirm(label,packet,signal,tr,tool){
+  function set(projectId,enabled,session){
+    expired.delete(projectId)
+    forget(projectId)
+    if(!grants.get(projectId)?.persistent){
+      if(enabled && supported())grants.set(projectId,{until:session?.until ?? clock()+8*3600000,session:session?.session})
+      else grants.delete(projectId)
+    }
+    return status(projectId)
+  }
+  function guard(projectId){
+    const grant=grants.get(projectId)
+    return ()=>Boolean(grant && grants.get(projectId)===grant && status(projectId).enabled)
+  }
+  function authorization(client,projectId){
+    const grant=grants.get(projectId)
+    const revision=revisions.get(projectId)
+    if(!revision || !status(projectId).enabled || !grant.persistent && !grant.session)throw new Closed()
+    return {client,projectId,revision,...(grant.session && {session:grant.session})}
+  }
+  async function confirm(label,packet,signal,tr,tool,verify){
     const {projectId,details}=packet
-    const answering=details.status==='awaiting_answers' && details.stage==='plan' &&
+    const defaults=defaultsTools.includes(tool)
+    if(defaults && (!projectId || !packet.client || !defaultsPrompt(tool,details,projectId,packet.client)))throw new Closed()
+    const answering=tool==='factory_answer' && details.status==='awaiting_answers' && details.stage!=='intake' &&
       Array.isArray(details.questions) && details.questions.length && details.preview?.startDigest && details.text
-    const pinned=value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
+    const generic=activityPrompt(tool,details)
+    if(details.projectId && details.projectId!==projectId)throw new Closed()
+    if(tool==='factory_review_batch' && Array.isArray(details) && details.some(item=>item.preview?.selection?.projectId!==projectId))throw new Closed()
+    if(tool && !mobilePrompt(tool,details))throw new Closed()
     const change=details.modelChange
     const modelChange=tool==='factory_change_model' && pinned(change?.digest) &&
       change.selection?.id===details.id && change.selection?.projectId===projectId &&
@@ -141,10 +205,26 @@ export function mobileDecisions(server,clock=Date.now) {
       details.startDigest===digest(details.selection) &&
       Array.isArray(details.blocked) && !details.blocked.length
     const interactive=tool==='factory_decision' && mobilePrompt(tool,details) && details.interactive
+    if(details.interactive==='scope'){
+      const {digest:displayed,...body}=details.preview || {}
+      if(interactive!=='scope' || !pinned(displayed) || digest(body)!==displayed || !pinned(details.operatorDigest) ||
+          body.operatorDigest!==details.operatorDigest || body.taskId!==details.id || !pinned(body.priorDigest) ||
+          body.currentPlan?.digest!==body.priorDigest || !body.scope || !body.impact || !body.checks)throw new Closed()
+    }
+    const guides=interactive==='guides'?details.plan?.guideOffer?.files:null
+    if(details.interactive==='guides'){
+      const {digest:recorded,...body}=details.plan || {}
+      if(interactive!=='guides' || details.conduct!=='automatic' || !pinned(recorded) || digest(body)!==recorded ||
+          !Array.isArray(guides) || !guides.length || guides.length>32 ||
+          guides.some(file=>!file.path || !pinned(file.sha256)) || new Set(guides.map(file=>file.path)).size!==guides.length)throw new Closed()
+    }
     const proposals=interactive==='proposals'?details.proposals:null
     if(interactive==='proposals' && (!Array.isArray(proposals) || !proposals.length || proposals.length>100 ||
       proposals.some(p=>!pinned(p.digest) || !p.id || !Array.isArray(p.changes))))throw new Closed()
-    const selection=modelChange || answering || workspace || start || interactive ? {digest:digest(packet)} : details.plan || details.proposal
+    if(details.startDigest && !start)throw new Closed()
+    if(details.preview?.startDigest && (details.preview.selection?.projectId!==projectId || details.preview.selection.id!==details.id ||
+      details.preview.startDigest!==digest(details.preview.selection) || details.preview.blocked?.length))throw new Closed()
+    const selection=defaults || modelChange || answering || workspace || start || interactive || generic ? {digest:digest(packet)} : details.plan || details.proposal
     const text=JSON.stringify(packet,null,2)
     // File proposals include both complete versions. Keep the per-page limit unchanged.
     const proposal=tool==='factory_decision' && details.status==='awaiting_changes_approval' &&
@@ -152,16 +232,19 @@ export function mobileDecisions(server,clock=Date.now) {
     const display=proposals?{...packet,details:{...details,proposals:proposals.map(({id,title,digest,reason,changes})=>
       ({id,title,digest,reason,changes:changes.map(displayChange)}))}}:packet
     const maxBytes=proposals?4194304:proposal?256000:96000
-    if(!status(projectId).enabled || !selection?.digest || (!workspace && !start && !details.operatorDigest) ||
+    if(!status(projectId).enabled || !selection?.digest || (!defaults && !generic && !workspace && !start && !details.operatorDigest) ||
         secret.test(text) || Buffer.byteLength(JSON.stringify(display,null,2))>maxBytes)throw new Closed()
     signal.throwIfAborted()
     const grant=grants.get(projectId)
-    const binding=()=>digest([tool,label,packet])
+    const binding=()=>digest([tool,label,packet,revisions.get(projectId)])
     const expected=binding()
     const reopened=expired.get(projectId)?.digest===expected
     expired.delete(projectId)
     const fields={authorize:{type:'boolean',title:tr('Autorizar esta ação','Authorize this action')}}
     if(interactive)fields.note={type:'string',title:tr('Motivo da decisão','Decision reason'),minLength:1,maxLength:2000}
+    if(guides)guides.forEach((file,index)=>{
+      fields['pickGuide'+index]={type:'boolean',default:false,title:tr('Autorizar uma ampliação para ','Allow one extension for ')+file.path}
+    })
     if(proposals){
       fields.decision={type:'string',title:tr('Ação sobre as propostas','Proposal action'),enum:['approve','reject','defer']}
       if(proposals.length>1){
@@ -175,6 +258,9 @@ export function mobileDecisions(server,clock=Date.now) {
     try {
       const pages=pagesOf(decisionMessage(label,display,tr,reopened),tr)
       for(const [index,message] of pages.entries()){
+        await verify?.()
+        signal.throwIfAborted()
+        if(grants.get(projectId)!==grant || !status(projectId).enabled || binding()!==expected)throw new Closed()
         const final=index===pages.length-1
         const properties=final?fields:{next:{type:'boolean',title:tr('Continuar leitura sem autorizar','Continue reading without authorizing')}}
         const timeout=formTimeout-(clock()-started)
@@ -182,7 +268,10 @@ export function mobileDecisions(server,clock=Date.now) {
         response=await server.elicitInput({mode:'form',message,
           requestedSchema:{type:'object',properties,required:Object.keys(properties).filter(key=>!key.startsWith("pick"))}},{signal,timeout})
         signal.throwIfAborted()
+        await verify?.()
+        signal.throwIfAborted()
         if(clock()-started>=formTimeout)throw new DOMException('Form expired','TimeoutError')
+        if(defaults && !defaultsPrompt(tool,details,projectId,packet.client))throw new Closed()
         if(grants.get(projectId)!==grant || !status(projectId).enabled || binding()!==expected ||
             response.action!=='accept' || response.content?.[final?'authorize':'next']!==true)throw new Closed()
       }
@@ -198,6 +287,7 @@ export function mobileDecisions(server,clock=Date.now) {
     if(interactive){
       const {note,decision,all}=response.content
       if(typeof note!=='string' || !note.trim() || note.length>2000 || secret.test(note))throw new Closed()
+      if(guides)return {note:note.trim(),paths:guides.filter((file,index)=>response.content['pickGuide'+index]===true).map(file=>file.path)}
       if(!proposals)return {note:note.trim()}
       const ids=proposals.filter((p,i)=>proposals.length===1 || all===true || response.content['pick'+i]===true).map(p=>p.id)
       if(!ids.length || !fields.decision.enum.includes(decision))throw new Closed()
@@ -210,5 +300,27 @@ export function mobileDecisions(server,clock=Date.now) {
     }
     return true
   }
-  return {status,set,confirm,answer,recover}
+  async function input(projectId,label,options,signal,tr,verify){
+    const grant=grants.get(projectId)
+    const started=clock()
+    await verify()
+    if(!grant || grants.get(projectId)!==grant || !status(projectId).enabled || secret.test(label) ||
+      Buffer.byteLength(label)>8000)throw new Closed()
+    const value={type:'string',title:tr('Valor para a próxima prévia','Value for the next preview'),minLength:1,maxLength:4000}
+    if(options?.choices){
+      value.enum=options.choices.map(([key])=>key)
+      value.enumNames=options.choices.map(([,name])=>name)
+    }else if(options?.initial)value.default=String(options.initial)
+    const response=await server.elicitInput({mode:'form',message:label+'\n'+projectId+'\n'+
+      tr('Esta entrada não autoriza a operação. Confira a confirmação seguinte.','This input does not authorize the operation. Review the next confirmation.'),
+      requestedSchema:{type:'object',properties:{value},required:['value']}},{signal,timeout:formTimeout})
+    signal.throwIfAborted()
+    await verify()
+    const result=response.content?.value
+    if(clock()-started>=formTimeout || grants.get(projectId)!==grant || !status(projectId).enabled ||
+      response.action!=='accept' || typeof result!=='string' || !result.trim() || result.length>4000 ||
+      secret.test(result) || value.enum && !value.enum.includes(result))throw new Closed()
+    return result.trim()
+  }
+  return {status,guard,set,sync,authorization,confirm,input,answer,recover}
 }

@@ -83,6 +83,86 @@ test('approved deletion-only plan creates a pending proposal without a model',as
   assert.equal(readFileSync(join(task.cwd,'file.txt'),'utf8'),'before')
 })
 
+test('persistent form grants reconnect without transferring a decision or enabling future projects',async()=>{
+  let time=1,shown=0,reply=true
+  const server={getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async()=>{
+    shown++
+    return {action:'accept',content:{authorize:reply}}
+  }}
+  const preview={revision:digest('trust'),projects:[{id:'p'},{id:'other'}],trusted:['p']}
+  const packet={client:'fixture',projectId:'p',details:{id:'task',operatorDigest:digest('task'),
+    input:{taskId:'task',digest:digest('budget'),limits:{tokens:2000}},proposed:{tokens:2000}}}
+  let forms=mobileDecisions(server,()=>time)
+  const confirm=verify=>forms.confirm('Budget',packet,new AbortController().signal,x=>x,'factory_budget',verify)
+  forms.sync('p',preview)
+  assert.equal(await confirm(),true)
+  assert.equal(shown,1)
+  forms=mobileDecisions(server,()=>time)
+  assert.equal(forms.status('p').enabled,false)
+  forms.sync('p',preview)
+  forms.sync('other',preview)
+  assert.equal(forms.status('other').enabled,false)
+  assert.equal(forms.status('p').persistent,true)
+  time+=9*3600000
+  reply=false
+  await assert.rejects(confirm())
+  assert.equal(shown,2)
+  reply=true
+  let checks=0
+  await assert.rejects(confirm(()=>{
+    if(++checks===2)forms.sync('p',{...preview,revision:digest('replacement')})
+  }))
+  assert.equal(shown,3)
+  assert.equal(forms.status('p').enabled,true)
+  assert.equal(await confirm(),true)
+  assert.equal(shown,4)
+  const incompatible=mobileDecisions({getClientCapabilities:()=>({})})
+  incompatible.sync('p',preview)
+  assert.equal(incompatible.status('p').enabled,false)
+  assert.match(incompatible.status('p').next,/elicitation.form/)
+  assert.throws(()=>incompatible.authorization('fixture','p'))
+})
+
+test('mobile activity routing excludes configuration and validates the final page again',async()=>{
+  const details={id:'task',operatorDigest:digest('task'),baseline:digest('baseline'),
+    input:{id:'task',digest:digest('baseline'),category:'unit',reference:'fixture-run'}}
+  assert(mobilePrompt('factory_evidence',details))
+  assert(!mobilePrompt('factory_evidence',{...details,input:{...details.input,digest:digest('stale')}}))
+  for(const tool of ['factory_mobile','factory_select','factory_setup','factory_codex_speed','factory_register'])
+    assert(!mobilePrompt(tool,details))
+  assert(mobilePrompt('factory_decision',{id:'task',operatorDigest:digest('task'),status:'running'}))
+  assert(mobilePrompt('factory_delegation',{request:{id:'task',planDigest:digest('plan')},plan:{digest:digest('plan')}}))
+  assert(mobilePrompt('factory_verify',{id:'task',network:false,digest:digest('checks'),checks:[{}]}))
+  assert(mobilePrompt('factory_review_batch',{projectId:'p',sources:['https://github.com/example/test/pull/1']}))
+  let shown=0,checks=0
+  const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async()=>{
+    shown++
+    return {action:'accept',content:{next:true,authorize:true}}
+  }})
+  forms.set('p',true)
+  await assert.rejects(forms.confirm('Evidence',{client:'fixture',projectId:'p',details:{...details,description:'x'.repeat(40000)}},
+    new AbortController().signal,x=>x,'factory_evidence',()=>{if(++checks===3)throw Error('Access revoked')}))
+  assert.equal(shown,1)
+})
+
+test('mobile evidence timeout requires a new preview and a second human response',async()=>{
+  let time=0,shown=0
+  const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async()=>{
+    if(++shown===1)time+=formTimeout
+    return {action:'accept',content:{authorize:true}}
+  }},()=>time)
+  forms.set('p',true)
+  const packet={client:'fixture',projectId:'p',details:{id:'task',operatorDigest:digest('task'),baseline:digest('base'),
+    input:{id:'task',digest:digest('base'),reference:'fixture-run'}}}
+  const confirm=()=>forms.confirm('Evidence',packet,new AbortController().signal,x=>x,'factory_evidence')
+  await assert.rejects(confirm(),{name:'TimeoutError'})
+  assert.equal(forms.status('p').reopen.tool,'factory_evidence')
+  assert.equal(shown,1)
+  assert.equal(await confirm(),true)
+  assert.equal(shown,2)
+  assert(!forms.status('p').reopen)
+})
+
 test('interactive approval is scoped, expires and rejects an unchecked confirmation',async()=>{
   let time=1,reply=true
   const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async()=>({action:'accept',content:{authorize:reply}})},()=>time)
@@ -185,8 +265,9 @@ test('planner form accepts edited answers and caches only timed out drafts bound
     return {action:'accept',content:{authorize:true,answer:'edited'}}
   }},()=>time)
   forms.set('p',true)
-  const packet={projectId:'p',details:{stage:'plan',status:'awaiting_answers',operatorDigest:'bound',questions:['why?'],text:'draft',preview:{startDigest:'preview'}}}
-  assert.deepEqual(await forms.confirm('Answer',packet,new AbortController().signal,x=>x),{answer:'edited'})
+  const selection={id:'task',projectId:'p'}
+  const packet={projectId:'p',details:{id:'task',stage:'plan',status:'awaiting_answers',operatorDigest:digest('bound'),questions:['why?'],text:'draft',preview:{selection,startDigest:digest(selection),blocked:[]}}}
+  assert.deepEqual(await forms.confirm('Answer',packet,new AbortController().signal,x=>x,'factory_answer'),{answer:'edited'})
   await assert.rejects(forms.answer('p','a','draft',async()=>{throw new DOMException('expired','TimeoutError')}))
   assert.throws(()=>forms.recover('q','a'))
   assert.throws(()=>forms.recover('p','b'))
@@ -403,7 +484,7 @@ test('SDK form transport presents the decision without a digest field and preser
 })
 
 test('long forms share one deadline and reading a page cannot approve a plan',async()=>{
-  const packet={projectId:'fixture',details:{operatorDigest:'state',plan:{digest:digest('plan'),summary:'📄'.repeat(9500)+' END'}}}
+  const packet={projectId:'fixture',details:{status:'awaiting_plan_approval',operatorDigest:digest('state'),plan:{digest:digest('plan'),summary:'📄'.repeat(9500)+' END'}}}
   let time=0,accept=false
   const pages=[]
   const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async(input,options)=>{

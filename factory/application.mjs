@@ -27,6 +27,13 @@ export function factoryApplication(options){
   }
   return {...app,pollAutomation:automation.poll,isIdle:()=>!automation.busy()&&!jobs.size&&app.isIdle(),close(){automation.close();previews.close();for(const c of jobs.values())c.abort();app.close()},
     async command(name,input={},requestSignal){
+      if(Object.hasOwn(input ?? {},'mobileDecision') &&
+        ['task.intake-resolve','task.intake-plan-prepare','verification.run'].includes(name)){
+        assert(input.mobileDecision && typeof input.mobileDecision==='object','Invalid mobile authorization.')
+        app.verifyMobile(name,input,input.mobileDecision)
+        input={...input}
+        delete input.mobileDecision
+      }
       if(['automation.sites','automation.reconcile','automation.preview','automation.enable','automation.disable','automation.status','automation.tick'].includes(name))return automation.command(name,input)
       if(name==='factory.upgrade-status')return {idle:!automation.busy() && !jobs.size && app.isIdle() &&
         !app.store.list('jira-policies').some(row=>row.enabled)}

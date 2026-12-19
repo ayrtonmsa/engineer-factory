@@ -2,6 +2,7 @@ import {expectsFindingBatches, pendingRequiredFindings} from '../src/task-recove
 import {assert,digest} from '../src/files.mjs'
 import {planApprovalStage} from '../src/checkpoints.mjs'
 import {feedbackContractChange} from '../src/pull-feedback.mjs'
+import {isDocumentationScopeHold} from '../src/documentation.mjs'
 
 // The operator sees the exact reduced route in the same digest-bound plan decision.
 export function scopedReviewStages(task,conduct,revised=false){
@@ -187,14 +188,27 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
     return {provider:primary,stageProviders}
   }
 
-  function readLimits(profile) {
-    const values={}
+  function readLimits(profile,previous={}) {
+    const values={...previous}
+    const mode=choose(tr('Limite de tokens da atividade','Activity token limit'),[
+      ['inherit',tr('Herdar padrão','Inherit default')],
+      ['finite',tr('Definir limite','Set limit')],
+      ['unlimited',tr('Sem limite de tokens da atividade','No activity token limit')]])
+    assert(['inherit','finite','unlimited'].includes(mode),'Choose a token limit mode.')
+    if(mode==='inherit')delete values.tokens
+    else if(mode==='unlimited')values.tokens='unlimited'
+    else {
+      const raw=entry(tr('Tokens contabilizados (1000–10000000)','Counted tokens (1000–10000000)')).trim()
+      assert(/^\d+$/.test(raw) && Number(raw)>=1000 && Number(raw)<=10000000,'Enter a supported token limit.')
+      values.tokens=Number(raw)
+    }
     for(const [key,label] of [
-      ['tokens',tr('Tokens contabilizados (1000–10000000)','Counted tokens (1000–10000000)')],
       ['maxAttempts',tr('Tentativas totais (1–50)','Total attempts (1–50)')],
       ['maxCallsPerProvider',tr('Chamadas por provedor (1–50)','Calls per provider (1–50)')],
       ...(profile==='code-review'?[]:[['maxRemediationRounds',tr('Rodadas de correção (0–5)','Remediation rounds (0–5)')]])]){
-      const raw=entry(label+tr(' · vazio para herdar',' · blank to inherit')).trim()
+      const raw=entry(label+(Object.hasOwn(previous,key)
+        ? tr(' · vazio para manter ',' · blank to keep ')+previous[key]
+        : tr(' · vazio para herdar',' · blank to inherit'))).trim()
       if(!raw)continue
       assert(/^\d+$/.test(raw),'Enter a whole number.')
       values[key]=Number(raw)
@@ -326,7 +340,11 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const base = await command('task.base-preview',input)
       if (!await confirm(fix ? tr('Confirmar branch e ambiente para ajustes do PR','Confirm branch and workspace for PR fixes') : tr('Criar ambiente isolado nesta revisão','Create isolated workspace at this revision'),{goal:input.goal,base,limits,origins,selection,requestedConduct,feedback:input.feedbackSelection,selectedComments:input.sourceImportId && fix?feedbackPreview:undefined})) return
       input.baseChoiceDigest = base.digest
-      if (base.conflicts.length) input.baseOverrideNote = fix?'Address the selected feedback on the displayed pull request HEAD.':entry(tr('Justifique a exceção de base','Explain this base exception'))
+      if (base.conflicts.length) {
+        input.baseOverrideNote = fix?'Address the selected feedback on the displayed pull request HEAD.':await entry(tr('Justifique a exceção de base','Explain this base exception'))
+        if(!fix && ui.mobile?.status(projectId).enabled && !await confirm(tr('Confirmar a exceção de base','Confirm the base exception'),
+          {goal:input.goal,base,limits,origins,selection,requestedConduct,baseOverrideNote:input.baseOverrideNote}))return
+      }
     }
     if (profile!=='feature' && kind!=='pr' && !await confirm(tr('Criar rascunho desta atividade','Create this activity draft'),{...input,origins})) return
     const {id} = await command('task.create',input)
@@ -388,8 +406,10 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       : tr('Total com cache. ','Total including cache. ')
     const warning=preview.projection?.warning?tr('A rota prevista pode ultrapassar os limites. ','The projected route may exceed the limits. '):''
     const uncertainty=preview.projection?.tokens?.uncertain?tr('Estimativa incerta. ','Uncertain estimate. '):''
-    const notice = warning+uncertainty+counting+tr('A Factory verifica tokens entre chamadas. Uma chamada em curso pode ultrapassar o limite. O uso registrado não informa o preço.',
-      'Token limits are checked between calls. A running call may exceed the limit. Recorded usage does not indicate price.')
+    const notice = warning+uncertainty+counting+(preview.selection?.limits?.tokens==='unlimited'
+      ? tr('Sem limite de tokens da atividade. O uso registrado não informa o preço.','No activity token limit. Recorded usage does not indicate price.')
+      : tr('A Factory verifica tokens entre chamadas. Uma chamada em curso pode ultrapassar o limite. O uso registrado não informa o preço.',
+        'Token limits are checked between calls. A running call may exceed the limit. Recorded usage does not indicate price.'))
     if (!await approve('Iniciar e enviar contexto aos provedores exibidos','Start and send context to the displayed providers',{notice,...preview})) return
     assertStartPreview(projectId,id,preview)
     await command('task.start',{id,projectId,reviewDelegation:true,startDigest:preview.startDigest})
@@ -401,6 +421,32 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
     assert(task.id === id && task.projectId === projectId && operatorDigest, 'Invalid activity scope.')
     const guard = {operatorDigest,operatorTaskId:id,projectId}
     const context = {id,goal:task.goal,workspace:task.cwd,stage:task.stage,status:task.status,baseline:task.baseline,operatorDigest}
+    const scopeRequest=['scope-preview','scope-amend'].includes(request.operation)
+    if(scopeRequest || !request.operation && task.status==='revision_required' && task.stage==='documentation-check' && isDocumentationScopeHold(task.error)){
+      assert(task.status==='revision_required' && task.stage==='documentation-check' && isDocumentationScopeHold(task.error) &&
+        !task.feedbackProtocol && !task.plan?.feedback && !task.questions?.length && !task.automaticHold,'Review the current documentation hold.')
+      const preview=await command('task.scope-preview',{taskId:id,...guard})
+      const {digest:displayed,...body}=preview
+      assert(displayed && digest(body)===displayed && preview.taskId===id && preview.operatorDigest===operatorDigest &&
+        preview.priorDigest===task.plan.digest && preview.baseline===task.baseline &&
+        digest(preview.currentPlan)===digest(task.plan),'Documentation preview changed.')
+      if(request.operation==='scope-preview')return preview
+      if(scopeRequest)assert(request.digest===displayed,'Review the displayed scope digest again.')
+      const packet={id,stage:task.stage,status:task.status,operatorDigest,interactive:'scope',preview,
+        delegation:{automatic:!!task.autoConduct,proposals:!!task.delegateProposals},
+        notice:tr('A análise desta versão será reaproveitada. A ampliação mantém as permissões e exige os destinatários já autorizados.',
+          'Reuse this assessment. The extension preserves permissions and requires previously authorized recipients.')}
+      const reply=await confirm(tr('Aprovar o acréscimo documental exibido e retomar a atividade',
+        'Approve the displayed documentation extension and resume the activity'),packet)
+      if(!reply)return
+      const note=reply.note || entry(tr('Motivo da ampliação','Reason for the extension'))
+      assert(typeof note==='string' && note.trim(),'Record a scope decision reason.')
+      const current=await command('task.inspect',{id})
+      assert(current.task.id===id && current.task.projectId===projectId && current.operatorDigest===operatorDigest &&
+        current.instructions?.changed===false,'The activity changed during confirmation.')
+      await command('task.scope-amend',{taskId:id,...guard,digest:displayed,note:note.trim(),confirm:true})
+      return id
+    }
     if(request.operation)assert(task.status===(request.operation==='triage'?'awaiting_findings_decision':'awaiting_changes_approval'),'Decision changed.')
     if(task.status==='awaiting_findings_decision' && task.automaticHoldContext?.kind==='recurring_findings'){
       ui.show({...context,recurrence:task.automaticHoldContext,
@@ -418,13 +464,14 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       return id
     }
     if(task.status==='failed' && task.profile==='feature' && task.stage==='plan' && !task.plan){
-      const tokens=Number(entry(tr('Limite acumulado de tokens antes da próxima chamada','Cumulative token threshold before the next call'),
+      const request={taskId:id,projectId}
+      if(task.limits.tokens!=='unlimited')request.tokens=Number(await entry(
+        tr('Limite acumulado de tokens antes da próxima chamada','Cumulative token threshold before the next call'),
         String(Math.max(task.limits.tokens,budget.usage.budgetTokens+1))))
-      const request={taskId:id,projectId,tokens}
       const packet=await command('task.plan-retry-preview',request)
-      if(!await confirm(tr('Aceitar esta versão e preparar uma única chamada de plano sem iniciar',
-        'Accept this version and prepare one plan call without starting'),packet))return
-      const note=entry(tr('Motivo da nova tentativa','Reason for retry'))
+      const note=await entry(tr('Motivo da nova tentativa','Reason for retry'))
+      if(!note.trim() || !await confirm(tr('Aceitar esta versão e preparar uma única chamada de plano sem iniciar',
+        'Accept this version and prepare one plan call without starting'),{...packet,note}))return
       await command('task.plan-retry-prepare',{...request,digest:packet.digest,acceptRuntime:true,confirm:true,note})
       return id
     }
@@ -433,32 +480,37 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const key = budget.stopReason==='provider_calls'?'maxCallsPerProvider':budget.stopReason==='attempts'?'maxAttempts':'tokens'
       if(key==='tokens' && budget.usage.cached>0 && task.limits.tokenBasis!=='uncached_output'){
         const counted=budget.usage.total-budget.usage.cached
-        const choice=choose(tr('Rever contagem de tokens','Review token accounting'),[
+        const choice=await choose(tr('Rever contagem de tokens','Review token accounting'),[
           ['net',tr('Descontar apenas cache confirmado','Exclude confirmed cache only')+' · '+counted],
           ['raise',tr('Aumentar o limite total','Raise total limit')]])
         if(choice==='net'){
           const limits={tokenBasis:'uncached_output'}
           if(await confirm(tr('Alterar contagem sem iniciar','Change counting without starting'),{...context,current,counted,limits}))
-            await command('task.budget',{taskId:id,digest:budget.digest,limits,note:'Operator selected verified cache exclusion.'})
+            await command('task.budget',{taskId:id,digest:budget.digest,limits,note:'Operator selected verified cache exclusion.',...guard})
           return id
         }
         if(choice!=='raise')return
       }
-      const next = Number(entry(tr('Novo limite para ','New limit for ')+key+' · '+budget.limits[key]))
-      assert(Number.isSafeInteger(next) && next>budget.limits[key],'Increase the selected limit.')
+      const mode=key==='tokens'?await choose(tr('Aumentar limite de tokens','Increase token limit'),[
+        ['finite',tr('Definir limite maior','Set a higher limit')],
+        ['unlimited',tr('Sem limite de tokens da atividade','No activity token limit')]]):'finite'
+      if(!['finite','unlimited'].includes(mode))return
+      const next = mode==='unlimited'?'unlimited':Number(await entry(tr('Novo limite para ','New limit for ')+key+' · '+budget.limits[key]))
+      assert(next==='unlimited' || (Number.isSafeInteger(next) && next>budget.limits[key]),'Increase the selected limit.')
       const limits = {[key]:next}
       if(key==='maxCallsPerProvider' || key==='maxAttempts'){
         limits.maxAttempts=Math.max(next,budget.limits.maxAttempts)
         if(budget.limits.maxCallsPerProvider)limits.maxCallsPerProvider=Math.max(next,budget.limits.maxCallsPerProvider)
       }
-      if (!await confirm(tr('Aumentar limite sem iniciar','Increase limit without starting'),{...context,current,limits})) return
-      await command('task.budget',{taskId:id,digest:budget.digest,limits,note:entry(tr('Motivo do aumento','Reason for increase'))})
+      const note=await entry(tr('Motivo do aumento','Reason for increase'))
+      if (!note.trim() || !await confirm(tr('Aumentar limite sem iniciar','Increase limit without starting'),{...context,current,limits,note})) return
+      await command('task.budget',{taskId:id,digest:budget.digest,limits,note,...guard})
       return id
     }
     if(task.profile==='feature' && task.stage==='intake' && task.status==='awaiting_answers'){
       const question=task.questionCheckpoints.find(q=>q.status==='open' && q.stage==='intake' && task.questions.includes(q.text))
       assert(question,'Missing discovery question.')
-      const note=entry(question.text)
+      const note=await entry(question.text)
       if(!note.trim() || !await confirm(tr('Registrar esta resposta sem executar','Record this answer without running'),
         {...context,question:question.text,note}))return
       await command('task.intake-resolve',{id,projectId,operatorDigest,questionId:question.id,note,confirm:true})
@@ -516,7 +568,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       if(await confirm(tr('Reservar outra rodada e suas verificações sem iniciar a correção','Reserve another round and its checks without starting remediation'),{...context,budgetDigest:budget.digest,previous:task.limits,limits})){
         // A partial triage can change the projected route without changing the budget digest.
         if(!await findingDecisionCurrent())return
-        await command('task.budget',{taskId:id,digest:budget.digest,limits,note:'Operator approved the displayed remaining budget.'})
+        await command('task.budget',{taskId:id,digest:budget.digest,limits,note:'Operator approved the displayed remaining budget.',...guard})
       }
       return id
     }
@@ -624,10 +676,28 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
           contractDecision={confirmed:true,digest,reason:reason.trim()}
         }
       }
-      if (!await confirm(label,packet)) return
-      const note = ui.mobile?.status(projectId).enabled ? 'Operator confirmed the displayed plan digest via interactive form.' : task.plan.feedback && !delegateFeedback && (revised || conduct!=='manual') ? tr('Plano aprovado com confirmação humana separada.','Approved with separate human confirmation.') : revised ? 'Operator approved the displayed revised plan with the existing permissions.'
-        : conduct !== 'manual' ? 'Operator approved the displayed plan and delegation.' : entry(tr('Motivo da aprovação','Reason for approval'))
-      await command('task.approve-plan',{id,digest:task.plan.digest,note,...(contractDecision && {contractDecision}),...(selectedStages && {selectedStages}),...(!revised && {conduct:task.requestedConduct}),...guard})
+      const offer=!revised && conduct==='automatic' && (!selectedStages || selectedStages.includes('documentation-check') && selectedStages.includes('review'))
+        ? task.plan.guideOffer : null
+      const mobile=ui.mobile?.status(projectId).enabled
+      let paths=[]
+      if(offer?.files.length){
+        packet.guideNotice=tr('Opcional. Autorize uma única ampliação para os guias selecionados. A etapa de documentação usará o provedor exibido.',
+          'Optional. Authorize one extension for the selected guides. Documentation will use the displayed provider.')
+        if(mobile)packet.interactive='guides'
+        else if(ui.multi){
+          paths=ui.multi(packet.guideNotice,offer.files.map(file=>[file.path,file.path,file.sha256]))
+          packet.selectedGuides=paths
+        }
+      }
+      const planReply=await confirm(label,packet)
+      if(!planReply)return
+      if(packet.interactive==='guides')paths=planReply.paths || []
+      assert(Array.isArray(paths) && new Set(paths).size===paths.length && paths.every(path=>offer?.files.some(file=>file.path===path)),
+        'Review the selected documentation guides.')
+      const guideSelection=paths.length?{digest:task.plan.digest,paths}:undefined
+      const note = planReply.note || (ui.mobile?.status(projectId).enabled ? 'Operator confirmed the displayed plan digest via interactive form.' : task.plan.feedback && !delegateFeedback && (revised || conduct!=='manual') ? tr('Plano aprovado com confirmação humana separada.','Approved with separate human confirmation.') : revised ? 'Operator approved the displayed revised plan with the existing permissions.'
+        : conduct !== 'manual' ? 'Operator approved the displayed plan and delegation.' : entry(tr('Motivo da aprovação','Reason for approval')))
+      await command('task.approve-plan',{id,digest:task.plan.digest,note,...(guideSelection && {guideSelection}),...(contractDecision && {contractDecision}),...(selectedStages && {selectedStages}),...(!revised && {conduct:task.requestedConduct}),...guard})
     } else if (task.status === 'awaiting_changes_approval') {
       const pending = proposals.filter(p=>p.taskId===id && p.target==='workspace' && ['pending','deferred'].includes(p.status))
       assert(pending.length,'No pending workspace changes.')
@@ -685,6 +755,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const note = decisionReason()
       await command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision,note,...(feedbackMatch && {feedbackMatch}),...guard})
     } else if (task.status === 'awaiting_answers') {
+      if(ui.mobile?.status(projectId).enabled)throw new Error('Use factory_answer with a fresh execution preview.')
       const text = entry(tr('Resposta para as perguntas','Answer the questions')+'\n'+task.questions.join('\n'))
       if (!await confirm(tr('Enviar resposta e continuar','Submit answer and continue'),{...context,questions:task.questions,text})) return
       await command('task.answer',{id,text,...guard})
@@ -849,8 +920,14 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       if(scope!=='project' && !profile)return
       const operation=choose(tr('Padrões locais','Local defaults'),[['set',tr('Substituir','Replace')],['clear',tr('Remover','Remove')]])
       if(!['set','clear'].includes(operation))return
-      const request={...(scope!=='profile' && {projectId}),...(profile && {profile}),limits:operation==='clear'?null:readLimits(profile)}
-      const packet=await command('settings.activity-preview',request)
+      const request={...(scope!=='profile' && {projectId}),...(profile && {profile}),limits:null}
+      const current=await command('settings.activity-preview',request)
+      if(operation==='set'){
+        const values=readLimits(profile,current.current || {})
+        request.limits=Object.keys(values).length?values:null
+      }
+      const packet=operation==='clear'?current:await command('settings.activity-preview',request)
+      assert(packet.revision===current.revision,'Activity defaults changed. Review the current defaults.')
       if(await confirm(tr('Revisar padrões para novas atividades','Review defaults for new activities'),packet))
         ui.show(await command('settings.activity-apply',{...request,digest:packet.digest,confirm:true}))
       return

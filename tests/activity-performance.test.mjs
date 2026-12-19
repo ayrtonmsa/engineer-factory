@@ -96,6 +96,37 @@ test('progress and compact cards follow appends without replaying history or sha
   assert.equal((await dashboard()).progress,null)
 })
 
+test('compact cards expose only the last recognized provider and refresh on journal changes',async t=>{
+  const {store,task,command} = makeSut(t)
+  store.put('tasks',{...task,goal:'Private fixture goal',tokens:1000000})
+  const dashboard = async () => (await command('overview',{view:'dashboard'})).tasks[0]
+  const select = (attemptId,provider) => store.event(task,'runtime_selected',{
+    stage:'answer',attemptId,provider,model:'private-fixture-model'
+  })
+  assert.deepEqual((await dashboard()).usage,{warningMilestone:1})
+  select('unknown','unrecognized-fixture')
+  assert.deepEqual((await dashboard()).usage,{warningMilestone:1})
+  select('first','gemini')
+  const first = await dashboard()
+  assert.deepEqual(first.usage,{warningMilestone:1,lastProvider:'gemini'})
+  assert.equal(Object.hasOwn(first,'goal'),false)
+  assert.doesNotMatch(JSON.stringify(first),/Private fixture goal|private-fixture-model|unrecognized-fixture/)
+  first.usage.lastProvider = 'changed'
+  assert.equal((await dashboard()).usage.lastProvider,'gemini')
+  const get = t.mock.method(store,'get')
+  await dashboard()
+  assert.equal(get.mock.calls.filter(call=>call.arguments[0]==='tasks').length,0)
+  select('second','claude')
+  assert.deepEqual((await dashboard()).usage,{warningMilestone:1,lastProvider:'claude'})
+  select('legacy',null)
+  assert.equal((await dashboard()).usage.lastProvider,'claude')
+  select('third','openai-compatible')
+  assert.equal((await dashboard()).usage.lastProvider,'openai-compatible')
+  select('fourth','codex')
+  assert.equal((await dashboard()).usage.lastProvider,'codex')
+  assert.equal(Object.hasOwn((await dashboard()).usage,'stages'),false)
+})
+
 test('monitors wake for the selected transition, catch races and release on shutdown',async t=>{
   const {store,task,command,close} = makeSut(t)
   store.put('tasks',task)

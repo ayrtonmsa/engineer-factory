@@ -101,6 +101,19 @@ The local connection check initializes the launcher, calls `factory_onboard`, re
 3. If local verification succeeds but tools are missing in the client, check its selected server, launcher, empty argument list and account session. Refresh that entry before considering launcher repair. Avoid duplicate registrations.
 4. For `service_support_unavailable`, check the local service. For `unsupported_revision` or `version_mismatch`, compare the running processes with the intended installation. Finish active work before reopening Factory and reconnecting the existing entry. Repeat the read-only checks. A missing project in `factory_onboard` requires a separate sharing decision. Reconnecting must preserve existing grants.
 
+#### Run one goal with Full Auto
+
+1. Share the project with the trusted administrative client. In the desktop project's options, open **Full Auto**, enter the administrative client ID and enter one checkout-relative path per line. End directory prefixes with `/`, for example `tests/`. Check the account's auto-reload setting before authorizing. The Codex allowance check cannot confirm that setting or reserve quota for the run.
+2. Choose **Preview policy** (`Ver política`). Check the client, project, paths, local branch and commit SHA, stage recipients, expiry, restrictions and displayed digest. Select the confirmation checkbox and choose **Authorize Full Auto** (`Autorizar Full Auto`). The preview lasts five minutes. Authorization lasts up to 24 hours in the current service session.
+3. From that administrative client, call `factory_full_auto` with just the shared project ID and one credential-free goal, for example `{"projectId":"example-project","goal":"Update file.txt to explain the existing fixture behavior."}`. The server creates a new feature workspace on the approved base. It can approve the eligible plan and process verified proposals, lint, conditional documentation and required in-scope corrections without additional prompts. The same policy can authorize distinct goals while it remains active. Ordinary automatic conduct still begins with a separate plan approval.
+4. Save the returned activity `id`. Use `factory_progress` with `projectId` and `id` to follow the run and `factory_diagnose` to inspect a blocker. When progress reaches `ready_for_manual_review`, use `factory_report` with those IDs to read the consolidated result and review the workspace locally. Git delivery and final human review require separate operator action.
+
+If the response is lost, timed out or reports `already_reserved`, inspect `factory_activities` in the shared project before taking another action. A matching goal under the same policy can refer to an earlier reservation. Never resend automatically. Address ambiguous goals, scope changes, rejected proposals or unavailable subscriptions locally. Full Auto cannot install dependencies, switch providers, authorize paid credits or deliver changes through Git.
+
+To withdraw authorization, reopen **Full Auto** and choose **Revoke Full Auto** (`Revogar Full Auto`). This prevents later delegated decisions and new calls, including for activities already started. A call already sent may still be counted. After a service restart, inspect retained activities and confirm a fresh policy locally before submitting new goals. Earlier interrupted activities require explicit handling.
+
+For project defaults, look for `factory_token_defaults` and `factory_full_auto_policy` in `factory_capabilities.tools`. Catalog entries confirm that the MCP client can discover the controls. Full Auto and unlimited token defaults also require support from the running service.
+
 #### Recover an activity
 
 Use `factory_activities` to find the activity in the shared project. Send its `projectId` and `id` to `factory_diagnose`. Follow `next` and check `eligible` and `blockers`. The diagnosis can provide question IDs and validation item IDs with recipe digests. Read the actual questions and review the inputs in the trusted local dialog.
@@ -110,7 +123,8 @@ Use `factory_activities` to find the activity in the shared project. Send its `p
 - Use `factory_evidence` with `category`, `status` and a credential-free `reference`. For a fully covered item include `validationItemId`, `coversItem: true` and the current `recipeDigest` when applicable. Check the tested revision, suite and environment locally. Evidence belongs to the displayed baseline.
 - Use `factory_budget` with `limits` and a `note` to request a supported increase or accounting change. Check consumption and proposed limits. Resume separately. A service-wide daily block requires waiting for the UTC reset or a separate local decision.
 - If a subscription runs out, call `factory_change_model` with the project and activity IDs. Add `previewOnly: true` to inspect proposed replacements. Review the named stages and destination models in the local or authorized mobile form. Diagnose again and confirm resume separately. For a specific replacement, include a stage, provider and optionally a native model ID and reasoning effort.
-- Use `factory_resume` only for eligible work. Already active work returns `started: false`. A failed feature plan retry requires a `note` and optionally `tokens`. Review the runner and cumulative limits. A prepared draft needs a separate start. Approved partial output recovery can queue retransmission. Resolve other delivery, scope and documentation holds locally.
+- Use `factory_resume` only for eligible work. Already active work returns `started: false`. A failed feature plan retry requires a `note`. Omit `tokens` when the activity already has no token limit. For a finite activity, supply a higher finite limit if counted usage has exhausted the current one. Review the runner and cumulative limits. A prepared draft needs a separate start. Approved partial output recovery can queue retransmission. Follow the decision shown in the diagnosis for other holds.
+- For an eligible documentation scope hold, call `factory_decision` with `projectId`, `id` and `operation: "scope-preview"`. Then request `operation: "scope-amend"` with the displayed `digest`. Review the current and proposed plans, paths, targets, evidence, baseline and next checks in the desktop dialog or trusted mobile form. Confirm and enter a reason only if the exact change is acceptable. After a timeout or lost response, inspect the activity and saved decision before requesting another confirmation.
 - Check the recipients shown in the local confirmation, including conditional stages. `verifyAfterApplication` means that the Factory must inspect the actual changes before it can determine some work. An uncertain prediction alone grants no permission to contact another provider. A listed conditional recipient can still require an availability check.
 - If execution stops with `execution_recipient_changed`, inspect the activity and request a fresh preview. Check `reconfirmation.stage`, `provider` and `reason` in the selection. For `pending_test_failure`, compare `attemptReportId` with the stored isolated test report. Confirm only if the pending work and current settings are acceptable. The Factory can resume unsent triage from the matching private report without rerunning the suite or replaying applied proposals. Never retry automatically after an uncertain send.
 - A manual isolated run can replace the pending report. For `test_result_replaced`, inspect the latest report and request a fresh start preview. Compare its `attemptReportId`, stage and provider. An untriaged failure requires confirmation for `test-triage` with `pending_test_failure`. A completed replacement requires confirmation for the review stage, such as `quality`, with `test_result_replaced`. A further replacement while queued invalidates that confirmation even if the provider is unchanged. Confirm the latest work locally. The Factory retains earlier reports and can continue without repeating the suite.
@@ -209,6 +223,12 @@ On **Activities**, **View all activity types** still offers direct profile short
 
 ### Search and filter activities
 
+Choose **List** (`Lista`) or **Kanban** on **Activities**. List is the default. The browser remembers your last choice independently of **Stage visuals** (`Sala em pixel art`). Use the two view buttons with the keyboard and open cards through their existing controls.
+
+Kanban arranges the filtered activities in status columns such as **Queued**, **Running**, **Waiting for parts**, **Awaiting a decision**, **Blockers and errors**, **Human review**, and **Completed**. Drafts and other states have their own columns when present. Each visible activity appears once, and column headings count the activities currently visible in that column. Cards show the status, stage and grouping context, with the next action, execution time, recorded token count and last recorded provider when available. The provider label reflects recorded history. Check the next execution preview for the upcoming route.
+
+On a narrow screen the columns stack. Search, filters, station selection, archived history and live updates apply to both views. A status update can move a card to another column. Use the existing detail actions to manage the activity. The board is read-only and cards cannot be dragged between columns.
+
 Press `/` outside an input or dialog to focus **Search by title or goal**. Title matches appear immediately. After a 250 ms typing pause, matching goals from the active project join the results. Search treats text literally, ignores case and accepts up to 200 UTF-16 code units. If goal search is unavailable, including on older servers, the interface indicates that only title matches are available.
 
 Status counts reflect the current search and station. **Running** includes queued activities. **All** excludes archived activities. To search archived history, remove the station with its **×** control and choose **Archived**. Removing the station keeps the search text. Choose **Reset filters** or press `Escape` in the search field to clear the search, station and status filters together.
@@ -269,22 +289,37 @@ Check every entry in `results`, including `reason`, `recoveryId` and `recoveryRe
 
 #### Set budgets before creation
 
-Open **Budget defaults for new activities** in Settings or **New activity budgets** in guided setup. Choose a profile across projects, the current project or a profile in that project. Replace the selected defaults or remove them after reviewing the preview. Existing activities keep their limits.
+Open **Budget defaults for new activities** in Settings or **New activity budgets** in guided setup. From chat, use `factory_configure` with the shared `projectId` and `section: "settings"` to open local settings. Choose a profile across projects, the current project or a profile in that project. Select **No activity token limit** and confirm the displayed preview. To restore a finite default, edit the same scope, enter a finite token limit and confirm the new preview. You can also remove the token override to inherit the next applicable default. Keep the other fields you want to retain when replacing defaults. Existing activities keep their limits.
 
-For a single draft, choose **Set this activity budget and choose flow**. Leave individual entries blank to inherit. Each field uses the activity override first, followed by the project and profile combination, project, profile and built-in defaults. Check the effective values and their origins before confirming. After a stale preview, review the current values again.
+For a single desktop draft, choose **Set this activity budget and choose flow**. In the browser creation form, use **Activity token limit** to inherit the default, enter a finite limit or choose **No activity token limit**. Each field uses the activity override first, followed by the project and profile combination, project, profile and built-in defaults. Check the effective values and their origins before confirming. After a stale preview, review the current values again.
 
-| Setting | Accepted integer | Built-in value |
+From chat, add `"tokens": "unlimited"` to an otherwise complete `factory_create` or `factory_review_batch` request. For example, on a synthetic project with an unlimited default, send `"tokens": 250000` to give the new draft a finite ceiling. Omit `tokens` to inherit. Review the effective budget in the confirmation, then open the created activity to inspect its usage and saved limit.
+
+| Setting | Accepted value | Built-in value |
 | --- | --- | --- |
-| Counted tokens | 1,000–10,000,000 | 1,000,000 |
+| Activity token limit | Integer from 1,000 through 10,000,000, or `"unlimited"` | 1,000,000 |
 | Total attempts | 1–50 | The greater of 12 and the provider call cap |
 | Calls per provider | 1–50 | 3 for reviews or 9 plus 3 per implementation correction round |
 | Correction rounds | 0–5 | 3 for features and 0 for read-only reviews |
 
-The guided limits use uncached input plus output, pause between calls and disable automatic format repair. A provider cap also suppresses automatic test triage and optional decision assessments. The service-wide daily counter remains separate. For a batch of PR reviews, check the limits for each draft and review the start previews separately from creation.
+The guided limits count uncached input plus output, pause between calls when an applicable limit is reached and disable automatic format repair. An unlimited token setting keeps the usage count visible and removes token-based pauses and warnings. Attempt, provider call, correction round, time, service-wide daily and subscription limits still apply. A provider cap also suppresses automatic test triage and optional decision assessments. For a batch of PR reviews, check the limits for each draft and review the start previews separately from creation.
+
+With an administrative MCP connection to a shared project, `factory_token_defaults` can change just the counted-token default. Omit `profile` for the project-wide value or select `feature` or `code-review` for that project's profile. A status result of `inherit` means the selected scope has no token override. New activities use the next applicable default. Other limits in the selected scope are preserved. Use `factory_budget` when you intend to change the budget of an existing activity.
+
+Replace `PROJECT_ID` with the shared project ID. Each line is a separate prompt.
+
+```text
+Call factory_token_defaults with {"projectId":"PROJECT_ID","operation":"status"}.
+Call factory_token_defaults with {"projectId":"PROJECT_ID","operation":"set","profile":"feature","tokens":3000000}. Open the form for me to review.
+Call factory_token_defaults with {"projectId":"PROJECT_ID","operation":"set","profile":"feature","tokens":"unlimited"}. Open the form if the service supports this value.
+Call factory_token_defaults with {"projectId":"PROJECT_ID","operation":"set","profile":"feature","tokens":"inherit"}. Open the form for me to review.
+```
+
+Review the project and profile, previous and proposed token values, preserved limits and digest in the form. The common-base service accepts integers and inheritance. `unlimited` removes the token ceiling on a supporting service and leaves other limits in effect. If the result is uncertain, inspect the same scope with `operation: "status"` before requesting another change.
 
 #### Authorize one explicit Quality retry
 
-Start an eligible new feature from the interactive desktop. Review the displayed checkout, provider selection, limits and sharing details. Sending context can include the goal, instructions, evidence, changes and accessible checkout files. Limits are checked between calls, so a running call can exceed the token limit.
+Start an eligible new feature from the interactive desktop. Review the displayed checkout, provider selection, limits and sharing details. Sending context can include the goal, instructions, evidence, changes and accessible checkout files. Limits are checked between calls, so a running call can exceed a finite token limit.
 
 Choose **Send context once** for ordinary confirmation. When available, **Send and allow one resume** grants optional permission in that same window. This choice requires a new workspace feature with assisted or automatic conduct, a verified local Codex account, an explicit Quality model, one Quality stage and a separate Code Review. The permission becomes usable only after approval of the matching plan and delegation. It lasts up to 30 minutes from the initial decision in the current service session.
 
@@ -316,7 +351,7 @@ Compare calls by provider with the available reservations. Check attempts, corre
 
 If you reach the round limit while an ordinary findings decision is pending, use the manual correction forecast even when delegation is enabled. Review the proposed limits and confirm the current budget digest only if you want to reserve another round. Cancelling keeps the existing limits. After confirmation, check the forecast again and select the findings separately to start correction. If a scope decision is required or correction groups have already started, check the owners and remaining groups shown for that route.
 
-If automatic conduct pauses for scope, review the proposed paths and their owners before confirming the displayed decision. Only the matching hold can clear. Check the next action again for other blockers. Keep plan approval, scope changes and delivery decisions separate.
+When approving an eligible initial automatic feature plan, you can check individual Markdown guides to authorize one later documentation extension. Leave all boxes unchecked to decide later. Review the conditional `documentation` provider when the execution preview includes it. If automatic conduct pauses for scope, review the proposed paths and their owners before confirming the displayed decision. A scope decision grants no additional execution consent. Only the matching hold can clear. Check the next action again for other blockers. Keep plan approval, scope changes and delivery decisions separate.
 
 When a revised workspace plan awaits approval, review the complete plan, paths, documentation, exclusions, limits, checks and current permissions in the local confirmation. Check each repeated custom step and its provider. Confirm the displayed revision once, even when you previously delegated proposals. Cancelling leaves the decision pending. If the plan or activity changed, reopen it for a fresh confirmation. After a connection failure, inspect the activity before retrying because the command may already have succeeded.
 

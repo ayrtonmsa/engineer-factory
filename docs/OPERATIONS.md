@@ -118,7 +118,9 @@ In Atividades, enable desktop notifications to receive a local alert when a task
 
 Before approving a plan or correction, compare `task.inspect.budget.projection` with the current limits and recorded usage. Check the minimum and conditional stage sequences, provider reservations, cumulative attempts and remediation rounds separately. A mixed correction can require several calls in one round. A repeated stage may be mandatory in one position and conditional in another.
 
-Treat missing token samples as unknown. Compare `tokens.observedHigh` with the remaining allowance and inspect `tokens.unknownStages` and `tokens.uncertain`. Even a complete sample range can underestimate retries or a later correction. Check the actual `stopReason` before recovery. If a limit needs adjustment, review the current budget digest and authorize the specific change with a note through `task.budget`. Resume separately when required. A projection never raises a quota.
+Treat missing token samples as unknown. Inspect `tokens.unknownStages` and `tokens.uncertain`. For a finite token limit, compare `tokens.observedHigh` with the remaining allowance. For `limits.tokens: "unlimited"`, read the token projection as a usage estimate. Even a complete sample range can underestimate retries or a later correction.
+
+Check the actual `stopReason` before recovery. An unlimited activity can still stop for attempts, provider calls, remediation rounds, time, the daily stage limit or subscription availability. Omit `tokens` when requesting a failed plan retry for an already unlimited activity. If a limit needs adjustment, review the current budget digest and authorize the specific change with a note through `task.budget`. Resume separately when required. A projection never raises a quota.
 
 When automatic conduct pauses, inspect the current stage, pending decision, `automaticHold` and activity events before resuming.
 
@@ -126,6 +128,14 @@ When automatic conduct pauses, inspect the current stage, pending decision, `aut
 2. For mixed findings, verify complete causal clusters and the owner of each repair path. Implementation, OpenAPI and other documentation can run in separate groups in one round. Automatic conduct requires eligible required findings wholly inside the approved scope.
 3. If scope needs a decision, inspect `findings.scope-preview` and review the selected IDs, routes and added paths. Confirm only that exact selection with `findings.scope-approve`, its displayed digest and a decision note. Refresh a stale preview before deciding.
 4. Inspect the activity again. Only a `finding_scope` hold with the matching preview digest and recorded message clears through this approval. Investigate unrelated holds and older holds without matching evidence separately. Preserve rejected decisions and resolve outstanding authorization or recovery requirements through their normal commands. Delivery still stops for human review.
+
+### Recover a documentation scope hold
+
+Inspect the retained `documentation-check` result, current baseline, plan approval and pending decisions. Use `task.scope-preview` to compare the current plan with the proposed additions and scheduled checks. In administrative MCP, use `factory_decision` with `scope-preview`, then request `scope-amend` with the displayed digest. Review the full change in the desktop dialog or trusted mobile form and record a reason. If the response is lost, check the activity and its `documentation_scope_amended` event before requesting another decision.
+
+An eligible automatic feature can use a guide selection approved with its initial plan for one extension. Check the selected file identities, original authorization and actor in `task.inspect`. If a guide changed, a path falls outside the selection or the authorization was revoked, review the whole extension manually. To revoke the guide authorization, turn off automatic conduct or proposal delegation through `task.delegation` using the current plan digest. Turning automation back on leaves the earlier authorization revoked.
+
+When an execution preview lists `documentation` as a conditional recipient, review its provider before authorizing execution. If the route, access or availability changes, inspect the hold and restore readiness or obtain a fresh execution confirmation through the applicable recovery flow. A scope amendment grants no additional provider access. Continue through the file proposal checks and stop at human review.
 
 ### Compare equivalent synthetic runs
 

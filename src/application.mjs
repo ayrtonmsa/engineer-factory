@@ -1,4 +1,5 @@
 import { changeRequest, proposeRoutes, changePreview } from './activity-routing.mjs'
+import { fullAutoService } from './full-auto.mjs'
 import {storageSummary} from '../factory/state-backup.mjs'
 import manifest from '../package.json' with {type:'json'}
 import {configureDaily,dailyBudget,exhausted} from './daily-stage-budget.mjs'
@@ -8,7 +9,7 @@ import { localProviderConsent } from './local-provider-consent.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { builtInCustomStages, customActivityFromSkill, validateCustomActivities, validateCustomActivity } from './custom-activities.mjs'
 import { isDeepStrictEqual } from 'node:util'
-import { factoryProvider, factoryRouting, providerPolicy } from './provider-policy.mjs'
+import { factoryProvider, factoryRouting, providerName, providerPolicy } from './provider-policy.mjs'
 import { clearFactoryRouting, previewFactoryRouting, saveFactoryRouting, saveFactoryProvider, probeAvailableProviders, SUBSCRIPTION_PROVIDERS } from './provider-routing.mjs'
 import { openaiCompatibleTarget, readSavedOpenAiCompatible, validateOpenAiCompatibleSettings } from '../factory/pilot.mjs'
 import { appendTestEvidence, bindPendingTestReport, focusedTestPaths, previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
@@ -32,10 +33,10 @@ import { projectReadiness } from './project-readiness.mjs'
 import { ProjectSetup } from './project-setup.mjs'
 import { SplitWorkflows } from './split-workflows.mjs'
 import { analysisSkills } from './feature-analysis.mjs'
-import { findingOwner, internalCorrectionPaths, isTestPath, omittedDocumentationPaths, proposalPaths, remediationTail } from './documentation.mjs'
+import { findingOwner, internalCorrectionPaths, isTestPath, omittedDocumentationPaths, proposalPaths, remediationTail, guideInventory, hasUnusedGuideConsent } from './documentation.mjs'
 import { checkAppliedDiffEscalation } from './stage-routing.mjs'
 import { DeliveryPlanning } from './delivery-planning.mjs'
-import { budgetStop,stageCalls,stageCapacityStop,taskUsage,usageDistribution } from './usage.mjs'
+import { budgetStop,stageCalls,stageCapacityStop,taskUsage,usageDistribution,unlimitedTokens } from './usage.mjs'
 import { canReuseDocumentationAssessment, TaskRecovery, budgetView, correctionCandidates, remediationEstimate, remediationWorkflow, projectForStart } from './task-recovery.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { handoffSummary, reviewReport, recordReviewResponse } from './review-report.mjs'
@@ -71,7 +72,7 @@ import { fields as connectionFields } from './connection-profiles.mjs'
 import { profiles } from './profiles.mjs'
 import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
-import { assert, id, now, digest, git, safePath, textFile, workspaceDigest } from './files.mjs'
+import { assert, id, now, digest, git, safePath, textFile, workspaceDigest, writeJson } from './files.mjs'
 
 export function application({ root, origin, model, providerDialog, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
   const store = new Store(root)
@@ -153,6 +154,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
   }
   const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
+  const fullAuto = fullAutoService({store,workflows,command,routingState})
   // beforeSend is synchronous. Use the SDK-resolved launcher, never a PATH lookup.
   workflows.finalCodexIdentity = () => {
     const file = realpathSync(runtimes.codexCli())
@@ -255,6 +257,32 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
   const splits = new SplitWorkflows(store, workflows, projects)
   const projectSetup = new ProjectSetup(store, projects, workflows)
   const recovery = new TaskRecovery(store, workflows)
+  const checkingDocumentation = new Map()
+  workflows.verifyGuideProposal = (task,proposal) => recovery.verifyGuideAuthority(task,null,proposal)
+  workflows.conductDocumentation = task => {
+    if (checkingDocumentation.has(task.id) || hasActiveRecoveryOperation(task)) return
+    const controller = new AbortController()
+    checkingDocumentation.set(task.id,controller)
+    void (async () => {
+      const preview = recovery.amendmentPreview(task.id)
+      const {provider} = recovery.verifyGuideAuthority(task,preview)
+      assertCheckouts(new Set([task.id,...task.dependencies]))
+      const [available] = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,
+        signal:controller.signal,required:[provider]})
+      controller.signal.throwIfAborted()
+      if (workflows.closing || available?.status !== 'ready' || hasActiveRecoveryOperation(task) ||
+          digest(store.get('tasks',task.id)) !== preview.operatorDigest) return
+      assertCheckouts(new Set([task.id,...task.dependencies]))
+      recovery.amendDocumentation({taskId:task.id,digest:preview.digest,
+        note:'Applied the single documentation extension authorized with the approved plan.'},'delegated_documentation')
+    })().catch(() => {
+      // Keep the original scope hold. A failed verification grants no authority to retry.
+      if (!controller.signal.aborted && !workflows.closing) {
+        const current = store.get('tasks',task.id)
+        if (digest(current) === digest(task)) store.event(current,'documentation_scope_held',{planDigest:task.plan.digest})
+      }
+    }).finally(() => checkingDocumentation.delete(task.id))
+  }
   const scope = new ScopeDecisions(store, workflows, recovery)
   const gitDelivery = new GitDelivery(store, projects, workflows, local)
   const deliveryPlanning = new DeliveryPlanning(store, workflows, model, gitDelivery)
@@ -1062,6 +1090,16 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
     // A pending assessment is independent of any future delegated correction.
     if (approved && has('documentation-check')) specialistsAfter(through('documentation-check'),assessmentOtherPaths.length > 0)
+    if (has('documentation-check') && !has('documentation') &&
+        (approved ? hasUnusedGuideConsent(task)
+          : !plan && has('plan') && (task.requestedConduct === 'automatic' || task.autoConduct)) &&
+        fits([...through('documentation-check'),'documentation']) &&
+        SUBSCRIPTION_PROVIDERS.includes(stageProvider(task.project,'documentation',task)) &&
+        guideInventory(task,store.get('snapshots',task.snapshotId)).length) {
+      include('documentation','documentation-check')
+      // Only the initial offer can be omitted before the operator chooses any guides.
+      checks.optionalGuide = !plan
+    }
     function reconcile(calls,short,paths) {
       const tail = remediationTail({...remediationWorkflow(reviewTask),documentationOnlyRemediation:short})
       const prefix = [...calls]
@@ -1166,7 +1204,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     const route = task.target === 'workspace' && task.plan?.approval && check >= 0
       ? remaining.filter((stage,index)=>index <= check || !['openapi','documentation'].includes(stage))
       : remaining
-    const {extra,includeLintRepair,includeTriage,verifyAfterApplication} = conditionalStartStages(task,route,forecast)
+    const {extra,includeLintRepair,includeTriage,verifyAfterApplication,optionalGuide} = conditionalStartStages(task,route,forecast)
     const stages = route.map(stage=>preview.find(item=>item.stage===stage))
     for (const [stage,trigger] of extra) {
       const row = preview.find(item=>item.stage===stage)
@@ -1186,30 +1224,96 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       }
       stages.splice(review,0,...conditional)
     }
-    // Shadow routing can send the same context as active routing without an escalation.
-    const decisionsRouting = workflows.requiresDecisionsRouting(task,stages,decisionStatus)
-    const pending = task.pendingTriage ? 'test-triage' : work?.stage
-    const next = pending && stages.find(item=>item.stage === pending)
-    return {stages,...(scheduledModel && {scheduledModel}),...(decisionsRouting && {decisionsRouting:true}),
-      ...(verifyAfterApplication && {verifyAfterApplication:true}),
-      ...(next && {reconfirmation:{stage:next.stage,provider:next.provider,
-        reason:task.pendingTriage ? 'pending_test_failure' : work?.attemptReportId
-          ? 'test_result_replaced' : 'execution_recipient_changed',
-        ...(work?.attemptReportId && {attemptReportId:work.attemptReportId})}})}
+    if (task.fullAuto) {
+      // The plan can introduce specialists and repair owners after the initial protected start.
+      for (const stage of ['remediate','openapi','documentation']) {
+        if (!stages.some(item => item.stage === stage)) {
+          stages.push({...preview.find(item => item.stage === stage),conditional:true,trigger:'full_auto'})
+        }
+      }
+    }
+    function routeModels(stages) {
+      // Shadow routing can send the same context as active routing without an escalation.
+      const decisionsRouting = workflows.requiresDecisionsRouting(task,stages,decisionStatus)
+      const pending = task.pendingTriage ? 'test-triage' : work?.stage
+      const next = pending && stages.find(item=>item.stage === pending)
+      return {stages,...(scheduledModel && {scheduledModel}),...(decisionsRouting && {decisionsRouting:true}),
+        ...(verifyAfterApplication && {verifyAfterApplication:true}),
+        ...(next && {reconfirmation:{stage:next.stage,provider:next.provider,
+          reason:task.pendingTriage ? 'pending_test_failure' : work?.attemptReportId
+            ? 'test_result_replaced' : 'execution_recipient_changed',
+          ...(work?.attemptReportId && {attemptReportId:work.attemptReportId})}})}
+    }
+    const models = routeModels(stages)
+    if (optionalGuide && !task.fullAuto) models.withoutGuide = routeModels(stages.filter(item=>item.stage !== 'documentation'))
+    return models
   }
   const selectedDailyBudget = record => record.limit === null ? null : record
   const dailyUnchanged = selection => digest(selectedDailyBudget(dailyBudget(store))) === digest(selection.dailyStageCalls ?? null)
   function assertStartPolicy(task,selection) {
     assert(dailyUnchanged(selection), 'Daily budget changed. Review again.')
-    const {stages,scheduledModel,decisionsRouting,verifyAfterApplication,reconfirmation} = startModels(task)
+    const models = startModels(task)
+    const {stages,scheduledModel,decisionsRouting,verifyAfterApplication,reconfirmation} =
+      models.withoutGuide && !selection.stages.some(item=>item.stage === 'documentation') ? models.withoutGuide : models
     assert(digest([stages,scheduledModel,decisionsRouting,verifyAfterApplication,reconfirmation]) ===
       digest([selection.stages,selection.scheduledModel,selection.decisionsRouting,selection.verifyAfterApplication,selection.reconfirmation]),
       'Execution settings changed. Review the current preview.')
   }
+  const mobileEpoch = id()
+  const mobileSessions = new Map()
+  function mobilePreview({client,selected}) {
+    assert(typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client), 'Invalid administrative connection.')
+    const file = name => safePath(root,join('clients',client,name))
+    const grant = JSON.parse(textFile(file('grant.json')))
+    const shared = JSON.parse(textFile(file('projects.json')))
+    assert(grant?.active === true && grant.name === client && Array.isArray(shared) &&
+      shared.every(value=>typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) &&
+      new Set(shared).size === shared.length, 'Administrative access changed.')
+    const projects = shared.filter(value=>existsSync(store.path('projects',value))).map(value=>{
+      const project = store.get('projects',value)
+      assert(project.id === value, 'Project registration changed.')
+      return {id:value,name:project.name}
+    })
+    const raw = textFile(file('mobile.json'))
+    const record = raw === null ? {version:1,client,revision:null,projects:[]} : JSON.parse(raw)
+    assert(record?.version === 1 && record.client === client &&
+      (raw === null || typeof record.revision === 'string' && /^[a-f0-9-]{36}$/.test(record.revision)) &&
+      Array.isArray(record.projects) && new Set(record.projects).size === record.projects.length &&
+      record.projects.every(value=>typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)),
+      'Invalid mobile trust record.')
+    const eligible = new Set(projects.map(project=>project.id))
+    const trusted = record.projects.filter(value=>eligible.has(value))
+    const selection = selected === undefined ? trusted : selected
+    assert(Array.isArray(selection) && new Set(selection).size === selection.length &&
+      selection.every(value=>eligible.has(value)), 'Select only currently shared projects.')
+    const revision = digest([mobileEpoch,grant,shared,projects,record])
+    const packet = {client,projects,trusted,selected:selection,revision}
+    return {...packet,digest:digest(packet)}
+  }
+  function verifyMobile(name,input,mobile) {
+    if (!mobile) return
+    const {client,projectId,revision,session} = mobile
+    const preview = mobilePreview({client})
+    const temporary = session && mobileSessions.get(session)
+    assert(preview.revision === revision && preview.projects.some(project=>project.id === projectId) &&
+      (session ? temporary?.client === client && temporary.projectId === projectId &&
+        temporary.revision === revision && temporary.until > Date.now() : preview.trusted.includes(projectId)),
+      'Mobile authorization changed. Review a fresh form.')
+    assert((!input.assistantClient || input.assistantClient === client) &&
+      (!input.projectId || input.projectId === projectId), 'Mobile connection or project changed.')
+    const taskId = name === 'proposal.decide' ? store.get('proposals',input.id).taskId :
+      name === 'task.create' || name === 'source.import' || name === 'git.prepare-imported-pr' ? null :
+      input.operatorTaskId || input.taskId || input.id
+    if (taskId) {
+      const task = store.get('tasks',taskId)
+      assert(task.projectId === projectId && (!task.subscriptionGrantDigest ||
+        task.subscriptionGrantDigest === digest([client,projectId])), 'Use the originating administrative connection.')
+    }
+  }
   function assistantAccess(name,input) {
     if (!input || !Object.hasOwn(input,'assistantClient')) return undefined
     const {assistantClient:client,projectId} = input
-    const continuing = ['task.approve-plan','findings.select'].includes(name) ||
+    const continuing = ['task.approve-plan','findings.select','task.scope-preview','task.scope-amend'].includes(name) ||
       (name === 'proposal.decide' && input.decision === 'approve')
     const planning = name==='git.suggest' && Boolean(input.operatorDigest)
     const taskId = continuing || planning ? input.operatorTaskId : input.id
@@ -1255,7 +1359,40 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
     return storageRead
   }
-  async function command(name, input = {}, policyDigest, requestSignal, authorizeStart) {
+  async function command(name, input = {}, policyDigest, requestSignal, authorizeStart, fullAutoVerifier) {
+    if (name === 'factory.mobile-preview' || name === 'factory.mobile-apply' || name === 'factory.mobile-session') {
+      const session = name === 'factory.mobile-session'
+      const apply = name === 'factory.mobile-apply'
+      const keys = session ? ['client','projectId','revision','confirm'] :
+        apply ? ['client','selected','digest','confirm'] : ['client','selected']
+      assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).every(key=>keys.includes(key)),
+        'Invalid mobile trust selection.')
+      const preview = mobilePreview(input)
+      if (!session && !apply) return preview
+      assert(input.confirm === true, 'Confirm mobile access locally.')
+      if (session) {
+        assert(input.revision === preview.revision && preview.projects.some(project=>project.id === input.projectId),
+          'Review the current connection and project.')
+        const key = id(), until = Date.now()+8*3600000
+        for (const [token,item] of mobileSessions) if (item.until <= Date.now()) mobileSessions.delete(token)
+        assert(mobileSessions.size < 256, 'Too many active mobile sessions.')
+        mobileSessions.set(key,{client:input.client,projectId:input.projectId,revision:preview.revision,until})
+        return {session:key,until}
+      }
+      assert(Array.isArray(input.selected) && input.digest === preview.digest, 'Review the current mobile trust selection.')
+      writeJson(safePath(root,join('clients',input.client,'mobile.json')),
+        {version:1,client:input.client,revision:id(),projects:preview.selected})
+      for (const [token,item] of mobileSessions) if (item.client === input.client) mobileSessions.delete(token)
+      return mobilePreview({client:input.client})
+    }
+    const mobile = input?.mobileDecision
+    if (Object.hasOwn(input ?? {},'mobileDecision')) {
+      assert(mobile && typeof mobile === 'object' && !Array.isArray(mobile), 'Invalid mobile authorization.')
+      input = {...input}
+      delete input.mobileDecision
+      verifyMobile(name,input,mobile)
+    }
+    if (name.startsWith('full-auto.')) return fullAuto(name,input)
     if (name === 'task.local-revoke' || name === 'task.local-start') {
       const starting = name === 'task.local-start'
       const keys = starting ? ['id','projectId','startDigest'] : ['id','projectId']
@@ -1286,6 +1423,11 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       return {version:manifest.version,administrativeRevision:1,activityRouting:true}
     }
     const access = assistantAccess(name,input)
+    if (fullAutoVerifier) {
+      assert(name === 'task.start' && access && typeof fullAutoVerifier === 'function','Invalid Full Auto start.')
+      const verifyAccess = access.verify
+      access.verify = task => { verifyAccess(task); fullAutoVerifier(task) }
+    }
     let recoveryStart
     if (['task.answer','task.resume-output'].includes(name) && Object.hasOwn(input,'recoveryDigest')) {
       assert(input.operatorDigest && input.operatorTaskId === input.id && input.projectId && input.recoveryDigest,
@@ -1331,13 +1473,15 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         }
       }
     }
+    if (mobile) verifyMobile(name,input,mobile)
     if (Object.hasOwn(input,'operatorDigest')) {
       if(name==='git.suggest')assert(input.taskId && input.taskId===input.operatorTaskId && !input.id,'Confirm the reviewed activity.')
-      const recoveryDecision = ['task.revise-plan','task.evidence','task.budget','task.resume-output'].includes(name) ||
+      const scopeDecision = ['task.scope-preview','task.scope-amend'].includes(name)
+      const recoveryDecision = scopeDecision || ['task.revise-plan','task.evidence','task.budget','task.resume-output'].includes(name) ||
         (name === 'findings.select' && (access?.continuing || !access && input.operatorTaskId && input.operatorDigest))
       assert(recoveryDecision || ['git.suggest','task.stop','task.approve-plan','proposal.decide','task.answer','split.approve','split.advance'].includes(name), 'Unsupported operator decision.')
       if (recoveryDecision || name === 'task.answer') {
-        const key = ['task.revise-plan','task.budget','findings.select'].includes(name) ? input.taskId : input.id
+        const key = ['task.revise-plan','task.budget','findings.select','task.scope-preview','task.scope-amend'].includes(name) ? input.taskId : input.id
         assert(key && key === input.operatorTaskId && (!Object.hasOwn(input,'id') || input.id === key) &&
           (!Object.hasOwn(input,'taskId') || input.taskId === key), 'Conflicting activity identifiers.')
         affectedTask = key
@@ -1367,7 +1511,16 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         assert(current.subscriptionStartDigest && current.subscriptionGrantDigest === access.grantDigest &&
           current.subscriptionPolicyDigest === workflows.subscriptionPolicy(current),
           'Confirm the execution with the originating administrative connection.')
-        workflows.verifyProtectedExecution(current)
+        workflows.verifyProtectedExecution(current,mobile ? access : undefined)
+      }
+      if (scopeDecision) {
+        assert(!policyDigest && !current.feedbackProtocol && !current.plan?.feedback && !current.questions?.length &&
+          !current.questionCheckpoints?.some(item => item.status === 'open') && !current.pendingOutput &&
+          !current.currentResearch && !current.automaticHold && dependenciesReady(current) &&
+          !current.proposalIds.some(id => ['pending','deferred','rejected','applying','recovery_required'].includes(store.get('proposals',id).status)),
+          'Resolve outstanding decisions before the scope amendment.')
+        if (name === 'task.scope-amend') assert(input.confirm === true && typeof input.note === 'string' && input.note.trim(),
+          'Confirm the displayed documentation scope and record a reason.')
       }
       if (name !== 'task.stop') {
         if(name.startsWith('split.'))workflows.assertRuntime(current)
@@ -1399,6 +1552,12 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     if (affectedTask && !isReadCommand) {
       const task = typeof affectedTask === 'string' && /^[a-zA-Z0-9_-]+$/.test(affectedTask) &&
         existsSync(store.path('tasks', affectedTask)) ? store.get('tasks', affectedTask) : null
+      if (task?.fullAuto && !['ready_for_manual_review','completed'].includes(task.status)) {
+        const allowed = ['task.stop','task.validation-check','task.start-preview','task.organize'].includes(name) ||
+          (name === 'task.start' && fullAutoVerifier) ||
+          (name === 'proposal.decide' && ['reject','defer'].includes(input.decision))
+        assert(allowed,'Full Auto is limited to its confirmed policy. Stop it and create a continuation for other decisions.')
+      }
       if (mergeValidation.active.size && name !== 'task.stop') {
         assert(![...mergeValidation.active.values()].some(run => run.cwd === task?.cwd), 'Merge validation is active for this workspace.')
       }
@@ -1457,7 +1616,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       case 'artifact.path-preview': return scope.artifactPreview(input)
       case 'artifact.path-approve': return scope.approveArtifact(input)
       case 'task.scope-preview': return recovery.amendmentPreview(input.taskId)
-      case 'task.scope-amend': return recovery.amendDocumentation(input)
+      case 'task.scope-amend': return recovery.amendDocumentation(input,access ? 'mcp_operator' : 'local_operator')
       case 'task.lint-report': {
         const task=store.get('tasks',input.taskId)
         const baseline=input.baseline || task.baseline
@@ -1514,9 +1673,13 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           const unavailable = history.unavailable(row)
           const view = dashboard.activity(row, journal.last?.id, unavailable, () => {
             const task = store.get('tasks', row.id)
-            const {warningMilestone} = taskUsage(task, journal.usage)
+            const {warningMilestone,stages} = taskUsage(task, journal.usage)
+            const lastProvider = stages.findLast(({provider}) => {
+              if (typeof provider !== 'string') return false
+              try { return providerName(provider) === provider } catch { return false }
+            })?.provider
             const handoff = handoffFor(task, unavailable, dashboardWorkspaceDigest)
-            return {...dashboardTask(task), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task), usage:{warningMilestone}}
+            return {...dashboardTask(task), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task), usage:{warningMilestone,...(lastProvider && {lastProvider})}}
           }, () => dashboardBaselines.get(row.cwd)?.expires)
           return {...view, timing:activityTiming(view, journal.timing)}
         }) : store.list('tasks').map(task => ({
@@ -2131,6 +2294,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         const availability = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal:requestSignal,required})
         requestSignal?.throwIfAborted()
         const {task,stages} = inspect()
+        if (mobile) verifyMobile(name,input,mobile)
         assert(digest(before)===digest({task,stages}),'Activity changed during availability checks.')
         const events = store.stageUsageEvents(task.id)
         const candidates = availability.map(item=>item.status==='ready' && budgetStop(task,events,item.provider)
@@ -2187,32 +2351,39 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         assert(!instructions.changed && workspaceDigest(task.cwd) === task.baseline, 'Review input changed. Create a new draft.')
         access?.verify(task)
         if (access || recoveryAction) workflows.assertReservationHistory(task.id)
-        const models = startModels(task)
+        const {withoutGuide,...models} = startModels(task)
         assert(!models.validationChanged,
           'Workspace validation changed. Restore the activity recipe and installation or run compatible isolated tests before resuming.')
-        const {stages} = models
-        assert(isSubscriptionRoute(stages),
+        assert(isSubscriptionRoute(models.stages),
           'Desktop activities require subscription providers.')
         const daily=dailyBudget(store)
         const selectedBudget = selectedDailyBudget(daily) ? {dailyStageCalls:daily} : {}
-        const selection = {id:task.id,projectId:task.projectId,goal:task.goal,repository:task.cwd,revision:task.baseSha,
+        const selectionFor = route => ({id:task.id,projectId:task.projectId,goal:task.goal,repository:task.cwd,revision:task.baseSha,
           ...selectedBudget, ...(task.retryIncomplete && {retryIncomplete:true}), ...(recoveryAction && {recoveryAction}), ...(access && {assistantGrant:access.grantDigest}),
-          baseline:task.baseline,instructionDigest:instructions.digest,...models,
+          baseline:task.baseline,instructionDigest:instructions.digest,...route,
           ...(!legacyReview && {profile:task.profile,status:task.status,sourceLinks:task.source?.items?.map(item=>item.url),
             comparisonBase:task.reviewProvenance?.baseSha,reviewHead:task.reviewProvenance?.headSha,branch:task.branch,attempts:task.attempts,
-            lintBeforeReview:Boolean(task.lintBeforeReview),testBeforeReview:Boolean(task.testBeforeReview),limits:task.limits,stateDigest:digest(task),conduct:task.requestedConduct||'manual',delegation:{automatic:!!task.autoConduct,assisted:!!task.assistedConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes}})}
+            lintBeforeReview:Boolean(task.lintBeforeReview),testBeforeReview:Boolean(task.testBeforeReview),limits:task.limits,stateDigest:digest(task),conduct:task.requestedConduct||'manual',delegation:{automatic:!!task.autoConduct,assisted:!!task.assistedConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes}})})
         const key = legacyReview ? 'reviewDigest' : 'startDigest'
-        const expected = digest(selection)
+        const withDigest = selection => ({selection,digest:digest(selection)})
+        const full = withDigest(selectionFor(models))
+        const reduced = withoutGuide && withDigest(selectionFor(withoutGuide))
+        const changed = 'Review selection changed. Confirm the updated preview.'
         if (name === 'task.start') {
-          assert(input[key] === expected, 'Review selection changed. Confirm the updated preview.')
+          assert(input[key] === full.digest || (reduced && input[key] === reduced.digest), changed)
           if (!authorizeStart) consent?.assertIdle(task.id)
         }
         requestSignal?.throwIfAborted()
         const unavailable = name === 'task.start-preview' && !legacyReview && !recoveryAction && task.profile === 'feature'
           ? consent?.watchPreview(task) : undefined
-        const providers = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal:requestSignal,required:stages.map(item=>item.provider)})
+        const providers = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal:requestSignal,required:models.stages.map(item=>item.provider)})
         requestSignal?.throwIfAborted()
-        const blocked = stages.filter(item=>!providers.some(entry=>entry.provider===item.provider && entry.status==='ready'))
+        const ready = item => providers.some(entry=>entry.provider===item.provider && entry.status==='ready')
+        const omitGuide = reduced && !ready(models.stages.find(item=>item.stage === 'documentation'))
+        const {selection,digest:expected} = omitGuide ? reduced : full
+        if (name === 'task.start') assert(input[key] === expected, changed)
+        const {stages} = selection
+        const blocked = stages.filter(item=>!ready(item))
           .map(({stage,provider})=>{
             const {reason,resetsAt}=providers.find(entry=>entry.provider===provider) || {}
             return {stage,provider,reason,...(resetsAt && {resetsAt})}
@@ -2220,6 +2391,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         const primary = stages.find(item=>!item.conditional) ?? stages[0]
         if (access || recoveryAction) workflows.assertReservationHistory(task.id)
         access?.verify(task)
+        if (mobile) verifyMobile(name,input,mobile)
         const conditionalBlocks = conditionalBudgetBlocks(task,stages)
         if(exhausted(daily))blocked.push({stage:primary.stage,provider:primary.provider,reason:'daily_stage_calls'})
         if (!legacyReview && name === 'task.start-preview') {
@@ -2248,9 +2420,13 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         assert(digest(current) === digest(task) && workspaceDigest(task.cwd) === task.baseline &&
           !workflows.instructionStatus(current).changed, 'Review input changed. Create a new draft.')
         requestSignal?.throwIfAborted()
-        const protectedStart = !legacyReview && input.reviewDelegation === true && !models.decisionsRouting
+        const protectedStart = !legacyReview && input.reviewDelegation === true && !selection.decisionsRouting
         assert(!access || protectedStart, 'Review the administrative execution recipients again.')
         const subscriptionStart = protectedStart ? verifiedSubscriptionStart(current,selection,expected,access) : undefined
+        if (current.fullAuto) {
+          assert(fullAutoVerifier && subscriptionStart && current.status === 'draft','Full Auto requires its original protected start.')
+          subscriptionStart.fullAuto = true
+        }
         if (!protectedStart) assertStartPolicy(current,selection)
         if (!legacyReview && !authorizeStart) {
           assert(!current.currentResearch && !hasActiveRecoveryOperation(current), 'Wait for the current activity operation.')
@@ -2262,7 +2438,14 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         return workflows.enqueue(task.id,false,consent?.ordinaryStart,subscriptionStart)
       }
       case 'task.stop': {
-        const stopped = mergeValidation.active.has(input.id) ? mergeValidation.stop(input.id) : workflows.stop(input.id)
+        const documentation = checkingDocumentation.get(input.id)
+        documentation?.abort()
+        const held = documentation && store.get('tasks',input.id)
+        let stopped
+        if (mergeValidation.active.has(input.id)) stopped = mergeValidation.stop(input.id)
+        else if (held?.status === 'revision_required' && !workflows.active.has(input.id) &&
+            !workspaceDependencies.approvals.has(input.id)) stopped = held
+        else stopped = workflows.stop(input.id)
         consent?.revoke(input.id)
         return stopped
       }
@@ -2317,10 +2500,12 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           }
           if (current && task.profile === 'feature' && task.status === 'failed' && task.stage === 'plan' && !task.plan) {
             // Check the smallest viable budget without approving or changing any limit.
-            const tokens = Math.max(task.limits.tokens,taskUsage(task,events).budgetTokens + 1)
+            const unlimited = unlimitedTokens(task.limits.tokens)
+            const tokens = unlimited ? undefined : Math.max(task.limits.tokens,taskUsage(task,events).budgetTokens + 1)
             try {
               const preview = recovery.planRetryPreview({taskId:task.id,projectId:task.projectId,tokens})
-              recoveryState.planRetryMinimumTokens = preview.limits.tokens
+              if (unlimited) recoveryState.planRetryUnlimited = true
+              else recoveryState.planRetryMinimumTokens = preview.limits.tokens
             } catch { recoveryState.planRetryMinimumTokens = null }
           }
         }
@@ -2353,7 +2538,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
         (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
           ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, testBeforeReview: input.testBeforeReview, useRecommended: input.useRecommended }
-          : undefined,policyDigest,input.conduct,input.contractDecision)
+          : undefined,policyDigest,input.conduct,input.contractDecision,input.guideSelection,access ? 'mcp_operator' : 'local_operator')
       case 'task.answer': return workflows.answer(input.id, input.text, recoveryStart)
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
       case 'task.integrate': return workflows.integrate(input.id, input.note)
@@ -2487,7 +2672,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
   }
   for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
-  return { store, projects, workflows, connectors, command, publisher:repository=>local.publisher(repository),
-    isIdle: () => connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
-    close: () => { consent?.close(); updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+  return { store, projects, workflows, connectors, command, verifyMobile, publisher:repository=>local.publisher(repository),
+    isIdle: () => checkingDocumentation.size === 0 && connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
+    close: () => { for (const controller of checkingDocumentation.values()) controller.abort(); consent?.close(); updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
 }

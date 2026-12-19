@@ -50,6 +50,98 @@ for(const provider of ['gemini','claude']) test(provider+' dispatches through it
   }
 })
 
+test('Gemini Quality subtracts setup and shutdown time while preserving the stage watchdog',async t=>{
+  const {model,root,record}=makeSut(t,'gemini')
+  let now=1000
+  t.mock.method(performance,'now',()=>now)
+  const schedule=globalThis.setTimeout
+  const delays=[]
+  t.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{
+    delays.push(delay)
+    return schedule(callback,delay,...args)
+  })
+  const run=options=>model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt',...options})
+  const calls=()=>readFileSync(record,'utf8').trim().split('\n').map(row=>JSON.parse(row)).filter(args=>args.includes('--print-timeout'))
+  for(const [remaining,expected] of [[2700000,'2670s'],[300000,'270s'],[25000,'22s'],[10999,'9s'],[10000,'9s'],[2000,'1s']]) {
+    delays.length=0
+    await run({qualityDeadline:now+remaining+750,beforeDispatch:()=>{now+=750}})
+    const args=calls().at(-1)
+    assert.equal(args[args.indexOf('--print-timeout')+1],expected)
+    assert.equal(JSON.parse(args[args.indexOf('--settings')+1]).useG1Credits,false)
+    assert.ok(delays.includes(remaining))
+  }
+  delays.length=0
+  await run({})
+  const args=calls().at(-1)
+  assert.equal(args[args.indexOf('--print-timeout')+1],'8m')
+  assert.ok(delays.includes(510000))
+  const count=calls().length
+  for(const qualityDeadline of [null,NaN,Infinity,'30000',now-1,now+1999]) {
+    await assert.rejects(run({qualityDeadline}),/Invalid Gemini Quality deadline|Insufficient time remaining/)
+  }
+  await assert.rejects(run({qualityDeadline:now+2000,beforeDispatch:()=>{now++}}),/Insufficient time remaining/)
+  const controller=new AbortController()
+  await assert.rejects(run({qualityDeadline:now+60000,signal:controller.signal,beforeDispatch:()=>controller.abort()}),{name:'AbortError'})
+  assert.equal(calls().length,count)
+  assert.equal(existsSync(join(root,'gemini-stream.json')),false)
+})
+
+test('Gemini Quality rejects late completion, watchdog termination and cancellation after output',async t=>{
+  const {model,root}=makeSut(t,'gemini')
+  let now=1000
+  t.mock.method(performance,'now',()=>now)
+  const schedule=globalThis.setTimeout
+  let expire
+  t.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{
+    if(delay===12345)expire=callback
+    return schedule(callback,delay,...args)
+  })
+  const result={status:'SUCCESS',structured_output:{message:'Synthetic answer',tasks:[]}}
+  for(const mode of ['late','watchdog','cancel']) {
+    const controller=new AbortController()
+    const qualityDeadline=now+12345
+    expire=undefined
+    let observed=false
+    writeFileSync(join(root,'gemini-stream.json'),JSON.stringify({result,activity:true,delayMs:mode==='late'?0:1500}))
+    const run=model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt',qualityDeadline,signal:controller.signal,onEvent:event=>{
+      if(event.type!=='activity')return
+      observed=true
+      if(mode==='cancel')controller.abort()
+      else if(mode==='watchdog')expire()
+      else now=qualityDeadline+1
+    }})
+    await assert.rejects(run,mode==='cancel'?{name:'AbortError'}:mode==='late'?/Gemini Quality deadline exceeded/:/gemini CLI failed/)
+    assert.equal(observed,true)
+    assert.equal(typeof expire,'function')
+  }
+})
+
+test('Gemini Quality distinguishes empty output, syntax, status and exit failures',async t=>{
+  const {model,root}=makeSut(t,'gemini')
+  const {InvalidReviewJson}=await import('../src/review-output.mjs')
+  const events=[]
+  const run=(result,code=0,qualityDeadline=performance.now()+60000)=>{
+    writeFileSync(join(root,'gemini-stream.json'),JSON.stringify({result,code}))
+    return model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt',qualityDeadline,onEvent:event=>events.push(event)})
+  }
+  const usage={input_tokens:10,cache_read_tokens:4,output_tokens:2}
+  const success={status:'SUCCESS',model:'synthetic',usage,detail:'SYNTHETIC_PRIVATE_MARKER'}
+  for(const fields of [{},{response:null},{response:''},{structured_output:null,response:' \n\t '},{structured_output:null}]) {
+    events.length=0
+    await assert.rejects(run({...success,...fields}),{code:'GEMINI_NO_OUTPUT',message:'GEMINI_NO_OUTPUT: Gemini returned no Quality output.'})
+    assert.deepEqual(events.filter(event=>event.type==='usage').map(event=>event.usage.input_tokens),[14])
+    assert.doesNotMatch(JSON.stringify(events),/SYNTHETIC_PRIVATE_MARKER/)
+  }
+  const answer={message:'Synthetic answer',tasks:[]}
+  assert.deepEqual((await run({...success,structured_output:answer,response:'invalid'})).result,answer)
+  assert.deepEqual((await run({...success,structured_output:null,response:JSON.stringify(answer)})).result,answer)
+  await assert.rejects(run({...success,response:'{} trailing'}),InvalidReviewJson)
+  await assert.rejects(run({...success,status:'ERROR',structured_output:answer}),/Incomplete provider result/)
+  await assert.rejects(run({...success,structured_output:answer},17),{code:17,message:'gemini CLI failed.'})
+  writeFileSync(join(root,'gemini-stream.json'),JSON.stringify({result:{...success,response:''}}))
+  await assert.rejects(model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt'}),InvalidReviewJson)
+})
+
 test('Gemini emits and returns usage including separately reported agy cache reads',async t=>{
   const {model,root}=makeSut(t,'gemini')
   writeFileSync(join(root,'gemini-usage.json'),JSON.stringify({

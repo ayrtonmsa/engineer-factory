@@ -1,5 +1,14 @@
 # Engineer Factory changelog
 
+## 0.4.0 · Local candidate
+
+- Add an MCP guide, visual demonstrations and an activity board.
+- Support opt-in Full Auto and unlimited activity token budgets.
+- Bound Gemini by the Quality deadline and distinguish missing output from invalid data.
+- Manage token defaults and Full Auto policies through administrative MCP.
+- Preview documentation amendments on mobile and preauthorize selected guides at plan approval.
+- Allow persistent mobile trust for selected projects on an existing administrative connection.
+
 ## 0.3.2 · Local candidate
 
 - Inherit saved stage routing for grouped PR reviews and expose the selected workers.

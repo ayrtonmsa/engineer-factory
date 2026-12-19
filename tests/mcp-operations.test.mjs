@@ -6,9 +6,10 @@ import {PassThrough} from 'node:stream'
 import {makeSut,paused} from './parity-fixture.mjs'
 import {snapshot} from '../src/projects.mjs'
 import {createClient} from '../factory/client-setup.mjs'
-import {git,writeJson} from '../src/files.mjs'
+import {digest,git,writeJson} from '../src/files.mjs'
 import {dispatch} from '../factory/assistant-actions.mjs'
-import {Closed,confirmDialog,withDialogContext} from '../factory/local-dialog.mjs'
+import {Closed,commandError,confirmDialog,withDialogContext} from '../factory/local-dialog.mjs'
+import {formTimeout,mobileDecisions,mobilePrompt} from '../factory/mobile-decisions.mjs'
 
 function fixture(t,results=[]){
   const sut=makeSut(t,results,async()=>({status:'ready'}))
@@ -18,6 +19,419 @@ function fixture(t,results=[]){
   const call=(name,args={})=>dispatch(ctx,'factory_'+name,{projectId,...args})
   return {...sut,call,ctx,ui,projectId}
 }
+
+function defaultsFixture(t){
+  const sut=fixture(t)
+  sut.ctx.client='engineer-factory-0123456789abcdef'
+  const send=sut.ctx.command
+  const requests=[]
+  sut.ctx.command=async(name,input)=>{
+    requests.push({name,input:structuredClone(input)})
+    return send(name,input)
+  }
+  return {...sut,requests,client:sut.ctx.client}
+}
+
+test('project defaults expose closed tools and reject invalid scopes and operator fields',async t=>{
+  const {call,ctx,client,requests}=defaultsFixture(t)
+  const catalog=await dispatch(ctx,'factory_capabilities',{})
+  for(const tool of ['token_defaults','full_auto_policy']){
+    assert.ok(catalog.tools.includes('factory_'+tool))
+    for(const extra of [{client},{confirm:true},{digest:'a'.repeat(64)},{id:'activity'}])
+      await assert.rejects(call(tool,{operation:'status',...extra}),{code:'invalid_fields'})
+    await assert.rejects(call(tool,{operation:'status',projectId:'other'}),{code:'scope_required'})
+    await assert.rejects(dispatch(ctx,'factory_'+tool,{operation:'status'}),{code:'invalid_fields'})
+  }
+  for(const tokens of [0,999,10000001,1000.5,'1000',null])
+    await assert.rejects(call('token_defaults',{operation:'set',tokens}),{code:'invalid_fields'})
+  await assert.rejects(call('token_defaults',{operation:'set'}),{code:'invalid_fields'})
+  await assert.rejects(call('token_defaults',{operation:'status',tokens:1000}),{code:'invalid_fields'})
+  await assert.rejects(call('token_defaults',{operation:'status',profile:'hotfix'}),{code:'invalid_fields'})
+  for(const paths of [[],['.'],['../file'],['/file'],['src/*'],['src//file'],['.git/config'],['one','one']])
+    await assert.rejects(call('full_auto_policy',{operation:'enable',paths}),{code:'invalid_fields'})
+  await assert.rejects(call('full_auto_policy',{operation:'disable',paths:['one']}),{code:'invalid_fields'})
+  assert.deepEqual(requests.map(row=>row.name),['factory.capabilities'])
+  ctx.sessionVersion='0.0.1'
+  await assert.rejects(call('token_defaults',{operation:'status'}),{code:'incompatible'})
+  delete ctx.client
+  await assert.rejects(call('full_auto_policy',{operation:'status'}),{code:'scope_required'})
+})
+
+test('real settings preserve sibling limits, profile inheritance and existing activities',async t=>{
+  const {app,call,projectId,task,calls,ui,requests}=defaultsFixture(t)
+  await app.command('task.validation-check',{id:task.id})
+  const before=app.store.get('tasks',task.id)
+  const input={projectId,limits:{tokens:3000000,maxAttempts:24}}
+  const preview=await app.command('settings.activity-preview',input)
+  await app.command('settings.activity-apply',{...input,digest:preview.digest,confirm:true})
+  const shown=[]
+  ui.confirm=(_,packet)=>{shown.push(structuredClone(packet.details));return true}
+  const set=(tokens,profile)=>call('token_defaults',{operation:'set',tokens,...(profile && {profile})})
+  const status=profile=>call('token_defaults',{operation:'status',...(profile && {profile})})
+  assert.equal((await status()).tokens,3000000)
+  assert.equal((await status('feature')).tokens,'inherit')
+  await set(1000,'feature')
+  await set(10000000,'code-review')
+  const resolved=profile=>app.command('task.limits-preview',{projectId,profile})
+  assert.equal((await resolved('feature')).limits.tokens,1000)
+  assert.equal((await resolved('code-review')).limits.tokens,10000000)
+  await set('inherit','feature')
+  assert.equal((await status('feature')).current,null)
+  assert.equal((await resolved('feature')).limits.tokens,3000000)
+  const result=await set('inherit')
+  assert.deepEqual(result.limits,{maxAttempts:24})
+  assert.deepEqual((await status()).current,{maxAttempts:24})
+  assert.equal((await resolved('code-review')).limits.tokens,10000000)
+  const last=shown.at(-1)
+  assert.deepEqual(last.current,input.limits)
+  assert.equal(last.digest,result.digest)
+  assert.deepEqual(requests.filter(row=>row.name==='settings.activity-apply').at(-1).input,
+    {projectId,limits:{maxAttempts:24},digest:last.digest,confirm:true})
+  assert.deepEqual(app.store.get('tasks',task.id),before)
+  assert.equal(calls.length,0)
+})
+
+test('common base reports missing support and never opens a confirmation for unsupported previews',async t=>{
+  const {call,ui,requests,ctx}=defaultsFixture(t)
+  const send=ctx.command
+  ctx.command=async(name,input)=>{
+    if(name==="full-auto.status" || (name==="settings.activity-preview" && input.limits?.tokens==="unlimited"))throw Error("Unknown application command.")
+    return send(name,input)
+  }
+  ui.confirm=()=>assert.fail('Unexpected confirmation')
+  assert.equal((await call('token_defaults',{operation:'set',tokens:'unlimited'})).status,'unsupported')
+  assert.equal((await call('full_auto_policy',{operation:'status'})).status,'unsupported')
+  assert.ok(!requests.some(row=>row.name==='settings.activity-apply'))
+  const response=error=>new Response(JSON.stringify({error}),{status:400})
+  assert.equal(await commandError(response('Unknown application command.'),'full-auto.status',{}),'unsupported')
+  assert.equal(await commandError(response('Unknown application command.'),'task.inspect',{}),'changed')
+  const limits={tokens:'unlimited'}
+  assert.equal(await commandError(response('Activity limit outside supported bounds.'),'settings.activity-preview',{limits}),'unsupported')
+  assert.equal(await commandError(response('Confirm the current activity defaults.'),'settings.activity-apply',{limits}),'changed')
+  assert.equal(await commandError(response('private detail'),'full-auto.enable',{}),'changed')
+  assert.equal(await commandError(new Response('invalid',{status:400}),'full-auto.enable',{}),'changed')
+  assert.equal(await commandError(new Response('',{status:503}),'full-auto.enable',{}),'service_unavailable')
+})
+
+test('token defaults reject stale, declined, modified and revoked decisions before application',async t=>{
+  const {app,call,ctx,ui,requests,projectId}=defaultsFixture(t)
+  const set=()=>call('token_defaults',{operation:'set',tokens:5000})
+  ui.confirm=()=>false
+  await assert.rejects(set(),Closed)
+  ui.confirm=()=>({authorize:true})
+  await assert.rejects(set(),{code:'defaults_changed'})
+  ui.confirm=(_,packet)=>{packet.client='other';return true}
+  await assert.rejects(set(),{code:'defaults_changed'})
+  ui.confirm=(_,packet)=>{packet.details.limits.tokens=7000;return true}
+  await assert.rejects(set(),{code:'defaults_changed'})
+  ui.confirm=async()=>{
+    const request={projectId,limits:{maxAttempts:24}}
+    const {digest}=await app.command('settings.activity-preview',request)
+    await app.command('settings.activity-apply',{...request,digest,confirm:true})
+    return true
+  }
+  await assert.rejects(set(),{code:'defaults_changed'})
+  let granted=true
+  ctx.scope=()=>granted?[projectId]:[]
+  ui.confirm=()=>{granted=false;return true}
+  await assert.rejects(set(),{code:'scope_required'})
+  assert.ok(!requests.some(row=>row.name==='settings.activity-apply'))
+})
+
+function uncertainDefaults(error){
+  assert.equal(error.code,'defaults_uncertain')
+  assert.equal(error.message,'Project defaults outcome unknown. Inspect the same project and scope. Never retry automatically.')
+  assert.deepEqual({...error},{code:'defaults_uncertain'})
+  return true
+}
+
+test('synthetic unlimited support never retries a lost or divergent acknowledgment',async t=>{
+  const {ctx,call,ui,projectId}=defaultsFixture(t)
+  const send=ctx.command
+  const writes=[]
+  let receipt='approved'
+  ctx.command=async(name,input)=>{
+    if(input?.limits?.tokens!=='unlimited')return send(name,input)
+    const packet={projectId,profile:undefined,current:null,limits:input.limits,revision:0}
+    if(name==='settings.activity-apply'){
+      writes.push(input)
+      if(receipt==='lost')throw new Error('private transport detail')
+      if(receipt==='divergent')packet.revision++
+    }else assert.equal(name,'settings.activity-preview')
+    return {...packet,digest:digest(packet)}
+  }
+  let shown
+  ui.confirm=(_,packet)=>{shown=packet.details;return true}
+  const set=()=>call('token_defaults',{operation:'set',tokens:'unlimited'})
+  assert.equal((await set()).tokens,'unlimited')
+  assert.deepEqual(writes,[{projectId,limits:{tokens:'unlimited'},digest:shown.digest,confirm:true}])
+  for(receipt of ['lost','divergent']){
+    const before=writes.length
+    await assert.rejects(set(),uncertainDefaults)
+    assert.equal(writes.length,before+1)
+    assert.deepEqual(writes.at(-1),{projectId,limits:{tokens:'unlimited'},digest:shown.digest,confirm:true})
+  }
+})
+
+function policyFixture(t){
+  const sut=defaultsFixture(t)
+  const {ctx,projectId,client}=sut
+  const send=ctx.command
+  const state={current:null,writes:[],preview:input=>({projectId,client,paths:input.paths,branch:'main',sha:'b'.repeat(40),
+    routes:[{stage:'plan',provider:'codex',serviceTier:'fast'}],expiresAt:new Date(Date.now()+3600000).toISOString(),
+    restrictions:{subscriptionOnly:true,paidCredits:false,stopAt:'ready_for_manual_review'},digest:digest(input)})}
+  ctx.command=async(name,input)=>{
+    if(!name.startsWith('full-auto.'))return send(name,input)
+    if(name==='full-auto.status'){
+      assert.deepEqual(input,{projectId})
+      return {status:state.current?'enabled':'disabled',policy:structuredClone(state.current)}
+    }
+    if(name==='full-auto.preview'){
+      assert.deepEqual(input,{projectId,client,paths:input.paths})
+      state.proposed=state.preview(input)
+      return structuredClone(state.proposed)
+    }
+    state.writes.push({name,input})
+    const enable=name==='full-auto.enable'
+    assert.ok(enable || name==='full-auto.disable')
+    assert.deepEqual(input,{projectId,digest:(enable?state.proposed:state.current).digest,...(enable && {confirm:true})})
+    state.current=enable?state.proposed:null
+    const receipt={status:enable?'enabled':'disabled',policy:structuredClone(state.current)}
+    return state.receipt?state.receipt(receipt):receipt
+  }
+  return {...sut,state}
+}
+
+test('Full Auto binds the exact policy to this connection for enable, replacement and disable',async t=>{
+  const {call,ui,state,client,projectId,calls}=policyFixture(t)
+  const forms=[]
+  ui.confirm=(_,packet)=>{forms.push(structuredClone(packet));return true}
+  const policy=(operation,paths)=>call('full_auto_policy',{operation,...(paths && {paths})})
+  assert.equal((await policy('status')).status,'disabled')
+  const enabled=await policy('enable',['src/a.mjs'])
+  assert.equal(enabled.client,client)
+  assert.equal(enabled.digest,forms[0].details.proposed.digest)
+  assert.equal(forms[0].projectId,projectId)
+  assert.deepEqual((await policy('status')).policy,forms[0].details.proposed)
+  await policy('enable',['src/b.mjs'])
+  assert.deepEqual(forms[1].details.current,forms[0].details.proposed)
+  const disabled=await policy('disable')
+  assert.equal(disabled.digest,forms[1].details.proposed.digest)
+  assert.equal(forms[2].details.proposed,null)
+  assert.deepEqual(state.writes.map(row=>row.name),['full-auto.enable','full-auto.enable','full-auto.disable'])
+  assert.equal(calls.length,0)
+})
+
+test('Full Auto rejects divergent write receipts without disclosing or repeating them',async t=>{
+  const {call,state}=policyFixture(t)
+  const paths=['src/a.mjs']
+  state.receipt=receipt=>({...receipt,policy:{...receipt.policy,paths:['private/unapproved.mjs']}})
+  await assert.rejects(call('full_auto_policy',{operation:'enable',paths}),uncertainDefaults)
+  assert.deepEqual(state.writes.map(row=>row.name),['full-auto.enable'])
+  assert.deepEqual(state.current.paths,paths)
+  const enabled=structuredClone(state.current)
+  state.receipt=receipt=>({...receipt,policy:enabled})
+  await assert.rejects(call('full_auto_policy',{operation:'disable'}),uncertainDefaults)
+  assert.deepEqual(state.writes.map(row=>row.name),['full-auto.enable','full-auto.disable'])
+  assert.equal(state.current,null)
+  state.current=enabled
+  state.receipt=receipt=>({...receipt,digest:digest('different receipt')})
+  await assert.rejects(call('full_auto_policy',{operation:'disable'}),uncertainDefaults)
+  assert.deepEqual(state.writes.map(row=>row.name),['full-auto.enable','full-auto.disable','full-auto.disable'])
+  assert.equal(state.current,null)
+})
+
+test('Full Auto rejects another client, expanded paths, expired policies and unsafe routes',async t=>{
+  const {call,state,ui}=policyFixture(t)
+  const original=state.preview
+  const enable=()=>call('full_auto_policy',{operation:'enable',paths:['src/a.mjs']})
+  ui.confirm=()=>assert.fail('Unexpected confirmation')
+  state.current={...original({paths:['private']}),client:'engineer-factory-ffffffffffffffff'}
+  for(const operation of ['status','disable'])await assert.rejects(call('full_auto_policy',{operation}),{code:'defaults_changed'})
+  await assert.rejects(enable(),{code:'defaults_changed'})
+  state.current=null
+  for(const change of [{projectId:'other'},{client:'other'},{paths:['src']},{expiresAt:'2020-01-01T00:00:00.000Z'},{digest:'invalid'}]){
+    state.preview=input=>({...original(input),...change})
+    await assert.rejects(enable(),{code:'defaults_changed'})
+  }
+  for(const change of [{routes:[{stage:'plan',provider:'claude',serviceTier:'fast'}]},
+    {restrictions:{subscriptionOnly:true,paidCredits:true,stopAt:'ready_for_manual_review'}}]){
+    state.preview=input=>({...original(input),...change})
+    assert.equal((await enable()).status,'unsupported')
+  }
+  state.preview=original
+  ui.confirm=()=>{state.current=original({paths:['changed']});return true}
+  await assert.rejects(enable(),{code:'defaults_changed'})
+  assert.equal(state.writes.length,0)
+})
+
+test('trusted forms bind live defaults packets, grant identity, authorization and expiry',async t=>{
+  const {call,ui,projectId,state,requests}=policyFixture(t)
+  let now=0,mode='accept',saved
+  const messages=[]
+  const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async input=>{
+    messages.push(input.message)
+    if(mode==='revoke')mobile.set(projectId,false)
+    if(mode==='expire')now+=formTimeout
+    return {action:mode==='decline'?'decline':'accept',content:{authorize:mode!=='unchecked'}}
+  }},()=>now)
+  mobile.set(projectId,true)
+  ui.confirm=async(label,packet)=>{
+    saved=packet
+    const tool=packet.details.tool
+    assert.ok(mobilePrompt(tool,packet.details))
+    assert.ok(!mobilePrompt(tool,structuredClone(packet.details)))
+    const confirm=envelope=>mobile.confirm(label,envelope,new AbortController().signal,ui.tr,tool)
+    await assert.rejects(confirm({...packet,client:'other'}),Closed)
+    await assert.rejects(confirm({...packet,projectId:'other'}),Closed)
+    return confirm(packet)
+  }
+  const set=()=>call('token_defaults',{operation:'set',tokens:8000})
+  await set()
+  assert.ok(messages[0].includes(saved.details.digest))
+  assert.ok(!mobilePrompt('factory_token_defaults',saved.details))
+  await call('full_auto_policy',{operation:'enable',paths:['src/a.mjs']})
+  assert.ok(messages[1].includes(saved.details.proposed.sha))
+  assert.ok(messages[1].includes(saved.details.proposed.digest))
+  for(mode of ['decline','unchecked','expire','revoke']){
+    if(mode==='expire')await assert.rejects(set(),{name:'TimeoutError'})
+    else await assert.rejects(set(),Closed)
+  }
+  assert.equal(state.writes.length,1)
+  assert.equal(requests.filter(row=>row.name==='settings.activity-apply').length,1)
+})
+
+test('administrative defaults enforce the original expiry immediately before dispatch',async t=>{
+  for(const channel of ['desktop','mobile','mobile trust refresh'])for(const scenario of ['set','enable','replace','disable']){
+    await t.test(channel+' '+scenario,async t=>{
+      const {app,call,ctx,ui,projectId,state}=policyFixture(t)
+      let now=Date.now()
+      t.mock.method(Date,'now',()=>now)
+      const tokens=scenario==='set'
+      const enable=scenario==='enable' || scenario==='replace'
+      const operation=enable?'enable':scenario
+      const paths=['src/a.mjs']
+      const duration=scenario==='replace' || scenario==='disable'?60000:15*60*1000
+      const preview=state.preview
+      if(scenario==='replace'||scenario==='disable')state.current=preview({paths:['src/old.mjs']})
+      if(scenario==='replace')state.preview=input=>({...preview(input),expiresAt:new Date(now+duration).toISOString()})
+      const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),
+        elicitInput:async()=>({action:'accept',content:{authorize:true}})},()=>now)
+      mobile.set(projectId,true)
+      const grant=mobile.guard(projectId)
+      const shared=ctx.scope
+      if(channel!=='desktop')ctx.scope=()=>grant()?shared():[]
+      const send=ctx.command
+      const writes=[]
+      const writeName=tokens?'settings.activity-apply':'full-auto.'+operation
+      const readName=tokens?'settings.activity-preview':'full-auto.status'
+      let accepted,shown,deadline,offset,revalidated,advanced
+      if(channel==='mobile trust refresh')ctx.verifyDefaults=async()=>{await Promise.resolve();now=deadline+offset;advanced=true}
+      ui.confirm=async(label,packet)=>{
+        shown=structuredClone(packet.details)
+        accepted=channel==='desktop' || await mobile.confirm(label,packet,new AbortController().signal,ui.tr,packet.details.tool)
+        return accepted
+      }
+      ctx.command=async(...params)=>{
+        const [name,input]=params
+        if(name===writeName){
+          assert.equal(params.length,2)
+          writes.push({name,input:structuredClone(input),at:now})
+        }
+        const result=await send(...params)
+        if(accepted && name===readName){
+          assert.equal(revalidated,false)
+          revalidated=true
+          if(channel==='mobile trust refresh')assert.ok(ctx.verifyDefaults)
+          else setImmediate(()=>{now=deadline+offset;advanced=true})
+        }
+        return result
+      }
+      const apply=()=>tokens?call('token_defaults',{operation,tokens:8000}):
+        call('full_auto_policy',{operation,...(enable && {paths})})
+      const current=async()=>tokens?(await app.command('settings.activity-preview',{projectId,limits:null})).current:
+        structuredClone(state.current)
+      for(offset of [0,1,-1]){
+        deadline=now+duration
+        if(scenario==='disable')state.current.expiresAt=new Date(deadline).toISOString()
+        const before=await current()
+        accepted=revalidated=advanced=false
+        shown=undefined
+        if(offset<0){
+          const result=await apply()
+          assert.equal(result.status,tokens?'applied':enable?'enabled':'disabled')
+          assert.equal(result.digest,shown.digest)
+          const input={projectId,...(tokens && {limits:{tokens:8000}}),digest:shown.digest,...((tokens || enable) && {confirm:true})}
+          assert.deepEqual(writes,[{name:writeName,input,at:deadline-1}])
+          assert.deepEqual(await current(),tokens?{tokens:8000}:shown.proposed)
+        }else{
+          await assert.rejects(apply(),{code:'defaults_changed'})
+          assert.deepEqual(writes,[])
+          assert.deepEqual(await current(),before)
+        }
+        assert.equal(accepted,true)
+        assert.equal(revalidated,true)
+        assert.equal(advanced,true)
+        assert.equal(now,deadline+offset)
+        assert.equal(grant(),true)
+        assert.deepEqual(ctx.scope(),[projectId])
+      }
+    })
+  }
+})
+
+test('trusted defaults recheck the original mobile grant after confirmation and before writing',async t=>{
+  for(const operation of ['set','enable','disable'])await t.test(operation,async t=>{
+    const {call,ctx,ui,projectId,state,requests}=policyFixture(t)
+    const paths=['src/a.mjs']
+    if(operation==='disable')state.current=state.preview({paths})
+    const tokens=operation==='set'
+    const apply=()=>tokens?call('token_defaults',{operation,tokens:8000}):
+      call('full_auto_policy',{operation,...(operation==='enable' && {paths})})
+    const writes=()=>requests.filter(row=>row.name==='settings.activity-apply').length+state.writes.length
+    const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),
+      elicitInput:async()=>({action:'accept',content:{authorize:true}})})
+    const shared=ctx.scope
+    const send=ctx.command
+    let guard,accepted,revalidated,mode
+    ctx.scope=()=>guard && !guard()?[]:shared()
+    ui.confirm=async(label,packet)=>{
+      guard=mobile.guard(projectId)
+      assert.equal(guard(),true)
+      accepted=await mobile.confirm(label,packet,new AbortController().signal,ui.tr,packet.details.tool)
+      return accepted
+    }
+    ctx.command=async(name,input)=>{
+      const result=await send(name,input)
+      if(accepted && name===(tokens?'settings.activity-preview':'full-auto.status')){
+        assert.equal(guard(),true)
+        revalidated=true
+        if(mode!=='keep')mobile.set(projectId,mode==='replace')
+      }
+      return result
+    }
+    for(mode of ['revoke','replace','keep']){
+      mobile.set(projectId,true)
+      guard=undefined
+      accepted=false
+      revalidated=false
+      const before=writes()
+      if(mode==='keep'){
+        const result=await apply()
+        assert.equal(result.status,tokens?'applied':operation==='enable'?'enabled':'disabled')
+        assert.equal(writes(),before+1)
+      }else{
+        await assert.rejects(apply(),{code:'scope_required'})
+        assert.equal(writes(),before)
+      }
+      assert.equal(accepted,true)
+      assert.equal(revalidated,true)
+      assert.deepEqual(shared(),[projectId])
+      assert.equal(mobile.status(projectId).enabled,mode!=='revoke')
+      assert.equal(guard(),mode==='keep')
+    }
+  })
+})
 
 test('MCP plans against the frozen skill and requires separate local approval for the selected delivery',async t=>{
   const sut=fixture(t,[{summary:'Fixture',questions:[],groups:[{message:'fix: fixture',paths:['file.txt'],reason:'Behavior'}],excluded:[]}])

@@ -7,6 +7,7 @@ import {dirname,join,isAbsolute} from 'node:path'
 import {Client} from '@modelcontextprotocol/sdk/client/index.js'
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
 import {assert,id,readJson,writeJson} from '../src/files.mjs'
+import {command as localCommand} from './local-dialog.mjs'
 
 const native=['codex','claude','agy']
 const labels={codex:'Codex',claude:'Claude Code',agy:'Gemini (agy)',openbot:'OpenBot'}
@@ -152,7 +153,7 @@ export function revokeClient(data,name,bins=discover()){
   return state(bin,record,launcher)==='missing'
 }
 
-export async function clientMenu(data,ui,first=false){
+export async function clientMenu(data,ui,first=false,command=localCommand){
   const {tr,choose,info,confirm}=ui
   const bins=discover()
   const root=join(data,'clients')
@@ -173,7 +174,30 @@ export async function clientMenu(data,ui,first=false){
   }
   const existing=records.find(item=>item.name===key || ((native.includes(key)||key==='openbot') && item.kind===key))
   const kind=existing?.kind ?? key
-  const action=existing?choose(existing.name,[['repair',tr('Testar e reparar','Test and repair')],['remove',tr('Revogar acesso','Revoke access')]]):'add'
+  const action=existing?choose(existing.name,[['repair',tr('Testar e reparar','Test and repair')],
+    ['mobile',tr('Gerenciar decisões móveis','Manage mobile decisions')],['remove',tr('Revogar acesso','Revoke access')]]):'add'
+  if(action==='mobile'){
+    const client=existing.name
+    const current=await command('factory.mobile-preview',{client})
+    const mode=choose(client+' · '+tr('Decisões móveis','Mobile decisions'),[
+      ['cancel',tr('Cancelar','Cancel')],
+      ...(current.projects.length?[['select',tr('Escolher projetos com confiança persistente','Select projects for persistent trust')]]:[]),
+      ['revoke',tr('Revogar confiança e sessões móveis','Revoke trust and mobile sessions')],
+    ])
+    if(mode==='cancel')return true
+    const selected=mode==='revoke'?[]:ui.multi(tr('Selecione todos os projetos que devem permanecer autorizados','Select every project that should remain trusted'),
+      current.projects.map(({id,name})=>[id,name,current.trusted.includes(id)?tr('Autorizado','Trusted'):tr('Sem confiança persistente','No persistent trust')]))
+    if(mode==='select' && !selected.length)return true
+    const preview=await command('factory.mobile-preview',{client,selected})
+    assert(preview.revision===current.revision,'Connection changed. Review mobile access again.')
+    const label=mode==='revoke'?tr('Revogar as decisões móveis desta conexão','Revoke mobile decisions for this connection'):
+      tr('Confiar neste cliente para exibir os dados e obter confirmação humana em cada formulário, inclusive após reiniciar. Substituir a seleção anterior.',
+        'Trust this client to display data and collect human confirmation on each form, including after restart. Replace the previous selection.')
+    if(!await confirm(label,preview))return true
+    await command('factory.mobile-apply',{client,selected,digest:preview.digest,confirm:true})
+    info(tr('Preferência atualizada. As sessões temporárias anteriores foram encerradas.','Preference updated. Previous temporary sessions have ended.'))
+    return true
+  }
   const remove=action==='remove'
   let target,host=existing?.host
   if(!existing && hosts.includes(kind)){

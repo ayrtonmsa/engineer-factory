@@ -37,6 +37,16 @@ function info(text) { dialog(['--info','--no-markup','--text='+text]) }
 function choose(text, items) {
   return dialog(['--list','--width=620','--height=350','--text='+text,'--column=ID','--column=','--hide-column=1','--print-column=1','--',...items.flat()])
 }
+export async function commandError(response,command,input){
+  const defaults=['settings.activity-preview','settings.activity-apply','full-auto.status','full-auto.preview','full-auto.enable','full-auto.disable']
+  if(response.status===400 && defaults.includes(command)){
+    const body=await response.json().catch(()=>null)
+    if(body?.error==='Unknown application command.' ||
+      (command==='settings.activity-preview' && input?.limits?.tokens==='unlimited' &&
+        body?.error==='Activity limit outside supported bounds.'))return 'unsupported'
+  }
+  return response.status>=500?'service_unavailable':response.status===401 || response.status===403?'scope_required':'changed'
+}
 async function command(command,input={}) {
   if(command.startsWith('factory.archive-')){
     const {archiveCommand}=await import('./recovery-archive.mjs')
@@ -51,7 +61,7 @@ async function command(command,input={}) {
     throw error
   })
   if (!response.ok) {
-    const code=response.status>=500?'service_unavailable':response.status===401 || response.status===403?'scope_required':'changed'
+    const code=await commandError(response,command,input)
     throw Object.assign(new Error(code),{code})
   }
   return response.json()
@@ -66,7 +76,10 @@ export function providerDialog({mode,preview,locale,minutes,technicalAvailable=f
   const extra = mode === 'offer' ? tr('Enviar e autorizar uma retomada','Send and allow one resume')
     : resume ? tr('Revogar','Revoke') : null
   const label = resume ? tr('Retomar Quality','Resume Quality') : ordinary
-  const notice = tr('O envio inclui objetivo, instruções, evidências, alterações e arquivos acessíveis na cópia exibida. Os limites são conferidos entre chamadas. Uma chamada em curso pode exceder o limite de tokens. O volume registrado não indica preço.',
+  const notice = preview.selection?.limits?.tokens==='unlimited'
+    ? tr('O envio inclui objetivo, instruções, evidências, alterações e arquivos acessíveis na cópia exibida. Sem limite de tokens da atividade. Os demais limites continuam valendo. O volume registrado não indica preço.',
+      'Sending includes the goal, instructions, evidence, changes and accessible files in the displayed checkout. No activity token limit. Other limits still apply. Recorded volume does not indicate price.')
+    : tr('O envio inclui objetivo, instruções, evidências, alterações e arquivos acessíveis na cópia exibida. Os limites são conferidos entre chamadas. Uma chamada em curso pode exceder o limite de tokens. O volume registrado não indica preço.',
     'Sending includes the goal, instructions, evidence, changes and accessible files in the displayed checkout. Limits are checked between calls. A running call can exceed the token limit. Recorded volume does not indicate price.')
   const scope = technicalResume ? tr('Retomar Quality uma vez após bloqueio local comprovado antes do envio. A reserva anterior permanece contabilizada. Cancelar encerra a autorização.',
     'Resume Quality once after a verified local stop before sending. The earlier reservation remains counted. Cancelling ends authorization.')

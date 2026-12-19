@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isStageUsageEvent, taskUsage, usageBreakdown } from '../src/usage.mjs'
+import { isStageUsageEvent, taskUsage, usageBreakdown, budgetStop } from '../src/usage.mjs'
 import { stagePrompt } from '../src/model.mjs'
 
 function makeSut(overrides={}) {
@@ -43,6 +43,31 @@ test('compact stage context keeps project instructions and exact aliases while o
   assert.doesNotMatch(prompt,/For draft-pr:|For onboarding:|For quality\/review:/)
   assert.match(prompt,/independent reviews must still verify/)
   assert.match(prompt,/\.codex\/skills\/unused\/SKILL.md/);assert.doesNotMatch(prompt,/NOT INLINE/)
+})
+
+test('unlimited usage keeps measured cache, unattributed volume and independent stops',()=>{
+  for(const tokenBasis of ['total','uncached_output']){
+    const limits={tokens:'unlimited',tokenBasis,tokenPolicy:'pause_before_call',maxAttempts:3,maxCallsPerProvider:1}
+    const task=makeSut({limits,tokens:13000000,attempts:1})
+    const usage=taskUsage(task)
+    assert.equal(usage.total,13000000)
+    assert.equal(usage.cached,1147648)
+    assert.equal(usage.unattributed,13000000-1359626)
+    assert.equal(usage.budgetTokens,tokenBasis==='total'?13000000:11852352)
+    assert.equal(usage.warningMilestone,0)
+    assert.equal(budgetStop(task),null)
+    assert.equal(budgetStop({...task,attempts:3}),'attempts')
+    assert.equal(budgetStop(task,[{type:'runtime_selected',data:{attemptId:'one',provider:'codex'}}],'codex'),'provider_calls')
+    assert.equal(budgetStop({...task,limits:{...limits,tokens:10000000}}),'tokens')
+    const unknown=taskUsage({...task,results:[{stage:'plan',usage:{input_tokens:12000000,output_tokens:100}}]})
+    assert.equal(unknown.unknownCacheInput,12000000)
+    assert.equal(unknown.budgetTokens,13000000)
+    assert.equal(unknown.warningMilestone,0)
+  }
+  for(const [tokens,expected] of [[999,null],[1000,'tokens'],[1001,'tokens']]){
+    const task=makeSut({tokens,results:[],limits:{tokens:1000,maxAttempts:2,tokenPolicy:'pause_before_call'}})
+    assert.equal(budgetStop(task),expected)
+  }
 })
 
 test('token warnings advance at each million and follow the selected counting basis',()=>{

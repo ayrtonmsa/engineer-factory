@@ -6,6 +6,8 @@ let token, data, selected = localStorage.getItem('engineer-project') || '', curr
 const view = document.querySelector('#view'), dialog = document.querySelector('#dialog'), content = document.querySelector('#dialog-content')
 const $ = selector => document.querySelector(selector)
 const ROOM_MODE_KEY = 'engineer-factory-rooms'
+const ACTIVITY_VIEW_KEY = 'engineer-factory-activity-view'
+const kanbanEnabled = () => localStorage.getItem(ACTIVITY_VIEW_KEY) === 'kanban'
 const LOCALE_KEY = 'engineer-factory-locale'
 const roomModeEnabled = () => localStorage.getItem(ROOM_MODE_KEY) !== 'false'
 let locale = localStorage.getItem(LOCALE_KEY) === 'en' ? 'en' : 'pt-BR'
@@ -627,7 +629,7 @@ function projectsPage(){
       options.append(el('p',item.worktree?'Novos ambientes: .worktrees/ neste projeto':'Novos ambientes: clones privados do Engineer Factory','muted'))
       if(item.customActivities?.length)options.append(el('p',item.customActivities.length+validationCopy(' atividade(s) customizada(s)',' custom activities'),'muted'))
       const actions=append(el('div',undefined,'actions'),button('Skills e fluxos',()=>projectSkillsAndFlowsForm(project(item.id)),'quiet'),button('Configurar',()=>projectForm(project(item.id)),'quiet'),button(validationCopy('Receitas de validação','Validation recipes'),()=>projectRecipeForm(project(item.id)),'quiet'),button('Verificar configuração',()=>readinessForm(item.id),'quiet'),button('Preparar base / revisão Git',()=>{selectProject(item.id);renderPage();gitPrepareForm()},'quiet'))
-      actions.append(cleanupButton(item.id))
+      actions.append(cleanupButton(item.id),button('Full Auto',()=>fullAutoForm(item.id),'quiet'))
       options.append(actions);grid.append(card)
     }
   }
@@ -996,7 +998,19 @@ function activitySearchControls(rooms){
   const reset=button('Limpar filtros',clear,'quiet');reset.id='reset-activity-filters'
   const station=button('',()=>{stationFilter='';updateActivityCards();input.focus()},'quiet station-filter');station.id='station-filter'
   const status=el('p',undefined,'search-status muted');status.id='search-status';status.setAttribute('role','status');status.setAttribute('aria-atomic','true')
-  append(bar,label,station,reset,rooms);append(view,bar,status)
+  const modes=el('div',undefined,'activity-modes')
+  modes.setAttribute('role','group')
+  modes.setAttribute('aria-label',validationCopy('Visualização de atividades','Activity view'))
+  for(const [mode,name] of [['list',validationCopy('Lista','List')],['kanban','Kanban']]){
+    const control=button(name,()=>{
+      localStorage.setItem(ACTIVITY_VIEW_KEY,mode)
+      updateActivityCards()
+    },'quiet')
+    control.dataset.activityView=mode
+    control.setAttribute('aria-controls','activity-list')
+    modes.append(control)
+  }
+  append(bar,label,station,reset,rooms,modes);append(view,bar,status)
 }
 document.addEventListener('keydown',event=>{
   if(event.key!=='/'||event.defaultPrevented||event.isComposing||event.altKey||event.ctrlKey||event.metaKey||dialog.open)return
@@ -1258,6 +1272,52 @@ function activityBucket(task){
   if(task.organization?.state==='archived')return 'archived'
   if(task.organization?.state==='closed'||task.status==='completed')return 'closed'
   return ['running','queued'].includes(task.status)?'running':'pending'
+}
+async function fullAutoForm(projectId){
+  const copy=validationCopy
+  const state=await api('full-auto.status',{projectId})
+  const body=modal('Full Auto')
+  const labels={disabled:copy('Desativado','Disabled'),active:copy('Ativo','Active'),revoked:copy('Revogado','Revoked'),
+    expired:copy('Expirado','Expired'),stale:copy('Autorização desatualizada','Stale authorization')}
+  append(body,literal('p',project(projectId).name),el('p',labels[state.status]),
+    el('p',copy('A autorização vale por até 24 horas nesta sessão do serviço. O cliente poderá solicitar objetivos para este projeto. A Factory poderá aprovar o plano, aplicar propostas e correções dentro dos caminhos autorizados e executar as revisões. A execução termina na revisão humana.',
+      'Authorization lasts up to 24 hours in this service session. The client can request goals for this project. Factory can approve the plan, apply proposals and corrections within authorized paths and run reviews. Execution ends at human review.')),
+    el('p',copy('Somente assinaturas. Sem exclusões, instalação, troca de provedor, créditos pagos, commits ou publicação. Confira a recarga automática na conta antes de autorizar. A verificação de cota não confirma essa configuração.',
+      'Subscriptions only. No deletions, installation, provider fallback, paid credits, commits or publication. Check account auto-reload before authorizing. The allowance check cannot verify that setting.')))
+  if(state.policy){
+    body.append(literal('pre',JSON.stringify(state.policy,null,2),'path'))
+    if(!state.policy.revokedAt)body.append(button(copy('Revogar Full Auto','Revoke Full Auto'),async()=>{
+      await api('full-auto.disable',{projectId,digest:state.policy.digest})
+      await fullAutoForm(projectId)
+    },'quiet'))
+  }
+  if(state.status==='active')return
+  const client=el('input'),paths=el('textarea'),previewPanel=el('section')
+  client.placeholder='engineer-factory-…'
+  paths.placeholder='src/example.mjs\ntests/'
+  paths.rows=4
+  const invalidate=()=>{revision++;previewPanel.replaceChildren()}
+  let revision=0
+  client.oninput=paths.oninput=invalidate
+  append(body,append(el('label'),el('span',copy('Cliente administrativo confiável','Trusted administrative client')),client),
+    append(el('label'),el('span',copy('Um caminho por linha. Termine diretórios com /.','One path per line. End directories with /.')),paths),
+    button(copy('Ver política','Preview policy'),async()=>{
+      invalidate()
+      const request=revision
+      const input={projectId,client:client.value.trim(),paths:paths.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean)}
+      const policy=await api('full-auto.preview',input)
+      if(request!==revision || !previewPanel.isConnected)return
+      const confirm=el('input');confirm.type='checkbox'
+      const authorize=button(copy('Autorizar Full Auto','Authorize Full Auto'),async()=>{
+        if(request!==revision || !confirm.checked)return
+        await api('full-auto.enable',{projectId,digest:policy.digest,confirm:true})
+        await fullAutoForm(projectId)
+      },'',()=>!confirm.checked)
+      authorize.disabled=true
+      confirm.onchange=()=>{authorize.disabled=!confirm.checked}
+      append(previewPanel,literal('pre',JSON.stringify(policy,null,2),'path'),
+        append(el('label'),confirm,el('span',copy('Confirmo esta política e o digest exibido.','I confirm this policy and the displayed digest.'))),authorize)
+    },'quiet'),previewPanel)
 }
 function cleanupButton(projectId){
   return button(validationCopy('Limpar worktrees','Clean up worktrees'),()=>cleanupForm(projectId),'quiet')
@@ -1852,6 +1912,59 @@ function activityListPriority(task){
     ['ready_for_manual_review','revision_required'].includes(task.status))return 1
   return 2
 }
+function activityLane(status){
+  if(status==='draft')return 'draft'
+  if(status==='queued'||status==='running'||status==='completed')return status
+  if(status==='ready_for_manual_review')return 'review'
+  if(status==='awaiting_parts')return 'parts'
+  if(status?.startsWith('awaiting_')||status==='revision_required')return 'decision'
+  if(['blocked','failed','interrupted','recovery_required','incomplete'].includes(status))return 'attention'
+  return 'other'
+}
+function activityColumns(list,tasks){
+  const titles=[
+    ['draft','Rascunhos','Drafts'],['queued','Na fila','Queued'],['running','Em execução','Running'],
+    ['parts','Aguardando partes','Waiting for parts'],['decision','Aguardando decisão','Awaiting a decision'],
+    ['attention','Bloqueios e erros','Blockers and errors'],['review','Revisão humana','Human review'],
+    ['completed','Concluídas','Completed'],['other','Outros estados','Other states']
+  ]
+  const counts=new Map()
+  for(const task of tasks){
+    const lane=activityLane(task.status)
+    counts.set(lane,(counts.get(lane)||0)+1)
+  }
+  const previous=new Map([...list.querySelectorAll('[data-activity-lane]')].map(node=>[node.dataset.activityLane,node]))
+  const columns=new Map()
+  for(const [lane,pt,en] of titles){
+    const count=counts.get(lane)
+    if(!count)continue
+    let column=previous.get(lane)
+    if(!column){
+      column=el('section',undefined,'activity-lane')
+      column.dataset.activityLane=lane
+      const heading=el('h2')
+      heading.id='activity-lane-'+lane
+      column.setAttribute('aria-labelledby',heading.id)
+      column.append(heading)
+    }
+    const heading=validationCopy(pt,en)+' ('+count.toLocaleString(locale)+')'
+    if(column.firstChild.textContent!==heading)column.firstChild.textContent=heading
+    columns.set(lane,column)
+    previous.delete(lane)
+    list.append(column)
+  }
+  for(const column of previous.values())column.remove()
+  return columns
+}
+function kanbanFacts(task,previous,hasProgress){
+  const facts=[]
+  if(previous)facts.push(validationCopy('Tentativa anterior','Previous attempt'))
+  if(hasProgress&&!['closed','archived'].includes(task.organization?.state))facts.push(tr(nextActionText(task)))
+  if(task.usage?.lastProvider)facts.push(validationCopy('Último provedor registrado','Last recorded provider')+' · '+task.usage.lastProvider)
+  if(Number.isFinite(task.timing?.executionSeconds))facts.push(validationCopy('Execução','Execution')+' · '+task.timing.executionSeconds.toLocaleString(locale)+' s')
+  if(Number.isFinite(task.tokens))facts.push(task.tokens.toLocaleString(locale)+' tokens')
+  return facts
+}
 function updateActivityCards(){
   const list=$('#activity-list');if(!list)return
   const all=data.tasks.filter(item=>item.projectId===selected).sort((a,b)=>(Date.parse(b.updatedAt||b.createdAt)||0)-(Date.parse(a.updatedAt||a.createdAt)||0)||a.id.localeCompare(b.id))
@@ -1913,6 +2026,10 @@ function updateActivityCards(){
   if(activityFilter==='all')tasks.sort((a,b)=>activityListPriority(a)-activityListPriority(b))
   const focused=document.activeElement,focusId=focused?.closest('[data-activity-id]')?.dataset.activityId,focusAction=focused?.dataset.cardAction
   const existing=new Map([...list.querySelectorAll('[data-activity-id]')].map(node=>[node.dataset.activityId,node]))
+  const board=kanbanEnabled()
+  for(const control of view.querySelectorAll('[data-activity-view]'))control.setAttribute('aria-pressed',String(control.dataset.activityView===(board?'kanban':'list')))
+  if(list.classList.contains('activity-kanban')!==board)list.replaceChildren()
+  list.classList.toggle('activity-kanban',board)
   list.querySelector('.empty')?.remove()
   if(!tasks.length){
     if(focusId)$('#activity-search').focus()
@@ -1923,8 +2040,9 @@ function updateActivityCards(){
 
     return
   }
+  const columns=board?activityColumns(list,tasks):null
   const groupsByKey=new Map()
-  for(const group of list.children)if(group.dataset.activityGroup)groupsByKey.set(group.dataset.activityGroup,group)
+  for(const group of board?list.querySelectorAll('[data-activity-group]'):list.children)if(group.dataset.activityGroup)groupsByKey.set(group.dataset.activityGroup,group)
   const orderedGroups=new Set()
   const byId=new Map(all.map(task=>[task.id,task]))
   const visible=new Set(tasks.map(task=>task.id))
@@ -1941,24 +2059,40 @@ function updateActivityCards(){
   for(const task of tasks){
     const root=byId.get(task.objectiveId||task.parentTaskId)||task
     const groupName=task.organization?.group||root.organization?.group
-    const groupKey=groupName?'feature:'+groupName:'objective:'+(task.objectiveId||task.parentTaskId||task.id)
+    const lane=board?activityLane(task.status):''
+    const identity=groupName?'feature:'+groupName:'objective:'+(task.objectiveId||task.parentTaskId||task.id)
+    const groupKey=board?lane+':'+identity:identity
     let group=groupsByKey.get(groupKey)
     if(!group){group=el('section',undefined,'activity-group');group.dataset.activityGroup=groupKey;group.append(literal('h3',groupName||root.title));groupsByKey.set(groupKey,group)}
-    if(!orderedGroups.has(group)){list.append(group);orderedGroups.add(group)}
+    if(!orderedGroups.has(group)){
+      if(board)group.firstChild.textContent=groupName||root.title||root.id
+      const parent=board?columns.get(lane):list
+      parent.append(group);orderedGroups.add(group)
+    }
     let progress=task.progress
     if(progress===undefined){
       const cached=previousServerProgress.get(task.id)
       if(cached&&cached.key===previousServerProgressKey(task))progress=cached.progress
     }
-    const detail=tr(progressText(task,progress)||nextActionText(task))+tr(waitingTime(task))
+    const progressDetail=progressText(task,progress)
+    const detail=tr(progressDetail||nextActionText(task))+tr(waitingTime(task))
     const children=childrenByParent.get(task.id)||[]
+    const previous=predecessors.has(task.id) && !['running','queued','awaiting_parts'].includes(task.status)
     const version=JSON.stringify([task,detail,children.map(item => [item.id,item.title])]);let card=existing.get(task.id);existing.delete(task.id)
     let container=group
-    if(predecessors.has(task.id) && !['running','queued','awaiting_parts'].includes(task.status)){
+    if(!board&&previous){
       container=group.querySelector('.previous-attempts')||advanced(group,'Tentativas anteriores')
       container.className='previous-attempts'
     }
-    if(card?.dataset.version===version){container.append(card);continue}
+    const facts=board?kanbanFacts(task,previous,!!progressDetail):[]
+    const factsText=facts.join(' · ')
+    if(card?.dataset.version===version){
+      const metadata=card.querySelector('.kanban-facts')
+      if(!factsText)metadata?.remove()
+      else if(!metadata)card.querySelector('.activity-card-copy').append(literal('p',factsText,'kanban-facts'))
+      else if(metadata.textContent!==factsText)metadata.textContent=factsText
+      container.append(card);continue
+    }
     const next=el('article',undefined,'card activity-card');next.dataset.activityId=task.id;next.dataset.version=version;next.dataset.roomState=task.status;next.dataset.station=productionStation(task)||activityStation(task.stage,task)
     const reviewChanges=task.status==='awaiting_changes_approval'&&!['closed','archived'].includes(task.organization?.state)
     const open=button(reviewChanges?'Revisar alterações':'Abrir atividade',()=>inspect(task.id),reviewChanges?'':'quiet');open.dataset.cardAction='open'
@@ -1970,6 +2104,7 @@ function updateActivityCards(){
     append(main,title,nextStep)
     if(task.organization?.state==='closed'||task.organization?.state==='archived')main.append(el('small',nextActionText(task)))
     renderHandoff(main,task,true)
+    if(factsText)main.append(literal('p',factsText,'kanban-facts'))
     const bench=el('div',undefined,'activity-bench');bench.setAttribute('aria-hidden','true')
     append(next,bench,main,badge(task.status),append(el('div',undefined,'actions'),open,organize))
     card?.remove()
@@ -1984,7 +2119,7 @@ function updateActivityCards(){
       else past.remove()
     }
     const current=group.querySelector(':scope > .activity-card h3')
-    group.firstChild.hidden=!!current && group.firstChild.textContent===current.textContent
+    group.firstChild.hidden=!board && !!current && group.firstChild.textContent===current.textContent
   }
   for(const group of groupsByKey.values())if(!orderedGroups.has(group))group.remove()
   if(focusId){
@@ -2034,6 +2169,74 @@ function showImplementationBase(parent, choice) {
   if(choice.workspaceBranch)parent.append(label('Branch de trabalho',choice.workspaceBranch))
   if(choice.conflicts.length)parent.append(el('p','A base diverge da convenção do projeto.','callout'))
   if(choice.note)parent.append(el('p',choice.note))
+}
+function tokenLimitLabel(value){
+  return value==='unlimited'?connectionText('Sem limite de tokens da atividade','No activity token limit'):String(value??'—')
+}
+function activityTokenFields(parent,projectId,profile){
+  const copy=connectionText
+  const mode=select(parent,copy('Limite de tokens da atividade','Activity token limit'),[
+    {id:'inherit',label:copy('Herdar padrão','Inherit default')},
+    {id:'finite',label:copy('Definir limite','Set limit')},
+    {id:'unlimited',label:tokenLimitLabel('unlimited')}])
+  mode.name='tokenMode'
+  const amount=field(parent,copy('Limite de tokens (1000–10000000)','Token limit (1000–10000000)'),'activityTokens','1000000','number')
+  amount.min=1000;amount.max=10000000;amount.step=1
+  const status=el('p',undefined,'muted'),decision=el('div')
+  status.setAttribute('aria-live','polite')
+  let version=0,selection=null
+  const overrides=()=>{
+    if(mode.value==='inherit')return {}
+    if(mode.value==='unlimited')return {tokens:'unlimited'}
+    const tokens=Number(amount.value)
+    if(mode.value!=='finite'||!Number.isSafeInteger(tokens)||tokens<1000||tokens>10000000)
+      invalid(copy('Informe um limite inteiro entre 1000 e 10000000.','Enter an integer limit between 1000 and 10000000.'),amount)
+    return {tokens}
+  }
+  function refresh(){
+    const request=++version,kind=profile()
+    selection=null;decision.replaceChildren();amount.parentElement.hidden=mode.value!=='finite'
+    status.textContent=copy('Conferindo limite de tokens…','Checking token limit…')
+    if(mode.value==='finite'&&(!amount.value||!amount.validity.valid)){
+      status.textContent=copy('Informe um limite válido.','Enter a valid limit.')
+      return
+    }
+    return guard(async()=>{
+      const values=overrides()
+      const preview=await api('task.limits-preview',{projectId,profile:kind,tokenOnly:true,overrides:values})
+      if(request!==version||kind!==profile())return
+      const origins={legacy:copy('Padrão original','Original default'),profile:copy('Perfil','Profile'),project:copy('Projeto','Project'),project_profile:copy('Perfil no projeto','Project profile'),activity:copy('Atividade','Activity')}
+      status.textContent=copy('Limite efetivo','Effective limit')+' · '+tokenLimitLabel(preview.limits.tokens)+' · '+origins[preview.origins.tokens]
+      selection={kind,values,preview,request}
+    })
+  }
+  mode.onchange=refresh;amount.oninput=refresh
+  const configure=button(copy('Revisar padrão de tokens do projeto','Review project token default'),async()=>{
+    const values=overrides(),request=version
+    const current=await api('settings.activity-preview',{projectId,limits:null})
+    if(request!==version)return
+    const limits={...current.current}
+    if(values.tokens===undefined)delete limits.tokens
+    else limits.tokens=values.tokens
+    const input={projectId,limits:Object.keys(limits).length?limits:null}
+    const packet=await api('settings.activity-preview',input)
+    if(request!==version)return
+    if(packet.revision!==current.revision)invalid(copy('Os padrões mudaram. Confira novamente.','Defaults changed. Review again.'),mode)
+    const message=values.tokens===undefined?copy('Remover o padrão de tokens deste projeto','Remove this project token default'):copy('Salvar para novas atividades deste projeto','Save for new activities in this project')+' · '+tokenLimitLabel(values.tokens)
+    decision.replaceChildren(el('p',message),el('pre',JSON.stringify(packet,null,2)),button(copy('Confirmar padrão do projeto','Confirm project default'),async()=>{
+      if(request!==version)return
+      await api('settings.activity-apply',{...input,digest:packet.digest,confirm:true})
+      if(request===version){mode.value='inherit';await refresh()}
+    }))
+  })
+  parent.append(status,el('p',copy('Para remover o padrão do projeto, escolha Herdar padrão e revise a alteração. Os demais limites continuam valendo.','To remove the project default, select Inherit default and review the change. Other limits still apply.'),'muted'),configure,decision)
+  return {refresh,read(){
+    const values=overrides()
+    if(!selection||selection.kind!==profile()||selection.values.tokens!==values.tokens||selection.request!==version)
+      invalid(copy('Aguarde a prévia atual do limite de tokens. Se necessário, selecione o modo novamente.','Wait for the current token preview. Select the mode again if needed.'),mode)
+    const {preview,request}=selection
+    return {tokens:preview.limits.tokens,limitSelection:{tokenOnly:true,overrides:values,digest:preview.digest},current:()=>request===version&&selection?.kind===profile()}
+  }}
 }
 async function taskForm(prefill={}){
   if(!prefill.sourceUrl&&prefill.goal&&prefill.goal.trim().split(/\s+/).every(value=>/^https:\/\//.test(value)))prefill={...prefill,sourceUrl:prefill.goal.trim(),goal:''}
@@ -2373,8 +2576,9 @@ async function taskForm(prefill={}){
     }
     if(entry)entry.fields.forEach(item=>{const node=item.type==='select'?select(fields,item.label,item.options.map(option=>({id:option.value,label:option.label}))):item.type==='boolean'?select(fields,item.label,[{id:'',label:'Selecione'},{id:'true',label:'Sim'},{id:'false',label:'Não'}]):field(fields,item.label,item.name,'',item.type==='number'?'number':'textarea');node.dataset.skillType=item.type||'textarea';node.name=item.name;skillInputs[item.name]=node})}});skillPanel.append(loadSkills)
   const dependencies=choices(extra,'Atividades predecessoras',data.tasks.filter(item=>item.projectId===p.id).map(item=>({id:item.id,label:item.title})),prefill.dependencies||[])
-  extra.append(el('p',connectionText('Com limite de chamadas, a Factory verifica o saldo de tokens antes de cada chamada. Uma chamada pode exceder o saldo.','With a call limit, token usage is checked before each call. One call may exceed the remaining balance.'),'muted'))
-  const tokenBasis=select(extra,'Contagem dos avisos de tokens',[{id:'total',label:'Total processado (inclui cache)'},{id:'uncached_output',label:'Entrada sem cache + saída'}],'uncached_output');tokenBasis.name='tokenBasis'
+  const activityTokens=activityTokenFields(extra,p.id,()=>resolveSpec(profileSelect.value).id)
+  extra.append(el('p',connectionText('Quando há um teto de tokens e um limite de chamadas, a verificação ocorre entre chamadas. Uma chamada pode exceder o saldo.','With finite token and call limits, usage is checked between calls. One call may exceed the remaining balance.'),'muted'))
+  const tokenBasis=select(extra,connectionText('Contagem de tokens','Token accounting'),[{id:'total',label:connectionText('Total processado (inclui cache)','Total processed (includes cache)')},{id:'uncached_output',label:connectionText('Entrada sem cache + saída','Uncached input + output')}],'uncached_output');tokenBasis.name='tokenBasis'
   const limits={};for(const [key,label,min,max] of [['maxCallsPerProvider',connectionText('Chamadas por provedor','Calls per provider'),1,50],['maxAttempts','Máximo de etapas',1,50],['maxRemediationRounds','Rodadas de ajustes',0,5],['minutes','Tempo por etapa (minutos)',1,180]]){const node=field(extra,label+' (opcional)',key,'','number');node.min=min;node.max=max;node.step=1;limits[key]=node}
   function updateSummary(){const spec=resolveSpec(profileSelect.value);baseSummary.textContent=spec.id==='backlog-triage'?'Base da triagem: origin/'+(p.baseBranch||'develop')+' será buscada e fixada na criação.':spec.target==='instructions'?'Código consultado: '+checkoutLabel(p.currentCheckout)+'. Destino das propostas: instruções do projeto.':workspace.value?'Ambiente: '+(workspaces.find(item=>item.id===workspace.value)?.path||workspace.value)+' · '+checkoutLabel(workspaces.find(item=>item.id===workspace.value)?.currentCheckout):baseMode.value==='remote'?'Base remota: '+remoteHead.value+' → '+remoteBase.value+(preparedGit?' · SHAs conferidos.':' · confira os SHAs antes de criar.'):spec.target==='read'?analysisWorktree.value.trim()?'Worktree selecionado: '+analysisWorktree.value.trim()+' · branch e commit serão registrados na criação.':'Código local (somente de leitura): '+checkoutLabel(p.currentCheckout)+' · sem atualizar o remoto.':(p.worktree?'Worktree em '+p.repository+'/.worktrees/'+(branchName.value?branchName.value.replaceAll('/','-'):'activity-<id>')+' a partir de ':'Ambiente separado a partir de ')+revision.value+' local · sem atualizar o remoto.'}
   revision.oninput=invalidateBase;analysisWorktree.oninput=updateSummary
@@ -2468,6 +2672,7 @@ async function taskForm(prefill={}){
   function setProfileBase(){
     const spec=resolveSpec(profileSelect.value)
     loadDiscovery(spec)
+    activityTokens.refresh()
     const branch=(spec.id==='hotfix'&&p.hotfixBaseBranch)||p.baseBranch||'develop'
     revision.value=branch
     if(selectedPull){
@@ -2510,14 +2715,16 @@ async function taskForm(prefill={}){
       invalid('Confira o SHA da revisão local antes de criar.',prepareLocalButton)
     }
     if(confirmBase&&overrideNote&&!overrideNote.value.trim())invalid('Confira a base e justifique a exceção.',overrideNote)
+    const tokenChoice=activityTokens.read()
+    budget.tokens=tokenChoice.tokens
     const selectionRequest=baseRequest
     const baseConfirmation=confirmBase?{baseOrigin:baseChoice.origin,baseChoiceDigest:baseChoice.digest,baseOverrideNote:overrideNote?.value.trim()}:{}
     const localImages=imageFiles.value.split('\n').map(x=>x.trim()).filter(Boolean)
     if(localImages.length+selectedImages.length>5)invalid('Anexe no máximo 5 imagens, incluindo caminhos locais.',picker)
     const uploadedImages=await Promise.all(selectedImages.map(readImage))
     const needsHooks=spec.id==='onboarding' && prepareHooks.checked && !(await api('project.hooks-preview',{id:p.id})).digest
-    if(selectionRequest!==baseRequest||generation!==modalGeneration||!dialog.open)return
-    const task=await api('task.create',{projectId:p.id,...baseConfirmation,...readProviders(),...(prefill.factoryTemplate?{factoryTemplateId:prefill.factoryTemplate.id}:{}),...(spec.target==='workspace'?{...delegationInput(),...(p.testRecipes?.isolated?{testBeforeReview:testBeforeReview.checked}:{})}:{}),activityModel:readModel(),...(['feature-decompose','feature-split-prs'].includes(spec.id)&&analysisWorktree.value.trim()?{analysisWorktree:analysisWorktree.value.trim()}:{}),workspaceId:triage||spec.target==='instructions'?null:workspace.value||null,createWorkspace:spec.target==='workspace'&&!workspace.value&&!useRemote,revision:useRemote?undefined:revision.value.trim(),...(useRemote?{gitSnapshotId:preparedGit.id,gitSnapshotDigest:preparedGit.digest}:{}),parentTaskId:parentTask?.id||null,profile:spec.id,...(spec.customActivityId?{customActivityId:spec.customActivityId}:{}),...(spec.id==='onboarding'?{preparationMode:preparationMode.value,prepareAgentHooks:needsHooks,...(prepareWrapper.checked && {prepareWorktreeWrapper:true})}:{}),...(spec.id==='workspace'?{stages:['plan','execute',...(quality.checked?['quality']:[]),...(review.checked?['review']:[])]}:{}),title:title.value,goal:goal.value.trim(),dependencies:dependencies(),feedbackIds:usesFeedback?selectedFeedback():[],sourceImportId:sourceImport?.id||null,...(!cardPanel.hidden&&branchName.value?{...(cardSelect.value?{cardUrl:cardSelect.value}:{}),workspaceBranch:branchName.value.trim()}:{}),sourceUrl:sourceImport?'':sourceUrl.value.trim(),connectorId:connector.value,since:usesFeedback?since.value||null:null,until:usesFeedback&&until.value?until.value+'T23:59:59.999Z':null,limits:budget,risk:risk.value,intakeMode:intake.value,images:[...localImages,...uploadedImages],executionSkill:selectedSkill||null,skillInput:Object.fromEntries(Object.entries(skillInputs).map(([key,node])=>[key,node.dataset.skillType==='boolean'?(node.value===''?undefined:node.value==='true'):node.dataset.skillType==='number'?(node.value===''?undefined:Number(node.value)):node.dataset.skillType==='string-list'?node.value.split('\n').map(value=>value.trim()).filter(Boolean):node.value]))})
+    if(selectionRequest!==baseRequest||generation!==modalGeneration||!dialog.open||!tokenChoice.current())return
+    const task=await api('task.create',{projectId:p.id,...baseConfirmation,...readProviders(),...(prefill.factoryTemplate?{factoryTemplateId:prefill.factoryTemplate.id}:{}),...(spec.target==='workspace'?{...delegationInput(),...(p.testRecipes?.isolated?{testBeforeReview:testBeforeReview.checked}:{})}:{}),activityModel:readModel(),...(['feature-decompose','feature-split-prs'].includes(spec.id)&&analysisWorktree.value.trim()?{analysisWorktree:analysisWorktree.value.trim()}:{}),workspaceId:triage||spec.target==='instructions'?null:workspace.value||null,createWorkspace:spec.target==='workspace'&&!workspace.value&&!useRemote,revision:useRemote?undefined:revision.value.trim(),...(useRemote?{gitSnapshotId:preparedGit.id,gitSnapshotDigest:preparedGit.digest}:{}),parentTaskId:parentTask?.id||null,profile:spec.id,...(spec.customActivityId?{customActivityId:spec.customActivityId}:{}),...(spec.id==='onboarding'?{preparationMode:preparationMode.value,prepareAgentHooks:needsHooks,...(prepareWrapper.checked && {prepareWorktreeWrapper:true})}:{}),...(spec.id==='workspace'?{stages:['plan','execute',...(quality.checked?['quality']:[]),...(review.checked?['review']:[])]}:{}),title:title.value,goal:goal.value.trim(),dependencies:dependencies(),feedbackIds:usesFeedback?selectedFeedback():[],sourceImportId:sourceImport?.id||null,...(!cardPanel.hidden&&branchName.value?{...(cardSelect.value?{cardUrl:cardSelect.value}:{}),workspaceBranch:branchName.value.trim()}:{}),sourceUrl:sourceImport?'':sourceUrl.value.trim(),connectorId:connector.value,since:usesFeedback?since.value||null:null,until:usesFeedback&&until.value?until.value+'T23:59:59.999Z':null,limits:budget,limitSelection:tokenChoice.limitSelection,risk:risk.value,intakeMode:intake.value,images:[...localImages,...uploadedImages],executionSkill:selectedSkill||null,skillInput:Object.fromEntries(Object.entries(skillInputs).map(([key,node])=>[key,node.dataset.skillType==='boolean'?(node.value===''?undefined:node.value==='true'):node.dataset.skillType==='number'?(node.value===''?undefined:Number(node.value)):node.dataset.skillType==='string-list'?node.value.split('\n').map(value=>value.trim()).filter(Boolean):node.value]))})
     await refresh(false);if(generation===modalGeneration&&dialog.open)await inspect(task.id)
   }))
   if(prefill.factoryTemplate){profileSelect.disabled=true;quality.checked=prefill.factoryTemplate.value.stages.includes('quality');review.checked=prefill.factoryTemplate.value.stages.includes('review');quality.disabled=review.disabled=true;explain()}
@@ -2709,21 +2916,34 @@ function renderUsage(body,usage,task){
   for(const record of usage.stages){const row=el('tr');for(const value of [stageLabels[record.stage]||record.stage,record.provider||'—',serviceTierLabel(record),number(record.usage?.uncached),number(record.usage?.cached),number(record.usage?.output),number(record.usage?.total),record.seconds == null ? '—' : record.seconds+' s', record.reason || '—'])row.append(el('td',value));rows.append(row)}
   for(const record of usage.stages)if(record.promptCharacters)panel.append(el('p',(stageLabels[record.stage]||record.stage)+': contexto inicial de '+record.promptCharacters.toLocaleString(fmtLocale())+' caracteres (não equivale a tokens).','muted'))
   table.append(rows);const scroll=el('div',undefined,'usage-table');scroll.append(table);panel.append(scroll)
-  panel.append(el('p','Total bruto: '+number(usage.total)+' · cache confirmado: '+number(usage.cached)+' · consumo para os avisos: '+number(usage.budgetTokens)))
+  panel.append(el('p',connectionText('Total bruto','Gross total')+' · '+number(usage.total)+' · '+connectionText('Cache confirmado','Confirmed cache')+' · '+number(usage.cached)+' · '+connectionText('Tokens contabilizados','Counted tokens')+' · '+number(usage.budgetTokens)+(task?.limits?.tokens!==undefined?' / '+tokenLimitLabel(task.limits.tokens):'')))
   if(usage.unattributed||usage.unknownCacheInput)panel.append(el('p','Há consumo histórico sem detalhamento completo. A parcela de cache desconhecida continua contando integralmente no orçamento.','muted'))
-  const milestone=usage.warningMilestone??Math.floor(usage.budgetTokens/1000000)
+  const milestone=task?.limits?.tokens==='unlimited'?0:usage.warningMilestone??Math.floor(usage.budgetTokens/1000000)
   if(milestone>0)panel.append(el('p','Aviso de consumo: '+(milestone*1000000).toLocaleString(fmtLocale())+' tokens atingidos. Próximo aviso em '+((milestone+1)*1000000).toLocaleString(fmtLocale())+'. A execução não é bloqueada por tokens.','callout'))
   body.append(panel)
 }
 function budgetFields(body,task){
-  body.append(el('p','Uso acumulado: '+(task.usage?.total ?? task.tokens).toLocaleString(fmtLocale())+' tokens e '+task.attempts+' etapas. '+(task.limits.tokenPolicy==='pause_before_call'?'Pausa antes da próxima chamada ao atingir o limite.':'A cada milhão de tokens há apenas um aviso. Tokens não bloqueiam a execução.'),'muted'))
-  const basis=select(body,'Contagem dos avisos de tokens',[{id:'total',label:'Total processado (inclui cache)'},{id:'uncached_output',label:'Entrada sem cache + saída'}],task.limits.tokenBasis||'total');basis.name='tokenBasis'
+  const unlimited=task.limits.tokens==='unlimited'
+  const policy=unlimited?tokenLimitLabel('unlimited'):task.limits.tokenPolicy==='pause_before_call'
+    ? connectionText('Pausa antes da próxima chamada ao atingir o limite.','Pauses before the next call at the limit.')
+    : connectionText('A cada milhão de tokens há apenas um aviso. Tokens não bloqueiam a execução.','Each million tokens triggers a warning only. Tokens do not block execution.')
+  body.append(el('p',connectionText('Uso acumulado','Total usage')+' · '+(task.usage?.total ?? task.tokens).toLocaleString(fmtLocale())+' tokens · '+task.attempts+' '+connectionText('etapas','stages')+' · '+policy,'muted'))
+  const change=unlimited?null:select(body,connectionText('Limite de tokens da atividade','Activity token limit'),[
+    {id:'keep',label:connectionText('Manter','Keep')+' · '+tokenLimitLabel(task.limits.tokens)},
+    {id:'finite',label:connectionText('Aumentar limite','Increase limit')},
+    {id:'unlimited',label:tokenLimitLabel('unlimited')}])
+  const amount=change?field(body,connectionText('Novo limite de tokens','New token limit'),'increasedTokenLimit',task.limits.tokens,'number'):null
+  if(change){
+    change.name='budgetTokenMode';amount.min=task.limits.tokens;amount.max=10000000;amount.step=1
+    change.onchange=()=>{amount.parentElement.hidden=change.value!=='finite'};change.onchange()
+  }
+  const basis=select(body,connectionText('Contagem de tokens','Token accounting'),[{id:'total',label:connectionText('Total processado (inclui cache)','Total processed (includes cache)')},{id:'uncached_output',label:connectionText('Entrada sem cache + saída','Uncached input + output')}],task.limits.tokenBasis||'total');basis.name='tokenBasis'
   body.append(el('p','Mudar a contagem não apaga consumo nem estima preço. Apenas cache confirmado pode ser descontado; limites de etapas e tempo continuam valendo.','muted'))
   const fields={}
   for(const [name,label,max] of [...(task.limits.maxCallsPerProvider?[['maxCallsPerProvider',connectionText('Chamadas por provedor','Calls per provider'),50]]:[]),['maxAttempts','Limite total de etapas',50],['minutes','Minutos por etapa',180],...(task.remediationRounds >= task.limits.maxRemediationRounds && task.profile!=='hotfix' ? [['maxRemediationRounds','Rodadas de correção',5]] : [])]){
     const node=field(body,label,name,task.limits[name],'number');node.min=task.limits[name];node.max=max;node.step=1;fields[name]=node
   }
-  return ()=>{const limits=Object.fromEntries(Object.entries(fields).map(([key,node])=>[key,Number(node.value)]));for(const [key,node] of Object.entries(fields))if(!Number.isInteger(limits[key])||limits[key]<Number(node.min)||limits[key]>Number(node.max))invalid('Informe um limite inteiro entre '+node.min+' e '+node.max+'.',node);limits.tokenBasis=basis.value;if(limits.maxAttempts<=task.attempts)invalid('O limite deve superar as etapas já executadas.',fields.maxAttempts);return limits}
+  return ()=>{const limits=Object.fromEntries(Object.entries(fields).map(([key,node])=>[key,Number(node.value)]));for(const [key,node] of Object.entries(fields))if(!Number.isInteger(limits[key])||limits[key]<Number(node.min)||limits[key]>Number(node.max))invalid('Informe um limite inteiro entre '+node.min+' e '+node.max+'.',node);limits.tokenBasis=basis.value;if(change?.value==='unlimited')limits.tokens='unlimited';if(change?.value==='finite'){const tokens=Number(amount.value);if(!Number.isSafeInteger(tokens)||tokens<=task.limits.tokens||tokens>10000000)invalid(connectionText('Informe um limite maior até 10000000.','Enter a higher limit up to 10000000.'),amount);limits.tokens=tokens}if(limits.maxAttempts<=task.attempts)invalid('O limite deve superar as etapas já executadas.',fields.maxAttempts);return limits}
 }
 async function budgetForm(task){
   const view=await api('task.inspect',{id:task.id});task=view.task
@@ -2844,7 +3064,7 @@ function renderProjection(parent,task,projection,checkboxes=[]){
     const risks=[]
     if(maximum>limits.maxAttempts)risks.push(copy('tentativas','attempts'))
     if(projection.rounds>limits.maxRemediationRounds)risks.push(copy('rodadas','rounds'))
-    if(projection.countedTokens+high>limits.tokens)risks.push('tokens')
+    if(limits.tokens!=='unlimited'&&projection.countedTokens+high>limits.tokens)risks.push('tokens')
     const providers=[...calls].map(([provider,[min,max]])=>{
       const used=projection.used?.[provider]||0
       const cap=limits.maxCallsPerProvider
@@ -2855,7 +3075,7 @@ function renderProjection(parent,task,projection,checkboxes=[]){
       el('p',copy('Etapas restantes','Remaining stages')+' · '+(rows.map(row=>tr(stageLabel(row.stage,task))+(row.conditional?' *':'')).join(' → ')||'—')),
       el('p',copy('Chamadas previstas','Projected calls')+' · '+(providers.join(' · ')||'0')),
       el('p',copy('Tentativas acumuladas','Cumulative attempts')+' '+range(minimum,maximum)+' / '+(limits.maxAttempts??'—')+' · '+copy('Rodadas','Rounds')+' '+projection.rounds+' / '+(limits.maxRemediationRounds??'—')),
-      el('p',copy('Tokens contabilizados','Counted tokens')+' '+projection.countedTokens+' / '+(limits.tokens??'—')+' · '+copy('Adicionais','Additional')+' '+(unknown?copy('desconhecidos','unknown')+' ('+unknown+' '+copy('etapas sem amostra','stages without samples')+')':range(low,high))))
+      el('p',copy('Tokens contabilizados','Counted tokens')+' '+projection.countedTokens+' / '+tokenLimitLabel(limits.tokens)+' · '+copy('Adicionais','Additional')+' '+(unknown?copy('desconhecidos','unknown')+' ('+unknown+' '+copy('etapas sem amostra','stages without samples')+')':range(low,high))))
     const sampled=rows.filter(row=>row.sample)
     panel.append(el('p',copy('Etapas com amostras comparáveis','Stages with comparable samples')+' '+sampled.length+'/'+rows.length+
       ' · '+copy('Amostras por etapa','Samples per stage')+' '+rows.map(row=>row.sample?.count??0).join(' / ')+
@@ -2960,6 +3180,19 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
       ? connectionText('A aprovação permite aplicar propostas, lint e correções obrigatórias no plano até a revisão humana.','Approval allows proposals, lint and mandatory fixes in the plan through human review.')
       : connectionText('A aprovação permite aplicar propostas e lint no plano. Você decide os achados.','Approval allows in-plan proposals and lint. You decide findings.'),'callout'))
   }
+  const guideChecks=[]
+  if(!revised && (mode==='automatic' || !mode && task.autoConduct) && plan.guideOffer?.files?.length){
+    const box=el('fieldset')
+    box.append(el('legend',connectionText('Ampliação documental opcional','Optional documentation extension')),
+      el('p',connectionText('Autorize uma única ampliação para os guias marcados. Mantenha todos desmarcados para decidir depois.','Allow one extension for the checked guides. Leave all unchecked to decide later.')),
+      literal('p','documentation · '+plan.guideOffer.provider))
+    for(const file of plan.guideOffer.files){
+      const input=el('input');input.type='checkbox';input.name='approvedGuide';input.value=file.path;input.checked=false
+      guideChecks.push(input)
+      box.append(append(el('label'),input,literal('span',file.path+' · '+file.sha256)))
+    }
+    parent.append(box)
+  }
   renderProjection(parent,task,projection,stageCheckboxes)
   const note=field(parent,'Observação da aprovação','planApprovalNote','Aprovo o plano exibido.','textarea')
   parent.append(button('Aprovar este plano',async()=>{
@@ -2971,14 +3204,19 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
       stagePayload={selectedStages,lintBeforeReview:Boolean(lintCheck?.checked),...(testCheck?{testBeforeReview:Boolean(testCheck.checked)}:{})}
     }
     const input={id:task.id,digest:plan.digest,note:note.value,...(!revised && task.requestedConduct && {conduct:task.requestedConduct}),...stagePayload}
+    const guides=guideChecks.filter(node=>node.checked).map(node=>node.value)
+    if(guides.length){
+      if(stagePayload.selectedStages && !['documentation-check','review'].every(stage=>stagePayload.selectedStages.includes(stage)))invalid(connectionText('Mantenha a análise documental e a revisão para autorizar guias.','Keep documentation assessment and review enabled to authorize guides.'),guideChecks[0])
+      input.guideSelection={digest:displayedDigest,paths:guides}
+    }
     if(contractCheck){
       if(!contractCheck.checked)invalid(connectionText('Confirme a mudança de contrato público.','Confirm the public contract change.'),contractCheck)
       if(!contractReason.value.trim())invalid(connectionText('Registre o motivo da decisão contratual.','Record the contract decision reason.'),contractReason)
       input.contractDecision={confirmed:true,digest:displayedDigest,reason:contractReason.value.trim()}
     }
-    if(plan.feedback || (revised && operatorDigest)){
+    if(plan.feedback || input.guideSelection || (revised && operatorDigest)){
       const current=await api('task.inspect',{id:task.id})
-      if((operatorDigest && current.operatorDigest!==operatorDigest) || current.instructions?.changed || (plan.feedback && (current.task?.plan?.digest!==displayedDigest || current.task.status!=='awaiting_plan_approval'))){
+      if((operatorDigest && current.operatorDigest!==operatorDigest) || current.instructions?.changed || ((plan.feedback || input.guideSelection) && (current.task?.plan?.digest!==displayedDigest || current.task.status!=='awaiting_plan_approval'))){
         invalid(connectionText('A atividade ou as instruções mudaram. Reabra o plano antes de aprovar.','The activity or instructions changed. Reopen the plan before approving.'))
       }
     }
@@ -3000,14 +3238,19 @@ function renderScopeHold(body,task,usage){
   if(task.stage==='documentation'){append(panel,el('h3','Documentação rejeitada'),el('p','Você rejeitou a proposta. Se ela não é necessária, confirme a dispensa para seguir às revisões na mesma atividade.'),button('Continuar sem esta documentação',()=>omitDocumentationForm(task,panel)));body.append(panel);return}
   append(panel,el('h3','Por que esta atividade parou'),el('p',task.error||'A etapa precisa de revisão antes de continuar.'))
   if(task.stage==='documentation-check' && task.error?.startsWith('Documentation scope expanded')) {
-    panel.append(button('Conferir acréscimo ao plano',async()=>{
+    panel.append(button(connectionText('Conferir acréscimo ao plano','Review plan extension'),async()=>{
       const preview=await api('task.scope-preview',{taskId:task.id})
-      code(panel,'Arquivos mantidos, adicionados e removidos por etapa',preview.scope)
-      code(panel,'Alvos e evidências da ampliação',preview.impact)
-      panel.append(el('p','A análise documental desta versão será reaproveitada. Após as alterações, o diff integrado passa por '+preview.checks.stagesAfterDocumentation.map(stage=>stageLabels[stage]||stage).join(', ')+'.'))
-      code(panel,'Versão a aprovar',preview.digest)
-      panel.append(button('Aprovar acréscimo e retomar documentação',async()=>{
-        await api('task.scope-amend',{taskId:task.id,digest:preview.digest,note:'Aprovo o acréscimo documental exibido, mantendo o escopo de implementação.'})
+      code(panel,connectionText('Plano vigente','Current plan'),preview.currentPlan || task.plan)
+      code(panel,connectionText('Arquivos mantidos, adicionados e removidos por etapa','Retained, added and removed files by stage'),preview.scope)
+      code(panel,connectionText('Alvos e evidências da ampliação','Extension targets and evidence'),preview.impact)
+      code(panel,connectionText('Plano proposto','Proposed plan'),preview.plan)
+      code(panel,connectionText('Versão do workspace','Workspace baseline'),preview.baseline)
+      panel.append(el('p',connectionText('A análise documental será reaproveitada. Próximas verificações','The documentation assessment will be reused. Next checks')+' · '+preview.checks.stagesAfterDocumentation.map(stage=>stageLabels[stage]||stage).join(', ')))
+      code(panel,connectionText('Versão a aprovar','Digest to approve'),preview.digest)
+      const note=field(panel,connectionText('Motivo da ampliação','Reason for the extension'),'scopeApprovalNote','','textarea')
+      panel.append(button(connectionText('Aprovar acréscimo e retomar documentação','Approve extension and resume documentation'),async()=>{
+        if(!note.value.trim())invalid(connectionText('Registre o motivo da ampliação.','Record the reason for the extension.'),note)
+        await api('task.scope-amend',{taskId:task.id,digest:preview.digest,note:note.value.trim()})
         await inspect(task.id)
       }))
     }))

@@ -2,6 +2,8 @@ import {reviewReport} from './review-report.mjs'
 import {budgetView} from './task-recovery.mjs'
 import {activityTiming} from './activity-progress.mjs'
 import {assert,digest} from './files.mjs'
+import {unlimitedTokens} from './usage.mjs'
+import {profiles} from './profiles.mjs'
 
 export function activityLimits(profile, cap, rounds) {
   const feature = profile==='feature'
@@ -18,6 +20,7 @@ function validateOverrides(values,profile) {
   assert(values && typeof values==='object' && !Array.isArray(values),'Provide activity limits.')
   for (const [key,value] of Object.entries(values)) {
     assert(Object.hasOwn(bounds,key),'Unknown activity limit.')
+    if (key==='tokens' && unlimitedTokens(value)) continue
     const [minimum,maximum] = bounds[key]
     assert(Number.isSafeInteger(value) && value>=minimum && value<=maximum,'Activity limit outside supported bounds.')
     assert(profile!=='code-review' || key!=='maxRemediationRounds' || value===0,'Read-only reviews cannot remediate.')
@@ -67,11 +70,14 @@ export function configureActivityLimits(store,input,apply) {
 
 export function resolveActivityLimits(store,input) {
   assert(input && typeof input==='object' && !Array.isArray(input) &&
-    Object.keys(input).every(key=>['projectId','profile','overrides'].includes(key)),'Invalid activity limit request.')
-  const {projectId,profile,overrides={}} = input
-  assert(projectId && creationProfiles.includes(profile),'Select a project and supported profile.')
-  checkScope(store,projectId,profile)
+    Object.keys(input).every(key=>['projectId','profile','overrides','tokenOnly'].includes(key)),'Invalid activity limit request.')
+  const {projectId,profile,overrides={},tokenOnly} = input
+  assert(tokenOnly===undefined || tokenOnly===true,'Invalid activity limit request.')
+  const supported=creationProfiles.includes(profile) || (tokenOnly && (profile==='custom' || profiles.some(item=>item.id===profile)))
+  assert(projectId && supported,'Select a project and supported profile.')
+  checkScope(store,projectId,tokenOnly?undefined:profile)
   validateOverrides(overrides,profile)
+  if (tokenOnly) assert(Object.keys(overrides).every(key=>key==='tokens'),'Select only the token limit.')
   const saved = limitDefaults(store)
   const selected = {}, origins = {}
   const layers = [['profile',undefined,profile],['project',projectId,undefined],['project_profile',projectId,profile]]
@@ -87,7 +93,9 @@ export function resolveActivityLimits(store,input) {
   for (const [key,value] of Object.entries(overrides)) { selected[key]=value; origins[key]='activity' }
   const limits = {...activityLimits(profile,selected.maxCallsPerProvider,selected.maxRemediationRounds),tokens:1000000,...selected}
   for (const key of Object.keys(bounds)) origins[key] ??= 'legacy'
-  const packet = {projectId,profile,overrides,limits,origins,revision:saved.revision}
+  const packet = tokenOnly
+    ? {projectId,profile,tokenOnly:true,overrides,limits:{tokens:limits.tokens},origins:{tokens:origins.tokens},revision:saved.revision}
+    : {projectId,profile,overrides,limits,origins,revision:saved.revision}
   return {...packet,digest:digest(packet)}
 }
 
@@ -110,12 +118,17 @@ export function activitySummary(store,task,locale='pt-BR') {
     (event.status?.startsWith('awaiting_') || ['blocked','failed','interrupted'].includes(event.status))).length
   const done=['ready_for_manual_review','completed'].includes(status)
   const report=done && profile==='code-review'?reviewReport(task,locale):null
-  const reason=done?null:budget.stopReason || (task.automaticHold?'automatic_hold':
+  const fullAutoBlock = task.fullAuto && !done && (task.fullAutoBlock ||
+    (task.questions?.length ? 'full_auto_questions' : task.automaticHold ? 'full_auto_decision_blocked' :
+      status === 'awaiting_findings_decision' ? 'full_auto_findings_review' :
+      status === 'revision_required' ? 'full_auto_revision_required' : null))
+  const reason=done?null:budget.stopReason || fullAutoBlock || (task.automaticHold?'automatic_hold':
     task.error?.startsWith('Workspace validation')?'workspace_validation':
     ['blocked','failed','interrupted'].includes(status)?status:null)
   const next=done?(status==='completed'?'read_report':'human_review'):reason || (status.startsWith('awaiting_')?status.slice(9):status)
   const revision=digest([id,status,stage,attempts,updatedAt])
   return {id,status,stage,projectId,profile,createdAt,updatedAt,
+    ...(task.fullAuto && {fullAuto:true,policyDigest:task.fullAuto.policyDigest,authorizationExpiresAt:task.fullAuto.expiresAt}),
     title:pr?'PR #'+pr:task.kind || profile,...(task.kind && {kind:task.kind}),interruptions,timing:activityTiming(task,history),
     ...(task.kind==='pr-fix' && {verification:{
       isolated:task.testEvidence?.baseline===task.baseline ? task.testEvidence?.status || 'unknown' :

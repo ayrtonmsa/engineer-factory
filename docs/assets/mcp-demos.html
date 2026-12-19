@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engineer Factory MCP demos</title>
+<style>
+:root{color-scheme:dark;font:100%/1.55 system-ui,sans-serif;background:#101826;color:#f2f5ff}
+*{box-sizing:border-box}body{margin:0}main{max-width:72rem;margin:auto;padding:clamp(1rem,4vw,3rem)}
+h1,h2,p{margin:0}h1{font-size:clamp(2rem,6vw,3.6rem);line-height:1.1;margin-bottom:1rem}header p{max-width:64ch;color:#bdcce3}
+.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,26rem),1fr));gap:1.25rem;margin-top:2rem}
+figure{margin:0;padding:clamp(.9rem,3vw,1.4rem);border:1px solid #42536f;border-radius:1rem;background:#182438;scroll-margin:1rem}
+figcaption p{color:#d3dff0;margin-top:.5rem}ol{padding-left:1.6rem;margin:1rem 0}li::marker{color:#8ce5ce}
+.diagram{margin-top:1rem;background:#101826;border-radius:.75rem;overflow:hidden}.diagram svg,.diagram img{display:block;width:100%;aspect-ratio:2/1}.diagram img{image-rendering:pixelated}
+.diagram [hidden]{display:none}.track{stroke:#6e87a7;stroke-width:4;fill:none}.tile{fill:#243754;stroke:#8ce5ce;stroke-width:2}.symbol{fill:none;stroke:#f2f5ff;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.controls{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}button,a{font:inherit}button,.controls a{padding:.45rem .75rem;border:1px solid #7991b1;border-radius:.4rem;background:#101826;color:#f2f5ff}a{color:#a8e9da}button{cursor:pointer}button[aria-disabled=true]{color:#bdcce3;cursor:default}button:focus-visible,a:focus-visible{outline:3px solid #ffcf80;outline-offset:3px}noscript{display:block;margin-top:1rem}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Engineer Factory MCP demos</h1>
+<p>Follow the fictional Paper Lantern project. The highlighted tile follows the steps below each diagram. Play any sequence on demand or download its GIF for offline use.</p>
+<noscript>The static diagrams and step descriptions are available below. Enable JavaScript for playback and GIF downloads.</noscript>
+</header>
+<div class="gallery">
+<figure id="connection" data-symbols="terminal,link,check" data-accent="#8ce5ce">
+<figcaption><h2>Connect the client</h2><p>Verify the connection in the client session you intend to use.</p></figcaption>
+<div class="diagram"><svg viewBox="0 0 160 80" role="img" aria-label="Terminal, link and check mark connected in sequence">
+<path class="track" d="M28 40H132"/><path class="tile" d="M9 21h38v38H9z M61 21h38v38H61z M113 21h38v38h-38z"/>
+<path class="symbol" d="M18 34l6 6-6 6m10 0h9 M70 44l8-8m-5 12l-3-3 5-5m12-8l3 3-5 5 M122 40l7 7 14-14"/>
+</svg></div>
+<ol><li>Open the generated stdio launcher in the client.</li><li>Check the tool catalog and administrative compatibility.</li><li>Confirm the shared projects returned by onboarding.</li></ol>
+<div class="controls" hidden><button type="button" data-play>Play animation</button><button type="button" data-still aria-disabled="true">Show still</button><a download="mcp-connection.gif">Download GIF</a></div>
+</figure>
+<figure id="request" data-symbols="terminal,branch,document" data-accent="#a7c7ff">
+<figcaption><h2>Request a draft</h2><p>Preview an isolated workspace for a bounded implementation request.</p></figcaption>
+<div class="diagram"><svg viewBox="0 0 160 80" role="img" aria-label="Prompt, branch and draft document connected in sequence">
+<path class="track" d="M28 40H132"/><path class="tile" d="M9 21h38v38H9z M61 21h38v38H61z M113 21h38v38h-38z"/>
+<path class="symbol" d="M18 34l6 6-6 6m10 0h9 M73 31v18m0-8h6l9-10 M123 30h18v20h-18z M127 37h10m-10 6h8"/>
+</svg></div>
+<ol><li>Send the fictional goal, revision and branch with draft-only enabled.</li><li>Confirm the displayed workspace locally.</li><li>Record the new activity ID and check that it is idle.</li></ol>
+<div class="controls" hidden><button type="button" data-play>Play animation</button><button type="button" data-still aria-disabled="true">Show still</button><a download="mcp-request.gif">Download GIF</a></div>
+</figure>
+<figure id="monitoring" data-symbols="queue,pulse,document" data-accent="#d8bcff">
+<figcaption><h2>Monitor progress</h2><p>Read current status before deciding whether an activity needs attention.</p></figcaption>
+<div class="diagram"><svg viewBox="0 0 160 80" role="img" aria-label="Queue, execution pulse and status document connected in sequence">
+<path class="track" d="M28 40H132"/><path class="tile" d="M9 21h38v38H9z M61 21h38v38H61z M113 21h38v38h-38z"/>
+<path class="symbol" d="M18 33h20m-20 7h20m-20 7h20 M69 41h5l4-10 5 18 3-8h6 M123 30h18v20h-18z M127 37h10m-10 6h8"/>
+</svg></div>
+<ol><li>Find the activity ID in the project list.</li><li>Read its current stage and status.</li><li>Check the next action or diagnose a blocker with a read-only call.</li></ol>
+<div class="controls" hidden><button type="button" data-play>Play animation</button><button type="button" data-still aria-disabled="true">Show still</button><a download="mcp-monitoring.gif">Download GIF</a></div>
+</figure>
+<figure id="approval" data-symbols="document,check,report" data-accent="#ffcf80">
+<figcaption><h2>Local approval and result</h2><p>Review the exact proposal in the Factory, then read the recorded result.</p></figcaption>
+<div class="diagram"><svg viewBox="0 0 160 80" role="img" aria-label="Proposal document, local check mark and review report connected in sequence">
+<path class="track" d="M28 40H132"/><path class="tile" d="M9 21h38v38H9z M61 21h38v38H61z M113 21h38v38h-38z"/>
+<path class="symbol" d="M19 30h18v20H19z M23 37h10m-10 6h8 M70 40l7 7 14-14 M122 49h20m-17-4v-6m7 6V33m7 12V29"/>
+</svg></div>
+<ol><li>Inspect the proposal and its displayed digest.</li><li>Decide locally after checking the exact diff.</li><li>Read the review verdict, evidence and outstanding checks.</li></ol>
+<div class="controls" hidden><button type="button" data-play>Play animation</button><button type="button" data-still aria-disabled="true">Show still</button><a download="mcp-approval-result.gif">Download GIF</a></div>
+</figure>
+</div>
+</main>
+<script>
+(() => {
+  const width = 160
+  const height = 80
+  const symbols = {
+    terminal: [[[0, 4], [6, 10], [0, 16]], [[10, 16], [19, 16]]],
+    link: [[[1, 14], [1, 17], [6, 17], [11, 12]], [[8, 8], [13, 3], [18, 3], [18, 6]], [[5, 15], [15, 5]]],
+    check: [[[0, 10], [7, 17], [20, 4]]],
+    branch: [[[3, 1], [3, 19]], [[3, 11], [9, 11], [18, 2]]],
+    document: [[[1, 1], [19, 1], [19, 19], [1, 19], [1, 1]], [[5, 7], [15, 7]], [[5, 13], [13, 13]]],
+    queue: [[[0, 3], [20, 3]], [[0, 10], [20, 10]], [[0, 17], [20, 17]]],
+    pulse: [[[0, 10], [5, 10], [9, 1], [14, 19], [17, 10], [21, 10]]],
+    report: [[[0, 19], [20, 19]], [[3, 15], [3, 10]], [[10, 15], [10, 5]], [[17, 15], [17, 1]]]
+  }
+
+  function drawFrame(names, active) {
+    const pixels = new Uint8Array(width * height)
+    function rectangle(x, y, w, h, color) {
+      for (let row = y; row < y + h; row++) {
+        pixels.fill(color, row * width + x, row * width + x + w)
+      }
+    }
+    function line([x, y], [endX, endY], left) {
+      const length = Math.max(Math.abs(endX - x), Math.abs(endY - y), 1)
+      for (let i = 0; i <= length; i++) {
+        rectangle(left + Math.round(x + (endX - x) * i / length),
+          30 + Math.round(y + (endY - y) * i / length), 2, 2, 4)
+      }
+    }
+    rectangle(28, 38, 104, 4, 2)
+    rectangle(28, 38, active * 52, 4, 3)
+    names.forEach((name, index) => {
+      const x = 9 + 52 * index
+      rectangle(x, 21, 38, 38, index <= active ? 3 : 2)
+      rectangle(x + 2, 23, 34, 34, 1)
+      if (index === active) rectangle(x + 11, 65, 16, 3, 3)
+      for (const path of symbols[name]) {
+        for (let i = 1; i < path.length; i++) line(path[i - 1], path[i], x + 9)
+      }
+    })
+    return pixels
+  }
+
+  function encodeGif(names, accent) {
+    const bytes = Array.from('GIF89a', character => character.charCodeAt(0))
+    const word = value => bytes.push(value & 255, value >> 8)
+    word(width)
+    word(height)
+    bytes.push(0xf2, 0, 0)
+    for (const color of ['#101826', '#243754', '#6e87a7', accent, '#f2f5ff', '#000000', '#000000', '#000000']) {
+      for (let i = 1; i < 7; i += 2) bytes.push(Number.parseInt(color.slice(i, i + 2), 16))
+    }
+    names.forEach((_, active) => {
+      bytes.push(0x21, 0xf9, 4, 4)
+      word(active === names.length - 1 ? 150 : 95)
+      bytes.push(0, 0, 0x2c)
+      word(0)
+      word(0)
+      word(width)
+      word(height)
+      bytes.push(0, 3)
+
+      // Reset the LZW dictionary every five literal pixels to keep codes four bits wide.
+      const data = []
+      let low = null
+      function code(value) {
+        if (low === null) low = value
+        else {
+          data.push(low | (value << 4))
+          low = null
+        }
+      }
+      drawFrame(names, active).forEach((pixel, index) => {
+        if (index % 5 === 0) code(8)
+        code(pixel)
+      })
+      code(9)
+      if (low !== null) data.push(low)
+      for (let index = 0; index < data.length; index += 255) {
+        const block = data.slice(index, index + 255)
+        bytes.push(block.length, ...block)
+      }
+      bytes.push(0)
+    })
+    bytes.push(0x3b)
+    return 'data:image/gif;base64,' + btoa(bytes.map(byte => String.fromCharCode(byte)).join(''))
+  }
+
+  for (const figure of document.querySelectorAll('figure[data-symbols]')) {
+    const controls = figure.querySelector('.controls')
+    const download = controls.querySelector('a')
+    const stop = controls.querySelector('[data-still]')
+    const diagram = figure.querySelector('.diagram')
+    const still = diagram.querySelector('svg')
+    const source = encodeGif(figure.dataset.symbols.split(','), figure.dataset.accent)
+    const animation = document.createElement('img')
+    animation.alt = still.getAttribute('aria-label') + '. The highlight advances through the three steps listed below.'
+    download.href = source
+    controls.querySelector('[data-play]').addEventListener('click', () => {
+      animation.removeAttribute('src')
+      animation.src = source
+      still.setAttribute('hidden', '')
+      diagram.append(animation)
+      stop.setAttribute('aria-disabled', 'false')
+    })
+    stop.addEventListener('click', () => {
+      animation.remove()
+      still.removeAttribute('hidden')
+      stop.setAttribute('aria-disabled', 'true')
+    })
+    controls.hidden = false
+  }
+})()
+</script>
+</body>
+</html>

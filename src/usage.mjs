@@ -92,7 +92,7 @@ export function taskUsage(task, events = [], projectionModels) {
   // Never subtract more verified cache than the recorded task counter can support.
   const total=Math.max(task.tokens||0,recorded)
   const counted=task.limits?.tokenBasis==='uncached_output'?total-cached:total
-  const warningMilestone=Math.floor(counted/1000000)
+  const warningMilestone=unlimitedTokens(task.limits?.tokens)?0:Math.floor(counted/1000000)
   return {warningMilestone,warningInterval:1000000,tokenPolicy:task.limits?.tokenPolicy || 'warning_only',stages,input:sum('input'),uncached:sum('uncached'),cached,output:sum('output'),total,unattributed,unknownCacheInput,
     budgetTokens:counted,
     tokenBasis:task.limits?.tokenBasis||'total'}
@@ -129,6 +129,8 @@ export function comparableHistory(store,task) {
   return history
 }
 
+export const unlimitedTokens=value=>value==='unlimited'
+export const validTokenLimit=value=>unlimitedTokens(value) || (Number.isSafeInteger(value) && value>=1000 && value<=10000000)
 export const budgetTokens=task=>taskUsage(task).budgetTokens
 
 // A provider may report usage only after the call. Never estimate missing tokens or money.
@@ -154,7 +156,7 @@ export function budgetStop(task, events = [], provider = task.budgetProvider, {s
   // A started attempt already occupies its own slot. Its provider reservation is still pending.
   const stop = stageCapacityStop(task,provider,task.limits.maxCallsPerProvider ? stageCalls(events) : {},started ? -1 : 0)
   if (stop) return stop
-  if (task.limits.tokenPolicy==='pause_before_call' && taskUsage(task,events).budgetTokens>=task.limits.tokens) return 'tokens'
+  if (task.limits.tokenPolicy==='pause_before_call' && !unlimitedTokens(task.limits.tokens) && taskUsage(task,events).budgetTokens>=task.limits.tokens) return 'tokens'
   return null
 }
 

@@ -61,7 +61,7 @@ For new joins and final aggregates with configured offline recipes, run **Verify
 
 ## Evidence and limits
 
-Desktop tasks opt into a pause before the next model call when recorded tokens or attempts reach the configured limit. An in-flight call can exceed the token limit. Missing provider usage cannot be converted into money or additional quota. Raising a limit does not resume work. Check subscription terms and available quota before starting.
+Desktop tasks can pause before the next model call when counted tokens reach a finite ceiling or attempts reach their limit. An in-flight call can exceed a finite token limit. Choose **No activity token limit** for a draft, or save it under **Budget defaults for new activities** and inherit it. The activity still records available usage and keeps unknown usage visible. The token setting removes token warnings and stops. Attempt, provider call, correction round, time, service-wide daily and subscription constraints still apply. Raising or removing a limit requires confirmation and leaves resumption as a separate action. Check subscription terms and available quota before starting.
 
 Open **Local settings → Daily stage call limit** to cap stage dispatches across projects sharing this service directory. The default is unlimited. The counter starts with this release and includes unsuccessful dispatches. It resets at midnight UTC. Increasing or removing the limit requires reviewing the current count and confirming the change. Resume paused activities explicitly. Separate service directories, ad hoc model operations, native client requests and account charges are outside this counter.
 

@@ -60,6 +60,15 @@ export function installFixtureCli(t,provider,root) {
         console.log(JSON.stringify({type:'result',structured_output:answer}))
       } else if(args.includes('--input-format')){
         if(scripted?!JSON.parse(input).message.content.includes('CHECKOUT EVIDENCE'):JSON.parse(input).message.content!==(fs.existsSync(${JSON.stringify(join(root,'expected-prompt'))})?fs.readFileSync(${JSON.stringify(join(root,'expected-prompt'))},'utf8'):'Synthetic prompt'))process.exit(3)
+        const streamPath=${JSON.stringify(join(root,'gemini-stream.json'))}
+        if(gemini && fs.existsSync(streamPath)) {
+          const {result,code=0,delayMs=0,activity=false}=JSON.parse(fs.readFileSync(streamPath,'utf8'))
+          console.log(JSON.stringify({event:'result',result}))
+          if(activity)console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',state:'DONE',tool_info:{name:'call_mcp_tool'}}}))
+          process.exitCode=code
+          if(delayMs)setTimeout(()=>{},delayMs)
+          return
+        }
         const usagePath=${JSON.stringify(join(root,'gemini-usage.json'))}
         const usage=fs.existsSync(usagePath)?JSON.parse(fs.readFileSync(usagePath,'utf8')):undefined
         console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'Intermediate progress\\nFinal answer',structured_output:answer,usage}}))

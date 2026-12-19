@@ -1,4 +1,8 @@
-import { assert, digest, safePath, textFile, workspaceDigest } from './files.mjs'
+import { lstatSync, readFileSync } from 'node:fs'
+import { isUtf8 } from 'node:buffer'
+import { assert, digest, git, safePath, textFile, workspaceDigest } from './files.mjs'
+import { protectedPath, isBlockedInstructionPath, secret } from './workspace-context.mjs'
+import { defaultInstructionPaths } from './projects.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { reviewPolicy } from './project-pattern-review.mjs'
@@ -30,6 +34,81 @@ export function documentationWritesExpand(impact, approved) {
     return item.status === 'required' && (approved[kind].status !== 'required' ||
       item.paths.some(path => !approved[kind].paths.includes(path)) ||
       item.targets.some(target => !approved[kind].targets.includes(target)))
+  })
+}
+
+// An offer is evidence for a later human choice. It grants no write access.
+export function canOfferGuides(task) {
+  return task.profile === 'feature' && task.target === 'workspace' && task.contractVersion === 2 &&
+    (task.requestedConduct === 'automatic' || !task.requestedConduct && task.autoConduct) &&
+    !task.feedbackProtocol && !task.source?.feedback && !task.plan?.feedback && !task.merge &&
+    !task.customActivity && !task.parentTaskId && !task.splitParentId && !task.splitOwnedPaths &&
+    !task.project.agentHookDigest && !task.reusedPlanFrom && !task.planRevisions?.length &&
+    !task.plan?.externalArtifacts?.length && !task.externalArtifacts?.length &&
+    !task.documentationDecisions?.length && !task.guideRevoked && !task.guideAmendment &&
+    task.stages.includes('documentation-check') && task.stages.includes('review')
+}
+
+export function hasUnusedGuideConsent(task) {
+  return Boolean(task.plan?.approval?.guideConsent && !task.guideRevoked && !task.guideAmendment &&
+    task.autoConduct && task.delegateProposals)
+}
+
+export function guideInventory(task, frozen, plan = task.plan) {
+  if (!canOfferGuides(task) || frozen.agentHooks || digest(frozen.files) !== frozen.digest) return []
+  const blocked = [...defaultInstructionPaths, ...task.project.instructionPaths,
+    ...(task.project.requiredInstructionPaths || []), task.project.entryInstruction,
+    ...(frozen.instructionPaths || []), ...frozen.files.map(file => file.path)].filter(Boolean).map(item => item.toLowerCase())
+  const reserved = new Set([...(plan?.paths || []), ...(plan?.details?.deletionPaths || []),
+    ...(plan?.externalArtifacts || []).map(item => item.path)].map(path => path.toLowerCase()))
+  let entries
+  try {
+    entries = git(task.cwd, ['ls-files','--stage','-z','--','README.md','docs/']).split('\0').filter(Boolean)
+  } catch { return [] }
+  if (entries.length > 4096) return []
+  const names = new Map()
+  for (const entry of entries) {
+    const name = entry.slice(entry.indexOf('\t') + 1).toLowerCase()
+    names.set(name, (names.get(name) || 0) + 1)
+  }
+  const guides = []
+  let bytes = 0
+  for (const entry of entries) {
+    const match = /^100644 ([a-f0-9]{40,64}) 0\t(README\.md|docs\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md)$/.exec(entry)
+    if (!match) continue
+    const [,blob,path] = match
+    const key = path.toLowerCase()
+    if (path.length > 200 || names.get(key) !== 1 || reserved.has(key) || protectedPath.test(path) ||
+        /(?:^|\/)(?:agents|claude|gemini|skill|rtk|rules|commands|instructions?|policies|skills|copilot-instructions)(?:\.md|\/)|open[-_]?api|swagger|contract|schema|credential|secret/i.test(path) ||
+        isBlockedInstructionPath(key, blocked)) continue
+    try {
+      const file = safePath(task.cwd,path)
+      const stat = lstatSync(file)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.mode & 0o111 || !stat.size || stat.size > 262144) continue
+      if (bytes + stat.size > 2097152 || guides.length >= 32) break
+      bytes += stat.size
+      const content = readFileSync(file)
+      if (content.length !== stat.size || !isUtf8(content) || content.includes(0) || secret.test(content.toString('utf8'))) continue
+      if (git(task.cwd,['ls-tree','HEAD','--',path]) !== `100644 blob ${blob}\t${path}`) continue
+      if (git(task.cwd,['hash-object','--no-filters','--',path]) !== blob) continue
+      guides.push({path,blob,sha256:digest(content)})
+    } catch { /* An unreadable or ambiguous guide cannot be offered. */ }
+  }
+  return guides
+}
+
+export function selectedGuides(task, frozen, selection) {
+  const offer = task.plan.guideOffer
+  assert(offer && selection && typeof selection === 'object' && !Array.isArray(selection) &&
+    Object.keys(selection).every(key => ['digest','paths'].includes(key)) && selection.digest === task.plan.digest &&
+    Array.isArray(selection.paths) && selection.paths.length > 0 && selection.paths.length <= offer.files.length &&
+    new Set(selection.paths).size === selection.paths.length, 'Confirm the exact guide selection for this plan.')
+  const inventory = guideInventory(task,frozen)
+  return selection.paths.map(path => {
+    const offered = offer.files.find(item => item.path === path)
+    const current = inventory.find(item => item.path === path)
+    assert(offered && current && digest(offered) === digest(current), 'The selected guide changed or is outside the offer.')
+    return current
   })
 }
 

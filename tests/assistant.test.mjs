@@ -34,6 +34,76 @@ function fixture(t,providerReadiness=async()=>({status:'ready'}),results=[]){
   return {...sut,ctx,projects,ui,call:(name,args={})=>dispatch(ctx,'factory_'+name,args)}
 }
 
+test('persistent mobile trust is explicit, revocable and scoped to a single existing connection',async t=>{
+  const {app,project}=fixture(t)
+  const client=createClient(app.store.root,'manual')
+  const peer=createClient(app.store.root,'manual')
+  const file=name=>join(app.store.root,'clients',name,'projects.json')
+  const preview=(name=client,selected)=>app.command('factory.mobile-preview',{client:name,...(selected && {selected})})
+  const apply=packet=>app.command('factory.mobile-apply',{client:packet.client,selected:packet.selected,digest:packet.digest,confirm:true})
+  assert.deepEqual((await preview()).trusted,[])
+  await assert.rejects(preview(client,[project.id]))
+  for(const name of [client,peer])writeJson(file(name),[project.id])
+  const before=readFileSync(file(client),'utf8')
+  const packet=await preview(client,[project.id])
+  await assert.rejects(app.command('factory.mobile-apply',{client,selected:[],digest:packet.digest,confirm:true}))
+  await assert.rejects(app.command('factory.mobile-apply',{client,selected:packet.selected,digest:packet.digest,confirm:false}))
+  const enabled=await apply(packet)
+  assert.deepEqual(enabled.trusted,[project.id])
+  assert.deepEqual((await preview(peer)).trusted,[])
+  assert.equal(readFileSync(file(client),'utf8'),before)
+  await assert.rejects(apply(packet))
+  const guard={client,projectId:project.id,revision:enabled.revision}
+  app.verifyMobile('task.create',{projectId:project.id},guard)
+  const revoked=await apply(await preview(client,[]))
+  assert.deepEqual(revoked.trusted,[])
+  await apply(await preview(client,[project.id]))
+  assert.throws(()=>app.verifyMobile('task.create',{projectId:project.id},guard))
+  writeJson(file(client),[])
+  assert.deepEqual((await preview()).trusted,[])
+  await assert.rejects(preview(client,[project.id]))
+  writeJson(join(app.store.root,'clients',client,'mobile.json'),{version:2,client,projects:[project.id]})
+  await assert.rejects(preview())
+  revokeClient(app.store.root,peer,{})
+  await assert.rejects(preview(peer))
+})
+
+test('mobile preferences survive a fresh service while old session revisions expire',async t=>{
+  const {application}=await import('../src/application.mjs')
+  const {app,project}=fixture(t)
+  const root=app.store.root
+  const client=createClient(root,'manual')
+  writeJson(join(root,'clients',client,'projects.json'),[project.id])
+  const selected=[project.id]
+  const preview=await app.command('factory.mobile-preview',{client,selected})
+  const saved=await app.command('factory.mobile-apply',{client,selected,digest:preview.digest,confirm:true})
+  const restarted=application({root,origin:'http://127.0.0.1:4338',model:{run:()=>assert.fail('Unexpected execution')}})
+  t.after(()=>restarted.close())
+  const current=await restarted.command('factory.mobile-preview',{client})
+  assert.deepEqual(current.trusted,selected)
+  assert.notEqual(current.revision,saved.revision)
+  assert.throws(()=>restarted.verifyMobile('task.create',{projectId:project.id},{client,projectId:project.id,revision:saved.revision}))
+  restarted.verifyMobile('task.create',{projectId:project.id},{client,projectId:project.id,revision:current.revision})
+})
+
+for(const english of [false,true])test('local mobile picker selects an exact connection and respects cancellation '+english,async t=>{
+  const {app,project}=fixture(t)
+  const client=createClient(app.store.root,'manual')
+  const peer=createClient(app.store.root,'manual')
+  for(const name of [client,peer])writeJson(join(app.store.root,'clients',name,'projects.json'),[project.id])
+  const command=(name,input)=>app.command(name,input)
+  let approve=false
+  const ui={tr:(pt,en)=>english?en:pt,info:()=>{},multi:(_,rows)=>{assert.equal(rows[0][0],project.id);return [project.id]},
+    choose:(_,rows)=>rows.some(([id])=>id===client)?client:rows.some(([id])=>id==='mobile')?'mobile':'select',
+    confirm:(label,packet)=>{assert.equal(packet.client,client);assert.match(label,english?/Trust this client/:/Confiar neste cliente/);return approve}}
+  await clientMenu(app.store.root,ui,false,command)
+  assert.deepEqual((await command('factory.mobile-preview',{client})).trusted,[])
+  approve=true
+  await clientMenu(app.store.root,ui,false,command)
+  assert.deepEqual((await command('factory.mobile-preview',{client})).trusted,[project.id])
+  assert.deepEqual((await command('factory.mobile-preview',{client:peer})).trusted,[])
+})
+
 test('onboarding grants only approved repositories and rejects injected controls',async t=>{
   const {call,repository,project,ui,projects}=fixture(t)
   assert.deepEqual((await call('onboard')).projects,[])
@@ -75,9 +145,16 @@ test('creation validates limit overrides before confirmation and freezes the dis
   const input={projectId:project.id,kind:'code-review',provider:'codex',goal:'Synthetic budget',draftOnly:true}
   let decisions=0
   ui.confirm=()=>{decisions++;return true}
-  for(const invalid of [{tokens:999},{tokens:10000001},{tokens:'5000'},{maxAttempts:1.5},{maxAttempts:51},
+  for(const invalid of [{tokens:null},{tokens:'Unlimited'},{maxAttempts:'unlimited'},{tokens:999},{tokens:10000001},{tokens:'5000'},{maxAttempts:1.5},{maxAttempts:51},
     {maxCallsPerProvider:0},{maxRemediationRounds:1},{defaults:{tokens:5000}}])await assert.rejects(call('create',{...input,...invalid}))
   assert.equal(decisions,0)
+  const unlimited=await call('create',{...input,tokens:'unlimited'})
+  assert.equal(app.store.get('tasks',unlimited.id).limits.tokens,'unlimited')
+  const defaults={projectId:project.id,limits:{tokens:'unlimited'}}
+  const preview=await app.command('settings.activity-preview',defaults)
+  await app.command('settings.activity-apply',{...defaults,digest:preview.digest,confirm:true})
+  const inherited=await call('create',input)
+  assert.equal(app.store.get('tasks',inherited.id).limits.tokens,'unlimited')
   const {id}=await call('create',{...input,tokens:5000000,maxAttempts:30,maxCallsPerProvider:30})
   const {limits}=app.store.get('tasks',id)
   assert.equal(limits.tokens,5000000)
@@ -575,13 +652,17 @@ for(const revoke of [false,true])test('administrative review batch preserves eac
     }
     return send(name,input)
   }
-  const result=await call('review_batch',{projectId,urls,provider:'codex',goal:'Synthetic batch'})
+  const defaults={projectId,profile:'code-review',limits:{tokens:'unlimited'}}
+  const packet=await app.command('settings.activity-preview',defaults)
+  await app.command('settings.activity-apply',{...defaults,digest:packet.digest,confirm:true})
+  const result=await call('review_batch',{projectId,urls,provider:'codex',goal:'Synthetic batch',...(revoke?{tokens:4000}:{})})
   assert.equal(previews.size,2)
   assert.deepEqual(starts,result.rows.slice(0,revoke?1:2).map(row=>row.id))
   assert.deepEqual(result.rows.map(row=>row.status),revoke?['started','check_activities']:['started','started'])
   for(const id of starts){
     const task=app.store.get('tasks',id)
     assert.equal(task.status,'queued')
+    assert.equal(task.limits.tokens,revoke?4000:'unlimited')
     assert.equal(task.subscriptionStartDigest,previews.get(id))
     assert.equal(task.subscriptionGrantDigest,digest([ctx.client,projectId]))
   }
@@ -693,6 +774,43 @@ const operations={
   budget:{command:'task.budget',fields:{limits:{tokens:10000000},note:'Fixture budget decision'},patch:{}},
   resume:{command:'task.start',fields:{},patch:{status:'interrupted'}}
 }
+for(const name of ['budget','evidence'])test('persistent form confirms one scoped '+name+' mutation and rejects a revoked response',async t=>{
+  const {mobileDecisions,mobilePrompt}=await import('../factory/mobile-decisions.mjs')
+  const {call,activity,ui,app,ctx,requests,read,calls}=await recoveryFixture(t)
+  const {projectId}=activity,client=ctx.client
+  const preview=selected=>app.command('factory.mobile-preview',{client,...(selected && {selected})})
+  const select=async selected=>{
+    const packet=await preview(selected)
+    return app.command('factory.mobile-apply',{client,selected,digest:packet.digest,confirm:true})
+  }
+  let current=await select([projectId]),revoke=true
+  const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async input=>{
+    assert.match(input.message,new RegExp(name==='budget'?'Fixture budget decision':'fixture-run-1'))
+    if(revoke){await select([]);await select([projectId])}
+    return {action:'accept',content:{authorize:true}}
+  }})
+  forms.sync(projectId,current)
+  const send=ctx.command
+  ctx.command=(command,input)=>send(command,command===operations[name].command?
+    {...input,mobileDecision:forms.authorization(client,projectId)}:input)
+  ui.confirm=(label,packet)=>{
+    assert(mobilePrompt('factory_'+name,packet.details))
+    return forms.confirm(label,packet,new AbortController().signal,ui.tr,'factory_'+name,async()=>{
+      if((await preview()).revision!==current.revision)throw new Closed()
+    })
+  }
+  const input={...activity,...operations[name].fields},before=read()
+  await assert.rejects(call(name,input))
+  assert.deepEqual(read(),before)
+  assert.equal(requests.filter(item=>item===operations[name].command).length,0)
+  revoke=false
+  current=await preview()
+  forms.sync(projectId,current)
+  assert.equal((await call(name,input)).id,activity.id)
+  assert.equal(requests.filter(item=>item===operations[name].command).length,1)
+  assert.equal(calls.length,0)
+})
+
 for(const [name,operation] of Object.entries(operations)){
   test(name+' binds consent to activity, project and compatible service',async t=>{
     const {call,activity,save,read,ui,projects,ctx,requests}=await recoveryFixture(t)
@@ -907,6 +1025,34 @@ for(const discovery of [true,false])test(discovery?'discovery records one local 
   }
   assert.equal(calls.length,1)
   for(const name of ['task.answer','task.start','task.stop'])assert.equal(sent(name).length,0)
+})
+
+test('unlimited planning recovery preserves usage and requires local approval without a numeric threshold',async t=>{
+  const {app,call,activity,read,ui,requests}=await recoveryFixture(t)
+  const original=read()
+  ui.confirm=()=>false
+  await assert.rejects(call('budget',{...activity,limits:{tokens:'unlimited'},note:'Remove threshold'}))
+  assert.deepEqual(read(),original)
+  ui.confirm=()=>true
+  await call('budget',{...activity,limits:{tokens:'unlimited'},note:'Remove threshold'})
+  assert.equal(read().limits.tokens,'unlimited')
+  assert.equal(read().status,original.status)
+  await assert.rejects(call('budget',{...activity,limits:{tokens:10000000},note:'Lower threshold'}))
+  const task=read()
+  app.store.event(task,'runtime_selected',{attemptId:'unlimited-plan',stage:'plan',provider:'codex'})
+  app.workflows.save({...task,status:'failed',attempts:1,tokens:12000000},'failed',{error:'Synthetic interruption'})
+  const diagnosis=await call('diagnose',activity)
+  assert.equal(diagnosis.next,'confirm_plan_retry_locally')
+  assert.equal(diagnosis.minimumTokens,undefined)
+  await assert.rejects(call('resume',{...activity,note:'Retry',tokens:10000000}))
+  const prepared=await call('resume',{...activity,note:'Retry'})
+  assert.equal(prepared.started,false)
+  assert.equal(read().limits.tokens,'unlimited')
+  assert.equal(read().tokens,12000000)
+  assert.equal(read().limits.maxAttempts,2)
+  assert.equal(read().limits.maxCallsPerProvider,2)
+  assert.equal(read().status,'draft')
+  assert(!requests.includes('task.start'))
 })
 
 test('planning recovery follows the official history and budget checks after a revision',async t=>{
@@ -1923,6 +2069,221 @@ function approvedRecoveryPlan(task,{openApi=false,other=false,implementation=['f
   const key=digest(body)
   return {...body,digest:key,approval:{digest:key,note:'Fixture approval'}}
 }
+
+test('administrative documentation scope requires the originating grant and the observed digest',async t=>{
+  const {app,activity,read,save,call,ui,ctx,requests}=await recoveryFixture(t)
+  const task=read()
+  const instructionDigest=app.store.get('snapshots',task.snapshotId).digest
+  const plan=approvedRecoveryPlan(task,{instructionDigest})
+  const stage='documentation-check'
+  const other={status:'required',paths:['README.md'],targets:['Describe the fixture'],reason:'Guide update',evidence:['file.txt']}
+  const result={paths:other.paths,questions:[],findings:[],proposals:[],documentation:{openApi:plan.documentation.openApi,other}}
+  const {documentationScopeHold}=await import('../src/documentation.mjs')
+  const current={...task,plan,stage,stageIndex:task.stages.indexOf(stage),status:'revision_required',error:documentationScopeHold,
+    results:[{stage,baseline:task.baseline,result}]}
+  const grantDigest=digest([ctx.client,task.projectId])
+  app.workflows.bindSubscriptionStart(current,{startDigest:'fixture',grantDigest,modelDigest:digest(current.project.activityModel ?? {}),
+    recipients:[{stage:'documentation',provider:'codex'}],verifyGrant:()=>{}})
+  save(current)
+  const before=read()
+  const input={...activity,operation:'scope-preview'}
+  const preview=await call('decision',input)
+  assert.deepEqual(preview.added,['README.md'])
+  assert.equal(preview.priorDigest,plan.digest)
+  assert.equal(JSON.stringify(preview).includes(task.cwd),false)
+  assert.deepEqual(read(),before)
+  assert.equal((await call('diagnose',activity)).operation,'scope-preview')
+  for(const extra of [{confirm:true},{assistantClient:ctx.client},{paths:['other.md']},{note:'Model supplied'}]){
+    await assert.rejects(call('decision',{...input,...extra}))
+  }
+  const amend={...activity,operation:'scope-amend',digest:preview.digest}
+  await assert.rejects(call('decision',{...amend,digest:'0'.repeat(64)}))
+  await assert.rejects(dispatch({...ctx,client:'engineer-factory-1111111111111111'},'factory_decision',amend))
+  ui.confirm=()=>false
+  await assert.rejects(call('decision',amend),Closed)
+  assert.deepEqual(read(),before)
+  ui.confirm=()=>{save({title:'Changed during review'});return {note:'Reviewed'}}
+  await assert.rejects(call('decision',amend))
+  assert.equal(requests.includes('task.scope-amend'),false)
+  save(before)
+  ui.confirm=(_,packet)=>{
+    assert.equal(packet.details.preview.digest,preview.digest)
+    assert.equal(packet.details.preview.currentPlan.digest,plan.digest)
+    return {note:'Reviewed the fixture extension'}
+  }
+  const send=ctx.command
+  ctx.command=async(name,...args)=>{
+    const value=await send(name,...args)
+    if(name==='task.scope-amend')throw Object.assign(new Error('Lost response'),{code:'service_unavailable'})
+    return value
+  }
+  await assert.rejects(call('decision',amend),error=>error.code==='uncertain')
+  assert.equal(requests.filter(name=>name==='task.scope-amend').length,1)
+  assert.equal(read().plan.approval.actor,'mcp_operator')
+  assert.equal(read().stage,'documentation')
+  await assert.rejects(call('decision',amend))
+  assert.equal(requests.filter(name=>name==='task.scope-amend').length,1)
+})
+
+async function guidePlanningFixture(t){
+  const probes=[],unavailable=new Set(),results=[]
+  const sut=await recoveryFixture(t,async provider=>{
+    probes.push(provider)
+    return unavailable.has(provider)?{status:'blocked',reason:'probe_failed'}:{status:'ready'}
+  },results)
+  const {activity,read,save,ctx}=sut
+  const task=read()
+  mkdirSync(join(task.cwd,'docs'))
+  writeFileSync(join(task.cwd,'docs','HOW_TO_USE.md'),'Fixture guide')
+  writeFileSync(join(task.cwd,'docs','OTHER.md'),'Second fixture guide')
+  git(task.cwd,['add','docs/HOW_TO_USE.md','docs/OTHER.md'])
+  git(task.cwd,['commit','-m','Fixture guide'])
+  save({requestedConduct:'automatic',baseline:workspaceDigest(task.cwd),baseSha:git(task.cwd,['rev-parse','HEAD']),
+    project:{...task.project,providerPolicy:{provider:'codex',stages:{documentation:'gemini'}}}})
+  const {documentation}=approvedRecoveryPlan(read())
+  results.push({summary:'Plan the fixture change',paths:['file.txt'],documentation,questions:[],findings:[],proposals:[],validationGaps:[]})
+  const input={...activity,reviewDelegation:true,assistantClient:ctx.client}
+  return {...sut,probes,unavailable,input}
+}
+
+test('automatic planning previews the conditional guide provider and preserves a revoked grant',async t=>{
+  const {app,activity,read,save,call,ctx,ui,probes,input}=await guidePlanningFixture(t)
+  const preview=await app.command('task.start-preview',input)
+  assert(preview.selection.stages.some(item=>item.stage==='documentation' && item.provider==='gemini' && item.conditional))
+  assert(probes.includes('gemini'))
+  save({requestedConduct:'manual'})
+  const manual=await app.command('task.start-preview',input)
+  assert.equal(manual.selection.stages.some(item=>item.stage==='documentation'),false)
+  await assert.rejects(app.command('task.start',{...input,startDigest:preview.startDigest}))
+  ui.confirm=()=>{writeJson(join(app.store.root,'clients',ctx.client,'projects.json'),[]);return true}
+  await assert.rejects(call('resume',activity))
+  assert.equal(read().status,'draft')
+})
+
+test('protected planning omits only an unavailable optional guide recipient and binds availability changes',async t=>{
+  const {app,activity,read,save,calls,input,unavailable,probes}=await guidePlanningFixture(t)
+  const preview=()=>app.command('task.start-preview',input)
+  const start=displayed=>app.command('task.start',{...input,startDigest:displayed.startDigest})
+  const available=await preview()
+  assert.equal(available.startDigest,digest(available.selection))
+  assert(available.selection.stages.some(row=>row.stage==='documentation' && row.provider==='gemini' && row.conditional))
+  unavailable.add('gemini')
+  await assert.rejects(start(available),/selection changed/)
+  const omitted=await preview()
+  assert.deepEqual(omitted.blocked,[])
+  assert.equal(omitted.startDigest,digest(omitted.selection))
+  assert.notEqual(omitted.startDigest,available.startDigest)
+  assert.deepEqual(omitted.selection.stages,available.selection.stages.filter(row=>row.stage!=='documentation'))
+  assert(!omitted.selection.stages.some(row=>row.provider==='gemini'))
+  unavailable.clear()
+  await assert.rejects(start(omitted),/selection changed/)
+  assert.equal(read().status,'draft')
+  assert.equal(read().subscriptionRecipients,undefined)
+  assert.equal(calls.length,0)
+  assert(!app.store.events(activity.id).some(event=>event.type==='runtime_selected'))
+
+  unavailable.add('gemini')
+  const {project}=read()
+  save({project:{...project,providerPolicy:{provider:'codex',stages:{documentation:'gemini',review:'gemini'}}}})
+  const shared=await preview()
+  assert(shared.blocked.some(row=>row.stage==='review' && row.provider==='gemini'))
+  await assert.rejects(start(shared),/provider unavailable/)
+  assert.equal(read().status,'draft')
+  save({project})
+  const current=await preview()
+  assert.deepEqual(current.blocked,[])
+  await start(current)
+  const queued=read()
+  assert.equal(queued.status,'queued')
+  assert.equal(queued.subscriptionStartDigest,current.startDigest)
+  assert.deepEqual(queued.subscriptionRecipients,current.selection.stages.map(({stage,provider})=>({stage,provider})))
+  assert(!queued.subscriptionRecipients.some(row=>row.stage==='documentation' || row.provider==='gemini'))
+  assert(probes.includes('gemini'))
+  unavailable.clear()
+  await runQueuedRecovery(app)
+  const planned=read()
+  assert.equal(planned.status,'awaiting_plan_approval',planned.error)
+  assert.equal(planned.plan.guideOffer,undefined)
+  assert.deepEqual(calls.map(call=>call.project.provider),['codex'])
+  assert.deepEqual(app.store.events(activity.id).filter(event=>event.type==='runtime_selected')
+    .map(event=>[event.data.stage,event.data.provider]),[['plan','codex']])
+  await assert.rejects(app.command('task.approve-plan',{id:activity.id,digest:planned.plan.digest,conduct:'automatic',
+    note:'Try an unconfirmed recipient',guideSelection:{digest:planned.plan.digest,paths:['docs/OTHER.md']}}))
+  assert.equal(read().plan.approval,undefined)
+})
+
+for(const choice of ['second','none','cancel','stale','revoked','access'])test('administrative mobile guide selection '+choice,async t=>{
+  const {mobileDecisions}=await import('../factory/mobile-decisions.mjs')
+  const {app,activity,read,save,call,ctx,ui,requests,calls}=await guidePlanningFixture(t)
+  await call('decision',activity)
+  await runQueuedRecovery(app)
+  app.workflows.concurrency=0
+  const planned=read()
+  assert.equal(planned.status,'awaiting_plan_approval',planned.error)
+  const {plan}=planned
+  const {files,provider}=plan.guideOffer
+  assert.equal(provider,'gemini')
+  assert.deepEqual(files.map(file=>file.path),['docs/HOW_TO_USE.md','docs/OTHER.md'])
+  assert(planned.subscriptionRecipients.some(row=>row.stage==='documentation' && row.provider===provider))
+  let finalForms=0
+  const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async({requestedSchema})=>{
+    const fields=requestedSchema.properties
+    if(fields.next)return {action:'accept',content:{next:true}}
+    finalForms++
+    assert(requestedSchema.required.includes('authorize'))
+    assert.deepEqual(Object.keys(fields).filter(key=>key.startsWith('pickGuide')),['pickGuide0','pickGuide1'])
+    for(const [index,file] of files.entries()){
+      const field=fields['pickGuide'+index]
+      assert.equal(field.default,false)
+      assert(field.title.endsWith(file.path))
+    }
+    if(choice==='stale'){
+      const {digest:recorded,...body}=plan
+      assert.equal(recorded,digest(body))
+      body.summary='Revised fixture plan'
+      save({plan:{...body,digest:digest(body)}})
+    }
+    if(choice==='revoked')mobile.set(activity.projectId,false)
+    if(choice==='access')writeJson(join(app.store.root,'clients',ctx.client,'projects.json'),[])
+    if(choice==='cancel')return {action:'cancel'}
+    return {action:'accept',content:{authorize:true,note:'Reviewed the displayed guides',pickGuide0:false,pickGuide1:choice!=='none'}}
+  }})
+  mobile.set(activity.projectId,true)
+  ui.mobile=mobile
+  ui.confirm=(label,packet)=>{
+    assert.equal(packet.details.interactive,'guides')
+    assert.equal(packet.details.plan.digest,plan.digest)
+    return mobile.confirm(label,packet,new AbortController().signal,ui.tr,'factory_decision')
+  }
+  const formClosed=choice==='cancel' || choice==='revoked'
+  if(formClosed || choice==='stale' || choice==='access'){
+    await assert.rejects(call('decision',activity),error=>formClosed?error instanceof Closed:error.code==='changed')
+    assert.equal(read().status,'awaiting_plan_approval')
+    assert.equal(read().plan.approval,undefined)
+    if(choice==='stale')assert.notEqual(read().plan.digest,plan.digest)
+    if(formClosed)assert(!requests.includes('task.approve-plan'))
+  }else{
+    assert.equal((await call('decision',activity)).acted,true)
+    const {approval}=read().plan
+    assert.equal(approval.digest,plan.digest)
+    assert.equal(approval.conduct,'automatic')
+    assert.equal(requests.filter(name=>name==='task.approve-plan').length,1)
+    if(choice==='none')assert.equal(approval.guideConsent,undefined)
+    else{
+      const consent=approval.guideConsent
+      assert.deepEqual(consent.files,[files[1]])
+      assert.equal(consent.taskId,activity.id)
+      assert.equal(consent.planDigest,plan.digest)
+      assert.equal(consent.baseline,planned.baseline)
+      assert.equal(consent.instructionDigest,plan.instructionDigest)
+      assert.equal(consent.provider,provider)
+      assert.equal(consent.grant,digest([ctx.client,activity.projectId]))
+      assert.equal(consent.source,'mcp_operator')
+    }
+  }
+  assert.equal(finalForms,1)
+  assert.equal(calls.length,1)
+})
 
 async function omitFixtureGuide(app,task){
   const frozen=app.store.get('snapshots',task.snapshotId)
@@ -3308,6 +3669,15 @@ for(const revokeAt of [null,'task.approve-plan','proposal.decide','findings.sele
       assert.equal(before.task.status,status,before.task.error || before.task.status)
       assert.equal(before.task.baseline,workspaceDigest(before.task.cwd))
       assert.equal(before.task.subscriptionGrantDigest,started.subscriptionGrantDigest)
+      if(!revokeAt && operation==='task.approve-plan'){
+        const selected=[activity.projectId]
+        const packet=await app.command('factory.mobile-preview',{client:owner,selected})
+        const trust=await app.command('factory.mobile-apply',{client:owner,selected,digest:packet.digest,confirm:true})
+        app.workflows.subscriptionGrants.delete(activity.id)
+        assert.throws(()=>app.workflows.verifyProtectedExecution(read()),/Refresh administrative access/)
+        const original=ctx.command
+        ctx.command=(name,input)=>original(name,name===operation?{...input,mobileDecision:{client:owner,projectId:activity.projectId,revision:trust.revision}}:input)
+      }
       assert.equal(before.content,operation==='findings.select'?'after':'before')
       if(operation==='task.approve-plan')assert.equal(before.task.plan.approval,undefined)
       if(operation==='proposal.decide')assert.equal(before.proposals[0].status,'pending')

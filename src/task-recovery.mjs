@@ -1,10 +1,11 @@
 import {activityReplay} from './activity-replay.mjs'
+import { dailyBudget, exhausted } from './daily-stage-budget.mjs'
 import {stagePolicy} from './model-policy.mjs'
-import { taskUsage, budgetStop, stageCalls, comparableHistory } from './usage.mjs'
+import { taskUsage, budgetStop, stageCalls, comparableHistory, unlimitedTokens, validTokenLimit } from './usage.mjs'
 import { unlinkSync } from 'node:fs'
 import { assert, digest, now, safePath, workspaceDigest } from './files.mjs'
 import { assertProposalPath, buildProposal, proposalDigest } from './proposals.mjs'
-import { documentationImpact, documentationSkill, documentationWritesExpand, findingOwner, internalCorrectionPaths, isDocumentationScopeHold, omittedDocumentationPaths, proposalPaths, remediationTail, shortCorrectionPath } from './documentation.mjs'
+import { documentationImpact, documentationSkill, documentationWritesExpand, findingOwner, guideInventory, hasUnusedGuideConsent, internalCorrectionPaths, isDocumentationScopeHold, omittedDocumentationPaths, proposalPaths, remediationTail, shortCorrectionPath } from './documentation.mjs'
 import { validateStageContract } from './stage-contract.mjs'
 import { skillPath } from './skill-paths.mjs'
 import { resolveCatalogSkill } from './custom-activities.mjs'
@@ -25,7 +26,8 @@ function forecastSteps(task, stages, offset, {optional = 0, assessing = false, a
   for (const [kind,stage] of [['openApi','openapi'],['other','documentation']]) {
     const topic = task.plan?.documentation?.[kind]
     const previous = after.find(step => step.stage === stage)
-    if (topic?.status !== 'required' && (!previous || topic?.status === 'not_applicable')) continue
+    const delegated = kind === 'other' && hasUnusedGuideConsent(task)
+    if (!delegated && topic?.status !== 'required' && (!previous || topic?.status === 'not_applicable')) continue
     if (kind === 'other' && topic?.paths?.length && topic.paths.every(path => omitted.has(path))) continue
     steps.push({stage,stageIndex:offset+steps.length,conditional:true,reassessed:true})
   }
@@ -355,7 +357,7 @@ export function stageProjection(task, usage, used, estimate, correctionSteps = e
   const risks = {attempts:attempts+rows.length > limits.maxAttempts,
     rounds:rounds > limits.maxRemediationRounds,
     providers:Object.keys(calls).filter(key => limits.maxCallsPerProvider && (used[key] || 0)+calls[key] > limits.maxCallsPerProvider),
-    tokens:usage.budgetTokens+high > limits.tokens}
+    tokens:!unlimitedTokens(limits.tokens) && usage.budgetTokens+high > limits.tokens}
   return {rows,calls,minimumCalls,used,minimumAttempts:attempts+rows.filter(row => !row.conditional).length,
     projectedAttempts:attempts+rows.length,rounds,countedTokens:usage.budgetTokens,
     tokens:{low,high:unknownStages ? null : high,observedHigh:high,unknownStages,
@@ -381,7 +383,9 @@ export function budgetView(task, events = [], store, scheduled = scheduledActivi
 function increasedLimits(task, input) {
   assert(input && Object.keys(input).every(key => ['tokens','maxAttempts','maxRemediationRounds','minutes','tokenBasis','maxCallsPerProvider'].includes(key)), 'Select supported budget limits.')
   const limits = { ...task.limits, ...input }
-  for (const [key, max] of [['tokens',10000000],['maxAttempts',50],['minutes',180]]) {
+  assert(validTokenLimit(limits.tokens) && (unlimitedTokens(limits.tokens) ||
+    (!unlimitedTokens(task.limits.tokens) && limits.tokens>=task.limits.tokens)), 'Budget limits may only increase within supported bounds.')
+  for (const [key, max] of [['maxAttempts',50],['minutes',180]]) {
     assert(Number.isInteger(limits[key]) && limits[key] >= task.limits[key] && limits[key] <= max, 'Budget limits may only increase within supported bounds.')
   }
   if (Object.hasOwn(input,'maxCallsPerProvider')) {
@@ -443,9 +447,11 @@ export class TaskRecovery {
     const events=this.store.stageUsageEvents(task.id)
     const calls=stageCalls(events)[provider]
     const usage=taskUsage(task,events)
-    const tokens=input.tokens ?? task.limits.tokens
-    assert(Number.isInteger(calls) && calls<50 && task.attempts<50 && Number.isSafeInteger(tokens) &&
-      tokens>=task.limits.tokens && tokens>usage.budgetTokens && tokens<=10000000,'Choose an available planning budget.')
+    const tokens=input.tokens===undefined ? task.limits.tokens : input.tokens
+    const available=unlimitedTokens(task.limits.tokens)
+      ? input.tokens===undefined
+      : validTokenLimit(tokens) && !unlimitedTokens(tokens) && tokens>=task.limits.tokens && tokens>usage.budgetTokens
+    assert(Number.isInteger(calls) && calls<50 && task.attempts<50 && available,'Choose an available planning budget.')
     const limits=preserve ? task.limits : {...task.limits,maxAttempts:task.attempts+1,maxCallsPerProvider:calls+1,
       tokens,tokenPolicy:'pause_before_call',autoRepair:false}
     const packet={taskId:task.id,projectId:task.projectId,stage:'plan',provider,revision:task.baseSha,baseline:task.baseline,
@@ -519,6 +525,84 @@ export class TaskRecovery {
     this.workflows.pump()
     return task
   }
+  verifyGuideAuthority(task, preview, proposal) {
+    const amended = task.guideAmendment
+    const original = amended ? task.planRevisions?.at(-1)?.plan : task.plan
+    const {approval,digest:recorded,...body} = original || {}
+    const consent = approval?.guideConsent
+    const frozen = this.store.get('snapshots',task.snapshotId)
+    const events = this.store.events(task.id)
+    const approved = events.findLast(event => event.type === 'plan_approved')
+    const replay = activityReplay(this.store,task)
+    assert(consent && !task.guideRevoked && task.autoConduct && task.delegateProposals &&
+      approval.actor === 'local_operator' && approval.conduct === 'automatic' && approval.digest === recorded &&
+      recorded === digest(body) && consent.planDigest === recorded && consent.taskId === task.id &&
+      consent.baseline === original.baseline && consent.instructionDigest === frozen.digest &&
+      original.instructionDigest === frozen.digest && digest(frozen.files) === frozen.digest &&
+      approved && digest(approved.data) === digest(approval) && replay.consistent &&
+      !events.slice(events.indexOf(approved)+1).some(event => event.type === 'proposal_delegation_changed' &&
+        (!event.data.enabled || !event.data.autoConduct)), 'Review the original guide authorization.')
+    assert(!task.feedbackProtocol && !task.plan.feedback && !task.source?.feedback && !task.automaticHold &&
+      !task.questions?.length && !task.questionCheckpoints?.some(item => item.status === 'open') &&
+      !task.pendingOutput && !task.pendingRecipient && !task.pendingTriage && !task.currentResearch &&
+      !task.hookRecovery && !task.nativeHookCheckpoint && !task.findingBatches?.length &&
+      !task.documentationDecisions?.length && !task.externalArtifacts?.length && !task.plan.externalArtifacts?.length &&
+      !task.plan.details?.deletionPaths?.some(path => consent.files.some(file => file.path === path)) &&
+      !pendingRequiredFindings(task).length && !this.workflows.instructionStatus(task).changed &&
+      !this.workflows.scheduledModel(task.id) && !['closed','archived'].includes(task.organization?.state),
+      'Resolve outstanding decisions before delegating documentation.')
+    this.workflows.assertRuntime(task)
+    this.workflows.checkDependencies(task)
+    this.workflows.verifyProtectedExecution(task)
+    const runtime = stagePolicy(task.project,'documentation',task.risk,{},task)
+    const {provider} = runtime
+    assert(consent.provider === provider && consent.policy === this.workflows.subscriptionPolicy(task) &&
+      consent.model === digest(task.project.activityModel ?? {}) && consent.grant === (task.subscriptionGrantDigest ?? null) &&
+      (!task.subscriptionStartDigest || task.subscriptionPolicyDigest === consent.policy &&
+        task.subscriptionModelDigest === consent.model && task.subscriptionRecipients?.some(row => row.stage === 'documentation' && row.provider === provider)) &&
+      !this.workflows.requiresDecisionsRouting(task,[runtime],this.workflows.decisions?.config() || {}),
+      'Confirm the documentation execution recipient again.')
+    const records = task.proposalIds.map(id => this.store.get('proposals',id))
+    assert(records.every(item => item.taskId === task.id && item.root === task.cwd && item.target === 'workspace' &&
+      item.digest === proposalDigest(item) && (item.status === 'applied' && replay.applied.includes(item.id) ||
+        proposal && item.status === 'pending' && amended.proposals?.some(row => row.id === item.id && row.digest === item.digest))) &&
+      replay.applied.every(id => task.proposalIds.includes(id)), 'Review the proposal history before changing scope.')
+    const inventoryTask = amended ? {...task,plan:original,planRevisions:[],guideAmendment:undefined} : task
+    const inventory = guideInventory(inventoryTask,frozen,original)
+    const verify = path => {
+      const file = consent.files.find(item => item.path === path)
+      const current = inventory.find(item => item.path === path)
+      assert(file && current && digest(file) === digest(current), 'A guide is outside the selection or has changed.')
+    }
+    if (proposal) {
+      const {approval:currentApproval,digest:currentDigest,...currentPlan} = task.plan
+      const receipt = events.findLast(event => event.type === 'documentation_scope_amended')
+      assert(amended && amended.planDigest === currentDigest && currentDigest === digest(currentPlan) &&
+        currentApproval.digest === currentDigest && currentApproval.actor === 'delegated_documentation' &&
+        currentApproval.amendmentDigest === amended.digest && receipt?.data.digest === amended.digest &&
+        receipt.data.authorization === digest(consent) && amended.authorization === digest(consent) &&
+        amended.assessment === digest(task.results.findLast(item => item.stage === 'documentation-check')) &&
+        task.stage === 'documentation' && amended.proposals?.some(item => item.id === proposal.id && item.digest === proposal.digest) &&
+        proposal.changes.every(change => amended.added.includes(change.path) && proposalPaths(task).includes(change.path) &&
+          typeof change.before === 'string' && typeof change.after === 'string' && !change.after.includes('\0')),
+        'Review this documentation proposal separately.')
+      for (const change of proposal.changes) verify(change.path)
+      return
+    }
+    const impact = preview.impact
+    const added = preview.scope.added
+    assert(!amended && !task.planRevisions?.length && preview.priorDigest === recorded &&
+      impact.openApi.status !== 'required' && impact.other.status === 'required' && added.length &&
+      added.length === impact.other.paths.length && new Set(impact.other.paths).size === added.length &&
+      impact.other.paths.every(path => added.includes(path)) &&
+      digest(preview.plan.documentation.openApi) === digest(original.documentation.openApi) &&
+      digest(preview.scope.implementation) === digest(proposalPaths({...task,stage:'execute'})) &&
+      !task.results.at(-1).result.uncertainties?.length && !task.results.at(-1).result.proposals?.length &&
+      !exhausted(dailyBudget(this.store)) && !budgetStop(task,this.store.stageUsageEvents(task.id),provider) &&
+      task.attempts < task.limits.maxAttempts, 'Review this documentation extension manually.')
+    for (const path of added) verify(path)
+    return consent
+  }
   amendmentPreview(key) {
     const task = this.paused(key)
     this.workflows.assertRuntime(task)
@@ -552,21 +636,34 @@ export class TaskRecovery {
     const scope = {implementation, openApi:documentation.openApi.paths,other:documentation.other.paths,
       added:paths.filter(path=>!prior.paths.includes(path)),retained:prior.paths,removed:[]}
     const checks = {retainedAssessment:record.stage, stagesAfterDocumentation:task.stages.slice(task.stageIndex+1).filter(stage=>['quality','review','understanding'].includes(stage))}
-    const preview = {taskId:key,priorDigest,baseline:task.baseline,plan,scope,impact,checks}
+    const preview = {taskId:key,priorDigest,baseline:task.baseline,plan,scope,impact,checks,
+      operatorDigest:digest(task),assessmentDigest:digest(record),currentPlan:task.plan}
     return {...preview,digest:digest(preview)}
   }
-  amendDocumentation(input) {
+  amendDocumentation(input, actor = 'local_operator') {
     const preview = this.amendmentPreview(input.taskId)
-    assert(input.digest===preview.digest && input.note?.trim(), 'Approve the displayed scope amendment.')
+    assert(input.digest===preview.digest && typeof input.note==='string' && input.note.trim(), 'Approve the displayed scope amendment.')
     const task = this.store.get('tasks',input.taskId)
-    task.planRevisions ||= []
-    task.planRevisions.push({plan:task.plan,note:input.note,at:now(),amendmentDigest:preview.digest})
+    assert(!task.feedbackProtocol && !task.plan.feedback && digest(task) === preview.operatorDigest &&
+      !task.questions?.length && !task.questionCheckpoints?.some(item => item.status === 'open'),
+      'Review the current documentation decision.')
+    this.workflows.checkDependencies(task)
+    const delegated = actor === 'delegated_documentation'
+    const consent = delegated ? this.verifyGuideAuthority(task,preview) : null
+    const authorization = consent ? digest(consent) : undefined
     const planDigest = digest(preview.plan)
-    task.plan = {...preview.plan,digest:planDigest,approval:{digest:planDigest,amendmentDigest:preview.digest,note:input.note,actor:'local_operator',at:now()}}
+    const decision = {actor,priorDigest:preview.priorDigest,amendmentDigest:preview.digest,
+      baseline:preview.baseline,added:preview.scope.added,...(authorization && {authorization})}
+    task.planRevisions ||= []
+    task.planRevisions.push({plan:task.plan,note:input.note,at:now(),...decision})
+    if (delegated) task.guideAmendment = {digest:preview.digest,planDigest,authorization,
+      assessment:preview.assessmentDigest,added:preview.scope.added}
+    else if (task.plan.approval.guideConsent) task.guideRevoked = true
+    task.plan = {...preview.plan,digest:planDigest,approval:{digest:planDigest,...decision,note:input.note,at:now()}}
     task.documentation = preview.impact
     task.error = null
     this.workflows.next(task)
-    this.workflows.save(task,'documentation_scope_amended',{digest:preview.digest,planDigest,scope:preview.scope})
+    this.workflows.save(task,'documentation_scope_amended',{digest:preview.digest,planDigest,scope:preview.scope,...decision})
     this.workflows.pump()
     return task
   }

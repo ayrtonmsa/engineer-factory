@@ -1921,6 +1921,81 @@ test('a failed hook resumes the same stage only with the original applied propos
   assert.deepEqual(completed.results.map(record=>record.stage),['quality','review'])
 })
 
+for(const scenario of ['empty','syntax','schema','repair','valid']) {
+  test('native Gemini Quality enforces its deadline and contract for '+scenario+' output',async t=>{
+    const sut=makeSut(t,[result({}),result({}),result({})])
+    sut.waitAttempts=2000
+    const record=installFixtureCli(t,'gemini',sut.root)
+    const nativeModel=new Model(sut.store.root,{prepareCodex(){assert.fail('Unexpected Codex access')}})
+    const scripted=sut.workflows.model
+    const deadlines=[]
+    const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',
+      goal:'Review synthetic Gemini output',provider:'gemini',limits:{minutes:12,autoRepair:!['syntax','schema'].includes(scenario)}})
+    let now=1000
+    t.mock.method(performance,'now',()=>now)
+    sut.workflows.model={async run(input){
+      const {result:answer}=await scripted.run(input)
+      const stage=sut.calls.at(-1).stage
+      if(stage!=='quality') {
+        assert.equal(Object.hasOwn(input,'qualityDeadline'),false)
+        return {result:answer,usage:null}
+      }
+      deadlines.push(input.qualityDeadline)
+      now+=5000
+      const envelope={status:'SUCCESS',usage:{input_tokens:7,output_tokens:3},detail:'SYNTHETIC_PRIVATE_MARKER'}
+      if(scenario==='empty')Object.assign(envelope,{structured_output:null,response:'  '})
+      else if(scenario==='syntax' || (scenario==='repair' && deadlines.length===1))envelope.response='{} trailing'
+      else {
+        if(scenario==='schema')answer.reviewAssessment.gates=[]
+        Object.assign(envelope,{structured_output:answer,response:'invalid fallback'})
+      }
+      writeFileSync(join(sut.root,'reply.json'),JSON.stringify(answer))
+      writeFileSync(join(sut.root,'gemini-stream.json'),JSON.stringify({result:envelope}))
+      return nativeModel.run(input)
+    }}
+    sut.workflows.enqueue(task.id)
+    const succeeds=['valid','repair'].includes(scenario)
+    const done=await settled(sut,task.id,succeeds?'completed':'failed')
+    const events=sut.store.events(task.id)
+    const repair=scenario==='repair'
+    assert.deepEqual(deadlines,repair?[721000,721000]:[721000])
+    const calls=readFileSync(record,'utf8').trim().split('\n').map(row=>JSON.parse(row)).filter(args=>args.includes('--print-timeout'))
+    assert.deepEqual(calls.map(args=>args[args.indexOf('--print-timeout')+1]),repair?['685s','680s']:['685s'])
+    assert.equal(events.filter(event=>event.type==='review_response_retry').length,repair?1:0)
+    assert.equal(done.tokens,repair?20:10)
+    assert.equal(done.attempts,deadlines.length+(succeeds?1:0))
+    assert.equal(sut.store.list('invalid-review-answers').length,['syntax','repair'].includes(scenario)?1:0)
+    assert.equal(events.filter(event=>event.type==='invalid_review_output').length,['syntax','schema','repair'].includes(scenario)?1:0)
+    if(succeeds) {
+      assert.deepEqual(done.results.map(entry=>entry.stage),['quality','review'])
+      assert.equal(done.results[0].result.reviewAssessment.verdict,'approved_with_conditions')
+    } else {
+      assert.equal(done.stage,'quality')
+      assert.equal(done.results.length,0)
+      assert.deepEqual(sut.calls.map(call=>call.stage),['quality'])
+      assert.doesNotMatch(done.error,/SYNTHETIC_PRIVATE_MARKER/)
+      if(scenario==='empty') {
+        assert.equal(done.error,'GEMINI_NO_OUTPUT: Gemini returned no Quality output.')
+        assert.doesNotMatch(JSON.stringify(events),/SYNTHETIC_PRIVATE_MARKER/)
+      } else if(scenario==='syntax')assert.match(done.error,/exactly one valid JSON value/)
+      else assert.match(done.error,/every review gate exactly once/)
+    }
+  })
+}
+
+test('Quality deadlines stay absent for other providers',async t=>{
+  const sut=makeSut(t,[result({}),result({})])
+  const task=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Review fixture',provider:'codex'})
+  const run=sut.workflows.model.run
+  sut.workflows.model.run=async input=>{
+    assert.equal(Object.hasOwn(input,'qualityDeadline'),false)
+    return run(input)
+  }
+  sut.workflows.enqueue(task.id)
+  await settled(sut,task.id,'completed')
+  assert.deepEqual(sut.calls.map(call=>call.stage),['quality','review'])
+})
+
 test('a malformed review answer is retained privately and repaired in the same activity', async t => {
   const {parseFinalAnswer} = await import('../src/review-output.mjs')
   const sut = makeSut(t,[result({}),result({})])
