@@ -251,6 +251,10 @@ const EN_MAP = {
   'Como deseja tratar os apontamentos?':'How should the findings be handled?',
   'Decisão de base registrada':'Recorded base decision',
   'O operador aprova o plano pelo digest exibido.':'The operator approves the plan using its displayed digest.',
+  'Melhorias futuras':'Future improvements',
+  'Decidir propostas em conjunto':'Decide proposals together',
+  'Propostas selecionadas':'Selected proposals','Aprovar todas':'Approve all','Aprovar selecionadas':'Approve selected',
+  'Adiar selecionadas':'Defer selected','Rejeitar selecionadas':'Reject selected','Selecione propostas.':'Select proposals.',
   'O agente pode aprovar propostas limitadas aos caminhos do plano aprovado.':'The agent can approve proposals limited to the approved plan paths.',
   'O operador decide as propostas do plano.':'The operator decides on plan proposals.',
   'Após aprovar o plano, a condução automática pode aplicar propostas verificadas e encaminhar correções obrigatórias dentro do escopo aprovado.':'After plan approval, automatic execution can apply verified proposals and route required fixes within the approved scope.',
@@ -637,7 +641,7 @@ function projectRecipeForm(item) {
   const copy = validationCopy
   const body = modal(copy('Receitas de validação','Validation recipes')+' · '+item.name)
   body.append(el('p',copy('Configure executáveis e argumentos sem credenciais. Salvar não executa verificações.','Configure credential-free executables and arguments. Saving does not run checks.')))
-  const editors = ['integration','typecheck','openapi'].map(mode => {
+  const editors = ['integration','typecheck','openapi','full'].map(mode => {
     const recipe = item.testRecipes?.[mode]
     const section = advanced(body,validationLabel({id:mode}))
     const enabled = field(section,copy('Habilitar receita','Enable recipe'),mode+'Enabled','','checkbox')
@@ -648,6 +652,7 @@ function projectRecipeForm(item) {
     const command = field(section,copy('Executável','Executable'),mode+'Command',recipe?.command || '')
     const args = field(section,copy('Argumentos em array JSON','Arguments as a JSON array'),mode+'Args',JSON.stringify(recipe?.args || []),'textarea')
     const pattern = field(section,copy('Filtro de caminhos (opcional)','Path pattern (optional)'),mode+'Pattern',recipe?.pathPattern || '')
+    if(mode==='full')pattern.closest('label')?.setAttribute('hidden','')
     const prerequisites = field(section,copy('Pré-requisitos','Prerequisites'),mode+'Prerequisites',recipe?.prerequisites || '')
     const timeout = field(section,copy('Tempo limite em ms','Timeout in ms'),mode+'Timeout',String(recipe?.timeoutMs ?? 120000),'number')
     timeout.min = '5000'; timeout.max = '600000'
@@ -1224,6 +1229,7 @@ function tasksPage(){
   rooms.setAttribute('aria-controls','activity-list')
   activitySearchControls(rooms)
   const filters=el('div',undefined,'row activity-filters');filters.id='activity-filters';filters.setAttribute('role','group');filters.setAttribute('aria-label',tr('Filtrar atividades'));view.append(filters)
+  const disk=el('p','','muted');disk.id='factory-storage';view.append(disk)
   const history=el('details');history.id='review-times';view.append(history)
   const list=el('section');list.id='activity-list';list.setAttribute('aria-label',tr('Atividades do projeto'));view.append(list)
   updateRoomMode()
@@ -1437,7 +1443,7 @@ function activityStation(stage, task) {
 const validationCopy = (pt,en) => locale === 'en' ? en : pt
 const validationNames = {
   eslint:['ESLint','ESLint'], isolated:['Testes isolados','Isolated tests'], integration:['Testes de integração','Integration tests'],
-  typecheck:['Verificação de tipos','Typecheck'], openapi:['Validação OpenAPI','OpenAPI validation'],
+  full:['Suíte completa obrigatória antes do commit','Mandatory full suite before commit'], typecheck:['Verificação de tipos','Typecheck'], openapi:['Validação OpenAPI','OpenAPI validation'],
   external:['Evidência externa','External evidence'], condition:['Condição do parecer','Review condition'],
 }
 const validationStates = {
@@ -1858,6 +1864,18 @@ function updateActivityCards(){
     const label=tr(productionStations.find(([id])=>id===stationFilter)[1])
     station.textContent=label+' ×';station.setAttribute('aria-label',tr('Remover estação')+' · '+label)
   }
+  const disk=$('#factory-storage')
+  if(disk){
+    const s=data.storage
+    disk.hidden=!s
+    if(s){
+      const size=bytes=>(bytes/1024**3).toFixed(2)+' GiB'
+      const en=locale==='en'
+      disk.className=s.lowSpace?'warning':'muted'
+      disk.textContent=(s.lowSpace?(en?'Low space · ':'Pouco espaço · '):'')+size(s.freeBytes)+
+        (en?' free · ':' livres · ')+s.backupCount+' backups · '+size(s.logicalBytes)+(en?' logical size':' de tamanho lógico')
+    }
+  }
   const history=$('#review-times')
   if(history){
     const samples=new Map()
@@ -2100,6 +2118,7 @@ async function taskForm(prefill={}){
   const autoConduct=autoConductField(workflow,p)
   const delegateProposals=field(workflow,'Delegar ao agente a aprovação de propostas dentro do plano até a revisão humana','delegateProposals','','checkbox')
   const delegateLintFixes=field(workflow,'Aplicar automaticamente correções determinísticas do ESLint nas linhas alteradas do plano','delegateLintFixes','','checkbox')
+  workflow.append(el('p',locale==='en'?'Lint fixes include verified Prettier formatting on changed lines.':'As correções de lint incluem formatação verificada do Prettier nas linhas alteradas.','muted'))
   const conduct=p.conductMode ?? (p.autoConduct?'automatic':data.settings.conductMode || 'manual')
   autoConduct.checked=conduct==='automatic'
   delegateProposals.checked=conduct==='assisted'
@@ -2327,6 +2346,7 @@ async function taskForm(prefill={}){
   }
   if(workspace.value)updateBase()
   const modelDetails=advanced(body,'Modelos que vão trabalhar nesta atividade');const modelsPanel=el('section');modelsPanel.dataset.modelPreview='';modelDetails.append(modelsPanel)
+  if(data.settings?.codexSpeed==='fast')modelDetails.append(el('p',copy('Novas atividades do Codex herdam Fast.','New Codex activities inherit Fast.'),'muted'))
   const readModel = activityModelFields(modelDetails, {}, () => explain())
   const imageFiles=field(extra,'Imagens locais (caminhos absolutos, um por linha)','images','','textarea')
   const intake=select(extra,'Profundidade do planejamento',[{id:'compact',label:'Compacto: escopo delimitado'},{id:'full',label:'Completo: alternativas, riscos e rollout'}],'compact')
@@ -2668,9 +2688,21 @@ function taskBranchLabel(task) {
 function taskCodeLabel(task) {
   return task.codeReference ? 'Código na criação: '+checkoutLabel(task.codeReference) : 'Commit na criação: '+(task.baseSha||'não registrado')+' · branch não registrada nesta atividade antiga'
 }
-function renderUsage(body,usage){
+function renderUsage(body,usage,task){
   if(!usage)return
   const panel=el('section',undefined,'card section');panel.dataset.usage=''
+  if(task?.kind==='pr-fix'){
+    const lint=task.lintEvidence?.baseline===task.baseline?task.lintEvidence:null
+    const tests=task.testEvidence?.baseline===task.baseline?task.testEvidence:null
+    const tier=task.results?.at(-1)?.requestedRuntime
+    panel.append(el('p',[
+      tier?.provider==='codex'?serviceTierLabel(tier):null,
+      copy('Chamadas','Calls')+' '+(usage.stages?.length||0),
+      copy('Tempo dos modelos','Model time')+' '+(usage.stages||[]).reduce((sum,row)=>sum+(row.seconds||0),0)+' s',
+      lint?copy('Lint nas linhas alteradas','Changed-line diagnostics')+' '+lint.onChangedLines:null,
+      copy('Testes isolados','Isolated tests')+' '+(tests?.status || (task.testBeforeReview?copy('pendentes','pending'):copy('sem execução','not run')))
+    ].filter(Boolean).join(' · '),'muted'))
+  }
   append(panel,el('h3','Consumo por etapa'),el('p','Entrada sem cache, contexto reaproveitado e saída gerada. São tokens processados, não uma estimativa de custo financeiro.','muted'))
   const table=el('table'),head=el('tr');for(const label of ['Etapa','Provedor da etapa','Velocidade do Codex','Entrada sem cache','Cache','Saída','Total bruto','Duração','Motivo da falha ou repetição'])head.append(el('th',label));table.append(append(el('thead'),head))
   const rows=el('tbody'),number=value=>value===null||value===undefined?'Não informado':value.toLocaleString(fmtLocale())
@@ -2835,6 +2867,23 @@ function renderProjection(parent,task,projection,checkboxes=[]){
   update()
 }
 
+function renderFeedbackBehavior(parent,plan){
+  if(!plan?.feedback)return
+  const labels={coverage:connectionText('Cobertura','Coverage'),behavior:connectionText('Comportamento','Behavior'),mixed:connectionText('Misto','Mixed'),ambiguous:connectionText('Ambíguo','Ambiguous')}
+  parent.append(el('h4',connectionText('Comportamento da discussão','Discussion behavior')))
+  for(const item of plan.feedback.assessments){
+    parent.append(literal('strong',item.kind+' #'+item.id+' · '+labels[item.intent]+' · '+item.applicability))
+    parent.append(literal('p',connectionText('Observado','Observed')+' — '+item.observed))
+    parent.append(literal('p',connectionText('Pretendido','Intended')+' — '+item.intended))
+    if(item.coverage)parent.append(literal('p',connectionText('Cobertura','Coverage')+' — '+item.coverage))
+    parent.append(literal('p',item.explanation))
+    parent.append(literal('p',connectionText('Referências','References')+' — '+item.support.join(', ')))
+    if(item.contrary.length)parent.append(literal('p',connectionText('Evidência contrária','Contrary evidence')+' — '+item.contrary.join(', ')))
+    if(item.impact==='change')parent.append(el('strong',connectionText('Altera o contrato público','Changes the public contract')))
+  }
+  if(plan.feedback.evidence.truncated)parent.append(el('p',connectionText('A pesquisa de referências atingiu o limite. Confira as limitações registradas.','Reference search reached its limit. Check the recorded limitations.')))
+  parent.append(el('p',connectionText('Cada proposta desta discussão exige conferência humana do comportamento, inclusive correções de lint.','Each proposal for this discussion requires human behavior confirmation, including lint fixes.'),'callout'))
+}
 function renderPlanDecision(parent,task,projection,operatorDigest){
   const plan=task.plan
   if(plan.summary)parent.append(el('p',plan.summary,'message'))
@@ -2853,6 +2902,14 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
   }
   // The exact approved payload remains visible before a digest-bound decision.
   code(parent,'Conferir plano completo',plan)
+  renderFeedbackBehavior(parent,plan)
+  const displayedDigest=plan.digest
+  let contractCheck,contractReason
+  if(plan.feedback?.assessments.some(item=>item.impact==='change')){
+    contractCheck=el('input');contractCheck.type='checkbox';contractCheck.name='confirmPublicContract';contractCheck.checked=false
+    parent.append(append(el('label'),contractCheck,el('span',connectionText('Autorizo a mudança de contrato público descrita neste plano.','I authorize the public contract change described in this plan.'))))
+    contractReason=field(parent,connectionText('Motivo da decisão contratual','Contract decision reason'),'contractDecisionReason','','textarea')
+  }
   const route=task.recommendedStageRoute
   let stageCheckboxes=[],lintCheck=null,testCheck=null
   if(route?.details?.length){
@@ -2861,6 +2918,7 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
     box.append(legend,el('p',(locale==='en'?route.labelEn:route.label)+' · '+(route.skippedStages?.length?(locale==='en'?'Lean route pre-selected — adjust if needed.':'Fluxo enxuto pré-selecionado — ajuste se quiser.'):(locale==='en'?'Full pipeline recommended for this change.':'Pipeline completo recomendado para esta alteração.')),'muted'))
     for(const item of route.details){
       const input=el('input');input.type='checkbox';input.name='approvedStage';input.value=item.stage;input.checked=Boolean(item.recommended)
+      if(plan.feedback && ['quality','review'].includes(item.stage)){input.checked=true;input.disabled=true}
       const labelNode=el('label')
       append(labelNode,input,el('strong',stageLabel(item.stage,task)),el('small',' — '+(locale==='en'?item.reasonEn:item.reason),'muted'))
       box.append(labelNode)
@@ -2875,12 +2933,24 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
     parent.append(box)
   }
   const revised=task.planRevisions?.some(revision=>revision.plan?.approval)
-  if(revised){
-    const mode=task.autoConduct && task.delegateProposals ? connectionText('Automática','Automatic')
-      : task.assistedConduct && task.delegateProposals ? connectionText('Assistida','Assisted') : connectionText('Manual','Manual')
+  const mode=revised
+    ? task.autoConduct && task.delegateProposals ? 'automatic' : task.assistedConduct && task.delegateProposals ? 'assisted' : 'manual'
+    : task.requestedConduct
+  const modeLabel=mode==='automatic' ? connectionText('Automática','Automatic')
+    : mode==='assisted' ? connectionText('Assistida','Assisted') : connectionText('Manual','Manual')
+  if(plan.feedback){
+    if(revised || mode && mode!=='manual'){
+      parent.append(el('p',[
+        connectionText('Preferência de condução','Conduct preference')+' · '+modeLabel,
+        mode==='automatic' && plan.feedback.allowDelegation && !contractCheck
+          ? connectionText('Delegar apenas propostas verificadas que preservem o comportamento aprovado, inclusive lint.','Delegate only verified proposals preserving approved behavior, including lint.')
+          : connectionText('A aprovação mantém a preferência. Nesta discussão, você precisa confirmar cada proposta antes da aplicação, inclusive as correções do ESLint.','Approval keeps the preference. In this discussion, you must confirm each proposal before application, including ESLint fixes.'),
+      ].join(' — '),'callout'))
+    }
+  }else if(revised){
     const enabled=value=>value?connectionText('sim','yes'):connectionText('não','no')
     parent.append(el('p',[
-      connectionText('Condução vigente','Current conduct')+' · '+mode,
+      connectionText('Condução vigente','Current conduct')+' · '+modeLabel,
       connectionText('Propostas delegadas','Delegated proposals')+' · '+enabled(task.delegateProposals),
       connectionText('Correções automáticas do ESLint','Automatic ESLint fixes')+' · '+enabled(task.delegateLintFixes),
       connectionText('A aprovação mantém estas permissões até a revisão humana.','Approval preserves these permissions through human review.'),
@@ -2901,9 +2971,14 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
       stagePayload={selectedStages,lintBeforeReview:Boolean(lintCheck?.checked),...(testCheck?{testBeforeReview:Boolean(testCheck.checked)}:{})}
     }
     const input={id:task.id,digest:plan.digest,note:note.value,...(!revised && task.requestedConduct && {conduct:task.requestedConduct}),...stagePayload}
-    if(revised && operatorDigest){
+    if(contractCheck){
+      if(!contractCheck.checked)invalid(connectionText('Confirme a mudança de contrato público.','Confirm the public contract change.'),contractCheck)
+      if(!contractReason.value.trim())invalid(connectionText('Registre o motivo da decisão contratual.','Record the contract decision reason.'),contractReason)
+      input.contractDecision={confirmed:true,digest:displayedDigest,reason:contractReason.value.trim()}
+    }
+    if(plan.feedback || (revised && operatorDigest)){
       const current=await api('task.inspect',{id:task.id})
-      if(current.operatorDigest!==operatorDigest || current.instructions?.changed){
+      if((operatorDigest && current.operatorDigest!==operatorDigest) || current.instructions?.changed || (plan.feedback && (current.task?.plan?.digest!==displayedDigest || current.task.status!=='awaiting_plan_approval'))){
         invalid(connectionText('A atividade ou as instruções mudaram. Reabra o plano antes de aprovar.','The activity or instructions changed. Reopen the plan before approving.'))
       }
     }
@@ -2989,7 +3064,7 @@ function renderCodeReference(body,task,currentCheckout){
   }
   body.append(panel)
 }
-async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);if(task.checkoutUnavailable)body.append(el('p',validationCopy('Ambiente indisponível. O histórico da atividade foi preservado.','Workspace unavailable. Activity history was preserved.'),'callout'));const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskOrganization=task.organization?.state??'active';dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
+async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);if(task.checkoutUnavailable)body.append(el('p',validationCopy('Ambiente indisponível. O histórico da atividade foi preservado.','Workspace unavailable. Activity history was preserved.'),'callout'));const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskOrganization=task.organization?.state??'active';dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage,task);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
   if(task.lintEvidence?.reportId)history.append(button('Consultar relatório integral do ESLint',async()=>{
     const report=await api('task.lint-report',{taskId:task.id,baseline:task.lintEvidence.baseline})
     code(history,'Diagnósticos da versão verificada',report)
@@ -3266,7 +3341,29 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
     else next.append(button('Solicitar ajustes',()=>decide('remediate')),button('Aceitar com justificativa',()=>decide('accept'),'quiet'))
   }
   task.results.forEach((record,index)=>{const section=el('section',undefined,'section');section.dataset.resultStage=record.stage;append(section,el('h3',stageLabel(record.stage,task)),el('p',record.result.summary,'message'));(result.reviewReport&&['quality','review'].includes(record.stage)?[]:record.result.findings).forEach(finding=>{const card=el('div',undefined,'card');append(card,el('strong',finding.title),badge(finding.severity));renderFindingDetails(card,finding);code(card,'Evidências',finding.evidence);card.append(button('Registrar feedback',()=>feedbackForm({origin:'automatic',text:finding.title+'\n'+finding.recommendation,evidence:finding.evidence.join('\n')}),'quiet'));section.append(card)});for(const [key,label] of [['planDetails','Plano: critérios, passos e riscos'],['answerDetails','Resposta: evidências e incertezas'],['deliveryDetails','Entrega: realizado, desvios e pendências'],['reviewAssessment','Gates e cobertura da revisão']])if(record.result[key])code(section,label,record.result[key]);if(record.result.questions?.length)code(section,'Perguntas e esclarecimentos',record.result.questions);if(record.result.understanding){if(record.baseline!==task.baseline)append(section,el('p','Explicação histórica: o conteúdo mudou depois desta etapa.','muted'));const titles={objective:'Objetivo e comportamento',changes:'Onde mudou',decisions:'Por que foi feito assim',flow:'Como funciona',troubleshooting:'Como investigar problemas',validation:'Evidências e pendências',risks:'Riscos e limites',questions:'Perguntas para manutenção'};for(const [key,title] of Object.entries(titles))append(section,el('h4',title),el('p',record.result.understanding[key],'message'));code(section,'Fontes consultadas',record.result.paths)}if(record.result.pullRequest)code(section,'Rascunho de PR',record.result.pullRequest);if(record.result.documentation)code(section,'Impacto documental',record.result.documentation);if(record.result.validationGaps?.length)code(section,'Evidências pendentes',record.result.validationGaps);(index===task.results.length-1&&(!result.reviewReport||!['quality','review'].includes(record.stage))?latest:history).append(section)})
-  result.proposals.filter(proposal=>proposal.id!==task.prDraft?.fileProposalId&&!(result.artifacts||[]).some(item=>item.proposalId===proposal.id&&item.status==='pending')).forEach(proposal=>renderProposal(['pending','deferred'].includes(proposal.status)?next:history,proposal))
+  if(task.reviewBacklog?.length)code(history,'Melhorias futuras',task.reviewBacklog)
+  const pendingBatch=result.proposals.filter(p=>p.taskId===task.id && p.target==='workspace' && ['pending','deferred'].includes(p.status))
+  if(task.status==='awaiting_changes_approval' && pendingBatch.length>1 && !task.lintProposalId && result.operatorDigest){
+    const panel=advanced(next,'Decidir propostas em conjunto')
+    const selection=choices(panel,'Propostas selecionadas',pendingBatch.map(p=>({id:p.id,label:p.title+' · '+p.digest})),[])
+    const reason=field(panel,'Motivo da decisão','batchReason','','textarea')
+    async function decideGroup(decision,all=false){
+      const ids=selection()
+      const batch=pendingBatch.filter(p=>all || ids.includes(p.id)).map(({id,digest})=>({id,digest}))
+      if(!batch.length)invalid('Selecione propostas.')
+      if(!reason.value.trim())invalid('Registre a aprovação.',reason)
+      const protectedBatch=task.plan?.feedback && decision==='approve'
+      if(protectedBatch && !window.confirm(connectionText('Confirmo que todas as propostas selecionadas seguem o comportamento aprovado.','I confirm all selected proposals follow the approved behavior.')))return
+      await api('proposal.decide',{...batch[0],batch,decision,note:reason.value.trim(),
+        ...(protectedBatch && {feedbackBatch:{confirmed:true,planDigest:task.plan.digest,proposals:batch}}),
+        operatorDigest:result.operatorDigest,operatorTaskId:task.id,projectId:task.projectId})
+      await inspect(task.id)
+    }
+    panel.append(button('Aprovar todas',()=>decideGroup('approve',true)),
+      button('Aprovar selecionadas',()=>decideGroup('approve')),button('Adiar selecionadas',()=>decideGroup('defer')),
+      button('Rejeitar selecionadas',()=>decideGroup('reject')))
+  }
+  result.proposals.filter(proposal=>proposal.id!==task.prDraft?.fileProposalId&&!(result.artifacts||[]).some(item=>item.proposalId===proposal.id&&item.status==='pending')).forEach(proposal=>renderProposal(['pending','deferred'].includes(proposal.status)?next:history,proposal,task.plan))
   if (result.delivery) renderDelivery(next, task, result.delivery)
   const related=data.tasks.filter(item=>item.objectiveId===task.objectiveId&&item.id!==task.id);if(!result.delivery && related.length){const group=el('div',undefined,'section');group.append(el('h3','Execuções relacionadas'));related.forEach(item=>group.append(button(item.title+' · '+(labels[item.status]||item.status),()=>inspect(item.id),'quiet')));history.append(group)}
   lifecycleActions(options,task,result,next);code(technical,'Avaliações Decisions',task.decisionAssessments||[]);code(history,'Histórico de eventos',result.events)
@@ -3333,13 +3430,19 @@ async function transferForm(proposal){
     }))
   }),details)
 }
-function renderProposal(parent,proposal){const card=el('article',undefined,'card proposal');append(card,append(el('div',undefined,'row between'),literal('h3',proposal.title),badge(proposal.status)),literal('p',proposal.reason));code(card,tr('Evidência e causa'),{evidence:proposal.evidence,cause:proposal.cause,digest:proposal.digest},literal);proposal.changes.forEach(change=>card.append(proposalFilePreview(change)));if(['pending','deferred'].includes(proposal.status)){const note=field(card,'Observação da decisão (obrigatória para rejeitar ou adiar)','proposalNote','','textarea');const row=el('div',undefined,'actions');[['approve','Aprovar e aplicar'],['reject','Rejeitar'],['defer','Adiar']].forEach(([decision,label])=>row.append(button(label,async()=>{if(decision!=='approve'&&!note.value.trim())invalid('Explique o que precisa mudar ou por que não é necessário.',note);await api('proposal.decide',{id:proposal.id,decision,digest:proposal.digest,note:note.value.trim()||'Aprovo as alterações exibidas.'});await inspect(proposal.taskId)},decision==='approve'?'':'quiet')));row.append(button('Revisar por trecho',()=>reviewHunks(proposal),'quiet'));row.append(button('Editar diff',()=>editProposal(proposal),'quiet'));row.append(button('Reformular proposta',()=>taskForm({profile:proposal.target==='instructions'?'improvement':'feature',title:'Reformular: '+proposal.title,goal:'Reformular a proposta '+proposal.id+'. Alterações desejadas: ',feedbackIds:[]}),'quiet'));card.append(row)}if(proposal.status==='applied'&&proposal.target==='workspace'&&data.tasks.some(item=>item.id===proposal.taskId&&item.status==='ready_for_manual_review'&&item.proposalIds?.includes(proposal.id)))card.append(button('Transferir para outra worktree',()=>transferForm(proposal),'quiet'));if(proposal.status==='applied'&&proposal.target==='instructions')card.append(button('Propor reversão',async()=>{const task=await api('proposal.revert',{id:proposal.id});await refresh(false);await inspect(task.id)},'quiet'));parent.append(card)}
+function renderProposal(parent,proposal,plan){const card=el('article',undefined,'card proposal');append(card,append(el('div',undefined,'row between'),literal('h3',proposal.title),badge(proposal.status)),literal('p',proposal.reason));code(card,tr('Evidência e causa'),{evidence:proposal.evidence,cause:proposal.cause,digest:proposal.digest},literal);proposal.changes.forEach(change=>card.append(proposalFilePreview(change)));if(['pending','deferred'].includes(proposal.status)){renderFeedbackBehavior(card,plan);const note=field(card,'Observação da decisão (obrigatória para rejeitar ou adiar)','proposalNote','','textarea');const row=el('div',undefined,'actions');[['approve','Aprovar e aplicar'],['reject','Rejeitar'],['defer','Adiar']].forEach(([decision,label])=>row.append(button(label,async()=>{if(decision!=='approve'&&!note.value.trim())invalid('Explique o que precisa mudar ou por que não é necessário.',note);const match=decision==='approve'?confirmFeedbackMatch(plan,proposal):{};if(!match)return;await api('proposal.decide',{id:proposal.id,decision,digest:proposal.digest,note:note.value.trim()||'Aprovo as alterações exibidas.',...match});await inspect(proposal.taskId)},decision==='approve'?'':'quiet')));row.append(button('Revisar por trecho',()=>reviewHunks(proposal,plan),'quiet'));row.append(button('Editar diff',()=>editProposal(proposal),'quiet'));row.append(button('Reformular proposta',()=>taskForm({profile:proposal.target==='instructions'?'improvement':'feature',title:'Reformular: '+proposal.title,goal:'Reformular a proposta '+proposal.id+'. Alterações desejadas: ',feedbackIds:[]}),'quiet'));card.append(row)}if(proposal.status==='applied'&&proposal.target==='workspace'&&data.tasks.some(item=>item.id===proposal.taskId&&item.status==='ready_for_manual_review'&&item.proposalIds?.includes(proposal.id)))card.append(button('Transferir para outra worktree',()=>transferForm(proposal),'quiet'));if(proposal.status==='applied'&&proposal.target==='instructions')card.append(button('Propor reversão',async()=>{const task=await api('proposal.revert',{id:proposal.id});await refresh(false);await inspect(task.id)},'quiet'));parent.append(card)}
 
 function fileLines(text) {
   return text?.match(/[^\n]*\n|[^\n]+$/g) || []
 }
 
-async function reviewHunks(proposal) {
+function confirmFeedbackMatch(plan,proposal){
+  if(!plan?.feedback)return {}
+  const behavior=plan.feedback.assessments.map(item=>'#'+item.id+' · '+item.intended).join('\n')
+  if(!window.confirm(connectionText('Confirmo que este diff corresponde ao comportamento aprovado e não introduz outra mudança contratual.','I confirm this diff matches the approved behavior and introduces no other contract change.')+'\n'+behavior+'\n'+plan.digest+'\n'+proposal.digest))return null
+  return {feedbackMatch:{confirmed:true,planDigest:plan.digest,proposalDigest:proposal.digest}}
+}
+async function reviewHunks(proposal,plan) {
   const files = await api('proposal.hunks', { id: proposal.id, digest: proposal.digest })
   const body = modal('Revisar por trecho')
   const edits = []
@@ -3397,7 +3500,9 @@ async function reviewHunks(proposal) {
   const partial = () => selectionBoxes.some(box => !box.checked)
   const approve = button('Aprovar todos os trechos', async () => {
     if (partial()) invalid('Salve a seleção para revisar o novo diff.', note)
-    await api('proposal.decide', {id: proposal.id, digest: proposal.digest, decision: 'approve', note: note.value.trim() || 'Aprovo todos os trechos exibidos.'})
+    const match=confirmFeedbackMatch(plan,proposal)
+    if(!match)return
+    await api('proposal.decide', {id: proposal.id, digest: proposal.digest, decision: 'approve', note: note.value.trim() || 'Aprovo todos os trechos exibidos.',...match})
     await inspect(proposal.taskId)
   })
   for (const checkbox of selectionBoxes) checkbox.onchange = () => {
@@ -3995,7 +4100,7 @@ function evidenceForm(task) {
     body.append(recipe)
     const update = () => {
       covers.checked = false; covers.parentElement.hidden = !target.value
-      const expected = {eslint:'lint',isolated:'unit',integration:'integration',typecheck:'typecheck',openapi:'openapi'}[target.value]
+      const expected = {eslint:'lint',isolated:'unit',integration:'integration',full:'unit',typecheck:'typecheck',openapi:'openapi'}[target.value]
       category.disabled = Boolean(expected)
       if (expected) category.value = expected
       const recipeDigest = selectedRecipeDigest()

@@ -22,7 +22,7 @@ export function verifyCommitTree(cwd,sha,preview) {
   assert(digest(entries)===preview.gitContent,'Commit differs from the verified content. Review and verify again.')
 }
 
-const modes=['isolated','typecheck','openapi']
+const modes=['isolated','typecheck','openapi','full']
 const protectedFile=/(^|\/)(?:\.git|\.env(?:\..*)?|\.npmrc|\.netrc|\.ssh|\.aws|node_modules|auth\.json|credentials(?:\..*)?)(?:\/|$)|\.(?:key|pem|p12)$/i
 
 // Copy exact current bytes, including untracked additions. Refuse special files and
@@ -97,7 +97,7 @@ function prepareVerification(app,input,destination) {
   const dependencies=prepared ? {origin:'private_cache',lockfileDigest:inventory.lock.sha256,
     inventory:inventory.key,artifacts:prepared.artifacts} : 'none'
   const packet={id:task.id,projectId:task.projectId,revision:git(task.cwd,['rev-parse','HEAD']),baseline:task.baseline,
-    ...tree,checks,recipeDigest,network:false,dependencies,notRun:[...(hasLint?[]:['eslint']),'integration',...modes.filter(mode=>!recipes[mode])]}
+    ...tree,checks,recipeDigest,network:false,dependencies,notRun:[...(hasLint?[]:['eslint']),'integration',...modes.filter(mode=>mode!=='full' && !recipes[mode])]}
   return {preview:{...packet,digest:digest(packet)},modules}
 }
 
@@ -137,15 +137,15 @@ export async function verifyIndependently(app,input,signal) {
 // A commit changes the workspace fingerprint. Match the reviewed bytes and
 // recipe revision again before accepting a committed aggregate.
 export function aggregateEvidence(store,task) {
-  if(!task.splitAggregate)return null
   const project=store.get('projects',task.projectId)
-  const required=modes.filter(mode=>project.testRecipes?.[mode])
+  if(!task.splitAggregate && !project.testRecipes?.full)return null
+  const required=modes.filter(mode=>project.testRecipes?.[mode] && (task.splitAggregate || mode==='full'))
   if(!required.length)return null
   const report=store.forTasks('independent-reports',new Set([task.id])).sort((a,b)=>b.at.localeCompare(a.at))[0]
   assert(report && report.preview.projectId===task.projectId && report.preview.id===task.id &&
     report.preview.recipeDigest===validateTestRecipes(project.testRecipes).digest &&
     report.preview.network===false && report.preview.contentDigest===manifest(task.cwd).contentDigest,
-    'Run independent verification on the exact aggregate before committing.')
+    task.splitAggregate?'Run independent verification on the exact aggregate before committing.':'Run independent verification including the full suite on the reviewed files before committing.')
   for(const mode of required){
     const results=report.results.filter(result=>result.mode===mode)
     assert(results.length===1 && results[0].status==='passed' && results[0].exitCode===0,

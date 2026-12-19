@@ -18,6 +18,67 @@ export const contractFields = {
 }
 
 const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string' && item.trim())
+const feedbackIntent = ['coverage','behavior','mixed','ambiguous']
+const feedbackApplicability = ['applicable','already_addressed','optional','conflicting','clarification']
+const feedbackImpact = ['preserve','change','unresolved']
+export const feedbackAssessmentSchema = {type:'array',items:object({
+  id:text,kind:{type:'string',enum:['comment','inline','review']},
+  intent:{type:'string',enum:feedbackIntent},applicability:{type:'string',enum:feedbackApplicability},
+  observed:text,intended:text,coverage:text,explanation:text,support:texts,contrary:texts,
+  impact:{type:'string',enum:feedbackImpact},matchesPlan:{type:'boolean'},
+})}
+
+function hasFeedbackExcerpt(item,excerpts) {
+  return excerpts.some(({ref,blob,startLine,content})=>
+    ref===item.ref && blob===item.blob && Number.isInteger(startLine) &&
+    startLine>0 && startLine<=item.line && typeof content==='string' &&
+    content.split('\n')[item.line-startLine]?.includes(item.symbol))
+}
+
+export function validateFeedbackAssessment(task,result,search) {
+  const rows=result.feedbackAssessment
+  const selected=task.source.items[0].reviews
+  assert(Array.isArray(rows) && rows.length===selected.length &&
+    selected.every(item=>rows.filter(row=>row?.id===String(item.id) && row.kind===item.kind).length===1),
+    'Assess every selected discussion exactly once.')
+  const approved=task.plan?.feedback?.assessments
+  const reviewing=['quality','review'].includes(task.stage)
+  const refs=new Set(search.references
+    .filter(item=>!task.plan?.paths?.includes(item.path) && (!search.excerpts || hasFeedbackExcerpt(item,search.excerpts)))
+    .map(item=>item.ref))
+  let unresolved=false, mismatch=false
+  for (const row of rows) {
+    assert(feedbackIntent.includes(row.intent) && feedbackApplicability.includes(row.applicability) &&
+      feedbackImpact.includes(row.impact) && typeof row.matchesPlan==='boolean' &&
+      strings([row.observed,row.intended,row.explanation]) && typeof row.coverage==='string' &&
+      strings(row.support) && strings(row.contrary),'Explain feedback intent, applicability and observable behavior.')
+    const citations=[...row.support,...row.contrary]
+    assert(citations.length<=24 && new Set(citations).size===citations.length && citations.every(ref=>refs.has(ref)),
+      'Use distinct verified feedback references.')
+    if (['coverage','mixed'].includes(row.intent)) assert(row.coverage.trim(),'Describe the requested coverage separately.')
+    const pending=row.intent==='ambiguous' || ['conflicting','clarification'].includes(row.applicability) ||
+      row.impact==='unresolved' || !row.support.length || row.contrary.length>0 || search.status!=='candidates'
+    if (pending) unresolved=true
+    else {
+      const resultsDiffer=row.observed.trim()!==row.intended.trim()
+      assert(row.intent!=='coverage' || row.impact==='preserve','Coverage alone cannot change public behavior.')
+      assert(row.impact!=='change' || (row.applicability==='applicable' && resultsDiffer),
+        'A public change needs an applicable request and distinct observable results.')
+      if (row.impact==='preserve' && resultsDiffer) mismatch=true
+    }
+    const prior=approved?.find(item=>item.id===row.id && item.kind===row.kind)
+    if (!row.matchesPlan || (approved && (!prior || ['intent','intended','impact'].some(key=>prior[key]!==row[key]) ||
+        prior.support.some(ref=>!row.support.includes(ref))))) mismatch=true
+  }
+  if (unresolved || mismatch) {
+    assert(!result.proposals.length && !result.deliveryDetails?.missingOutputPaths?.length &&
+      strings(result.questions) && result.questions.length,'Unresolved feedback requires a blocking question before assertions or changes.')
+    if (reviewing) assert(result.reviewAssessment?.verdict==='blocked' &&
+      result.reviewAssessment.gates.some(gate=>gate.name==='contracts' && gate.status==='fail') &&
+      result.findings.some(item=>item.severity==='required'),'Block the review and report the feedback contract discrepancy.')
+  }
+  return rows
+}
 export function changedReviewPaths(task) {
   const base = task.reviewProvenance?.mergeBase || task.baseSha
   return [...new Set((git(task.cwd, ['diff', '--name-only', '-z', base, '--']) + '\0' + git(task.cwd, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean))]

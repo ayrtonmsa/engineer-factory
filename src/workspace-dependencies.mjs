@@ -424,11 +424,12 @@ export class WorkspaceDependencies {
     }
     const members = inputs?.target.members || ['.']
     const modules = workspaceModules(task.cwd,root,members)
-    const tools = Object.fromEntries(modes.map(mode=>[mode,focusedTestTool(task,mode,modules)]))
-    const recipeDigests = Object.fromEntries(modes.map(mode=>[mode,focusedTestRecipeDigest(task.project?.testRecipes?.[mode])]))
+    const activeModes=modes.filter(mode=>mode!=='full' || task.project?.testRecipes?.full)
+    const tools = Object.fromEntries(activeModes.map(mode=>[mode,focusedTestTool(task,mode,modules)]))
+    const recipeDigests = Object.fromEntries(activeModes.map(mode=>[mode,focusedTestRecipeDigest(task.project?.testRecipes?.[mode])]))
     const identity = digest([task.workspaceId,task.baseline,inputs?.target.key,inputs?.source?.key,origin,root,
-      installation.status,installation.reason,installation.binary?.fingerprint,installation.packages,recipeDigests,
-      modes.map(mode=>[tools[mode].status,tools[mode].reason,tools[mode].fingerprint])])
+      installation.status,installation.reason,installation.binary?.fingerprint,...(installation.prettier?[installation.prettier.fingerprint]:[]),installation.packages,recipeDigests,
+      activeModes.map(mode=>[tools[mode].status,tools[mode].reason,tools[mode].fingerprint])])
     return {inputs,origin,modules,installation,tools,recipeDigests,identity}
   }
 
@@ -444,7 +445,7 @@ export class WorkspaceDependencies {
       const observedBaseline = workspaceDigest(task.cwd)
       const context = this.context(task,variant)
       if (variant) assert(context.origin === 'private_cache','The approved dependency installation is unavailable.')
-      const checks = Object.fromEntries(modes.map(mode=>[mode,publicTool(context.tools[mode])]))
+      const checks = Object.fromEntries(Object.keys(context.tools).map(mode=>[mode,publicTool(context.tools[mode])]))
       const invalidInputs = context.installation.status === 'invalid_inputs'
       if (selected.includes('eslint')) {
         checks.eslint = invalidInputs
@@ -452,7 +453,7 @@ export class WorkspaceDependencies {
           : await probeWorkspaceLint(task,context.installation,activeSignal)
       }
       const sandboxChecks = []
-      for (const mode of modes) {
+      for (const mode of Object.keys(context.tools)) {
         if (!selected.includes(mode) || !sandboxedRecipe(mode) || checks[mode].status !== 'ready') continue
         if (invalidInputs && mergeOnlyRecipe(mode)) {
           checks[mode] = {status:'config_resolution_failed',reason:'invalid_dependency_inputs'}

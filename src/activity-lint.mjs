@@ -101,6 +101,49 @@ export function activityLintPaths(task) {
   return changedReviewPaths(task).filter(path => /\.[cm]?[jt]sx?$/.test(path) && statSync(safePath(task.cwd,path),{throwIfNoEntry:false})?.isFile())
 }
 
+function editRanges(source,spans){
+  const starts=[0]
+  for(let i=source.indexOf('\n');i>=0;i=source.indexOf('\n',i+1))starts.push(i+1)
+  return spans.filter(([,count])=>count>0).map(([line,count])=>[starts[line-1],starts[line+count-1]??source.length])
+}
+
+async function previewFormatting(task,installation,paths,signal,evidence){
+  const previews=new Map()
+  if(!task.formatBeforeLint || !installation.prettier || !paths.length)return previews
+  const {command,version}=installation.prettier
+  const stats=evidence.prettier={version,attempted:0,formatted:0,skipped:0}
+  const deadline=Date.now()+15000
+  for(const path of paths){
+    signal?.throwIfAborted()
+    const source=textFile(safePath(task.cwd,path))
+    const ranges=editRanges(source,changedLines({...task,reviewProvenance:null},path))
+    // Prettier may widen ranges to syntax nodes. Reject edits to surrounding text.
+    if(ranges.length!==1 || !source || Buffer.byteLength(source)>1024*1024 || Date.now()>=deadline){
+      stats.skipped++
+      continue
+    }
+    const [[start,end]]=ranges
+    stats.attempted++
+    try {
+      const args=[...validationSandbox(task.cwd,installation.modules),command,
+        '--range-start',String(start),'--range-end',String(end),'--','./'+path]
+      const {stdout:content}=await exec('bwrap',args,{signal,timeout:Math.max(1,Math.min(5000,deadline-Date.now())),maxBuffer:1024*1024})
+      const nextEnd=end+content.length-source.length
+      if(content===source)continue
+      if(nextEnd<=start || !content.trim() || !content.startsWith(source.slice(0,start)) || !content.endsWith(source.slice(end))){
+        stats.skipped++
+        continue
+      }
+      previews.set(path,{path,original:source,content,ranges:[[start,nextEnd]]})
+      stats.formatted++
+    } catch(error){
+      if(signal?.aborted)throw error
+      stats.skipped++
+    }
+  }
+  return previews
+}
+
 export async function assessActivityLint(task,signal,run = eslintReport,prepared = null,{prepareFixes = true} = {}) {
   const paths = activityLintPaths(task)
   const evidence = {baseline:task.baseline,ranAt:now(),paths,errors:0,warnings:0,onChangedLines:0,diagnostics:[]}
@@ -121,6 +164,7 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
   if (installation.status !== 'matched') return {evidence:{...evidence,status:installation.status,
     failureKind:'not_started',reason:installation.reason},changes:[]}
   const allowed = prepareFixes && task.plan?.approval ? proposalPaths({...task,stage:'simplify'}) : []
+  const formatted=await previewFormatting(task,installation,paths.filter(path=>allowed.includes(path)),signal,evidence)
   let report
   try { report = await run(task.cwd,installation,paths,signal) }
   catch (error) {
@@ -143,9 +187,6 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
     seen.add(path)
     const source = textFile(safePath(task.cwd,path))
     const spans = changedLines(task,path)
-    const starts = [0]
-    for (let i=source.indexOf('\n');i>=0;i=source.indexOf('\n',i+1)) starts.push(i+1)
-    const ranges = spans.filter(([,count]) => count > 0).map(([line,count]) => [starts[line-1],starts[line+count-1] ?? source.length])
     evidence.errors += file.errorCount
     evidence.warnings += file.warningCount
     for (const message of file.messages) {
@@ -155,6 +196,12 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
         changed,fixable:Boolean(message.fix),message:safeLintMessage(message.message)})
     }
     if (!allowed.includes(path) || !source.length || Buffer.byteLength(source)>1024*1024) continue
+    const preview=formatted.get(path)
+    if(preview && preview.original===source){
+      candidates.set(path,preview)
+      continue
+    }
+    const ranges=editRanges(source,task.reviewProvenance?.mergeBase ? changedLines({...task,reviewProvenance:null},path) : spans)
     const candidate = {path,content:source,ranges,original:source}
     if (applyReportedFixes(candidate,file.messages)) candidates.set(path,candidate)
   }
@@ -175,13 +222,33 @@ export async function assessActivityLint(task,signal,run = eslintReport,prepared
       assert(byPath.size===selected.length && selectedPaths.every(path=>byPath.has(path)), 'Incomplete lint preview.')
       const updated = selected.map(candidate=>applyReportedFixes(candidate,byPath.get(candidate.path).messages))
       if (!updated.some(Boolean)) {
-        const introduced = verified.some(file=>{
+        const blocked = verified.filter(file=>{
           const original = report.find(item=>item.filePath===file.filePath)
           const candidate=candidates.get(relative(task.cwd,file.filePath))
           return hasNewDiagnostics(original.messages,file.messages,candidate.original,candidate.content)
         })
+        const introduced=blocked.length>0
         evidence.preview = {status:introduced?'new_diagnostics':'verified',errors:verified.reduce((n,f)=>n+f.errorCount,0),warnings:verified.reduce((n,f)=>n+f.warningCount,0)}
-        return {evidence:{...evidence,status},changes:introduced?[]:changes}
+        if(!introduced)return {evidence:{...evidence,status},changes:changes.filter(item=>item.content!==candidates.get(item.path).original)}
+        // A bad fix in one file must not discard verified independent fixes.
+        // Recheck the exact subset, including the files left unchanged.
+        const excluded=blocked.map(file=>relative(task.cwd,file.filePath))
+        const safe=changes.filter(change=>!excluded.includes(change.path))
+        if(excluded.length)evidence.preview.excluded=excluded
+        if(safe.length){
+          const subset=await run(task.cwd,installation,selectedPaths,signal,safe)
+          if(subset.length===selectedPaths.length && selectedPaths.every(path=>{
+            const file=subset.find(row=>row.filePath===join(task.cwd,path))
+            const original=report.find(row=>row.filePath===join(task.cwd,path))
+            const candidate=candidates.get(path)
+            return file && original && !hasNewDiagnostics(original.messages,file.messages,candidate.original,
+              excluded.includes(path)?candidate.original:candidate.content)
+          })){
+            evidence.preview.status='partial_verified'
+            return {evidence:{...evidence,status},changes:safe}
+          }
+        }
+        return {evidence:{...evidence,status},changes:[]}
       }
     } catch (error) {
       if (signal?.aborted) throw error

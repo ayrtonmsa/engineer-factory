@@ -86,7 +86,7 @@ Stdio servers must speak MCP over stdin and stdout without interactive prompts. 
 
 For an environment-backed remote connection, bind the exact normalized endpoint, including its path, to an approved variable name in `bindings`. The example uses `EF_CONNECTION_EXAMPLE`. Supply its value privately to the Factory process and enter only the name in the browser. Generic remote access rechecks the binding before using the bearer credential. New manual Jira or Linear registrations with a token reference also require a matching binding. Avoid sharing a variable across unrelated destinations.
 
-For generic OAuth, omit the environment reference and use the authorization link from an explicit connection check. The public HTTPS endpoint must resolve to public IPv4 addresses on the default HTTPS port. Generic transport and OAuth requests must stay on that origin. Redirects, compressed responses, IPv6-only destinations and separate OAuth origins are unsupported. Complete the callback and verify access again. See the [manual connection contract](API_CONTRACT.md#manual-mcp-and-cli-connections) for request and output limits.
+For generic OAuth, omit the environment reference and use the authorization link from an explicit connection check. The public HTTPS endpoint must resolve to public IPv4 addresses on the default HTTPS port. Generic transport and OAuth requests must stay on that origin. Redirects, compressed responses, IPv6-only destinations and separate OAuth origins are unsupported. Complete the callback and verify access again. See the [manual connection contract](CONNECTION_CONTRACT.md#manual-mcp-and-cli-connections) for request and output limits.
 
 ### Recover a legacy remote MCP environment reference
 
@@ -150,7 +150,7 @@ Runtime updates preserve activity snapshots and previous decisions. Use the disp
 
 ## Manual client updates
 
-With the local server running, use **Connections → Client versions → Check versions** or run `node factory/cli.mjs factory.runtimes` from the Factory checkout. The command returns the same [local version report](API_CONTRACT.md#local-client-versions) without requiring a provider login. Use `factory.providers` separately for personal-account readiness. The version check never queries a package registry or runs an update.
+With the local server running, use **Connections → Client versions → Check versions** or run `node factory/cli.mjs factory.runtimes` from the Factory checkout. The command returns the same [local version report](CONNECTION_CONTRACT.md#local-client-versions) without requiring a provider login. Use `factory.providers` separately for personal-account readiness. The version check never queries a package registry or runs an update.
 
 ### Diagnose an installation
 

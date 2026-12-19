@@ -97,8 +97,8 @@ export async function setup(command,ui,actions,grant,projectId) {
   const {choose,tr}=ui
   for(;;){
     const status=await command('factory.setup-status',{projectId})
-    const action=choose(tr('Configuração · escolha as etapas desejadas','Setup · choose the steps you need'),[
-      ['done',tr('Concluir ou continuar depois','Finish or continue later')],
+    const action=choose(tr('Configuração opcional · permite ajustar preferências. Nenhuma atividade será iniciada.','Optional setup · change preferences. No activity will start.'),[
+      ['done',tr('Fechar sem outras alterações','Close without further changes')],
       ['language',tr('Idioma','Language')+' · '+status.locale],
       ['provider',tr('Assinaturas','Subscriptions')+' · Codex '+status.codex],
       ['github','GitHub · '+status.github],['jira','Jira · '+status.jira],

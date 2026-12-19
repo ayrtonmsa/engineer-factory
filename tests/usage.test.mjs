@@ -241,3 +241,14 @@ test('usage distribution excludes only verified cache and counts measured activi
   assert.equal(review.uncachedAndOutput.atLeastMillion,0)
   assert.equal(review.uncachedAndOutput.median,150000)
 })
+
+test('repeated PR summaries retain the baseline and reference the first exact occurrence',()=>{
+  const summary='same result '.repeat(200)
+  const task=makeSut({kind:'pr-fix',profile:'feature',results:['one','two'].map(baseline=>({stage:'execute',baseline,result:{summary}}))})
+  const prompt=stagePrompt(task,{},{files:[]},'review',{},[])
+  const context=JSON.parse(prompt.split('\n\nTASK\n')[1].split('\n\nDIAGNOSIS')[0])
+  assert.equal(context.results[0].summary,summary)
+  assert.equal(context.results[1].summary,'See TASK.results[0].summary.')
+  assert.equal(context.results[1].baseline,'two')
+  assert.equal(task.results[1].result.summary,summary)
+})

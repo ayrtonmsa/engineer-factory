@@ -164,3 +164,24 @@ test('a split aggregate requires current offline gates before commit planning an
   assert.deepEqual(stopped.completed,[])
   assert.equal(git(task.cwd,['rev-parse','HEAD']),report.preview.revision)
 })
+
+test('full suite has project scope, requires independent evidence and rejects path filtering',async t=>{
+  const {aggregateEvidence}=await import('../factory/independent-checks.mjs')
+  const {app,input,preview}=await reviewed(t)
+  const full={command:'node',args:['check.mjs']}
+  const configure=recipe=>app.command('project.test-recipes',{id:input.projectId,recipes:{full:recipe}})
+  await assert.rejects(configure({...full,pathPattern:'test'}),/without changed-path/)
+  await assert.rejects(configure({...full,args:['check.mjs','{paths}']}),/without changed-path/)
+  await configure(full)
+  const task=app.store.get('tasks',input.id)
+  assert.throws(()=>aggregateEvidence(app.store,task),/full suite/)
+  const packet=await preview()
+  assert.equal(packet.checks.find(check=>check.mode==='full').scope,'project')
+  const report=await app.command('verification.run',{...input,digest:packet.digest,confirm:true})
+  if(report.results.every(item=>item.status==='passed')){
+    assert.equal(aggregateEvidence(app.store,task).reportId,report.id)
+  } else {
+    assert.equal(report.results[0].reason,'sandbox_unavailable')
+    assert.throws(()=>aggregateEvidence(app.store,task),/did not pass/)
+  }
+})

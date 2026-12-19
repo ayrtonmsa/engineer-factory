@@ -43,7 +43,7 @@ export function startFindingBatches(task, preview, batches, note) {
   task.documentationOnlyRemediation = batches.every(batch => batch.stage !== 'remediate') && !task.hookRecovery
   task.remediationRounds++
   task.findingDecisions ||= []
-  task.findingDecisions.push({ids:preview.ids,rootCauses:[...new Set(batches.flatMap(batch => batch.findings.map(f => f.rootCauseKey)))],decision:'remediate',note,baseline:task.baseline,at:now()})
+  task.findingDecisions.push({ids:preview.ids,paths:[...new Set(batches.flatMap(batch=>batch.paths))],rootCauses:[...new Set(batches.flatMap(batch => batch.findings.map(f => f.rootCauseKey)))],decision:'remediate',note,baseline:task.baseline,at:now()})
   task.stage = batches[0].stage
   task.selectedFindings = batches[0].findings
   task.status = 'queued'
@@ -173,7 +173,7 @@ export class ScopeDecisions {
     }
     amend(task,plan,preview,input.note)
     const hold = task.automaticHoldContext
-    if (hold?.kind === 'finding_scope' && hold.digest === preview.digest && hold.message === task.automaticHold) {
+    if ((hold?.kind === 'recurring_findings' || hold?.kind === 'finding_scope' && hold.digest === preview.digest) && hold.message === task.automaticHold) {
       delete task.automaticHold
       delete task.automaticHoldContext
     }

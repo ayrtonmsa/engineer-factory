@@ -546,3 +546,33 @@ test('approved snapshot entry point receives the comparison once in the hook san
   assert.ok(evidence.observations[0].durationMs>=0 && evidence.setupMs>=0)
 })
 }
+
+test('verified formatter previews approved bytes offline and rejects mismatched versions',async t=>{
+  const {task,repository}=makeSut(t)
+  const {cwd}=task
+  const devDependencies={eslint:'8.0.0',prettier:'2.8.8'}
+  for(const root of [cwd,repository]){
+    writeFileSync(join(root,'package.json'),JSON.stringify({devDependencies}))
+    writeFileSync(join(root,'package-lock.json'),JSON.stringify({lockfileVersion:3,packages:{
+      '':{devDependencies},'node_modules/prettier':{version:'2.8.8'},'node_modules/eslint':{version:'8.0.0'}}}))
+  }
+  const mods=join(repository,'node_modules')
+  for(const dir of ['.bin','prettier','eslint'])mkdirSync(join(mods,dir),{recursive:true})
+  writeFileSync(join(mods,'eslint/package.json'),'{"version":"8.0.0"}')
+  writeFileSync(join(mods,'.bin/eslint'),'#!/bin/sh\nexit 1',{mode:0o755})
+  const metadata=join(mods,'prettier/package.json')
+  writeFileSync(metadata,'{"name":"prettier","version":"2.8.8","bin":"cli.js"}')
+  writeFileSync(join(mods,'prettier/cli.js'),'#!/bin/sh\nif echo bad > example.ts; then exit 1; fi\necho "const x = 1;"\n',{mode:0o755})
+  symlinkSync('../prettier/cli.js',join(mods,'.bin/prettier'))
+  task.plan={paths:['example.ts'],approval:{digest:'fixture'}}
+  task.workspaceValidation={status:'checked'}
+  writeFileSync(join(cwd,'example.ts'),'const x=1\n')
+  const run=()=>assessActivityLint(task,undefined,async(root,installation,paths)=>paths.map(path=>({
+    filePath:join(root,path),errorCount:0,warningCount:0,messages:[]})))
+  const result=await run()
+  assert.equal(result.evidence.prettier?.formatted,1,JSON.stringify(result.evidence))
+  assert.deepEqual(result.changes,[{path:'example.ts',content:'const x = 1;\n'}])
+  assert.equal(readFileSync(join(cwd,'example.ts'),'utf8'),'const x=1\n')
+  writeFileSync(metadata,'{"name":"prettier","version":"2.8.7","bin":"cli.js"}')
+  assert.deepEqual((await run()).changes,[])
+})

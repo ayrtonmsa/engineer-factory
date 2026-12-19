@@ -117,7 +117,10 @@ exit 73`)
         assert.equal(install.status,73,install.stderr)
         assert.ok(install.stdout.includes(`Verified Engineer Factory 0.2.0 (${CPU})`))
         assert.match(install.stdout,/Back up your private state/)
-        assert.doesNotMatch(install.stdout,/apt-called|previewed/)
+        assert.match(install.stdout,/apt-called\npreviewed\nprivileged-call/)
+        const blocked=runInstaller({APT_ERROR:"yes"},["--install"])
+        assert.equal(blocked.status,1)
+        assert.doesNotMatch(blocked.stdout,/privileged-call/)
         assert.equal(readFileSync(CALL_LOG,'utf8'),'called\n')
       }
     }

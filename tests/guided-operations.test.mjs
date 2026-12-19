@@ -117,3 +117,35 @@ test('paginated reports bind continuation to the original digest and preserve Un
   assert.equal(report.markdown+next.report.markdown,markdown)
   assert.equal(next.report.nextOffset,null)
 })
+
+test('batch isolates PR failures and only offers verified rows at each approval',async()=>{
+  const urls=[1,2,3,4,5,6].map(n=>'https://github.com/example/fixture/pull/'+n)
+  const failure={reason:'head_changed',headSha:'a'.repeat(40),importedHeadSha:'b'.repeat(40),nextAction:'refresh_pr_and_verify_refs'}
+  const approvals=[]
+  const command=async(name,args)=>{
+    if(name==='task.limits-preview')return {}
+    if(name==='source.import')return args.links[0]===urls[0]?{errors:[{reason:'access_or_resource_unavailable'}]}:
+      {errors:[],items:[{}],id:args.links[0]}
+    if(name==='git.prepare-imported-pr'){
+      assert.equal(args.diagnostics,true)
+      if(args.url===urls[1])return {failure}
+      if(args.url===urls[2])throw Error('private stderr')
+      return {id:args.url,headSha:'head'}
+    }
+    if(name==='factory.match-pr')return null
+    if(name==='task.create'){
+      if(args.sourceImportId===urls[3])throw Error('private stderr')
+      return {id:args.sourceImportId}
+    }
+    if(name==='task.start-preview')return {blocked:[],startDigest:args.id}
+    assert.equal(name,'task.start')
+    if(args.id===urls[4])throw Error('private stderr')
+  }
+  const approve=(pt,en,data)=>approvals.push(structuredClone(data))
+  const result=await reviewBatch({command,approve},{projectId:'fixture',provider:'codex',urls,goal:'Review'})
+  assert.deepEqual(result.rows.map(row=>row.status),['import_failed','snapshot_failed','snapshot_failed','check_activities','check_activities','started'])
+  assert.deepEqual(result.rows[1],{url:urls[1],status:'snapshot_failed',...failure})
+  assert.deepEqual(approvals[1].prepared.map(item=>item.row.url),urls.slice(3))
+  assert.deepEqual(approvals[2].map(item=>item.row.url),urls.slice(4))
+  assert.doesNotMatch(JSON.stringify(result),/private stderr/)
+})

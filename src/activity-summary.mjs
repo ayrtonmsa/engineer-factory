@@ -116,7 +116,13 @@ export function activitySummary(store,task,locale='pt-BR') {
   const next=done?(status==='completed'?'read_report':'human_review'):reason || (status.startsWith('awaiting_')?status.slice(9):status)
   const revision=digest([id,status,stage,attempts,updatedAt])
   return {id,status,stage,projectId,profile,createdAt,updatedAt,
-    title:pr?'PR #'+pr:profile,interruptions,timing:activityTiming(task,history),
+    title:pr?'PR #'+pr:task.kind || profile,...(task.kind && {kind:task.kind}),interruptions,timing:activityTiming(task,history),
+    ...(task.kind==='pr-fix' && {verification:{
+      isolated:task.testEvidence?.baseline===task.baseline ? task.testEvidence?.status || 'unknown' :
+        task.project?.testRecipes?.isolated?'pending':'not_configured',
+      lintChanged:task.lintEvidence?.baseline===task.baseline ? task.lintEvidence?.onChangedLines ?? null : null,
+      lintTotal:task.lintEvidence?.baseline===task.baseline ? task.lintEvidence?.errors ?? null : null}}),
+    ...(task.project?.activityModel?.serviceTierConfigured && {codexSpeed:task.project.activityModel.serviceTier}),
     failedAlerts:history.filter(event=>event.type==='desktop_notification_failed').length,
     ...(pr && {pr:Number(pr),head:task.reviewProvenance.headSha}),
     lastEvent:history.at(-1)?.type, ...(report && {report:{complete:report.complete,verdict:report.verdict}}),

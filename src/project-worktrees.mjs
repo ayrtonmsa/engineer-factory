@@ -114,21 +114,72 @@ export function registerExistingWorktree(store, input) {
   })
 }
 
+export function pullWorkspaceChoice(store,project,snapshot) {
+  const {headBranch:branch,headSha:head} = snapshot
+  assert(!snapshot.fork,'Fork PR. Confirm a separate workspace branch and delivery destination.')
+  assert(/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch) && !branch.includes('..'),'Unsupported branch. Select an explicit alternative.')
+  const repo=project.repository
+  git(repo,['check-ref-format','--branch',branch])
+  const local='refs/heads/'+branch, tracking='refs/remotes/origin/'+branch
+  const refs=git(repo,['for-each-ref','--format=%(refname) %(objectname) %(upstream)',local,tracking])
+    .split('\n').map(row=>row.split(' ')).filter(([name])=>name===local || name===tracking)
+  assert(refs.every(([,sha,upstream])=>sha===head && (!upstream || upstream===tracking)),
+    'Local branch, upstream or tracking ref differs from the PR. Reconcile before continuing.')
+  const attached=git(repo,['worktree','list','--porcelain','-z']).split('\0\0').find(row=>row.split('\0').includes('branch '+local))
+  if(attached){
+    const candidate=project.worktree && existingWorktrees(store,project.id).find(row=>row.branch===branch)
+    assert(candidate && candidate.head===head && !candidate.dirty && !attached.split('\0').some(field=>field.startsWith('locked')),
+      'PR checkout is dirty, locked or outside the configured worktrees. Preserve local work and select a compatible checkout.')
+    assertExistingCheckout(project,candidate)
+    assert(!git(candidate.path,['status','--porcelain','--untracked-files=all','--ignore-submodules=none']),'PR checkout has local changes.')
+    const state=git(candidate.path,['rev-parse','--absolute-git-dir'])
+    assert(!['MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer'].some(file=>existsSync(join(state,file))),
+      'Finish the pending Git operation first.')
+    assert(!store.list('tasks').some(task=>task.cwd===candidate.path && !['ready_for_manual_review','cancelled','completed'].includes(task.status) &&
+      !['closed','archived'].includes(task.organization?.state)),'Another activity holds this checkout.')
+    return {mode:'reuse',...candidate}
+  }
+  const exists=refs.some(([name])=>name===local)
+  assert(!store.list('workspaces').some(item=>item.projectId===project.id && item.branch===branch &&
+    (item.readiness==='needs_attention' || currentWorkspace(item))),'Existing workspace needs attention before PR recovery.')
+  assert(project.worktree || !refs.length,'Configure linked worktrees to recover the PR branch.')
+  return {mode:exists?'attach':project.worktree?'create':'clone',branch,head}
+}
+
+export function openPullWorkspace(store,project,snapshot,choice,projects) {
+  assert(digest(pullWorkspaceChoice(store,project,snapshot))===digest(choice),'PR checkout changed. Confirm again.')
+  if(choice.mode==='reuse'){
+    const workspace=registerExistingWorktree(store,{...choice,projectId:project.id})
+    const current=pullWorkspaceChoice(store,project,snapshot)
+    assert(current.mode==='reuse' && current.workspaceId===workspace.id && current.path===choice.path,'PR checkout changed during registration.')
+    if(snapshot.baseSha){
+      git(project.repository,['-c','core.hooksPath=/dev/null','fetch','--no-tags','--no-write-fetch-head','--',
+        snapshot.directory,snapshot.baseSha])
+    }
+    return workspace
+  }
+  if(choice.mode==='clone')return projects.workspace(project.id,choice.head,snapshot.directory,choice.branch)
+  return withWorktreeLock(project,'pr-fix',()=>{
+    assert(digest(pullWorkspaceChoice(store,project,snapshot))===digest(choice),'PR checkout changed.')
+    return createLockedWorktree(store,project,choice.head,snapshot.directory,choice.branch,choice.mode)
+  })
+}
+
 export function createProjectWorktree(store, project, revision, sourceRepository, branchName) {
   return withWorktreeLock(project,'create',() => createLockedWorktree(store, project, revision, sourceRepository, branchName))
 }
 
-function createLockedWorktree(store, project, revision, sourceRepository, branchName) {
+function createLockedWorktree(store, project, revision, sourceRepository, branchName, pullMode) {
   checkRecipe(project)
   const key = id(), branch = branchName || 'activity/' + key.slice(0, 8), slug = branch.replaceAll('/', '-')
   assert(/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(branch) && !branch.includes('..'), 'Invalid worktree branch.')
   const directory = safePath(project.repository, '.worktrees/' + slug)
   assert(!existsSync(directory), 'O caminho da worktree já existe. Selecione o ambiente existente; nada será sobrescrito.')
-  assert(!git(project.repository, ['for-each-ref','--format=%(refname)', 'refs/heads/' + branch, 'refs/remotes/origin/' + branch]).trim(), 'A branch já existe. Selecione um ambiente existente.')
+  if(!pullMode) assert(!git(project.repository, ['for-each-ref','--format=%(refname)', 'refs/heads/' + branch, 'refs/remotes/origin/' + branch]).trim(), 'A branch já existe. Selecione um ambiente existente.')
   const sha = git(sourceRepository || project.repository, ['rev-parse','--verify', revision + '^{commit}'])
   // Import objects from a previously prepared private snapshot without moving project branches.
   if (sourceRepository) {
-    git(project.repository, ['-c','protocol.ext.allow=never','fetch','--no-tags','--',sourceRepository,`refs/heads/head:refs/engineer-factory/${key}/head`,`refs/heads/base:refs/engineer-factory/${key}/base`])
+    git(project.repository, ['-c','protocol.ext.allow=never','-c','core.hooksPath=/dev/null','fetch','--no-write-fetch-head','--no-tags','--',sourceRepository,`refs/heads/head:refs/engineer-factory/${key}/head`,`refs/heads/base:refs/engineer-factory/${key}/base`])
     assert(git(project.repository,['rev-parse',`refs/engineer-factory/${key}/head`]) === sha, 'O snapshot de código mudou.')
   }
   mkdirSync(safePath(project.repository,'.worktrees'), { recursive:true })
@@ -136,7 +187,10 @@ function createLockedWorktree(store, project, revision, sourceRepository, branch
   store.put('workspaces', workspace)
   try {
     let preparation=null
-    if (project.worktree.createScript) {
+    if(pullMode==='attach'){
+      // An existing branch must never enter a wrapper that creates a new ref.
+      git(project.repository,['-c','core.hooksPath=/dev/null','worktree','add','--',directory,branch])
+    } else if (project.worktree.createScript) {
       const values = {'{branch}':branch,'{path}':directory,'{base}':revision,'{sha}':sha,'{repository}':project.repository}
       const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/API_KEY|TOKEN|SECRET|PASSWORD/i.test(name)))
       const output=execFileSync(process.execPath,[safePath(project.instructionsRoot,project.worktree.createScript),...project.worktree.args.map(value=>values[value] ?? value)],{cwd:project.repository,env,timeout:120_000,maxBuffer:2_000_000,stdio:['ignore','pipe','pipe']})

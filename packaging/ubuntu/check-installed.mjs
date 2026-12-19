@@ -16,6 +16,8 @@ export function compareInstalled({version,sessionVersion,self,selection,launcher
   assert.equal(serverVersion,version,'MCP version mismatch')
   const required=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume'].map(name=>'factory_'+name)
   assert.ok(Array.isArray(catalog) && catalog.includes('factory_onboard'),'Missing administrative onboarding')
+  // A previous installation may have the complete original seven-tool catalog.
+  if(phase!=='before' || catalog.includes('factory_change_model'))required.push('factory_change_model')
   // The previous package can predate recovery even when both payload versions match.
   const legacy=phase==='before' && !required.some(name=>catalog.includes(name))
   if(!legacy){

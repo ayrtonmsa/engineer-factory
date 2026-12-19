@@ -91,3 +91,38 @@ test('seeds that borrow objects are dissociated before a snapshot is confirmed',
   assert.equal(git(record.directory,['show',head+':file.txt']),'remote change')
   assert.equal(git(record.directory,['merge-base',record.baseSha,head]),record.mergeBase)
 })
+
+test('imported PRs pin both bases only for an unchanged PR diff after a fast-forward', async t => {
+  const {repository, remote, delivery, publish, store} = makeSut(t)
+  const base = git(repository, ['rev-parse','HEAD'])
+  const head = publish('topic')
+  const headRef = 'refs/pull/1/head'
+  git(remote, ['update-ref',headRef,head])
+  git(repository, ['commit','--allow-empty','-m','target advanced'])
+  git(repository, ['push','origin','develop'])
+  const current = git(repository, ['rev-parse','HEAD'])
+  const prepare = (diagnostics, baseSha = base, headSha = head) => delivery.prepare(
+    {projectId:'project', baseBranch:'develop', headBranch:'feature', diagnostics},
+    {headRef, expected:{base:{sha:baseSha}, head:{sha:headSha}}, sourceImportId:'source', pullUrl:'https://github.com/org/repo/pull/1'})
+  const snapshot = await prepare(true)
+  assert.equal(snapshot.importedBaseSha, base)
+  assert.equal(snapshot.baseSha, current)
+  assert.equal(snapshot.mergeBase, base)
+  assert.equal(snapshot.headSha, head)
+  assert.equal((await prepare(false)).mergeBase,base)
+  await assert.rejects(prepare(false, base, current), /PR mudou/)
+  assert.deepEqual((await prepare(true,base,current)).failure,{
+    reason:'head_changed',importedBaseSha:base,baseSha:current,importedHeadSha:current,headSha:head,
+    nextAction:'refresh_pr_and_verify_refs'
+  })
+  git(remote, ['update-ref','refs/heads/develop',base])
+  assert.equal((await prepare(true,current)).failure.reason,'base_not_fast_forward')
+  git(remote, ['update-ref','refs/heads/develop',head])
+  assert.equal((await prepare(true)).failure.reason,'merge_base_changed')
+  git(repository,['fetch','origin',headRef])
+  const merge = (left,right) => git(repository,['commit-tree',base+'^{tree}','-p',left,'-p',right,'-m','merge'])
+  const left = merge(head,current), right = merge(current,head)
+  git(repository,['push','origin',left+':refs/heads/develop',right+':'+headRef])
+  assert.equal((await prepare(true,left,right)).failure.reason,'ambiguous_merge_base')
+  assert.equal(store.list('git-snapshots').length, 2)
+})

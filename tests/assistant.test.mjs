@@ -88,7 +88,7 @@ test('creation validates limit overrides before confirmation and freezes the dis
   assert.equal(calls.length,0)
 })
 
-const recovery=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume']
+const recovery=['capabilities','diagnose','revise_plan','answer','evidence','budget','change_model','resume']
 function taskFromPrompt({prompt}){
   return JSON.parse(prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
 }
@@ -4803,15 +4803,25 @@ for(const mode of ['planned','outside','excluded','nested','diagnostic','missing
   })
 }
 
-for(const mode of ['untracked','tracked','fallback'])for(const remaining of [3,4]){
+for(const mode of ['untracked','tracked','fallback','review-only'])for(const remaining of [3,4]){
   test(`retained ${mode} test deletion without rule restoration has ${remaining} attempts`,async t=>{
-    const tracked=mode==='tracked',fallback=mode==='fallback'
+    const tracked=mode==='tracked',fallback=mode==='fallback',reviewOnly=mode==='review-only'
     const reachesReview=fallback || remaining===4
-    const repair=tracked && reachesReview,tests=(tracked || fallback) && reachesReview
+    const repair=tracked && reachesReview,tests=(tracked || fallback || reviewOnly) && reachesReview
     const unavailable=new Set([...(repair?[]:['claude']),...(tests?[]:['gemini'])])
     const {app,activity,call,read,save,repository,ui,calls,requests,probes,results}=await postExecuteTriageFixture(t,unavailable)
     const task=read(),path='later.test.js',ordinary='new.txt',source='export const value = 1\n'
     writeFileSync(join(task.cwd,path),source)
+    let mergeBase
+    if(reviewOnly){
+      git(task.cwd,['add','--',path])
+      git(task.cwd,['commit','-m','Synthetic review base'])
+      mergeBase=git(task.cwd,['rev-parse','HEAD'])
+      git(task.cwd,['rm','--',path])
+      git(task.cwd,['commit','-m','Synthetic implementation base'])
+      task.baseSha=git(task.cwd,['rev-parse','HEAD'])
+      writeFileSync(join(task.cwd,path),source)
+    }
     if(tracked || fallback){
       const file=tracked?path:'.gitignore'
       if(fallback)writeFileSync(join(task.cwd,file),ordinary+'\n')
@@ -4826,7 +4836,7 @@ for(const mode of ['untracked','tracked','fallback'])for(const remaining of [3,4
     const {project,frozen}=postExecuteTriageProject(app,repository,task,'\\.test\\.js$',true)
     const plan=approvedRecoveryPlan(task,{implementation:[path,ordinary],deletionPaths:[path],instructionDigest:frozen.digest})
     save({status:'interrupted',stage:'execute',stageIndex:task.stages.indexOf('execute'),project,plan,
-      baseSha:task.baseSha,baseline:task.baseline,snapshotId:frozen.id,workspaceValidation:undefined,
+      baseSha:task.baseSha,...(reviewOnly && {reviewProvenance:{mergeBase,headSha:task.baseSha,baseSha:mergeBase}}),baseline:task.baseline,snapshotId:frozen.id,workspaceValidation:undefined,
       splitPolicy:false,autoConduct:true,delegateProposals:true,delegateLintFixes:true,risk:'yellow',
       lintBeforeReview:true,testBeforeReview:true,
       limits:{...task.limits,maxAttempts:task.attempts+remaining+2,maxRemediationRounds:0,tokenPolicy:'pause_before_call'}})
@@ -4874,7 +4884,7 @@ for(const mode of ['untracked','tracked','fallback'])for(const remaining of [3,4
     assert.equal(git(task.cwd,['diff','--name-only',task.baseSha,'--']),tracked?path:'')
     assert.equal(git(task.cwd,['ls-files','--others','--exclude-standard']),fallback?'':ordinary)
     assert.deepEqual(activityLintPaths(finished),[])
-    assert.deepEqual(previewFocusedTests(finished).paths,tracked || fallback?[path]:[])
+    assert.deepEqual(previewFocusedTests(finished).paths,tracked || fallback || reviewOnly?[path]:[])
     assert.deepEqual(triage,tests?['gemini']:[])
     if(reachesReview){
       assert.equal(finished.lintEvidence.status,'no_matching_files')
@@ -5003,7 +5013,8 @@ test('templates are saved only with local consent and exact revision',async t=>{
 for(const kind of ['manual','openbot','wsl','mac'])test('real guest stdio handshake, scope and live revocation for '+kind,{
   skip:['wsl','mac'].includes(kind) && process.getuid()===0
 },async t=>{
-  const {root,app,project}=fixture(t)
+  const {app,project}=fixture(t)
+  const root=app.store.root
   const token='private-fixture-token'
   const server=createServer(async(req,res)=>{
     assert.equal(req.headers['x-engineer-token'],token)
@@ -5063,7 +5074,7 @@ for(const kind of ['manual','openbot','wsl','mac'])test('real guest stdio handsh
   assert.equal(capabilities.serviceVersion,manifest.version)
   assert.equal(capabilities.mcpVersion,client.getServerVersion().version)
   assert.deepEqual(capabilities.tools,catalog.map(tool=>tool.name))
-  assert.equal(capabilities.recovery.length,7)
+  assert.deepEqual(capabilities.recovery,recovery.map(name=>'factory_'+name))
   assert(!JSON.stringify(capabilities).includes(token))
   assert((await call('capabilities',{projectId:project.id})).isError)
   assert.deepEqual(JSON.parse((await call('onboard')).content[0].text).projects,[])
@@ -5094,6 +5105,12 @@ for(const kind of ['manual','openbot','wsl','mac'])test('real guest stdio handsh
   const diagnosis=JSON.parse((await call('diagnose',activity)).content[0].text)
   assert.equal(diagnosis.status,'draft')
   assert(diagnosis.eligible.includes('factory_resume'))
+  assert(diagnosis.eligible.includes('factory_change_model'))
+  const selection=await call('change_model',{...activity,stage:'plan',provider:'gemini',previewOnly:true})
+  assert(!selection.isError)
+  assert.deepEqual(JSON.parse(selection.content[0].text).changes[0].to,
+    {provider:'gemini',model:'gemini-4-neon-high',reasoning:'high'})
+  assert(!JSON.stringify(selection).includes(root))
   assert(!JSON.stringify(diagnosis).includes(root))
   assert((await call('decision',{projectId:project.id,id:rows.activities[0].id,approve:true})).isError)
   let verifyPeer
@@ -5225,4 +5242,241 @@ test('desktop upgrade instructions and package identity stay aligned',()=>{
     const guide=read(file)
     for(const term of ['App Center','GDebi','dpkg-query -W engineer-factory','SHA-256'])assert(guide.includes(term),file+' omits '+term)
   }
+})
+
+test('planner timeout recovery requires fresh confirmation and submits the edited answer once',async t=>{
+  const {mobileDecisions}=await import('../factory/mobile-decisions.mjs')
+  const {save,read,activity,ui,call,requests}=await recoveryFixture(t)
+  save({...operations.answer.patch,stage:'plan',stageIndex:read().stages.indexOf('plan')})
+  ui.mobile=mobileDecisions({})
+  ui.confirm=()=>{throw new DOMException('expired','TimeoutError')}
+  await assert.rejects(call('answer',{...activity,text:'initial'}))
+  assert.equal(requests.includes('task.answer'),false)
+  ui.confirm=(_,packet)=>{
+    assert.equal(packet.details.text,'initial')
+    return {answer:'edited'}
+  }
+  await call('answer',{...activity,recoverExpired:true})
+  assert.equal(read().status,'queued')
+  assert.match(JSON.stringify(read().answers),/edited/)
+  assert.equal(requests.filter(name=>name==='task.answer').length,1)
+})
+
+test('planner runner change requires consent and preserves pending questions and limits without execution',async t=>{
+  const impact={status:'not_applicable',reason:'Fixture scope',paths:[],targets:[],evidence:['file.txt']}
+  const output={summary:'Scope decision',documentation:{openApi:impact,other:impact},paths:[],proposals:[],findings:[],questions:['Which scope?'],validationGaps:[]}
+  const {app,call,task,projects,project,ui,calls}=fixture(t,async()=>({status:'ready'}),[output])
+  projects.push(project.id)
+  const activity={projectId:project.id,id:task.id}
+  const read=()=>app.store.get('tasks',task.id)
+  await app.command('task.validation-check',{id:task.id})
+  await app.command('task.start',{id:task.id})
+  for(let i=0;i<250 && !app.isIdle();i++)await delay(20)
+  const before=read()
+  assert.equal(before.status,'awaiting_answers',before.error)
+  app.workflows.runtime={...before.runtime,digest:digest('new executor')}
+  const state=await call('diagnose',activity)
+  assert.equal(state.next,'confirm_planning_runner_locally',JSON.stringify(state))
+  assert.deepEqual(state.eligible,['factory_resume'])
+  const resume=()=>call('resume',{...activity,note:'Keep questions'})
+  await assert.rejects(call('resume',{...activity,note:'Change limits',tokens:5000000}))
+  ui.confirm=()=>false
+  await assert.rejects(resume())
+  assert.deepEqual(read(),before)
+  ui.confirm=()=>{app.workflows.runtime={...before.runtime,digest:digest('another executor')};return true}
+  await assert.rejects(resume())
+  assert.deepEqual(read(),before)
+  ui.confirm=(_,packet)=>{
+    assert.deepEqual(packet.details.preview.previousRuntime,before.runtime)
+    assert.deepEqual(packet.details.preview.currentRuntime,app.workflows.runtime)
+    assert.deepEqual(packet.details.preview.limits,before.limits)
+    return true
+  }
+  assert.equal((await resume()).started,false)
+  const after=read()
+  for(const key of ['status','workspaceId','baseline','attempts','limits','questions','questionCheckpoints','snapshotId'])assert.deepEqual(after[key],before[key])
+  assert.deepEqual(after.runtime,app.workflows.runtime)
+  assert.equal((await call('diagnose',activity)).next,'factory_answer')
+  assert.equal(calls.length,1)
+})
+
+test('isolated_tests requires local consent and a fresh project revision before saving',async t=>{
+  const {app,call,ui,projects,project}=fixture(t)
+  projects.push(project.id)
+  const input={projectId:project.id,command:'node',args:['--test','{paths}'],pathPattern:'[.]test[.]mjs$'}
+  ui.confirm=()=>false
+  await assert.rejects(call('isolated_tests',input))
+  assert.equal((await app.command('project.checks',{id:project.id})).recipes.isolated,undefined)
+  ui.confirm=()=>true
+  await assert.rejects(call('isolated_tests',{...input,args:['--test']}))
+  assert.equal((await call('isolated_tests',input)).started,false)
+  const {recipes}=await app.command('project.checks',{id:project.id})
+  assert.deepEqual(recipes.isolated.args,input.args)
+})
+
+test('activity routing switches every exhausted stage after mobile approval and resumes separately',async t=>{
+  const {mobileDecisions,mobilePrompt}=await import('../factory/mobile-decisions.mjs')
+  const {call,activity,read,save,ui,calls,app}=await recoveryFixture(t,async provider=>
+    provider==='claude'?{status:'blocked',reason:'included_usage_exhausted'}:{status:'ready'})
+  const task=read()
+  task.project.providerPolicy.stages={quality:'claude',review:'claude'}
+  save({...task,status:'failed',error:'claude: included_usage_exhausted',stage:'quality',stageIndex:task.stages.indexOf('quality'),attempts:2})
+  const before=read()
+  const forms=[]
+  const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async input=>{
+    forms.push(input.message)
+    return {action:'accept',content:{authorize:true}}
+  }})
+  mobile.set(activity.projectId,true)
+  ui.confirm=(label,packet)=>{
+    const tool=packet.details.modelChange?'factory_change_model':'factory_resume'
+    assert(mobilePrompt(tool,packet.details))
+    return mobile.confirm(label,packet,new AbortController().signal,ui.tr,tool)
+  }
+  const diagnosis=await call('diagnose',activity)
+  assert(diagnosis.eligible.includes('factory_change_model'))
+  assert.equal(diagnosis.suggestion,'factory_change_model')
+  await assert.rejects(call('resume',activity),error=>error.code==='quota')
+  const preview=await call('change_model',{...activity,previewOnly:true})
+  assert.deepEqual(preview.changes.map(item=>item.stage),['quality','review'])
+  assert.equal(forms.length,0)
+  assert.deepEqual(read(),before)
+  const result=await call('change_model',activity)
+  assert.equal(result.started,false)
+  assert.equal(forms.length,1)
+  assert.match(forms[0],/gpt-6.3-astra/)
+  assert.match(forms[0],/claude/)
+  for(const key of ['status','limits','attempts','baseline','plan','cwd','results','stageIndex'])assert.deepEqual(read()[key],before[key])
+  assert.equal(read().project.activityRoutes.review.model,'gpt-6.3-astra')
+  await assert.rejects(app.command('task.start',{id:activity.id}),/fresh execution preview/)
+  assert.equal((await call('diagnose',activity)).suggestion,undefined)
+  assert.equal((await app.command('factory.selection')).routed,false)
+  assert.equal((await call('resume',activity)).started,true)
+  assert.equal(forms.length,2)
+  assert.equal(read().pendingRouteChange,undefined)
+  assert.equal(read().status,'queued')
+  assert(read().subscriptionRecipients.some(item=>item.stage==='review' && item.provider==='codex'))
+  assert.equal(calls.length,0)
+})
+
+test('activity routing rejects stale decisions, active work, quota uncertainty and unavailable targets',async t=>{
+  let reason='personal_login_or_quota_unverified'
+  const {call,activity,ui,read,save}=await recoveryFixture(t,async provider=>
+    provider==='gemini'?{status:'ready'}:{status:'blocked',reason})
+  const explicit={...activity,stage:'plan',provider:'gemini',model:'gemini-4-neon-medium',reasoning:'medium'}
+  assert.equal((await call('change_model',activity)).blocked,'no_confirmed_exhaustion')
+  assert.equal((await call('change_model',{...explicit,provider:'claude',model:'claude-opus-5-5'})).blocked,'subscription_unavailable')
+  reason='included_usage_exhausted'
+  assert.equal((await call('change_model',{...activity,fallbackOrder:['claude']})).blocked,'no_available_fallback')
+  assert.equal((await call('change_model',{...activity,fallbackOrder:['gemini'],previewOnly:true})).changes[0].to.provider,'gemini')
+  ui.confirm=()=>false
+  await assert.rejects(call('change_model',explicit),Closed)
+  ui.confirm=()=>{save({attempts:2});return true}
+  await assert.rejects(call('change_model',explicit),/changed/i)
+  save({status:'running'})
+  await assert.rejects(call('change_model',explicit))
+  assert.equal(read().project.activityRoutes,undefined)
+})
+
+test('activity routing pins preview to the task, quota and originating connection',async t=>{
+  let ready=true
+  const {app,activity,ctx,read,save,call}=await recoveryFixture(t,async provider=>
+    provider==='gemini' && !ready?{status:'blocked',reason:'included_usage_exhausted'}:{status:'ready'})
+  const request={...activity,assistantClient:ctx.client}
+  const preview=()=>app.command('task.change-model-preview',{...request,stage:'plan',provider:'gemini',model:'gemini-4-neon-medium',reasoning:'medium'})
+  const apply=(packet,extra={})=>app.command('task.change-model',{...request,digest:packet.digest,...extra})
+  const initial=await preview()
+  await assert.rejects(apply(initial,{assistantClient:undefined}))
+  await assert.rejects(apply(initial,{digest:'0'.repeat(64)}))
+  ready=false
+  await assert.rejects(apply(initial),/availability/)
+  ready=true
+  save({attempts:1})
+  await assert.rejects(apply(initial),/changed/)
+  assert.equal(read().project.activityRoutes,undefined)
+  const fresh=await preview()
+  await apply(fresh)
+  await assert.rejects(apply(fresh))
+  const {selection}=await app.command('task.start-preview',{...request,reviewDelegation:true})
+  assert.equal(selection.stages[0].model,'gemini-4-neon-medium')
+  assert.equal(selection.stages[0].reasoning,'medium')
+  assert.equal(selection.stages[1].provider,'codex')
+  const same=await call('change_model',{...activity,stage:'plan',provider:'gemini',model:'gemini-4-neon-high'})
+  assert.equal(same.changed,true)
+  assert.equal(read().project.activityRoutes.plan.model,'gemini-4-neon-high')
+})
+
+test('activity routing rejects a changed mobile form and revoked access',async t=>{
+  const {mobileDecisions}=await import('../factory/mobile-decisions.mjs')
+  const {call,activity,ui,read,projects}=await recoveryFixture(t)
+  const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async()=>{
+    projects.pop()
+    return {action:'accept',content:{authorize:true}}
+  }})
+  forms.set(activity.projectId,true)
+  const input={...activity,stage:'plan',provider:'claude'}
+  let tamper=true
+  ui.confirm=(label,packet)=>{
+    if(tamper)packet.details.modelChange.selection.changes[0].to.model='claude-different'
+    return forms.confirm(label,packet,new AbortController().signal,ui.tr,'factory_change_model')
+  }
+  await assert.rejects(call('change_model',input),Closed)
+  tamper=false
+  await assert.rejects(call('change_model',input),/Unauthorized/)
+  assert.equal(read().project.activityRoutes,undefined)
+})
+
+test('activity routing preserves approved work and dispatches only the confirmed replacement',async t=>{
+  const results=[reviewRequiringDecision('Review fixture','replacement-review')]
+  const {app,call,activity,read,save,calls,configured}=await hookRecoveryFixture(t,async provider=>
+    provider==='codex'?{status:'blocked',reason:'included_usage_exhausted'}:{status:'ready'},results)
+  save({autoConduct:false,delegateProposals:false})
+  const changed=await call('change_model',{...activity,fallbackOrder:['gemini','claude']})
+  assert.equal(changed.changes.find(item=>item.stage==='review').to.provider,'gemini')
+  assert.deepEqual(read().fallbackOrder,['gemini','claude'])
+  assert.deepEqual(read().plan,configured.plan)
+  assert.deepEqual(read().nativeHookCheckpoint,configured.nativeHookCheckpoint)
+  assert.equal(calls.length,0)
+  await call('resume',activity)
+  await runQueuedRecovery(app)
+  assert.equal(read().status,'awaiting_findings_decision',read().error)
+  assert.deepEqual(read().proposalIds,configured.proposalIds)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].project.provider,'gemini')
+  assert.equal(calls[0].project.model,'gemini-4-neon-high')
+  assert.equal(calls[0].project.reasoning,'high')
+})
+
+test('activity routing prepares a failed plan with its original history before fallback',async t=>{
+  const {app,call,activity,read}=await recoveryFixture(t,async provider=>
+    provider==='codex'?{status:'blocked',reason:'included_usage_exhausted'}:{status:'ready'})
+  const original=read()
+  app.store.event(original,'runtime_selected',{attemptId:'fixture-plan',stage:'plan',provider:'codex'})
+  app.workflows.save({...original,status:'failed',attempts:1},'failed')
+  await assert.rejects(call('change_model',activity),error=>error.code==='unavailable')
+  const prepared=await call('resume',{...activity,note:'Prepare another planning attempt'})
+  assert.equal(prepared.started,false)
+  const limits=read().limits
+  const change=await call('change_model',activity)
+  assert.equal(change.changes.find(row=>row.stage==='plan').to.provider,'claude')
+  assert.deepEqual(read().limits,limits)
+  assert.equal(read().attempts,1)
+  assert.equal(read().status,'draft')
+})
+
+test('activity routing distinguishes older same-version services and skips budget-limited candidates',async t=>{
+  const {app,ctx,call,activity,read,save}=await recoveryFixture(t,async provider=>
+    provider==='codex'?{status:'blocked',reason:'included_usage_exhausted'}:{status:'ready'})
+  const send=ctx.command
+  ctx.command=(name,input)=>name==='factory.capabilities'?{version:manifest.version,administrativeRevision:1}:send(name,input)
+  assert(!(await call('capabilities')).recovery.includes('factory_change_model'))
+  assert(!(await call('diagnose',activity)).eligible.includes('factory_change_model'))
+  await assert.rejects(call('change_model',activity),error=>error.code==='incompatible')
+  ctx.command=send
+  const task=read()
+  app.store.event(task,'runtime_selected',{attemptId:'earlier',stage:'intake',provider:'claude'})
+  save({attempts:1,limits:{...task.limits,maxCallsPerProvider:1}})
+  const preview=await call('change_model',{...activity,previewOnly:true})
+  assert.equal(preview.changes[0].to.provider,'gemini')
+  assert.equal(read().project.activityRoutes,undefined)
 })

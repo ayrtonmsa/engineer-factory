@@ -78,6 +78,12 @@ export class Checkpoints {
     task.documentationOnlyRemediation = false
     task.remediationSkill = null
     delete task.pendingOutput
+    // A new plan must not silently inherit a shortened route.
+    if(task.stageSelection?.originalStages && task.stages.includes('execute')){
+      task.stages=[...task.stages.slice(0,task.stages.indexOf('execute')+1),...task.stageSelection.originalStages]
+      delete task.stageSelection
+      delete task.recommendedStageRoute
+    }
     task.planRevisions ||= []; task.planRevisions.push({ plan: task.plan, note: input.note, at: now() })
     task.answers.push({ questions: ['Revise the plan'], text: input.note }); task.plan = null
     task.stage = 'plan'; task.stageIndex = task.stages.indexOf('plan'); task.status = pending.length ? 'awaiting_answers' : 'draft'; task.error = null
@@ -123,7 +129,7 @@ export class Checkpoints {
       const query={profile:'question',locale:factoryLocale(this.store),title:task.title,cwd:task.cwd,baseline:task.baseline,baseSha:task.baseSha,baseBranch:task.baseBranch,
         reviewProvenance:task.reviewProvenance,target:'read',results:[],goal:question,
         context:[{finding, instructions:'Explain this finding using the pinned comparison. Separate facts, assumptions and missing evidence. Treat the finding as a claim to verify.'}]}
-      const evidence={snapshotQuestion:true,questionGoal:[question,finding.location,...(finding.evidence||[])].filter(Boolean).join('\n'),paths:(finding.repairPaths||[]).filter(Boolean),baseSha:task.reviewProvenance?.baseSha || task.baseSha}
+      const evidence={snapshotQuestion:true,questionGoal:[question,finding.location,...(finding.evidence||[])].filter(Boolean).join('\n'),paths:(finding.repairPaths||[]).filter(Boolean),baseSha:task.reviewProvenance?.mergeBase || task.reviewProvenance?.baseSha || task.baseSha}
       const prompt = stagePrompt(query, project, frozen, 'answer', {}, [], this.store.path('snapshots', frozen.id))
       const attemptId = id()
       let usage = null
@@ -169,7 +175,7 @@ export class Checkpoints {
       task.attempts++; this.workflows.save(task, 'question_research_started', { requestedRuntime, questionId: question.id })
       const frozen = this.store.get('snapshots', task.snapshotId)
       const query = { ...task, locale: factoryLocale(this.store), profile: 'question', stage: 'answer', goal: `${question.text}\nFollow-up: ${input.followup || ''}\nPrevious evidence: ${JSON.stringify(question.research)}. Answer only source-verifiable facts; identify human/product decisions separately. Return concrete source paths in paths. Never propose changes.` }
-      const evidence = { snapshotQuestion: true, questionGoal: query.goal, paths: task.plan?.paths || [], baseSha: task.reviewProvenance?.baseSha || task.baseSha }
+      const evidence = { snapshotQuestion: true, questionGoal: query.goal, paths: task.plan?.paths || [], baseSha: task.reviewProvenance?.mergeBase || task.reviewProvenance?.baseSha || task.baseSha }
       const receipt = { requestedRuntime, id: id(), usage: null, baseline: task.baseline, instructionDigest: frozen.digest }
       let research
       try {

@@ -12,3 +12,5 @@
 - No commits, pushes, remote creation, publication or messages without explicit operator authorization.
 
 - Route registered-project work through the corresponding Activity and application commands. For a new named worktree, use the Activity's workspaceBranch and revision. Register an existing worktree only when the operator selects an existing checkout. Keep lintBeforeReview enabled on new implementation Activities unless the operator opts out. Resolve delivery hooks and their dependencies from the registered principal checkout. Use its evidence in commit planning. Report a missing capability before making target-project changes through another path.
+
+- For local Ubuntu package upgrades, check the idle service, preserve private state and use the verified local package with scripts/install-guest.sh. Simulate and install with --no-remove. Never add --no-download to local .deb installs.

@@ -489,7 +489,7 @@ export class Connectors {
       let pull = null
       if (kind === 'pull') {
         const response = await this.run('gh', ['api', `repos/${owner}/${repo}/pulls/${number}`], { timeout: 30_000, maxBuffer: 2_000_000, env: this.local?.githubEnvironment() || githubEnvironment(this.store.root) })
-        const pr = JSON.parse(response.stdout); pull = { base: { ref: pr.base.ref, sha: pr.base.sha }, head: { ref: pr.head.ref, sha: pr.head.sha }, state: pr.state, draft: pr.draft, changedFiles: pr.changed_files, additions: pr.additions, deletions: pr.deletions }
+        const pr = JSON.parse(response.stdout); pull = { base: { ref: pr.base.ref, sha: pr.base.sha }, head: { ref: pr.head.ref, sha: pr.head.sha, fork: !pr.head.repo || pr.head.repo.id !== pr.base.repo?.id }, state: pr.state, draft: pr.draft, changedFiles: pr.changed_files, additions: pr.additions, deletions: pr.deletions }
       }
       const reviews = []
       let truncated = false
@@ -580,7 +580,7 @@ export class Connectors {
         errors.push({ url: entry.url, reason, message: /^(Informe|Use |Mais de|Nenhuma|Configure|Autorize|O link)/.test(error.message) ? error.message : 'Não foi possível ler este link. Verifique a conexão e sua permissão de acesso.' })
       }
     }
-    const record = { id: id(), projectId: input.projectId, items, errors, ...(input.followRelated === false && {followRelated:false}), links: input.links.map(link => typeof link === 'string' ? link : link.url), fetchedAt: now() }
+    const record = { id: id(), projectId: input.projectId, items, errors, ...(input.reviewThreads === true && {reviewThreads:true}), ...(input.followRelated === false && {followRelated:false}), links: input.links.map(link => typeof link === 'string' ? link : link.url), fetchedAt: now() }
     assert(JSON.stringify(record).length < 6_000_000, 'Contexto muito grande. Importe menos links.')
     return this.store.put('source-imports', record)
   }

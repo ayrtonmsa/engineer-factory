@@ -283,7 +283,21 @@ export function createReadOnlyTools(config) {
     const ref = args.ref === 'base' ? 'base' : 'head'
     const isProtectedWorkflow = relPath === '.github/workflows/validate.yml'
     let bytes
-    if (isProtectedWorkflow) {
+    const developmentConfig = /^(?:[\w-]+\/)*(?:\.swcrc|\.(?:eslintrc|prettierrc)(?:\.(?:json|js|cjs|yaml|yml))?)$/.test(relPath)
+    if (config.planning === true && developmentConfig) {
+      const unavailable = 'Unavailable tracked development configuration: ' + relPath
+      assert(args.path === relPath && (args.ref === undefined || args.ref === 'head') &&
+        !protectedPath.test(relPath.replace(/(^|\/)\./, '$1')) && !isBlockedInstructionPath(relPath, instructionPaths), unavailable)
+      const entry = runGitBuffer(cwd, ['ls-tree', 'HEAD', '--', relPath]).toString().trimEnd()
+      const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(entry)
+      assert(match && match[2] === relPath, unavailable)
+      const path = safePath(cwd, relPath)
+      const stat = lstatSync(path)
+      assert(stat.isFile() && stat.nlink === 1 && stat.size <= 65536, unavailable)
+      bytes = runGitBuffer(cwd, ['cat-file', 'blob', match[1]])
+      assert(bytes.equals(readFileSync(path)) && !workflowCredentialField.test(bytes.toString()) &&
+        !workflowCredentialValue.test(bytes.toString()), unavailable)
+    } else if (isProtectedWorkflow) {
       const grant = config.workflowRead
       const unavailable = 'Protected workflow evidence unavailable or stale. Request a fresh executor-verified snapshot and check the approved plan.'
       assert(args.path === relPath && (args.ref === undefined || args.ref === 'head') &&
@@ -408,7 +422,7 @@ export function createReadOnlyMcpServer(config) {
 
 const mcpEntrypoint = fileURLToPath(import.meta.url)
 
-export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null, frozenFiles = [], workflowRead = null } = {}) {
+export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [], instructionPaths = [], workspace = null, frozenFiles = [], planning = false, workflowRead = null } = {}) {
   if (!['gemini', 'claude', 'codex'].includes(provider) || !cwd) return null
   if (!lstatSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return null
   const dir = mkdtempSync(join(tmpdir(), 'factory-read-mcp-'))
@@ -427,6 +441,7 @@ export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [
       cwd: resolve(cwd),
       baseSha: baseSha && /^[a-f0-9]{40}$/.test(baseSha) ? baseSha : null,
       paths: Array.isArray(paths) ? paths : [],
+      ...(planning === true && {planning:true}),
       ...(workflowRead && { workflowRead }),
       instructionPaths: Array.isArray(instructionPaths) ? instructionPaths : [],
       auditPath,

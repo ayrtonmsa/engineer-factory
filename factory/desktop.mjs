@@ -1,5 +1,5 @@
 import {setup} from './guided-setup.mjs'
-import {Closed,data,ui,command,dialog,tr,choose,info} from './local-dialog.mjs'
+import {Closed,withDialogContext,data,ui,command,dialog,tr,choose,info} from './local-dialog.mjs'
 import {clientMenu} from './client-setup.mjs'
 import {operatorActions} from './operator-actions.mjs'
 import {execFileSync} from 'node:child_process'
@@ -112,22 +112,27 @@ async function main() {
     ui.confirm(tr('Criar repositório privado com um commit local e alterações de exemplo','Create private example repository with one local commit and sample changes'),preview)
     projectId=(await command('project.example-create',{confirm:true,digest:preview.digest})).id
   }
+  const projectName=projects.find(item=>item.id===projectId)?.name || projectId
   const activities=await command('factory.activities',{projectId,detail:true})
+  const manage=id=>{
+    const row=activities.find(item=>item.id===id)
+    return withDialogContext([projectName,row?.title,id.slice(0,8),row?.stage],()=>actions.manage(projectId,id))
+  }
   if (requested) {
     let id
     if (requested === '--settings') {
-      await actions.settings(projectId)
+      await withDialogContext([projectName,tr("Configuração","Settings")],()=>actions.settings(projectId))
       process.stdout.write(JSON.stringify({projectId}))
       return
     }
     if (requested === '--manage') {
       if(!activities.some(row=>row.id===process.argv[3])) throw Error()
-      id = await actions.manage(projectId,process.argv[3])
+      id = await manage(process.argv[3])
     } else if (requested === '--request-review' || requested === '--request-feature') {
       const source=requested==='--request-feature'
         ? choose(tr('Origem','Source'),[['feature',tr('Objetivo local','Local goal')],['issue','Jira / Linear']])
         : choose(tr('Origem','Source'),[['code-review',tr('Checkout local','Local checkout')],['pr','GitHub PR']])
-      id = await actions.create(projectId,source)
+      id = await withDialogContext([projectName,source],()=>actions.create(projectId,source))
     } else throw Error()
     if(id) process.stdout.write(JSON.stringify({id,projectId}))
     return
@@ -135,13 +140,14 @@ async function main() {
   const choice=choose(tr('Atividade','Activity'),[
     ['new',tr('Revisão somente leitura · Quality + Code Review','Read-only review · Quality + Code Review')],
     ['pr','GitHub PR · Quality + Code Review'],['issue','Jira / Linear · '+tr('Implementação','Implementation')],
+    ['merge-conflict',tr('Resolver conflitos de merge','Resolve merge conflicts')],
     ['pr-fix',tr('Resolver comentários de PR','Address PR feedback')],
     ['feature',tr('Implementação em ambiente isolado','Implementation in an isolated workspace')],
     ['settings',tr('Provedores, skills, fluxos e manutenção','Providers, skills, flows and maintenance')],
     ['mcp',tr('Conexão MCP deste projeto','MCP connection for this project')],
     ...activities.map(row=>[row.id,row.status+' · '+row.title+' · '+row.id]),
   ])
-  if(choice==='settings') return actions.settings(projectId)
+  if(choice==='settings') return withDialogContext([projectName,tr('Configuração','Settings')],()=>actions.settings(projectId))
   if(choice==='mcp'){
     const config={command:process.execPath,args:[join(import.meta.dirname,'operator-mcp.mjs'),'--interactive'],
       env:{ENGINEER_FACTORY_DATA:data,ENGINEER_FACTORY_PROJECT:projectId}}
@@ -149,8 +155,8 @@ async function main() {
     return
   }
   let id = choice
-  if (['new','feature','issue','pr','pr-fix'].includes(choice)) {
-    id = await actions.create(projectId,choice==='new'?'code-review':choice)
+  if (['new','feature','issue','pr','pr-fix','merge-conflict'].includes(choice)) {
+    id = await withDialogContext([projectName,choice],()=>actions.create(projectId,choice==='new'?'code-review':choice))
     if (!id) return
   } else {
     const row=activities.find(item=>item.id===choice)
@@ -185,7 +191,7 @@ async function main() {
       await command('task.local-revoke',{id,projectId})
       return info(tr('Autorização de retomada revogada.','Resume authorization revoked.'))
     }
-    if(option==='manage' && !await actions.manage(projectId,id))return
+    if(option==='manage' && !await manage(id))return
   }
   let progress
   for(let i=0;i<15;i++){
@@ -221,4 +227,14 @@ async function main() {
   dialog(['--text-info','--width=800','--height=600'],[id,progress.status,...recorded,...summary,reviewReport?.markdown || tr('Relatório indisponível. Reabra para acompanhar.','No report yet. Reopen to check progress.')].join('\n'))
 }
 try { await main() }
-catch (error) { if(error instanceof Closed) process.exit(0); dialog(['--error','--no-markup','--text='+tr('Operação indisponível. Confira o serviço, o Git, as instruções e o provedor.','Operation unavailable. Check the service, Git, instructions and provider.')]); process.exitCode=1 }
+catch (error) {
+  if(error instanceof Closed) process.exit(0)
+  const message={
+    reason_required:tr('Informe o motivo da decisão. Nenhuma decisão foi enviada.','Enter a decision reason. No decision was submitted.'),
+    service_unavailable:tr('Serviço local indisponível. Confira o estado da atividade ao reconectar.','Local service unavailable. Inspect the activity when reconnected.'),
+    scope_required:tr('Confira o acesso ao projeto e a sessão local.','Check project access and the local session.'),
+    changed:tr('Solicitação recusada. Confira a versão atual da atividade e os campos obrigatórios.','Request declined. Check the current activity and required fields.')
+  }[error.code]
+  dialog(['--error','--no-markup','--text='+(message || tr('Confira o estado da atividade antes de repetir a operação.','Inspect activity status before repeating the operation.'))])
+  process.exitCode=1
+}

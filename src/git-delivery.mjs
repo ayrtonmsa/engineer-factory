@@ -8,6 +8,34 @@ import { mkdirSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node
 import { join, isAbsolute } from 'node:path'
 import { assert, git, fetchGit, id, now, digest, workspaceDigest, safePath, textFile } from './files.mjs'
 
+class PullHistoryError extends Error {
+  constructor(reason, refs) {
+    super('O PR mudou desde a importação. Importe os links novamente para revisar os SHAs atuais.')
+    this.failure = {reason, ...refs, nextAction:'refresh_pr_and_verify_refs'}
+  }
+}
+
+// A pinned head and a single unchanged fork point identify the same three-dot diff.
+function verifyPullHistory(directory, expected, baseSha, headSha) {
+  const importedBaseSha = expected.base.sha
+  const refs = {importedBaseSha, baseSha, importedHeadSha:expected.head.sha, headSha}
+  const reject = reason => { throw new PullHistoryError(reason, refs) }
+  if (headSha !== expected.head.sha) reject('head_changed')
+  function forkPoint(left, right) {
+    let result
+    try { result = git(directory, ['merge-base', '--all', left, right]) }
+    catch { reject('history_unavailable') }
+    if (!/^[a-f0-9]{40}$/.test(result)) reject('ambiguous_merge_base')
+    return result
+  }
+  const current = forkPoint(baseSha, headSha)
+  if (importedBaseSha !== baseSha) {
+    if (forkPoint(importedBaseSha, baseSha) !== importedBaseSha) reject('base_not_fast_forward')
+    if (forkPoint(importedBaseSha, headSha) !== current) reject('merge_base_changed')
+  }
+  return current
+}
+
 const branch = value => { assert(typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,150}$/.test(value) && !value.includes('..') && !value.endsWith('.lock'), 'Invalid branch name.'); return value }
 function remoteUrl(value) {
   assert(typeof value === 'string' && !/[\n\r\0]/.test(value), 'Invalid remote.')
@@ -52,7 +80,7 @@ export class GitDelivery {
     const repository = remote.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/)?.[1]
     assert(repository?.toLowerCase() === `${match[1]}/${match[2]}`.toLowerCase(), 'O PR pertence a outro repositório. Selecione o projeto correspondente.')
     assert(item.pull?.base?.ref && item.pull?.head?.ref && /^[a-f0-9]{40}$/.test(item.pull.base.sha) && /^[a-f0-9]{40}$/.test(item.pull.head.sha), 'Importe novamente o PR para obter suas branches e SHAs.')
-    return this.prepare({projectId:project.id,baseBranch:item.pull.base.ref,headBranch:item.pull.head.ref,requestId:input.requestId}, {headRef:`refs/pull/${match[3]}/head`,expected:item.pull,sourceImportId:source.id,pullUrl:item.url})
+    return this.prepare({projectId:project.id,baseBranch:item.pull.base.ref,headBranch:item.pull.head.ref,requestId:input.requestId,diagnostics:input.diagnostics}, {headRef:`refs/pull/${match[3]}/head`,expected:item.pull,sourceImportId:source.id,pullUrl:item.url})
   }
   async prepare(input, pull = null) {
     const project = this.store.get('projects', input.projectId)
@@ -91,10 +119,12 @@ export class GitDelivery {
       await fetchGit(directory, ['-c', 'protocol.ext.allow=never', 'fetch', '--progress', '--no-tags', '--', remote, `+refs/heads/${baseBranch}:refs/heads/base`, `+${pull?.headRef || `refs/heads/${headBranch}`}:refs/heads/head`], this.local?.githubEnvironment() || { GH_CONFIG_DIR: join(this.store.root,'github') }, undefined, progress)
       progress({phase:'verifying'})
       const baseSha = git(directory, ['rev-parse', 'refs/heads/base']), headSha = git(directory, ['rev-parse', 'refs/heads/head'])
-      if (pull) assert(baseSha === pull.expected.base.sha && headSha === pull.expected.head.sha, 'O PR mudou desde a importação. Importe os links novamente para revisar os SHAs atuais.')
-      const mergeBase = git(directory, ['merge-base', baseSha, headSha])
+      const importedBaseSha = pull?.expected.base.sha
+      const advanced = Boolean(pull && importedBaseSha !== baseSha)
+      const mergeBase = pull ? verifyPullHistory(directory, pull.expected, baseSha, headSha)
+        : git(directory, ['merge-base', baseSha, headSha])
       for (const ref of git(directory, ['for-each-ref','--format=%(refname)']).split('\n').filter(Boolean)) if (!['refs/heads/base','refs/heads/head'].includes(ref)) git(directory, ['update-ref','-d',ref])
-      const record = { id: key, projectId: project.id, directory, remote, baseBranch, headBranch, baseSha, headSha, mergeBase, ...(pull ? {sourceImportId:pull.sourceImportId,pullUrl:pull.pullUrl} : {}), at: now() }
+      const record = { id: key, projectId: project.id, directory, remote, baseBranch, headBranch, baseSha, headSha, mergeBase, ...(advanced && {importedBaseSha}), ...(pull ? {sourceImportId:pull.sourceImportId,pullUrl:pull.pullUrl,...(pull.expected.head.fork && {fork:true})} : {}), at: now() }
       record.digest = digest(record)
       this.store.put('git-snapshots', record)
       progress({phase:'completed',finished:true})
@@ -102,6 +132,9 @@ export class GitDelivery {
     } catch (error) {
       rmSync(directory, { recursive: true, force: true })
       progress({phase:'failed',finished:true})
+      if (pull && input.diagnostics === true && error instanceof PullHistoryError) {
+        return {failure:error.failure}
+      }
       throw error
     }
   }
@@ -119,7 +152,7 @@ export class GitDelivery {
   }
   reviewPacket(task) {
     const workspace = task.workspaceId ? this.projects.assertWorkspace(task.projectId, task.workspaceId) : null
-    const provenance = workspace?.provenance
+    const provenance = task.reviewProvenance || workspace?.provenance
     const base = provenance?.mergeBase || task.baseSha
     return { taskId: task.id, baseline: task.baseline, ...(task.splitTopology?{splitTopology:task.splitTopology,prTargetDiff:git(task.cwd,['diff','--no-ext-diff','--binary',task.splitTopology.targetSha])}:{}), provenance: provenance || { source: 'local_checkout', baseSha: base }, headSha: git(task.cwd, ['rev-parse', 'HEAD']), diff: git(task.cwd, ['diff', '--no-ext-diff', '--binary', base]), untracked: git(task.cwd, ['ls-files', '--others', '--exclude-standard']), instructionDigest: this.store.get('snapshots', task.snapshotId).digest }
   }
@@ -171,7 +204,7 @@ export class GitDelivery {
       assert(!record.hooks.missingSetup && digest(hookEvidence(task.project.repository)) === digest(record.hooks), 'Project hooks are unconfigured or changed. Prepare a new commit plan after hook setup.')
       assert(Object.entries(record.expectedFiles).every(([path, hash]) => digest(textFile(safePath(task.cwd,path))) === hash), 'A hook or operator changed planned content; create a continuation and re-review.')
       const {testRecipes} = this.workflows.workspaceDependencies.withCurrentTestRecipes(task).project
-      const testRecipesAtDelivery = testRecipes && Object.fromEntries(recipeModes.map(mode => {
+      const testRecipesAtDelivery = testRecipes && Object.fromEntries(recipeModes.filter(mode=>mode!=='full' || testRecipes.full).map(mode => {
         const recipe = testRecipes[mode]
         if (!recipe) return [mode, null]
         const scope = validationScope(mode, recipe)
@@ -299,7 +332,9 @@ export class GitDelivery {
   publishPlan(input) {
     const record = this.store.get('deliveries', input.deliveryId), task = this.store.get('tasks', record.taskId)
     assert(record.status === 'completed' && task.finalDigest === workspaceDigest(task.cwd), 'Publication requires unchanged committed work.')
-    const remote = remoteUrl(input.remote), target = branch(input.branch)
+    const pull=task.implementationBase?.pullWorkspace && task.reviewProvenance
+    const remote = remoteUrl(input.remote ?? pull?.remote), target = branch(input.branch ?? pull?.headBranch)
+    if(pull)assert(remote===pull.remote && target===pull.headBranch && task.branch===target,'Review the original pull request destination.')
     const value = { id: id(), taskId: task.id, deliveryId: record.id, remote, branch: target, ...(input.verified && {verified:input.verified}), hooks:hookEvidence(task.project.repository,'push'), head: git(task.cwd, ['rev-parse','HEAD']), baseline: task.finalDigest, status: 'pending', at: now() }
     value.digest = digest(value); return this.store.put('publications', value)
   }
@@ -314,6 +349,13 @@ export class GitDelivery {
       assert(value.hooks && !hooks.missingSetup && digest(hooks)===digest(value.hooks),'Review the current principal pre-push hook before publishing.')
       const env=this.local?.githubEnvironment() || { GH_CONFIG_DIR: join(this.store.root,'github') }
       const config=['-c','protocol.ext.allow=never','-c','push.followTags=false','-c','push.recurseSubmodules=no']
+      if(task.implementationBase?.pullWorkspace){
+        const pull=task.reviewProvenance
+        assert(value.remote===pull.remote && value.branch===pull.headBranch &&
+          git(task.project.repository,['remote','get-url','origin'])===pull.remote &&
+          git(task.cwd,[...config,'ls-remote','--refs','--',value.remote,'refs/heads/'+value.branch],env)===pull.headSha+'\trefs/heads/'+value.branch,
+          'The original PR destination changed. Refresh the feedback before publishing.')
+      }
       if(value.verified){
         const evidence=value.verified
         const report=this.store.get('independent-reports',evidence.reportId)

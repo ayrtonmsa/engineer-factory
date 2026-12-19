@@ -415,12 +415,21 @@ export class TaskRecovery {
   }
   planRetryPreview(input) {
     const task=this.paused(input.taskId)
+    const preserve=input.preserveQuestions===true
+    const open=(task.questionCheckpoints||[]).filter(q=>q.status==='open')
+    if(preserve){
+      assert(input.tokens===undefined && task.runtime?.digest && task.runtime.digest!==this.workflows.runtime.digest &&
+        task.questions?.length && open.length===task.questions.length && task.results.at(-1)?.stage==='plan' &&
+        open.every(q=>q.stage==='plan' && q.baseline===task.baseline && task.questions.includes(q.text)) &&
+        task.questions.every(text=>open.some(q=>q.text===text)) &&
+        this.workflows.reservationHistoryIntact(task.id),'Check unanswered planning questions and runner change.')
+    }
     assert(task.projectId===input.projectId && task.profile==='feature' && task.target==='workspace' &&
-      task.contractVersion===2 && task.status==='failed' && task.stage==='plan' && task.stages[task.stageIndex]==='plan' &&
+      task.contractVersion===2 && task.status===(preserve?'awaiting_answers':'failed') && task.stage==='plan' && task.stages[task.stageIndex]==='plan' &&
       !task.plan && !task.pendingOutput && !task.proposalIds.length && !task.autoConduct && !task.delegateLintFixes &&
-      !task.delegateProposals && !task.currentResearch && !task.questions?.length && !task.splitId && !task.splitParentId &&
-      task.results.every(row=>row.stage==='intake' && row.baseline===task.baseline) &&
-      !task.questionCheckpoints?.some(q=>q.status==='open'),'Select a failed feature plan without unresolved decisions or writes.')
+      !task.delegateProposals && !task.currentResearch && !task.splitId && !task.splitParentId &&
+      task.results.every(row=>(row.stage==='intake' || (preserve && row.stage==='plan')) && row.baseline===task.baseline) &&
+      (preserve || (!task.questions?.length && !open.length)),'Select a failed feature plan without unresolved decisions or writes.')
     const workspace=this.workflows.projects.assertWorkspace(task.projectId,task.workspaceId)
     const frozen=this.store.get('snapshots',task.snapshotId)
     assert(workspace.path===task.cwd && workspaceDigest(task.cwd)===task.baseline &&
@@ -437,10 +446,11 @@ export class TaskRecovery {
     const tokens=input.tokens ?? task.limits.tokens
     assert(Number.isInteger(calls) && calls<50 && task.attempts<50 && Number.isSafeInteger(tokens) &&
       tokens>=task.limits.tokens && tokens>usage.budgetTokens && tokens<=10000000,'Choose an available planning budget.')
-    const limits={...task.limits,maxAttempts:task.attempts+1,maxCallsPerProvider:calls+1,
+    const limits=preserve ? task.limits : {...task.limits,maxAttempts:task.attempts+1,maxCallsPerProvider:calls+1,
       tokens,tokenPolicy:'pause_before_call',autoRepair:false}
     const packet={taskId:task.id,projectId:task.projectId,stage:'plan',provider,revision:task.baseSha,baseline:task.baseline,
       instructionDigest:frozen.digest,previousRuntime:task.runtime,currentRuntime:this.workflows.runtime,
+      ...(preserve && {preserveQuestions:true,questions:task.questions,workspaceId:task.workspaceId}),
       previousLimits:task.limits,limits,recordedTokens:usage.budgetTokens,stateDigest:digest(task),history:replay.integrity?.hash}
     return {...packet,digest:digest(packet)}
   }
@@ -449,6 +459,12 @@ export class TaskRecovery {
     assert(input.digest===packet.digest && input.acceptRuntime===true && input.confirm===true && input.note?.trim(),
       'Confirm the planning runner and exact limits.')
     const task=this.store.get('tasks',packet.taskId)
+    if(packet.preserveQuestions){
+      task.runtime=packet.currentRuntime
+      this.workflows.save(task,'planning_runner_accepted',{previousRuntime:packet.previousRuntime,currentRuntime:task.runtime,
+        digest:packet.digest,note:input.note.trim()})
+      return {id:task.id,status:task.status,stage:task.stage}
+    }
     task.budgetDecisions ||= []
     task.budgetDecisions.push({at:now(),before:task.limits,after:packet.limits,note:input.note,digest:packet.digest})
     task.runtime=packet.currentRuntime

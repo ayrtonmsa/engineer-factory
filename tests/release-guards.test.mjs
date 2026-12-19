@@ -415,7 +415,7 @@ test('a fresh administrative MCP launcher verifies on loopback and respects revo
     const {command}=JSON.parse(body)
     requests.push(command)
     res.end(JSON.stringify(command==='factory.projects'?[]:command==='factory.capabilities'?
-      {version:applicationManifest.version,administrativeRevision:1}:{defaultProvider:'codex'}))
+      {version:applicationManifest.version,administrativeRevision:1,activityRouting:true}:{defaultProvider:'codex'}))
   })
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
@@ -423,7 +423,7 @@ test('a fresh administrative MCP launcher verifies on loopback and respects revo
   writeFileSync(join(root,'session.json'),JSON.stringify({origin:'http://127.0.0.1:'+server.address().port,token:'temporary-test-only',version:applicationManifest.version}))
   const name=createClient(root,'manual')
   const {launcher}=await connectClient(root,name,{})
-  assert.deepEqual(requests,['factory.projects','factory.setup-status','factory.selection','factory.capabilities'])
+  assert.deepEqual(requests,['factory.projects','factory.routing.current','factory.setup-status','factory.capabilities'])
   revokeClient(root,name,{})
   await assert.rejects(probe(launcher))
   assert.equal(requests.length,4)

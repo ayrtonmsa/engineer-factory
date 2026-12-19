@@ -321,6 +321,7 @@ export function lintPreflight(cwd, principal = cwd, options = {}) {
     modules,allowAbsoluteRootLink:options.legacy && dependencyRoot === principal,
   })
   if (!binary.command) return {status:'no_verified_installation',reason:binary.reason,checked:[]}
+  const prettierRange = pkg.devDependencies?.prettier ?? pkg.dependencies?.prettier
   const versions = new Map()
   if (lock === 'yarn.lock') {
     let selectors=[]
@@ -333,7 +334,7 @@ export function lintPreflight(cwd, principal = cwd, options = {}) {
   if (lock === 'package-lock.json' || lock === 'npm-shrinkwrap.json') {
     const {packages={}} = JSON.parse(lockBytes)
     const declared={...packages['']?.dependencies,...packages['']?.devDependencies}
-    for(const [name,range] of deps) {
+    for(const [name,range] of [...deps,["prettier",prettierRange]]) {
       if(declared[name]===range) versions.set(name+'@'+range,packages['node_modules/'+name]?.version)
     }
   }
@@ -353,7 +354,23 @@ export function lintPreflight(cwd, principal = cwd, options = {}) {
     packages[name]=installed
     if(!installed || (expected ? installed!==expected : !options.frozenInstall)) mismatches.push({name,range,expected:expected||null,installed})
   }
-  if(!mismatches.length) return {status:'matched',cwd,dependencyRoot,bin:binary.command,binary,modules,checked,eslintVersion:packages.eslint,packages}
+  // An optional formatter must not prevent independent ESLint checks.
+  let prettier
+  if (!mismatches.length && !options.legacy && typeof prettierRange==='string') {
+    try {
+      const expected=versions.get('prettier@'+prettierRange)
+      const directory=join(realpathSync(dependencyRoot),'node_modules/prettier')
+      const metadata=join(directory,'package.json')
+      const binary=resolveValidationExecutable(cwd,join(cwd,'node_modules/.bin/prettier'),{modules})
+      if(expected && realpathSync(metadata)===metadata && binary.command && inside(directory,binary.physical)){
+        const pkg=JSON.parse(readFileSync(metadata,'utf8'))
+        const bin=typeof pkg.bin==='string'?pkg.bin:pkg.bin?.prettier
+        if(pkg.name==='prettier' && pkg.version===expected && bin && join(directory,bin)===binary.physical)
+          prettier={command:binary.command,version:expected,fingerprint:binary.fingerprint}
+      }
+    } catch { /* missing or incompatible formatter */ }
+  }
+  if(!mismatches.length) return {status:'matched',cwd,...(prettier && {prettier}),dependencyRoot,bin:binary.command,binary,modules,checked,eslintVersion:packages.eslint,packages}
   checked.push({root:dependencyRoot,mismatches})
   return {status:'no_verified_installation',reason:'unverified_packages',checked}
 }

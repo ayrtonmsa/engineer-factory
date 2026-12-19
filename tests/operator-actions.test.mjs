@@ -2255,18 +2255,116 @@ for(const conduct of ['automatic','assisted'])test(conduct+' implementation wait
   assert.equal(app.store.list('publications').length,0)
 })
 
+for(const locale of ['pt-BR','en'])test('local feedback shows preferences and requires individual confirmation in '+locale,async t=>{
+  const {app,projectId,ui}=makeOperator(t)
+  const current=app.store.list('tasks')[0]
+  await app.command('task.validation-check',{id:current.id})
+  const task=app.store.get('tasks',current.id)
+  task.feedbackProtocol=1
+  const instructions=app.workflows.instructionStatus(task)
+  const feedback={assessments:[{id:'1',kind:'comment',intent:'coverage',observed:'zero',intended:'zero',impact:'preserve'}]}
+  const plan={paths:['result.txt'],feedback,baseline:task.baseline,instructionDigest:instructions.digest}
+  const sent=[],dialogs=[]
+  const en=locale==='en'
+  let accept=true
+  const proposal={id:'proposal',taskId:task.id,target:'workspace',status:'pending',digest:'proposal-digest',title:'Fixture',changes:[{path:'result.txt',after:'zero'}]}
+  const command=async(name,input)=>{
+    if(name==='task.inspect')return {task,proposals:[proposal],operatorDigest:'operator-digest',modelPreview:[],budget:{},instructions:{...instructions,changed:false}}
+    sent.push({name,input})
+    return task
+  }
+  const operator=operatorActions(command,{...ui,tr:(pt,english)=>en?english:pt,entry:()=> 'Fixture approval',
+    choose:(_,items)=>items.some(([key])=>key==='approve')?'approve':items[0][0],
+    confirm:(label,packet)=>{dialogs.push({label,packet});return accept}})
+  const modes={manual:'Manual',assisted:en?'Assisted':'Assistida',automatic:en?'Automatic':'Automática'}
+  for(const [conduct,mode] of Object.entries(modes))for(const revised of [false,true]){
+    Object.assign(task,{status:'awaiting_plan_approval',stage:'plan',plan:{...plan,digest:digest(plan)},
+      requestedConduct:revised?'manual':conduct,autoConduct:revised && conduct==='automatic',
+      assistedConduct:revised && conduct==='assisted',delegateProposals:revised && conduct!=='manual',
+      delegateLintFixes:revised,planRevisions:revised?[{plan:{approval:{digest:'prior'}}}]:[]})
+    const before=sent.length
+    accept=false
+    await operator.manage(projectId,task.id)
+    assert.equal(sent.length,before)
+    accept=true
+    await operator.manage(projectId,task.id)
+    assert.equal(sent.length,before+1)
+    const {label,packet}=dialogs.at(-1)
+    assert.match(label,en?/confirm each proposal separately/:/confirmar cada proposta separadamente/)
+    assert.equal(packet.conductPreference,conduct)
+    assert.equal(packet.delegation,undefined)
+    assert.ok(packet.feedbackNotice.includes((en?'Conduct preference':'Preferência de condução')+' · '+mode))
+    assert.match(packet.feedbackNotice,en?/confirm each proposal before application, including ESLint fixes/:/confirmar cada proposta antes da aplicação, inclusive as correções do ESLint/)
+    assert.doesNotMatch(label,/displayed permissions|Approve plan, proposals|permissões exibidas|Aprovar plano, propostas/)
+    const {name,input}=sent.at(-1)
+    assert.equal(name,'task.approve-plan')
+    assert.equal(input.digest,task.plan.digest)
+    assert.equal(input.conduct,revised?undefined:conduct)
+    assert.equal(input.contractDecision,undefined)
+    assert.doesNotMatch(input.note,/existing permissions|plan and delegation/)
+    if(revised || conduct!=='manual')assert.match(input.note,en?/separate human confirmation/:/confirmação humana separada/)
+  }
+  task.status='awaiting_changes_approval'
+  task.stage='execute'
+  task.plan.approval={digest:task.plan.digest}
+  const before=sent.length
+  accept=false
+  await operator.manage(projectId,task.id)
+  assert.equal(sent.length,before)
+  accept=true
+  await operator.manage(projectId,task.id)
+  assert.equal(sent.length,before+1)
+  assert.equal(sent.at(-1).name,'proposal.decide')
+  assert.deepEqual(sent.at(-1).input.feedbackMatch,{confirmed:true,planDigest:task.plan.digest,proposalDigest:proposal.digest})
+  assert.equal(sent.at(-1).input.delegated,undefined)
+  assert.equal(dialogs.at(-2).packet.proposalDigest,proposal.digest)
+})
+
+test('local feedback approval separates the contract decision and honors cancellation',async t=>{
+  const {app,projectId,ui,task}=makeOperator(t)
+  const current=app.store.list('tasks')[0]
+  const assessment={id:'1',kind:'comment',intent:'mixed',observed:'before',intended:'after',impact:'change',support:['file.txt:1'],contrary:[]}
+  const plan={paths:['result.txt'],feedback:{assessments:[assessment],selection:'fixture'},baseline:current.baseline}
+  Object.assign(current,{feedbackProtocol:1,status:'awaiting_plan_approval',stage:'plan',plan:{...plan,digest:digest(plan)}})
+  app.store.put('tasks',current)
+  const sent=[]
+  const command=async(name,input)=>{
+    if(name==='task.approve-plan'){sent.push(input);return task(current.id)}
+    return app.command(name,input)
+  }
+  for(const accept of [false,true]){
+    const labels=[]
+    const operator=operatorActions(command,{...ui,entry:()=> 'Reviewed behavior',confirm:label=>{
+      labels.push(label);return !label.includes('public contract') || accept
+    }})
+    await operator.manage(projectId,current.id)
+    assert.match(labels[0],/public contract/)
+    assert.equal(sent.length,Number(accept))
+  }
+  assert.deepEqual(sent[0].contractDecision,{confirmed:true,digest:current.plan.digest,reason:'Reviewed behavior'})
+})
+
 test('PR fix pins a selected comment, rejects duplicate work and stops when feedback changes',async t=>{
-  const {root,app,projectId,repository,ui,settled}=makeOperator(t)
+  const {root,app,projectId,repository,ui,settled}=makeOperator(t,undefined,undefined,'result.txt')
+  const run=app.workflows.model.run.bind(app.workflows.model)
+  t.mock.method(app.workflows.model,'run',async input=>{
+    const output=await run(input)
+    if(input.schema?.properties.feedbackAssessment)output.result.feedbackAssessment=[{id:'1',kind:'comment',intent:'coverage',
+      applicability:'applicable',observed:'before',intended:'before',coverage:'Check the existing value',impact:'preserve',
+      explanation:'The unchanged fixture supplies the observable value.',support:['file.txt:1'],contrary:[],matchesPlan:true}]
+    return output
+  })
   const url='https://github.com/example/fixture/pull/7'
   const remote='https://github.com/example/fixture.git'
   git(repository,['remote','add','origin',remote])
   const directory=join(root,'pull')
   git(root,['clone','--no-hardlinks',repository,directory])
   const baseSha=git(directory,['rev-parse','HEAD'])
-  writeFileSync(join(directory,'file.txt'),'pending')
+  writeFileSync(join(directory,'pending.txt'),'pending')
+  git(directory,['add','pending.txt'])
   git(directory,['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-am','Synthetic'])
   const headSha=git(directory,['rev-parse','HEAD'])
-  let body='Review line'
+  let body='Cover the before value'
   app.connectors.resolve=async()=>({provider:'github',kind:'pull',url,pull:{state:'open',head:{sha:headSha}},
     reviews:[{id:1,kind:'comment',body},{id:2,kind:'comment',body:'Other comment'}]})
   const command=async(name,input)=>{
@@ -2282,9 +2380,60 @@ test('PR fix pins a selected comment, rejects duplicate work and stops when feed
   assert.equal(plan.source.items[0].reviews.length,1)
   assert.equal(plan.source.feedback.headSha,headSha)
   assert.equal((await create()).status,'existing_activity')
+  assert.equal(plan.plan.feedback.assessments[0].intent,'coverage')
   body='Edited feedback'
-  await operator.manage(projectId,id)
-  const blocked=await settled(id,'blocked')
-  assert.match(blocked.error,/feedback or HEAD changed/)
+  await assert.rejects(operator.manage(projectId,id),/feedback or HEAD changed/)
+  const blocked=await settled(id,'awaiting_plan_approval')
+  assert.equal(blocked.plan.approval,undefined)
   assert.equal(blocked.attempts,1)
+})
+
+test('authorized Codex repair repeats a single incomplete round with all claimed paths',async t=>{
+  const {app,projectId,operator,settled,calls,received}=makeOperator(t)
+  const run=app.workflows.model.run.bind(app.workflows.model)
+  app.workflows.model.run=async input=>{
+    const output=await run(input)
+    if(calls.length===1){
+      output.result.paths.push('other.txt')
+      output.result.planDetails.patternChecks.push({...output.result.planDetails.patternChecks[0],path:'other.txt'})
+    }
+    if(calls.length===2)output.result.paths=['file.txt','other.txt']
+    if(calls.length===3){
+      output.result.paths=['file.txt','other.txt']
+      output.result.proposals=[{title:'Together',reason:'Repair omission',changes:[
+        {path:'file.txt',content:'after'},{path:'other.txt',content:'fixture'}]}]
+    }
+    return output
+  }
+  const {id}=await operator().create(projectId,'feature',{selection:{provider:'codex'},goal:'Update fixture',
+    revision:'develop',workspaceBranch:'feature/DEMO-3',conduct:'manual',maxCallsPerProvider:8,retryIncomplete:true,serviceTier:'fast'})
+  const plan=await settled(id,'awaiting_plan_approval')
+  assert.equal(plan.project.activityModel.serviceTier,'fast')
+  assert.ok(received.some(item=>item.packet.selection?.retryIncomplete))
+  await operator().manage(projectId,id)
+  const pending=await settled(id,'awaiting_changes_approval')
+  assert.equal(calls.length,3)
+  assert.equal(pending.proposalRepairs.length,1)
+  assert.equal(app.store.get('proposals',pending.proposalIds[0]).changes.length,2)
+  assert.equal(readFileSync(join(pending.cwd,'file.txt'),'utf8'),'before')
+})
+
+test('merge conflict activity proposes a resolution and leaves the original checkout intact',async t=>{
+  const {operator,repository,projectId,settled,calls,app}=makeOperator(t)
+  git(repository,['checkout','-b','incoming'])
+  writeFileSync(join(repository,'file.txt'),'incoming change\n')
+  git(repository,['commit','-am','Incoming'])
+  git(repository,['checkout','develop'])
+  writeFileSync(join(repository,'file.txt'),'local change\n')
+  git(repository,['commit','-am','Local'])
+  const {id}=await operator().create(projectId,'merge-conflict',{selection:{provider:'gemini'},goal:'Resolve',
+    revision:'develop',mergeRevision:'incoming',workspaceBranch:'feature/DEMO-4',conduct:'manual'})
+  const plan=await settled(id,'awaiting_plan_approval')
+  assert.equal(plan.kind,'merge-conflict')
+  assert.ok(plan.plan.merge.digest)
+  await operator().manage(projectId,id)
+  const pending=await settled(id,'awaiting_changes_approval')
+  assert.ok(calls.every(call=>call.prompt.includes('incoming change')))
+  assert.equal(app.store.get('proposals',pending.proposalIds[0]).changes[0].after,'after')
+  assert.equal(git(repository,['status','--porcelain']),'')
 })

@@ -4,6 +4,7 @@ import { promisify, stripVTControlCharacters } from 'node:util'
 import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { assert, digest, id, now } from './files.mjs'
+import { namedTestCandidates } from './change-evidence.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
 import { stagePolicy, reasoningEfforts } from './model-policy.mjs'
 import { providerName, withStageProviders } from './provider-policy.mjs'
@@ -13,7 +14,7 @@ import { resolveValidationExecutable, validationSandbox } from './lint-preflight
 const exec = promisify(execFile)
 
 export const focusedModes = Object.freeze(['isolated', 'integration'])
-export const recipeModes = Object.freeze([...focusedModes, 'typecheck', 'openapi'])
+export const recipeModes = Object.freeze([...focusedModes, 'typecheck', 'openapi','full'])
 export const mergeOnlyRecipe = mode => recipeModes.includes(mode) && !focusedModes.includes(mode)
 export const sandboxedRecipe = mode => recipeModes.includes(mode) && mode !== 'integration'
 
@@ -287,6 +288,8 @@ function validateSingleRecipe(mode, raw) {
   assertRecipeInvocation(executable, args)
   assert(raw.pathPattern == null || typeof raw.pathPattern === 'string', 'Invalid pathPattern regex in test recipe.')
   const pathPattern = raw.pathPattern?.trim() || ''
+  assert(mode!=='full' || !pathPattern && !args.some(arg=>arg.includes('{paths}') || arg.includes('{pathsJson}')),
+    'Full validation must run without changed-path filters.')
   assert(pathPattern.length <= 1000, 'Validation path pattern is too long.')
   assertRecipeText(pathPattern)
   if (pathPattern) {
@@ -358,6 +361,10 @@ export function focusedTestPaths(task, recipe, {includePlanned = false, requireD
   const candidates = mergeOnlyRecipe(recipe.mode) ? changed
     : includePlanned ? [...new Set([...changed,...planned])] : changed.length ? changed : planned
   const matcher = recipe.pathPattern ? new RegExp(recipe.pathPattern) : null
+  if (matcher && recipe.mode==='isolated' && candidates.length) {
+    const related=namedTestCandidates(task.cwd,candidates,Infinity).map(item=>item.path)
+    return [...new Set([...candidates,...related])].filter(path=>matcher.test(path))
+  }
   return matcher ? candidates.filter(path=>matcher.test(path)) : [...candidates]
 }
 
@@ -858,7 +865,7 @@ export async function triageTestFailure(task,report,{model,signal,locale,overrid
         usage: response.usage || usage,
       }
     } catch (error) {
-      if (signal?.aborted) throw error
+      if (signal?.aborted || error.feedbackCheck && task.status!=='blocked') throw error
       triageMeta = {
         provider: policy.provider || 'codex',
         requestedRuntime,

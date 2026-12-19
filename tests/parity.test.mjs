@@ -18,6 +18,11 @@ import { git, workspaceDigest, digest } from '../src/files.mjs'
 import { checkpointQuestions, identifyFindings } from '../src/checkpoints.mjs'
 import { Model, pendingReviewContext } from '../src/model.mjs'
 import { prepareProposal } from '../src/proposals.mjs'
+import { feedbackSelectionDigest, selectedFeedback } from '../src/pull-feedback.mjs'
+import { collectFeedbackPrecedents, feedbackEvidence } from '../src/repository-precedents.mjs'
+import { validateFeedbackAssessment } from '../src/stage-contract.mjs'
+import { InvalidReviewJson } from '../src/review-output.mjs'
+import { dailyBudget } from '../src/daily-stage-budget.mjs'
 import { budgetView } from '../src/task-recovery.mjs'
 import { attachImages, imagePaths } from '../src/inputs.mjs'
 
@@ -3864,6 +3869,365 @@ test('an extra edit outside the continuation proposal prevents parent coverage r
   assert.equal(child.stage,'review')
 })
 
+async function makeFeedbackSut(t,change=true,outputs=[]) {
+  const sut=makeSut(t,outputs)
+  const {app}=sut
+  t.mock.method(app.workflows,'pump',()=>{})
+  await app.command('task.validation-check',{id:sut.task.id})
+  const task=app.store.get('tasks',sut.task.id)
+  assert.equal(task.workspaceValidation.status,'checked')
+  const item={provider:'github',kind:'pull',url:'https://example.invalid/pull/1',pull:{state:'open',head:{sha:task.baseSha}},
+    reviews:[{id:1,kind:'comment',body:change?'Cover before and explain the intended result':'Cover the before result'}]}
+  task.source=selectedFeedback({items:[item]},{url:item.url,headSha:task.baseSha,ids:['1']})
+  task.feedbackProtocol=1
+  task.feedbackBase=task.baseSha
+  task.status='awaiting_plan_approval'
+  task.stage='plan';task.stageIndex=task.stages.indexOf('plan')
+  const assessments=[{id:'1',kind:'comment',intent:change?'mixed':'coverage',applicability:'applicable',observed:'before',
+    intended:change?'after':'before',impact:change?'change':'preserve',coverage:'Check the observable value',
+    support:['file.txt:1'],contrary:[],explanation:'The unchanged fixture records the previous result.',matchesPlan:true}]
+  const paths=['result.txt']
+  const evidence=feedbackEvidence(task,collectFeedbackPrecedents(task),assessments,paths)
+  const none={status:'not_applicable',reason:'Fixture only',paths:[],targets:[],evidence:['file.txt']}
+  const plan={paths,baseline:task.baseline,externalArtifacts:[],documentation:{openApi:none,other:none},
+    instructionDigest:app.store.get('snapshots',task.snapshotId).digest,feedback:{selection:feedbackSelectionDigest(task),assessments,evidence}}
+  task.plan={...plan,digest:digest(plan)}
+  app.store.put('tasks',task)
+  t.mock.method(app.workflows,'checkPullFeedback',async()=>true)
+  const approval={id:task.id,digest:task.plan.digest,note:'Reviewed the synthetic plan'}
+  const contractDecision={confirmed:true,digest:task.plan.digest,reason:'The observable result must change.'}
+  return {...sut,task,approval,contractDecision,read:()=>app.store.get('tasks',task.id)}
+}
+
+test('feedback requires a distinct current human contract decision before execution',async t=>{
+  const {app,approval,contractDecision,read,task}=await makeFeedbackSut(t)
+  const original=workspaceDigest(task.cwd)
+  for(const decision of [undefined,{...contractDecision,confirmed:false},{...contractDecision,digest:'old'},{...contractDecision,reason:' '}]){
+    await assert.rejects(app.command('task.approve-plan',{...approval,contractDecision:decision}),/public contract/)
+    assert.equal(read().plan.approval,undefined)
+  }
+  await assert.rejects(app.command('task.approve-plan',{...approval,contractDecision},'policy'),/without delegation/)
+  await assert.rejects(app.command('task.approve-plan',{...approval,contractDecision,selectedStages:['review']}),/both Quality/)
+  assert.equal(workspaceDigest(task.cwd),original)
+  await app.command('task.approve-plan',{...approval,contractDecision})
+  const approved=read()
+  assert.equal(approved.plan.approval.contractDecision.actor,'local_operator')
+  assert.equal(approved.plan.approval.contractDecision.digest,approval.digest)
+  assert.equal(approved.stage,'execute')
+  assert.equal(app.store.list('proposals').length,0)
+})
+
+test('coverage keeps its observable result without a contract change authorization',async t=>{
+  const {app,approval,read}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  assert.equal(read().plan.approval.contractDecision,undefined)
+  assert.equal(read().stage,'execute')
+})
+
+test('feedback rejects stale selection, evidence and remote discussion before approval',async t=>{
+  const {app,task,approval,contractDecision,read}=await makeFeedbackSut(t)
+  const approve=()=>app.command('task.approve-plan',{...approval,contractDecision})
+  const changed=read();changed.source.items[0].reviews[0].body='Edited request';app.store.put('tasks',changed)
+  await assert.rejects(approve(),/selection changed/)
+  app.store.put('tasks',task)
+  app.workflows.checkPullFeedback=async()=>false
+  await assert.rejects(approve(),/HEAD changed/)
+  app.workflows.checkPullFeedback=async()=>true
+  writeFileSync(join(task.cwd,'file.txt'),'different')
+  await assert.rejects(approve(),/Workspace changed/)
+  assert.equal(read().plan.approval,undefined)
+})
+
+test('feedback proposal replacement, lint and delegated decisions cannot reuse consent',async t=>{
+  const {app,approval,contractDecision,read}=await makeFeedbackSut(t)
+  await app.command('task.approve-plan',{...approval,contractDecision})
+  const task=read()
+  Object.assign(task,{status:'awaiting_changes_approval',delegateProposals:true,delegateLintFixes:true,autoConduct:true})
+  const proposal=prepareProposal(app.store,task,task.project,task.cwd,{title:'Synthetic change',reason:'Approved behavior',
+    changes:[{path:'result.txt',content:'after'}]},task.plan.paths)
+  task.proposalIds=[proposal.id];task.lintProposalId=proposal.id;app.store.put('tasks',task)
+  const before=workspaceDigest(task.cwd)
+  app.workflows.conduct(task)
+  const input={id:proposal.id,digest:proposal.digest,decision:'approve',note:'Reviewed exact content',planDigest:task.plan.digest}
+  for(const delegated of [true,'lint'])await assert.rejects(app.command('proposal.decide',{...input,delegated}),/without delegation/)
+  await assert.rejects(app.command('proposal.decide',input),/exact proposal/)
+  const replacement=await app.command('proposal.revise',{id:proposal.id,digest:proposal.digest,note:'Revise the fixture',changes:[{path:'result.txt',content:'after\n'}]})
+  const feedbackMatch={confirmed:true,planDigest:task.plan.digest,proposalDigest:proposal.digest}
+  const next={...input,id:replacement.id,digest:replacement.digest,feedbackMatch}
+  await assert.rejects(app.command('proposal.decide',next),/exact proposal/)
+  assert.equal(workspaceDigest(task.cwd),before)
+  feedbackMatch.proposalDigest=replacement.digest
+  await app.command('proposal.decide',next)
+  assert.equal(readFileSync(join(task.cwd,'result.txt'),'utf8'),'after\n')
+  assert.equal(app.store.get('proposals',replacement.id).feedbackMatch.actor,'local_operator')
+})
+
+for(const stage of ['quality','review'])test(stage+' independently blocks a contradictory feedback assertion',async t=>{
+  const {task}=await makeFeedbackSut(t)
+  task.stage=stage
+  const search=collectFeedbackPrecedents(task)
+  for(const change of [{matchesPlan:false},{intended:'different'}]){
+    const rows=task.plan.feedback.assessments.map(row=>({...row,...change}))
+    const result={feedbackAssessment:rows,questions:['Which result is correct?'],proposals:[],findings:[],
+      reviewAssessment:{verdict:'approved_with_conditions',gates:[{name:'contracts',status:'pass'}]}}
+    assert.throws(()=>validateFeedbackAssessment(task,result,search),/Block the review/)
+    result.reviewAssessment={verdict:'blocked',gates:[{name:'contracts',status:'fail'}]}
+    result.findings=[{severity:'required'}]
+    assert.equal(validateFeedbackAssessment(task,result,search),rows)
+  }
+})
+
+test('feedback approval rejects an actual concurrent activity update after validation settles',async t=>{
+  const {app,approval,read}=await makeFeedbackSut(t,false)
+  app.workflows.checkPullFeedback=async()=>{
+    const current=read()
+    current.answers.push({questions:['Clarify the fixture'],text:'A concurrent answer'})
+    app.store.put('tasks',current)
+    return true
+  }
+  await assert.rejects(app.command('task.approve-plan',approval),/Activity changed during feedback verification/)
+  assert.equal(read().answers.at(-1).text,'A concurrent answer')
+  assert.equal(read().plan.approval,undefined)
+  assert.equal(read().status,'awaiting_plan_approval')
+})
+
+for(const stage of ['execute','quality','review'])test(stage+' rejects observed drift despite a matching preservation claim',async t=>{
+  const {app,approval,read}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  const task=read()
+  task.stage=stage
+  const search=collectFeedbackPrecedents(task)
+  const feedbackAssessment=task.plan.feedback.assessments.map(item=>({...item,observed:'different'}))
+  const output=result({feedbackAssessment,paths:['result.txt'],questions:['Which observable result should be preserved?']})
+  const validate=()=>validateFeedbackAssessment(task,output,search)
+  output.proposals=[{changes:[{path:'result.txt',content:'different'}]}]
+  assert.throws(validate,/blocking question/)
+  output.proposals=[]
+  output.deliveryDetails={missingOutputPaths:['result.txt']}
+  assert.throws(validate,/blocking question/)
+  output.deliveryDetails=null
+  if(stage!=='execute'){
+    const contracts={name:'contracts',status:'fail'}
+    output.reviewAssessment={verdict:'blocked',gates:[contracts]}
+    assert.throws(validate,/Block the review/)
+    output.findings=[{severity:'required'}]
+    output.reviewAssessment.verdict='approved'
+    assert.throws(validate,/Block the review/)
+    output.reviewAssessment.verdict='blocked'
+    contracts.status='pass'
+    assert.throws(validate,/Block the review/)
+    contracts.status='fail'
+  }
+  assert.equal(validate(),feedbackAssessment)
+  output.questions=[]
+  assert.throws(validate,/blocking question/)
+})
+
+test('feedback artifact reservations return to planning and never create import authority',async t=>{
+  const outputs=[]
+  const {app,task,read,approval}=await makeFeedbackSut(t,false,outputs)
+  const {documentation,feedback,paths}=task.plan
+  const externalArtifacts=[{path:paths[0],kind:'generated',reason:'Synthetic generator output'}]
+  const plan=result({paths,documentation,feedbackAssessment:feedback.assessments})
+  outputs.push({...plan,externalArtifacts}, {...plan,questions:[],externalArtifacts:[]})
+  task.plan=null
+  task.status='queued'
+  app.store.put('tasks',task)
+  const perform=()=>app.workflows.perform(read(),new AbortController())
+  await perform()
+  const pending=read()
+  assert.equal(pending.status,'awaiting_answers')
+  assert.equal(pending.plan,null)
+  assert.match(pending.questions.join(' '),/artefatos externos|external artifacts/)
+  await app.command('task.answer',{id:task.id,text:'Keep only the ordinary implementation file.'})
+  await perform()
+  const corrected=read()
+  assert.equal(corrected.status,'awaiting_plan_approval')
+  const {digest:previous,...body}=corrected.plan
+  const incompatible={...body,externalArtifacts}
+  corrected.plan={...incompatible,digest:digest(incompatible)}
+  app.store.put('tasks',corrected)
+  await assert.rejects(app.command('task.approve-plan',{...approval,digest:corrected.plan.digest}),/external artifact reservations/)
+  assert.equal(read().plan.approval,undefined)
+  corrected.plan={...body,digest:previous}
+  app.store.put('tasks',corrected)
+  await app.command('task.approve-plan',{...approval,digest:previous})
+  const idle=read()
+  idle.status='draft'
+  app.store.put('tasks',idle)
+  const before=workspaceDigest(task.cwd)
+  const input={taskId:task.id,path:paths[0],source:join(task.cwd,'file.txt'),provenance:'Fixture output',reference:'fixture-run'}
+  for(const name of ['artifact.import','artifact.path-preview','artifact.path-approve']){
+    await assert.rejects(app.command(name,input),/importing artifacts/)
+  }
+  assert.equal(read().status,'draft')
+  assert.equal(read().pendingArtifact,undefined)
+  assert.equal(app.store.list('artifacts').length,0)
+  assert.equal(app.store.list('proposals').length,0)
+  assert.equal(workspaceDigest(task.cwd),before)
+})
+
+for(const failure of ['changed','unavailable','cancelled'])test('feedback '+failure+' after routing prevents the first reservation',async t=>{
+  const {app,approval,read,calls}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  const task=read(),controller=new AbortController()
+  let routed=false
+  t.mock.method(app.workflows.decisions,'route',async(_task,_signal,project)=>{
+    routed=true
+    return {project,assessment:null}
+  })
+  app.workflows.checkPullFeedback=async()=>{
+    if(!routed)return true
+    if(failure==='unavailable')throw new Error('Fixture unavailable')
+    if(failure==='cancelled')controller.abort()
+    return false
+  }
+  const run=app.workflows.perform(task,controller)
+  if(failure==='cancelled')await assert.rejects(run,{name:'AbortError'})
+  else await run
+  assert.equal(routed,true)
+  assert.equal(read().attempts,0)
+  assert.equal(dailyBudget(app.store).used,0)
+  assert.equal(calls.length,0)
+  const events=app.store.events(task.id)
+  assert.equal(events.filter(event=>event.type==='runtime_selected').length,0)
+  assert.equal(events.findLast(event=>event.type==='feedback_check_blocked').data.reason,failure)
+  assert.equal(read().proposalIds.length,0)
+})
+
+for(const repair of ['json','coverage'])test('feedback is rechecked before '+repair+' repair without charging a second attempt',async t=>{
+  const {app,approval,read}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  const task=read()
+  task.stage='quality'
+  task.stageIndex=task.stages.indexOf(task.stage)
+  task.limits.autoRepair=true
+  writeFileSync(join(task.cwd,'result.txt'),'before')
+  task.baseline=workspaceDigest(task.cwd)
+  app.store.put('tasks',task)
+  let sent=0
+  app.workflows.checkPullFeedback=async()=>{
+    if(!sent)return true
+    if(repair==='json')throw new Error('Fixture unavailable')
+    return false
+  }
+  app.workflows.model.run=async input=>{
+    await input.beforeDispatch()
+    sent++
+    input.onEvent({type:'usage',usage:{input_tokens:3,output_tokens:2}})
+    if(repair==='json')throw new InvalidReviewJson('{')
+    return {result:result({reviewAssessment:{coverage:[]},feedbackAssessment:task.plan.feedback.assessments})}
+  }
+  await app.workflows.perform(task,new AbortController())
+  const events=app.store.events(task.id)
+  assert.equal(sent,1)
+  assert.equal(read().status,'blocked')
+  assert.equal(read().attempts,1)
+  assert.equal(read().tokens,5)
+  assert.equal(dailyBudget(app.store).used,1)
+  assert.equal(events.filter(event=>event.type==='runtime_selected').length,1)
+  assert.equal(events.filter(event=>event.type==='review_response_retry').length,1)
+  assert.equal(events.findLast(event=>event.type==='feedback_check_blocked').data.reason,repair==='json'?'unavailable':'changed')
+  assert.equal(read().proposalIds.length,0)
+})
+
+test('adapter preparation cannot send stale feedback and preserves the existing reservation',async t=>{
+  const {app,approval,read,root}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  let prepared=false,sent=false
+  const local={prepareCodex:()=>({env:{CODEX_HOME:root},cleanup(){}}),settings:()=>({codex:{mode:'isolated'}})}
+  app.workflows.model=new Model(app.store.root,local,async()=>{
+    prepared=true
+    return {startThread:()=>({runStreamed(){sent=true;throw new Error('Unexpected dispatch')}})}
+  })
+  app.workflows.checkPullFeedback=async()=>!prepared
+  const task=read()
+  await app.workflows.perform(task,new AbortController())
+  assert.equal(prepared,true)
+  assert.equal(sent,false)
+  assert.equal(read().status,'blocked')
+  assert.equal(read().attempts,1)
+  assert.equal(dailyBudget(app.store).used,1)
+  const events=app.store.events(task.id)
+  assert.equal(events.filter(event=>event.type==='runtime_selected').length,1)
+  assert.equal(events.findLast(event=>event.type==='feedback_check_blocked').data.reason,'changed')
+  assert.equal(read().proposalIds.length,0)
+})
+
+for(const change of [false,true])test('tool-less feedback carries verified peers through '+(change?'an authorized mixed change':'coverage preservation'),async t=>{
+  const outputs=[]
+  const sut=await makeFeedbackSut(t,change,outputs)
+  const {app,task,read,calls}=sut
+  deliverySkill(sut,'repo-simplify')
+  const implementation='export function resolveEmpty() { return 0 }\n'
+  writeFileSync(join(task.cwd,'empty.mjs'),implementation)
+  writeFileSync(join(task.cwd,'peer.mjs'),'export function resolveEmpty() {\n  return 0\n}\n')
+  writeFileSync(join(task.cwd,'contract.yaml'),'resolveEmpty: integer or null\n')
+  git(task.cwd,['add','empty.mjs','peer.mjs','contract.yaml'])
+  git(task.cwd,['commit','-qm','Synthetic feedback precedents'])
+  task.baseSha=git(task.cwd,['rev-parse','HEAD'])
+  task.feedbackBase=task.baseSha
+  task.baseline=workspaceDigest(task.cwd)
+  const item={...task.source.items[0],pull:{state:'open',head:{sha:task.baseSha}},reviews:[{id:1,kind:'comment',
+    body:change?'Cover resolveEmpty and decide whether it should return null':'Cover resolveEmpty returning zero'}]}
+  task.source=selectedFeedback({items:[item]},{url:item.url,headSha:task.baseSha,ids:['1']})
+  task.project.providerPolicy={provider:'openai-compatible',stages:{}}
+  const {documentation}=task.plan
+  const expected=change?'null':'0'
+  const assessment={...task.plan.feedback.assessments[0],observed:'0',intended:expected,
+    support:['peer.mjs:1','contract.yaml:1'],coverage:'Check the empty input result',
+    explanation:change?'The peer returns zero. The contract permits null, which requires explicit approval for this operation.':'The peer returns zero and the integer contract permits it.'}
+  const paths=['empty.test.mjs',...(change?['empty.mjs']:[])]
+  const content="import assert from 'node:assert/strict'\nimport { resolveEmpty } from './empty.mjs'\nassert.equal(resolveEmpty(), "+expected+")\n"
+  const changes=[{path:paths[0],content}]
+  if(change)changes.push({path:'empty.mjs',baseSha256:digest(implementation),edits:[{search:'return 0',replacement:'return null',startLine:null}]})
+  const output=extra=>result({paths,feedbackAssessment:[assessment],...extra})
+  outputs.push(output({documentation,externalArtifacts:[]}),output({proposals:[{title:'Cover the result',reason:assessment.explanation,changes}]}),
+    output({paths:[]}),result({paths:[],documentation}),output({}),output({}))
+  task.plan=null
+  task.status='queued'
+  app.store.put('tasks',task)
+  const perform=()=>app.workflows.perform(read(),new AbortController())
+  await perform()
+  const planned=read()
+  assert.equal(planned.status,'awaiting_plan_approval')
+  assert.equal(planned.plan.feedback.evidence.references.length,2)
+  assert.equal(planned.plan.feedback.evidence.excerpts,undefined)
+  const approval={id:task.id,digest:planned.plan.digest,note:'Review synthetic behavior'}
+  if(change){
+    await assert.rejects(app.command('task.approve-plan',approval),/public contract/)
+    approval.contractDecision={confirmed:true,digest:approval.digest,reason:'Use the permitted null result for this operation.'}
+  }
+  await app.command('task.approve-plan',approval)
+  await perform()
+  assert.equal(read().status,'awaiting_changes_approval')
+  const proposal=app.store.get('proposals',read().proposalIds[0])
+  const decision={id:proposal.id,digest:proposal.digest,decision:'approve',note:'Checked the exact behavior',
+    feedbackMatch:{confirmed:true,planDigest:approval.digest,proposalDigest:proposal.digest}}
+  await assert.rejects(app.command('proposal.decide',{...decision,delegated:true}),/without delegation/)
+  await app.command('proposal.decide',decision)
+  assert.equal(readFileSync(join(task.cwd,paths[0]),'utf8'),content)
+  assert.equal(readFileSync(join(task.cwd,'empty.mjs'),'utf8'),
+    change?'export function resolveEmpty() { return null }\n':implementation)
+  for(const stage of ['simplify','documentation-check','quality','review']){
+    assert.equal(read().stage,stage)
+    await perform()
+  }
+  assert.equal(read().stage,'understanding')
+  const packets=calls.map(input=>JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0]))
+  for(const stage of ['plan','execute','quality','review']){
+    const packet=packets.find(item=>item.stage===stage)
+    assert.equal(packet.feedbackSearch.base,task.baseSha)
+    assert.match(packet.feedbackSearch.excerpts.find(item=>item.ref==='peer.mjs:1').content,/return 0/)
+    assert.match(packet.feedbackSearch.excerpts.find(item=>item.ref==='contract.yaml:1').content,/integer or null/)
+    assert.ok(!packet.goal.includes('peer.mjs'))
+    assert.ok(!packet.requiredReviewPaths?.includes('peer.mjs'))
+    assert.ok(!packet.writablePaths?.includes('contract.yaml'))
+  }
+  assert.deepEqual(packets.find(item=>item.stage==='execute').writablePaths,paths)
+  assert.equal(outputs.length,0)
+})
+
 function approveFixturePlan(sut,task,paths,externalArtifacts=[]) {
   const none = { status:'not_applicable', reason:'No documentation change', paths:[], targets:[], evidence:['file.txt'] }
   const plan = { paths, baseline:task.baseline, externalArtifacts, documentation:{openApi:{...none},other:{...none}} }
@@ -5346,4 +5710,116 @@ test('CLI review and two scoped MCP clients share report identity without write 
   }
   assert.equal(sut.app.store.list('proposals').length,0)
   assert.equal(git(sut.repository,['status','--porcelain']),'')
+})
+
+for(const action of ['finish','rollback','stale','changed'])test('feedback recovery binds physical files and decision receipts: '+action,async t=>{
+  const {app,approval,read}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  const task=read()
+  const proposal=prepareProposal(app.store,task,task.project,task.cwd,{title:'Recovery fixture',reason:'Preserve output',
+    changes:[{path:'result.txt',content:'recovered'}]},task.plan.paths)
+  proposal.status='applying'
+  proposal.decision={decision:'approve',actor:'local_operator',digest:proposal.digest,note:'Checked'}
+  proposal.feedbackMatch={actor:'local_operator',confirmed:true,selection:task.plan.feedback.selection,
+    planDigest:task.plan.digest,proposalDigest:action==='stale'?'old':proposal.digest}
+  app.store.put('proposals',proposal)
+  task.proposalIds=[proposal.id]
+  task.status='awaiting_changes_approval'
+  app.store.put('tasks',task)
+  const path=join(task.cwd,'result.txt')
+  if(action==='rollback')writeFileSync(path,'recovered')
+  const preview=await app.command('proposal.recover',{id:proposal.id})
+  if(action==='changed')app.workflows.checkPullFeedback=async()=>false
+  const run=()=>app.command('proposal.recover',{id:proposal.id,digest:preview.digest,action:action==='rollback'?action:'finish',note:'Checked recovery'})
+  if(['stale','changed'].includes(action)){
+    await assert.rejects(run(),/fresh feedback proposal|HEAD changed/)
+    assert.equal(app.store.get('proposals',proposal.id).status,'applying')
+    assert.equal(read().status,'awaiting_changes_approval')
+  }else{
+    await run()
+    assert.equal(read().status,'revision_required')
+    assert.equal(read().baseline,workspaceDigest(task.cwd))
+    const stored=app.store.get('proposals',proposal.id)
+    assert.equal(stored.status,action==='finish'?'applied':'rolled_back')
+    assert.deepEqual(stored.decision,proposal.decision)
+  }
+  if(action==='finish')assert.equal(readFileSync(path,'utf8'),'recovered')
+  else assert.throws(()=>readFileSync(path),/ENOENT/)
+})
+
+for(const stage of ['execute','quality','review'])test('feedback rejects self citation in '+stage,async t=>{
+  const {task}=await makeFeedbackSut(t,false)
+  task.stage=stage
+  const search=collectFeedbackPrecedents(task)
+  search.references.push({path:'result.txt',ref:'result.txt:1'})
+  const rows=task.plan.feedback.assessments.map(row=>({...row,support:[...row.support,'result.txt:1']}))
+  assert.throws(()=>validateFeedbackAssessment(task,{feedbackAssessment:rows},search),/distinct verified/)
+})
+
+for(const changed of ['local','remote','cancel'])test('feedback rechecks after a remote wait during triage: '+changed,async t=>{
+  const {app,approval,read}=await makeFeedbackSut(t,false)
+  await app.command('task.approve-plan',approval)
+  const task=read(),controller=new AbortController()
+  let sent=false
+  app.workflows.checkPullFeedback=async()=>{
+    if(changed==='local')writeFileSync(join(task.cwd,'file.txt'),'unreviewed')
+    if(changed==='cancel')controller.abort()
+    return changed!=='remote'
+  }
+  const guarded=app.workflows.feedbackTriageModel(task,controller,{run:async()=>{sent=true}})
+  await assert.rejects(guarded.run({}),/workspace changed|HEAD changed|aborted/i)
+  assert(!sent)
+})
+
+for(const fresh of [true,false])test('feedback automatic preservation verifies the live discussion before applying: '+fresh,async t=>{
+  const {app,task,approval,read}=await makeFeedbackSut(t,false)
+  const {digest:old,...plan}=task.plan
+  plan.feedback.allowDelegation=true
+  task.requestedConduct='automatic'
+  task.plan={...plan,digest:digest(plan)}
+  app.store.put('tasks',task)
+  await app.command('task.approve-plan',{...approval,digest:task.plan.digest,conduct:'automatic'})
+  const current=read()
+  const proposal=prepareProposal(app.store,current,current.project,current.cwd,{title:'Fixture',reason:'Preserve',
+    changes:[{path:'result.txt',content:'same behavior'}]},current.plan.paths)
+  current.feedbackReceipts={plan:current.plan.digest,baseline:current.baseline,proposals:[{id:proposal.id,digest:proposal.digest}]}
+  current.proposalIds=[proposal.id]
+  current.status='awaiting_changes_approval'
+  app.store.put('tasks',current)
+  app.workflows.checkPullFeedback=async()=>fresh
+  await app.workflows.applyVerifiedFeedback(current)
+  const saved=app.store.get('proposals',proposal.id)
+  assert.equal(saved.status,fresh?'applied':'pending')
+  if(fresh)assert.equal(saved.decision.actor,'delegated_agent')
+  else assert(read().automaticHold)
+})
+
+test('feedback batch binds the full selection and journals both matches',async t=>{
+  const {task,app,approval,read}=await makeFeedbackSut(t,false)
+  const {digest:old,...plan}=task.plan
+  plan.paths.push('extra.txt')
+  task.plan={...plan,digest:digest(plan)}
+  app.store.put('tasks',task)
+  await app.command('task.approve-plan',{...approval,digest:task.plan.digest})
+  const current=read()
+  const batch=plan.paths.map(path=>{
+    const {id,digest}=prepareProposal(app.store,current,current.project,current.cwd,
+      {title:'Fixture',reason:'Preserve',changes:[{path,content:'same behavior'}]},plan.paths)
+    return {id,digest}
+  })
+  current.proposalIds=batch.map(item=>item.id)
+  current.status='awaiting_changes_approval'
+  app.store.put('tasks',current)
+  const request={...batch[0],batch,decision:'approve',note:'Checked both',operatorTaskId:current.id,
+    projectId:current.projectId,operatorDigest:digest(current),
+    feedbackBatch:{confirmed:true,planDigest:current.plan.digest,proposals:batch.slice(0,1)}}
+  await assert.rejects(app.command('proposal.decide',request),/complete displayed feedback selection/)
+  for(const {id} of batch)assert.equal(app.store.get('proposals',id).status,'pending')
+  request.feedbackBatch.proposals=batch
+  await app.command('proposal.decide',request)
+  for(const {id,digest} of batch){
+    const saved=app.store.get('proposals',id)
+    assert.equal(saved.status,'applied')
+    assert.equal(saved.feedbackMatch.proposalDigest,digest)
+  }
 })

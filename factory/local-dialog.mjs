@@ -1,3 +1,4 @@
+import {AsyncLocalStorage} from 'node:async_hooks'
 import {desktopLogin} from './pilot.mjs'
 import {execFileSync,spawn} from 'node:child_process'
 import {readFileSync} from 'node:fs'
@@ -7,9 +8,19 @@ export class Closed extends Error {}
 const data = process.env.ENGINEER_FACTORY_DATA || process.env.ENGINEER_LOOP_DATA || resolve(import.meta.dirname,'../.data')
 let en = false
 const tr = (pt, english) => en ? english : pt
+const context=new AsyncLocalStorage()
+export function withDialogContext(parts,action){
+  const title=parts.filter(Boolean).map(part=>String(part).replace(/[\x00-\x1f\x7f]/g,' ').slice(0,80)).join(' · ')
+  return context.run(title,action)
+}
+function desktopPrompt(){
+  // Share one native decision slot across desktop and stdio clients. Exec keeps cancellation tied to Zenity.
+  const title=['Engineer Factory',context.getStore()].filter(Boolean).join(' · ')
+  return ['/usr/bin/flock','--no-fork','--timeout','240',join(data,'dialog.lock'),'/usr/bin/zenity','--title='+title]
+}
 function dialog(args, input) {
   try {
-    const dialogArgs=['/usr/bin/zenity','--title=Engineer Factory',...args]
+    const dialogArgs=[...desktopPrompt(),...args]
     // Some stdio clients pass a minimal environment without the graphical session.
     if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
       dialogArgs.unshift('/usr/bin/systemd-run','--user','--quiet','--wait','--collect','--pipe')
@@ -33,10 +44,16 @@ async function command(command,input={}) {
   }
   const {origin,token} = JSON.parse(readFileSync(join(data,'session.json')))
   if(!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin)) throw Error()
-  const response = await fetch(origin+'/api/command',{method:'POST',redirect:'error',signal:AbortSignal.timeout(command==='verification.run'?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000),
+  const response = await fetch(origin+'/api/command',{method:'POST',redirect:'error',signal:AbortSignal.timeout(['verification.run','git.suggest','git.commit','workspace.cleanup-apply'].includes(command)?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000),
     // A blocking native dialog can outlive the local server's idle connection.
-    headers:{'Content-Type':'application/json','X-Engineer-Token':token,Connection:'close'},body:JSON.stringify({command,input})})
-  if (!response.ok) throw Error()
+    headers:{'Content-Type':'application/json','X-Engineer-Token':token,Connection:'close'},body:JSON.stringify({command,input})}).catch(error=>{
+    if(!['TimeoutError','AbortError'].includes(error.name))error.code='service_unavailable'
+    throw error
+  })
+  if (!response.ok) {
+    const code=response.status>=500?'service_unavailable':response.status===401 || response.status===403?'scope_required':'changed'
+    throw Object.assign(new Error(code),{code})
+  }
   return response.json()
 }
 export function providerDialog({mode,preview,locale,minutes,technicalAvailable=false},signal,launch=spawn) {
@@ -57,7 +74,7 @@ export function providerDialog({mode,preview,locale,minutes,technicalAvailable=f
     'Resume the same Quality stage now after a capacity failure, consuming the one-time authorization. Cancelling ends authorization.')
     : mode === 'offer' ? tr(`Opcional: após aprovação do plano e da delegação, permitir uma única retomada explícita de Quality nesta atividade durante ${minutes} minutos, nesta sessão, com a mesma conta local Codex, modelo, ambiente, entrada e limites. Sem repetição automática. Revogue no menu da atividade ou encerre o serviço.`,
       `Optional: after plan and delegation approval, allow one explicit Quality resume for this activity for ${minutes} minutes in this session, with the same local Codex account, model, workspace, input and limits. No automatic retry. Revoke from the activity menu or stop the service.`) : ''
-  const args = ['/usr/bin/zenity','--title=Engineer Factory','--text-info','--width=900','--height=680',
+  const args = [...desktopPrompt(),'--text-info','--width=900','--height=680',
     '--ok-label='+label,'--cancel-label='+tr('Cancelar','Cancel'),...(extra?['--extra-button='+extra]:[]),
     ...(technical?['--extra-button='+technical]:[])]
   if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
@@ -91,7 +108,7 @@ export function providerDialog({mode,preview,locale,minutes,technicalAvailable=f
 
 export function confirmDialog(label,packet,signal,launch=spawn){
   signal.throwIfAborted()
-  const args=['/usr/bin/zenity','--title=Engineer Factory','--text-info','--width=900','--height=680','--checkbox='+label]
+  const args=[...desktopPrompt(),'--text-info','--width=900','--height=680','--checkbox='+label]
   if(!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
     args.unshift('/usr/bin/systemd-run','--user','--quiet','--wait','--collect','--pipe','--property=RuntimeMaxSec=300')
   return new Promise((resolve,reject)=>{

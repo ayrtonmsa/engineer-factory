@@ -251,7 +251,7 @@ Engineer Factory shines most when you treat it as a **parallel engineering contr
 
 Open **Connections → Add connection** (`Conexões → Adicionar conexão`) to register a generic remote Streamable HTTP MCP server with OAuth or an authorized environment reference, select a local stdio MCP server or verify a native CLI account. Discover compatible reads, approve the ones you trust and run them explicitly. These connections do not change worker routing or grant agents additional tools.
 
-Local clients use fixed commands in an operator-owned private registry. The browser selects registered profiles and never accepts executable definitions or raw credentials. See [Add a manual connection](docs/HOW_TO_USE.md#c-add-a-manual-connection), [Private connection profiles](docs/OPERATIONS.md#private-connection-profiles) and the [command contract](docs/API_CONTRACT.md#manual-mcp-and-cli-connections) for setup, examples and compatibility limits.
+Local clients use fixed commands in an operator-owned private registry. The browser selects registered profiles and never accepts executable definitions or raw credentials. See [Add a manual connection](docs/HOW_TO_USE.md#c-add-a-manual-connection), [Private connection profiles](docs/OPERATIONS.md#private-connection-profiles) and the [command contract](docs/CONNECTION_CONTRACT.md#manual-mcp-and-cli-connections) for setup, examples and compatibility limits.
 
 ### Installation and routing
 

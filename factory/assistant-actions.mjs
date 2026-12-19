@@ -2,14 +2,17 @@ import {AjvJsonSchemaValidator} from '@modelcontextprotocol/sdk/validation/ajv'
 import {existsSync,realpathSync} from 'node:fs'
 import {isAbsolute,join} from 'node:path'
 import manifest from '../package.json' with {type:'json'}
+import {modelStages} from '../src/model-policy.mjs'
 import {assert,digest} from '../src/files.mjs'
+import {looksLikePullFix} from '../src/pull-feedback.mjs'
 import {assertWorkspaceBranch} from '../src/workflows.mjs'
 import {validationReference,validationText} from '../src/merge-validation.mjs'
 import {secret} from '../src/workspace-context.mjs'
+import {pendingRequiredFindings} from '../src/task-recovery.mjs'
 import {operatorActions} from './operator-actions.mjs'
 import {reviewBatch} from './review-batch.mjs'
 import {setup,registerFolders} from './guided-setup.mjs'
-import {Closed} from './local-dialog.mjs'
+import {Closed,withDialogContext} from './local-dialog.mjs'
 
 const string=(maxLength=256)=>({type:'string',minLength:1,maxLength,pattern:'\\S'})
 const one=(...values)=>({type:'string',enum:values})
@@ -27,12 +30,15 @@ export const tools=[]
 function tool(name,description,required,optional,run,readOnlyHint=false) {
   const inputSchema=object({...required,...optional},Object.keys(required))
   tools.push({name:'factory_'+name,description,inputSchema,annotations:{readOnlyHint}})
-  handlers.set('factory_'+name,{validate:validator.getValidator(inputSchema),run})
+  handlers.set('factory_'+name,{validate:validator.getValidator(inputSchema),run,readOnlyHint})
 }
 
-const recoveryNames=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume'].map(name=>'factory_'+name)
+const recoveryNames=['capabilities','diagnose','revise_plan','answer','evidence','budget','change_model','resume'].map(name=>'factory_'+name)
 const errors={
+  service_unavailable:'Local service unavailable. Restore the desktop session, then inspect the activity. Do not replay writes.',
+  reason_required:'A reason is required. Review the pending decision and provide a reason.',
   unsupported:'Unsupported action. Refresh tools/list and call factory_capabilities.',
+  pr_fix_required:'Use pr-fix with the original pull request URL. Omit workspaceBranch to reuse its branch.',
   invalid_fields:'Invalid input. Check the tool schema and required fields.',
   invalid_branch:'Invalid branch. Use feature/DEMO-123 or feature/DEMO-123-short-description, up to 150 characters.',
   scope_required:'Unauthorized project or activity. Use factory_onboard and ask the operator to share the project with factory_select.',
@@ -41,6 +47,7 @@ const errors={
   unavailable:'Action unavailable. Check factory_diagnose and use the indicated local decision.',
   budget:'Review the activity budget with factory_budget before requesting another stage.',
   daily:'Daily stage limit reached. Wait for the UTC reset or review the service limit locally.',
+  quota:'Included quota exhausted. Use factory_change_model to preview a fallback, then diagnose before resuming.',
   subscription:'Subscription unavailable or paid usage cannot be excluded. Check factory_subscription. Do not switch providers or use credits.',
   uncertain:'Request outcome unknown. Inspect factory_activities and factory_diagnose. Never retry automatically.'
 }
@@ -63,7 +70,7 @@ async function capabilities(command,sessionVersion){
     (sessionVersion===undefined || version(sessionVersion)===manifest.version)
   return {mcpVersion:manifest.version,serviceVersion,administrativeRevision,compatible,
     status:compatible?'ready':!service?'service_support_unavailable':administrativeRevision!==1?'unsupported_revision':'version_mismatch',
-    tools:tools.map(tool=>tool.name),recovery:compatible?recoveryNames:[],
+    tools:tools.map(tool=>tool.name),recovery:compatible?recoveryNames.filter(name=>name!=='factory_change_model' || service.activityRouting===true):[],
     next:compatible?'factory_onboard':'Finish active work and reopen Factory. Reconnect the existing MCP entry.',
     refresh:'Restart the MCP client, refresh tools/list and call factory_capabilities. If tools are missing, use Test and repair on the existing connection. Never retry an uncertain request.'}
 }
@@ -83,7 +90,7 @@ const transmission=task=>task.stage==='execute' && task.status==='revision_requi
 const statusNames=['draft','queued','running','interrupted','blocked','failed','revision_required','awaiting_answers','awaiting_plan_approval',
   'awaiting_changes_approval','awaiting_findings_decision','awaiting_split_decision','awaiting_parts','awaiting_artifacts',
   'awaiting_artifact_approval','ready_for_manual_review','completed','incomplete']
-function diagnosis({task,budget,instructions,recoveryState:state,canReuseDocumentationAssessment,mergeValidation,events=[]}){
+function diagnosis({task,budget,scheduledModel,instructions,recoveryState:state,canReuseDocumentationAssessment,mergeValidation,events=[]}){
   const status=statusNames.includes(task.status)?task.status:'unknown'
   const stage=[...stages,'intake','remediate','documentation-check','documentation','openapi','done'].includes(task.stage)?task.stage:'other'
   const eligible=[]
@@ -96,19 +103,29 @@ function diagnosis({task,budget,instructions,recoveryState:state,canReuseDocumen
   if(instructions?.changed!==false)return stop('instructions_changed','review_continuation_locally')
   if(!supported(task))return stop('unsupported_profile','review_locally')
   const retry=retryPlan(task) && Number.isSafeInteger(state.planRetryMinimumTokens)
+  if(!state.runtimeCurrent && state.planningRunnerChange && task.stage==='plan' && status==='awaiting_answers'){
+    eligible.push('factory_resume')
+    result.next='confirm_planning_runner_locally'
+    return result
+  }
   if(!state.runtimeCurrent && !retry)return stop('runtime_changed','review_continuation_locally')
   if(state.runtimeCurrent && status!=='unknown')eligible.push('factory_evidence')
   if(mergeValidation?.baseline===task.baseline){
     result.validationItems=mergeValidation.checks.filter(item=>item.kind!=='external' && item.status!=='not_applicable' &&
-      /^(?:eslint|isolated|integration|typecheck|openapi|[a-f0-9]{64})$/.test(item.id)).map(item=>({id:item.id,
+      /^(?:eslint|isolated|integration|typecheck|openapi|full|[a-f0-9]{64})$/.test(item.id)).map(item=>({id:item.id,
         ...(/^[a-f0-9]{64}$/.test(item.recipeDigest || '') && {recipeDigest:item.recipeDigest})}))
   }
+  if(task.automaticHoldContext?.kind==='recurring_findings')return stop('recurring_findings','review_structural_fix_locally')
   if(status==='completed'){result.next='factory_report';return result}
   if(status==='ready_for_manual_review')return stop('human_review','review_locally')
   if(status==='awaiting_artifacts')return stop('artifact_required','generate_or_import_artifact_locally')
   if(status==='awaiting_artifact_approval')return stop('artifact_approval_required','review_artifact_locally')
   if(status==='unknown' || status==='incomplete')return stop('continuation_required','review_continuation_locally')
   if(state.runtimeCurrent)eligible.push('factory_budget')
+  if(state.runtimeCurrent && !retryPlan(task) && ['draft','failed','blocked','interrupted'].includes(status) &&
+    !scheduledModel && !task.customSteps?.length && !task.repeatedReviewId && !state.historyChanged && !state.providerRequiresReview){
+    eligible.push('factory_change_model')
+  }
   if(task.target==='workspace' && task.plan?.digest && ['awaiting_plan_approval','awaiting_answers','revision_required'].includes(status))eligible.push('factory_revise_plan')
   if(status==='awaiting_answers'){
     const questions=openQuestions(task).filter(q=>/^[a-zA-Z0-9_-]{1,128}$/.test(q.id) && (task.stage!=='intake' || q.stage==='intake'))
@@ -117,6 +134,11 @@ function diagnosis({task,budget,instructions,recoveryState:state,canReuseDocumen
       if(delegated(task) || !questions.length)return stop('discovery_decision_required','review_locally')
       eligible.push('factory_answer');result.next='factory_answer';return result
     }
+  }
+  if(status==='failed' && eligible.includes('factory_change_model') &&
+    /^(?:(?:codex|claude|gemini): included_usage_exhausted|(?:Claude subscription|Gemini) usage limit reached\. Retry after it resets\.)$/i.test(task.error || '')){
+    if(events.findLast(event=>['failed','activity_routing_changed'].includes(event.type))?.type!=='activity_routing_changed')
+      result.suggestion='factory_change_model'
   }
   if(retry){
     eligible.push('factory_resume')
@@ -166,11 +188,19 @@ async function inspectRecovery(command,{id,projectId}){
 function recoveryTool(name,description,required,optional,run,readOnly=false){
   tool(name,description,{...activity,...required},optional,async(context,args)=>{
     const {command,sessionVersion,approve}=context
-    const compatible=async()=>requireAction((await capabilities(command,sessionVersion)).compatible,'incompatible')
-    await compatible()
+    const compatible=async()=>{
+      const report=await capabilities(command,sessionVersion)
+      requireAction(report.compatible && report.recovery.includes('factory_'+name),'incompatible')
+      return report.recovery
+    }
+    const support=await compatible()
     const view=await inspectRecovery(command,args)
     const state=diagnosis(view)
-    if(readOnly)return state
+    if(readOnly){
+      state.eligible=state.eligible.filter(item=>support.includes(item))
+      if(!support.includes(state.suggestion))delete state.suggestion
+      return state
+    }
     if(name==='resume' && running(state.status))return {id:args.id,started:false,status:state.status,next:'factory_progress'}
     requireAction(state.eligible.includes('factory_'+name),state.blockers.includes('activity_budget')?'budget':state.blockers.includes('daily_stage_calls')?'daily':'unavailable')
     const {task,operatorDigest,budget,instructions}=view
@@ -179,13 +209,13 @@ function recoveryTool(name,description,required,optional,run,readOnly=false){
       current.recoveryState,current.scheduledModel,current.budget?.digest,diagnostic])
     const before=fingerprint(view,state)
     const decide=async(pt,en,details)=>{
-      await approve(pt,en,{id:task.id,stage:task.stage,status:task.status,baseline:task.baseline,instructionDigest:instructions.digest,
-        operatorDigest,delegation:{automatic:!!task.autoConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes},...details})
+      const decision=await approve(pt,en,{id:task.id,stage:task.stage,status:task.status,baseline:task.baseline,instructionDigest:instructions.digest,
+        operatorDigest,delegation:{automatic:!!task.autoConduct,proposals:!!task.delegateProposals,lint:!!task.delegateLintFixes,...(task.formatBeforeLint && {formatter:"Prettier"})},...details})
       await compatible()
       const current=await inspectRecovery(command,args)
       const currentState=diagnosis(current)
       requireAction(fingerprint(current,currentState)===before && currentState.eligible.includes('factory_'+name),'changed')
-      return true
+      return decision
     }
     return run({...context,view,state,task,guard,budget,decide},args)
   },readOnly)
@@ -206,14 +236,17 @@ async function executionPreview(command,task,guard,action){
     preview.selection.baseline===task.baseline && preview.selection.status===task.status && Array.isArray(preview.blocked),'changed')
   if(preview.blocked.length){
     const reasons=preview.blocked.map(item=>item.reason)
+    if(reasons.every(reason=>reason==='included_usage_exhausted'))throw new AssistantError('quota')
     throw new AssistantError(reasons.includes('daily_stage_calls')?'daily':reasons.some(reason=>['attempts','tokens','provider_calls'].includes(reason))?'budget':'subscription')
   }
   requireAction(preview.selection.stateDigest===guard.operatorDigest,'changed')
   requireAction(!preview.selection.decisionsRouting,'unavailable')
   return preview
 }
-recoveryTool('answer','Present answers locally. Ordinary answers immediately queue the activity. Discovery requires one questionId and does not start work.',
-  {text:string(4000)},{questionId:id},async({command,task,guard,decide},{text,questionId})=>{
+recoveryTool('answer','Confirm answers locally or via an authorized planner form. After timeout inspect diagnosis, then use recoverExpired instead of text only on explicit request within 15 minutes. Confirmed answers queue execution. Discovery requires one questionId and does not start work.',
+  {},{text:string(4000),questionId:id,recoverExpired:{type:'boolean',const:true}},async({command,task,guard,decide,ui,view},{text,questionId,recoverExpired})=>{
+    requireAction(Boolean(text)!==Boolean(recoverExpired),'invalid_fields')
+    if(recoverExpired)requireAction(task.stage==='plan' && ui.mobile,'unavailable')
     if(task.stage==='intake'){
       const question=openQuestions(task).find(q=>q.stage==='intake' && q.id===questionId)
       requireAction(question)
@@ -223,7 +256,16 @@ recoveryTool('answer','Present answers locally. Ordinary answers immediately que
     }
     requireAction(!questionId)
     const preview=await executionPreview(command,task,guard,'task.answer')
-    await decide('Responder às perguntas e retomar a execução exibida','Answer these questions and resume the displayed execution',{questions:task.questions,text,preview})
+    const binding=digest([task.id,guard.operatorDigest,task.baseline,task.questions,view.instructions.digest,preview.startDigest])
+    if(recoverExpired)text=ui.mobile.recover(task.projectId,binding)
+    const display=()=>decide('Responder às perguntas e retomar a execução exibida','Answer these questions and resume the displayed execution',{questions:task.questions,text,preview})
+    const choice=task.stage==='plan' && ui.mobile?.answer
+      ? await ui.mobile.answer(task.projectId,binding,text,display,ui.signal)
+      : await display()
+    if(choice?.answer!==undefined){
+      requireAction(typeof choice.answer==='string' && choice.answer.trim() && choice.answer.length<=4000 && !secret.test(choice.answer),'invalid_fields')
+      text=choice.answer
+    }
     await command('task.answer',{id:task.id,text,...guard,recoveryDigest:preview.startDigest})
     return {id:task.id,answered:true,queued:true,next:'factory_progress'}
   })
@@ -238,7 +280,7 @@ recoveryTool('evidence','Record a locally confirmed result for this baseline. A 
     const item=view.mergeValidation?.checks.find(item=>item.id===fields.validationItemId && item.kind!=='external')
     if(fields.validationItemId){
       requireAction(item && view.mergeValidation.baseline===task.baseline && item.status!=='not_applicable')
-      const categories={eslint:'lint',isolated:'unit',integration:'integration',typecheck:'typecheck',openapi:'openapi'}
+      const categories={eslint:'lint',isolated:'unit',integration:'integration',full:'unit',typecheck:'typecheck',openapi:'openapi'}
       requireAction(item.kind!=='local' || fields.category===categories[item.id])
       requireAction(item.kind!=='local' || item.id==='eslint' || item.recipeDigest)
     }
@@ -268,8 +310,35 @@ recoveryTool('budget','Request a locally confirmed activity limit increase or to
     await command('task.budget',{...input,...guard})
     return {id:task.id,updated:true,next:'factory_diagnose'}
   })
-recoveryTool('resume','Continue eligible work without stopping active tasks. Failed feature planning requires note and optionally tokens. Preparation never starts a second call.',
+recoveryTool('change_model','After diagnosis, propose fallback for all remaining stages with confirmed exhausted quota, or specify stage and provider for one explicit change. Optional fallbackOrder limits and ranks candidates for this activity after approval. Requires approval. Never starts work. Diagnose again before factory_resume.',
+  {},{stage:one(...modelStages),provider,model:{...string(100),pattern:'^[a-zA-Z0-9._-]+$'},
+    reasoning:one('low','medium','high','xhigh','max'),previewOnly:{type:'boolean'},
+    fallbackOrder:{type:'array',items:provider,minItems:1,maxItems:3,uniqueItems:true}},
+  async({command,guard,decide},{id,projectId,previewOnly,...options})=>{
+    requireAction(options.provider ? options.stage && !options.fallbackOrder : !options.model && !options.reasoning,'invalid_fields')
+    const preview=await command('task.change-model-preview',{id,projectId,...options})
+    if(preview.blocked)return {id,blocked:preview.blocked,started:false,changed:false}
+    const {selection}=preview
+    requireAction(selection?.operatorDigest===guard.operatorDigest && selection.projectId===projectId &&
+      selection.id===id && preview.digest===digest(selection),'changed')
+    if(previewOnly)return {id,changes:selection.changes,started:false,changed:false}
+    await decide('Alterar modelos desta atividade sem iniciar. A retomada exige nova confirmação.',
+      'Change models for this activity without starting. Resume requires fresh confirmation.',{modelChange:preview})
+    const result=await command('task.change-model',{id,projectId,digest:preview.digest})
+    return {...result,changed:true,next:'factory_diagnose'}
+  })
+recoveryTool('resume','Continue eligible work without stopping active tasks. A pending planner runner change requires note only and preserves questions. Failed feature planning requires note and optionally tokens. Preparation never starts a second call.',
   {},{note:string(4000),tokens:limit(10000000)},async({command,actions,task,guard,decide,state},{id,projectId,note,tokens})=>{
+    if(state.next==='confirm_planning_runner_locally'){
+      requireAction(note && tokens===undefined)
+      const input={taskId:id,projectId,preserveQuestions:true}
+      const preview=await command('task.plan-retry-preview',input)
+      requireAction(preview.stateDigest===guard.operatorDigest && preview.preserveQuestions && preview.digest,'changed')
+      await decide('Aceitar a troca de executor e manter as perguntas e limites, sem iniciar',
+        'Accept the runner change and preserve pending questions and limits without starting',{preview,note})
+      await command('task.plan-retry-prepare',{...input,digest:preview.digest,note,acceptRuntime:true,confirm:true})
+      return {id,prepared:true,started:false,next:'factory_diagnose'}
+    }
     if(retryPlan(task)){
       requireAction(note && (tokens??task.limits.tokens)>=(state.minimumTokens??task.limits.tokens))
       const input={taskId:id,projectId,...(tokens!==undefined && {tokens})}
@@ -302,11 +371,13 @@ recoveryTool('resume','Continue eligible work without stopping active tasks. Fai
 
 tool('onboard','Start here. List authorized projects and default worker. Never request credentials.',{},{},async({command,scope})=>{
   const projects=(await command('factory.projects')).filter(p=>scope().includes(p.id)).map(({id,name})=>({id,name}))
-  return {projects,setup:await command('factory.setup-status'),...await command('factory.selection'),next:projects.length?'factory_catalog':'factory_select or factory_register',
+  const {routing,defaultProvider}=await command('factory.routing.current')
+  return {projects,setup:await command('factory.setup-status'),defaultProvider,routed:Boolean(routing),
+    stageDefaults:routing?.stages,next:projects.length?'factory_catalog':'factory_select or factory_register',
     consent:'Local decisions only. No retries after timeout. Check factory_activities before repeating a request.'}
 },true)
 
-tool('setup','Open the local setup checklist. Optional projectId scopes the conduct preference.',{},project,
+tool('setup','Only on request, open the optional local setup checklist. No activity starts. Optional projectId scopes the conduct preference.',{},project,
   async({command,ui,actions,grant},{projectId})=>setup(command,ui,actions,grant,projectId))
 tool('register_batch','Choose a parent folder locally, review instruction sources, then register and share selected projects.',{}, {},
   async({command,ui,grant})=>({projects:await registerFolders(command,ui,grant) || []}))
@@ -327,6 +398,68 @@ tool('select','Ask the operator to share an existing project from the local pick
   grant(project.id)
   return {projectId:project.id,name:project.name}
 })
+const receipt={...string(64),pattern:'^[a-f0-9]{64}$'}
+async function reviewedActivity(command,{projectId,id}) {
+  const view=await command('task.inspect',{id})
+  requireAction(view.task.id===id && view.task.projectId===projectId,'scope_required')
+  requireAction(view.task.status==='ready_for_manual_review' && view.task.target==='workspace','unavailable')
+  return view
+}
+function pendingDelivery(view,deliveryId) {
+  const plan=view.deliveries.find(item=>item.id===deliveryId && item.taskId===view.task.id)
+  requireAction(plan?.status==='pending' && plan.baseline===view.task.finalDigest,'changed')
+  return plan
+}
+tool('commit_preview','Prepare a commit plan for a reviewed implementation. May send context to the saved subscription worker after local approval. No commit or push. Supply deliveryId to inspect an existing pending plan.',
+  activity,{deliveryId:id,notes:string(4000)},async({command,approve},args)=>{
+    const {projectId,id,notes}=args
+    requireAction(!(args.deliveryId && notes))
+    let view=await reviewedActivity(command,args)
+    let deliveryId=args.deliveryId
+    if(!deliveryId){
+      const route=view.modelPreview.find(item=>item.stage==='commit-plan')
+      requireAction(provider.enum.includes(route?.provider),'subscription')
+      await approve('Autorizar o envio do contexto e das alterações para planejar commits locais. Nenhum commit será criado.',
+        'Allow sending context and changes to plan local commits. No commits will be created.',
+        {id,route,notes,baseline:view.task.finalDigest,operatorDigest:view.operatorDigest})
+      requireAction((await command('factory.subscription-status',{provider:route.provider})).status==='ready','subscription')
+      const prepared=await command('git.suggest',{taskId:id,projectId,operatorTaskId:id,operatorDigest:view.operatorDigest,notes})
+      deliveryId=prepared.commitPlanning?.deliveryId
+      if(!deliveryId)return {id,status:'review_scope_locally'}
+      view=await reviewedActivity(command,args)
+    }
+    const plan=pendingDelivery(view,deliveryId)
+    return {id,deliveryId,digest:plan.digest,status:plan.status,groups:plan.groups,excluded:plan.excluded}
+  })
+tool('commit','Request local approval for the exact pending plan and hooks. Never pushes. Use factory_commit_preview first.',
+  {...activity,deliveryId:id,digest:receipt,note:string(2000)},{},async({command,approve},args)=>{
+    const view=await reviewedActivity(command,args)
+    const plan=pendingDelivery(view,args.deliveryId)
+    requireAction(plan.digest===args.digest,'changed')
+    await approve('Criar os commits locais exibidos e executar os hooks. Sem push.',
+      'Create the displayed local commits and run hooks. No push.',{note:args.note,plan})
+    const result=await command('git.commit',{id:plan.id,digest:args.digest,note:args.note,hooksAuthorized:true})
+    return {deliveryId:plan.id,status:result.status,commits:result.completed.map(item=>item.sha)}
+  })
+tool('cleanup_preview','Inspect worktrees and preservation counts. No removal.',project,{},async({command},{projectId})=>{
+  const preview=await command('workspace.cleanup-preview',{projectId})
+  requireAction(preview.projectId===projectId,'scope_required')
+  return {projectId,digest:preview.digest,candidates:preview.candidates.map(({id,branch,head,status,blockers,preserve})=>
+    ({id,branch,head,status,blockers:blockers.length,preserve:preserve.length}))}
+},true)
+tool('cleanup','Request local approval to remove eligible worktrees from factory_cleanup_preview. Preserve branches and recovery files.',
+  {...project,digest:receipt,candidateIds:{type:'array',items:id,minItems:1,maxItems:20,uniqueItems:true}},{},
+  async({command,approve},{projectId,digest,candidateIds})=>{
+    const preview=await command('workspace.cleanup-preview',{projectId})
+    requireAction(preview.projectId===projectId && preview.digest===digest,'changed')
+    const candidates=candidateIds.map(id=>preview.candidates.find(item=>item.id===id))
+    requireAction(candidates.every(item=>item?.status==='eligible'),'unavailable')
+    await approve('Remover somente as worktrees exibidas. Manter branches e preservar os arquivos indicados em recuperação.',
+      'Remove only displayed worktrees. Keep branches and preserve listed files in recovery.',{digest,candidates})
+    const result=await command('workspace.cleanup-apply',{projectId,digest,candidateIds,confirm:true})
+    return {results:result.results.map(({id,status,recoveryId})=>({id,status,recoveryId}))}
+  })
+
 tool('hooks','Inspect or request permission for an existing project hook package. Never supply commands.',{...project,operation:one('inspect','enable','disable')},{},async({command,approve},{projectId:id,operation})=>{
   const packet=await command('project.hooks-preview',{id})
   if(operation==='inspect')return {enabled:packet.enabled,digest:packet.digest,events:packet.events}
@@ -435,7 +568,7 @@ tool('skill','Propose full SKILL.md content in a configured instruction director
   return {saved:true}
 })
 tool('configure','Open trusted local setup for provider account, GitHub and Jira connections, checks or Jira policy. Only the operator can enter commands or authorize unattended work.',
-  {...project,section:one('account','checks','automation','settings','connections')},{},async({actions},{projectId,section})=>{
+  {...project,section:one('account','checks','automation','settings','connections')},{},async({actions,command},{projectId,section})=>{
     if(section==='account')await actions.connect()
     else if(section==='checks')await actions.editCheck(projectId)
     else await actions.settings(projectId,['automation','connections'].includes(section)?section:undefined)
@@ -443,9 +576,12 @@ tool('configure','Open trusted local setup for provider account, GitHub and Jira
   })
 const creationLimits={tokens:{type:'integer',minimum:1000,maximum:10000000},
   maxAttempts:{type:'integer',minimum:1,maximum:50},maxCallsPerProvider:{type:'integer',minimum:1,maximum:50}}
-tool('review_batch','Review up to ten PRs of one project with grouped local confirmations. Inspect existing drafts before resuming.',
-  {...project,urls:{type:'array',minItems:1,maxItems:10,uniqueItems:true,items:string(2048)},goal:string(6000),provider},
-  creationLimits,reviewBatch)
+tool('review_batch','Review up to ten PRs of one project with grouped local confirmations. Omit provider to inherit saved models. Set stageProviders only for explicit overrides. Inspect existing drafts before resuming.',
+  {...project,urls:{type:'array',minItems:1,maxItems:10,uniqueItems:true,items:string(2048)},goal:string(6000)},
+  {...creationLimits,provider,stageProviders:object({quality:provider,review:provider}),factoryTemplateId:id},async(ctx,args)=>{
+    requireAction(!(args.factoryTemplateId && (args.provider || args.stageProviders)))
+    return reviewBatch(ctx,args)
+  })
 tool('delegation','Open a local decision for the current approved idle plan. Does not approve new scope.',activity,
   {mode:one('manual','assisted','automatic')},async({command,approve},{id,projectId,mode='automatic'})=>{
     const {task}=await command('task.inspect',{id})
@@ -455,12 +591,46 @@ tool('delegation','Open a local decision for the current approved idle plan. Doe
     const saved=await command('task.delegation',request)
     return {id,assistedConduct:saved.assistedConduct,autoConduct:saved.autoConduct,delegateProposals:saved.delegateProposals,lintFixes:saved.delegateLintFixes}
   })
-tool('create','Prepare a review (pr), or address feedback (pr-fix, url and optional workspaceBranch). feature/issue need revision. issue needs url. feature needs workspaceBranch. Explicit token, attempt, provider call and remediation limits override reviewed local defaults. Automatic conduct starts after local plan approval.',
-  {...project,kind:one('pr','pr-fix','issue','feature','code-review'),goal:string(6000)},
+tool('auto_approve','Locally authorize read-only PR imports for automatic pr-fix on one GitHub owner/repository for this session (up to 8 hours). Never approves writes, plan changes or sending code.',
+  {...project,operation:one('enable','disable','status'),repository:{type:'string',maxLength:200,pattern:'^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$'}},{},
+  async({ui,approve},{operation,repository,projectId})=>{
+    requireAction(ui.reads && !repository.split('/').some(part=>part==='.' || part==='..'),'invalid_fields')
+    if(operation==='enable'){
+      await approve('Autorizar por até 8 horas a leitura automática dos PRs deste repositório para ajustes automáticos',
+        'Allow automatic PR reads from this repository for automatic PR fixes for up to eight hours',
+        {projectId,repository,followRelated:false,reviewThreads:true,authorizeWrites:false})
+      return {enabled:true,until:ui.reads.allow(projectId,repository)}
+    }
+    if(operation==='disable')ui.reads.revoke(projectId)
+    return {enabled:ui.reads.allows(projectId,'https://github.com/'+repository+'/pull/1')}
+  })
+tool('isolated_tests','Preview and locally authorize an offline focused test recipe for future activities. No execution. Use {paths} as a standalone argument and a test path pattern.',
+  {...project,command:string(256),args:{type:'array',minItems:1,maxItems:64,items:string(1024)},pathPattern:string(512)},
+  {timeoutMs:limit(600000)},async({command,approve},{projectId,command:executable,args,pathPattern,timeoutMs})=>{
+    requireAction(args.includes('{paths}') && !isAbsolute(executable) && !executable.split('/').includes('..'),'invalid_fields')
+    const {revision}=await command('project.checks',{id:projectId})
+    const input={id:projectId,revision,mode:'isolated',recipe:{command:executable,args,pathPattern,...(timeoutMs && {timeoutMs})}}
+    const preview=await command('project.check-preview',input)
+    await approve('Configurar testes isolados para novas atividades, sem executar agora',
+      'Configure isolated tests for new activities without running them now',preview)
+    await command('project.check-apply',{...input,digest:preview.digest,confirm:true})
+    return {configured:true,mode:'isolated',started:false}
+  })
+tool('codex_speed','Set the Codex tier for future activities across projects after local confirmation. Existing activities keep their selection.',
+  {serviceTier:one('default','fast')},{},async({command,approve},{serviceTier})=>{
+    await approve('Alterar velocidade do Codex para novas atividades em todos os projetos','Change Codex speed for new activities across all projects',{serviceTier})
+    return command('settings.codex-speed',{serviceTier})
+  })
+tool('create','Omit provider to inherit saved models unless explicitly overridden. For merge-conflict set revision, mergeRevision and a new workspaceBranch. Use serviceTier for Codex speed and retryIncomplete for one authorized proposal repair per round. Prepare a review (pr), or address feedback (pr-fix, url and optional workspaceBranch). feature/issue need revision. issue needs url. feature needs workspaceBranch. Explicit token, attempt, provider call and remediation limits override reviewed local defaults. Automatic conduct starts after local plan approval.',
+  {...project,kind:one('pr','pr-fix','issue','feature','code-review','merge-conflict'),goal:string(6000)},
   {conduct:one('manual','assisted','automatic'),maxRemediationRounds:{type:'integer',minimum:0,maximum:5},
     commentIds:{type:'array',minItems:1,maxItems:100,uniqueItems:true,items:{type:'string',pattern:'^[0-9]{1,20}$'}},
-    url:string(2048),revision:string(),workspaceBranch:string(),...routing,factoryTemplateId:id,draftOnly:{type:'boolean'},...creationLimits},
+    mergeRevision:string(),serviceTier:one('default','fast'),retryIncomplete:{type:'boolean'},url:string(2048),revision:string(),workspaceBranch:string(),...routing,factoryTemplateId:id,draftOnly:{type:'boolean'},...creationLimits},
   async({actions},a)=>{
+    requireAction(a.kind!=='feature' || !looksLikePullFix(a),'pr_fix_required')
+    requireAction((a.kind==='merge-conflict')===Boolean(a.mergeRevision))
+    if(a.kind==='merge-conflict')a={...a,kind:'feature'}
+    requireAction(!a.retryIncomplete || ['feature','issue','pr-fix'].includes(a.kind))
     requireAction(!a.commentIds || a.kind==='pr-fix')
     requireAction(!a.conduct || ['feature','issue','pr-fix'].includes(a.kind))
     requireAction(['issue','pr','pr-fix'].includes(a.kind)===Boolean(a.url) && ['issue','feature'].includes(a.kind)===Boolean(a.revision)
@@ -496,8 +666,44 @@ tool('report','Read review. Continue with nextOffset as offset and the report di
   if(end<markdown.length && /[\uD800-\uDBFF]/.test(markdown[end-1]))end--
   return {...row,report:{complete,verdict,digest,markdown:markdown.slice(offset,end),offset,nextOffset:end<markdown.length?end:null}}
 },true)
-tool('decision','Request a local decision to start, stop, approve or resume. No chat approval.',activity,{},async({actions,row},{projectId,id})=>{
-  const result=row.status==='draft'?await actions.start(projectId,id):await actions.manage(projectId,id)
+tool('verify','Reuse an identical passing independent verification or request local approval to run offline delivery checks.',
+  activity,{force:{type:'boolean'}},async({command,approve},{projectId,id,force})=>{
+    const input={projectId,id}
+    const preview=await command('verification.preview',input)
+    requireAction(preview.id===id && preview.projectId===projectId && preview.checks.length,'unavailable')
+    let report=await command('verification.report',input)
+    const reuse=!force && report?.preview.digest===preview.digest && report.taskId===id &&
+      report.results.length===preview.checks.length && report.results.every((row,index)=>
+        row.status==='passed' && row.exitCode===0 && row.mode===preview.checks[index].mode)
+    if(!reuse){
+      await approve('Executar verificações isoladas sem rede','Run isolated checks offline',preview)
+      report=await command('verification.run',{...input,digest:preview.digest,confirm:true})
+    }
+    return {id,reportId:report.id,reused:Boolean(reuse),results:report.results.map(({mode,status,exitCode})=>({mode,status,exitCode}))}
+  })
+tool('mobile','Check support or locally authorize a trusted interactive MCP client for workspace, model changes, provider start and resume, planner answer, plan revision, plans, proposal batches and finding decisions for eight hours. Use the authorization checkbox within 15 minutes. Status can indicate an expired form. Inspect current state and obtain permission before reopening. Never approve by chat.',
+  {...project,operation:one('status','enable','disable')},{},async({ui,approve},{projectId,operation})=>{
+    requireAction(ui.mobile,'unavailable')
+    const current=ui.mobile.status(projectId)
+    if(operation==='status' || !current.supported)return current
+    await approve('Confiar neste cliente para exibir ambiente, alterações de modelo, início e retomada com envio aos provedores, perguntas, respostas, planos, pedidos de revisão e alterações e obter decisões por formulário por 8 horas','Trust this client to display workspace, model changes, start and resume with provider sharing, questions, answers, plans, revision requests and changes and collect decisions by form for 8 hours',{projectId,operation})
+    return ui.mobile.set(projectId,operation==='enable')
+  })
+tool('decision','Request a local decision. Use inspect for pending IDs, all or explicit proposal IDs for a group, or triage with finding IDs. Every write requires a fresh operator decision. Never retry a write.',activity,{
+  operation:one('inspect','all','select','triage'),ids:{type:'array',items:id,minItems:1,maxItems:100,uniqueItems:true},
+  disposition:one('accept','false_positive','out_of_scope','remediate')
+},async({actions,row,command},{projectId,id,operation,ids,disposition})=>{
+  const triage=operation==='triage'
+  requireAction(Boolean(ids)===(triage || operation==='select') && Boolean(disposition)===triage,'unavailable')
+  if(operation==='inspect'){
+    const {task,proposals,operatorDigest}=await command('task.inspect',{id})
+    requireAction(task.id===id && task.projectId===projectId,'scope_required')
+    return {id,status:task.status,stage:task.stage,operatorDigest,
+      proposals:proposals.filter(p=>p.taskId===id && ['pending','deferred'].includes(p.status)).map(({id,title,digest,status})=>({id,title,digest,status})),
+      findings:task.status==='awaiting_findings_decision'?pendingRequiredFindings(task).map(({id,title,severity,rootCauseKey})=>({id,title,severity,rootCauseKey})):[]}
+  }
+  if(operation)requireAction(row.status===(triage?'awaiting_findings_decision':'awaiting_changes_approval'),'changed')
+  const result=row.status==='draft'?await actions.start(projectId,id):await actions.manage(projectId,id,{operation,ids,disposition})
   return {id,acted:Boolean(result)}
 })
 
@@ -512,12 +718,16 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
   }
   check()
   const decision=name==='factory_decision'
-  let decisionView
+  let decisionView,reconciled=false
   const command=async(...params)=>{
     await new Promise(resolve=>setImmediate(resolve))
     check()
     const operation=params[0]
-    const recovery=['factory_resume','factory_answer'].includes(name)
+    if(client && name==='factory_commit_preview' && operation==='git.suggest'){
+      requireAction(params[1].taskId===args.id && params[1].projectId===projectId,'scope_required')
+      params[1]={...params[1],assistantClient:client}
+    }
+    const recovery=['factory_resume','factory_answer','factory_change_model'].includes(name)
     const creation=['factory_create','factory_review_batch'].includes(name) && Boolean(client)
     const starting=decision && ['task.start-preview','task.start'].includes(operation)
     const continuing=decision && (['task.approve-plan','findings.select'].includes(operation) ||
@@ -546,14 +756,46 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
       }
     }
     const execution=(recovery || creation || (starting && Boolean(client))) &&
-      ['task.start-preview','task.start','task.answer','task.resume-output'].includes(operation)
+      ['task.start-preview','task.start','task.answer','task.resume-output','task.change-model-preview','task.change-model'].includes(operation)
     if(execution){
       requireAction(typeof client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(client),'scope_required')
       requireAction(params[1]?.projectId===projectId && (recovery || decision?params[1]?.id===args.id:Boolean(params[1]?.id)),'scope_required')
       // The transport supplies the connection identity. Tool arguments cannot select another client.
       params[1]={...params[1],assistantClient:client}
     }
-    const value=await send(...params)
+    let value
+    try {
+      value=await send(...params)
+    } catch(error) {
+      if(operation==='task.inspect' && error.code==='service_unavailable'){
+        check()
+        const refreshed=await send(...params)
+        check()
+        if(decision)decisionView=refreshed
+        return refreshed
+      }
+      // Lost acknowledgment: never replay a mutation. Confirm each receipt using a fresh scoped read.
+      if(decision && ['proposal.decide','findings.select'].includes(operation) && decisionView){
+        check()
+        const request=params[1]
+        const current=await send('task.inspect',{id:args.id})
+        check()
+        requireAction(current.task.id===args.id && current.task.projectId===projectId,'scope_required')
+        const receipts=request.batch || [request]
+        const confirmed=operation==='proposal.decide'?receipts.every(item=>{
+          const old=decisionView.proposals.find(p=>p.id===item.id && p.taskId===args.id)
+          const fresh=current.proposals.find(p=>p.id===item.id && p.taskId===args.id)
+          return old?.status==='pending' && fresh?.digest===item.digest && old.digest===item.digest &&
+            fresh.status===({approve:'applied',reject:'rejected',defer:'deferred'})[request.decision] &&
+            fresh.decision?.digest===item.digest && fresh.decision.decision===request.decision
+        }):current.task.findingDecisions?.slice(decisionView.task.findingDecisions?.length || 0).some(row=>
+          row.baseline===decisionView.task.baseline && row.decision===request.decision &&
+          request.ids.every(id=>row.ids.includes(id)))
+        if(confirmed){reconciled=true;return {reconciled:true}}
+        if(current.operatorDigest!==decisionView.operatorDigest)throw new AssistantError('changed')
+      }
+      throw error
+    }
     check()
     if(decision && operation==='task.inspect')decisionView=value
     if(execution && operation==='task.start-preview'){
@@ -567,9 +809,10 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
   async function confirm(label,packet){
     await new Promise(resolve=>setImmediate(resolve))
     check()
-    if(!await ui.confirm(label,{client,projectId,details:packet}))throw new Closed()
+    const choice=await ui.confirm(label,{client,projectId,details:packet})
+    if(!choice)throw new Closed()
     check()
-    return true
+    return name==='factory_answer' || decision && packet.interactive ? choice : true
   }
   const approve=(pt,en,packet)=>confirm(ui.tr(pt,en),packet)
   const localUi={...ui,confirm}
@@ -580,10 +823,18 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
     requireAction(row,'scope_required')
   }
   try {
-    const result=await handler.run({command,actions,scope,grant,approve,row,ui:localUi,sessionVersion},args)
+    const projectName=projectId && !handler.readOnlyHint && ui.desktop
+      ? (await command('factory.projects')).find(item=>item.id===projectId)?.name : null
+    const pull=args.url?.match(/\/pull\/(\d+)\/?$/)?.[1]
+    const source=pull?'PR #'+pull:args.urls?.map(url=>'#'+url.split('/').filter(Boolean).at(-1)).join(', ')
+    const parts=[projectName || projectId || 'Factory',row?.title || args.kind,source,row?.id?.slice(0,8),row?.stage,name]
+    const result=await withDialogContext(parts,()=>handler.run({command,actions,scope,grant,approve,row,ui:localUi,sessionVersion},args))
     check()
-    return result
+    return reconciled?{...result,reconciled:true}:result
   } catch(error){
+    if(decision && error.code==='scope_required')throw new AssistantError('scope_required')
+    if(decision && error.code==='service_unavailable')throw new AssistantError('service_unavailable')
+    if(decision && error.code==='reason_required')throw new AssistantError('reason_required')
     if((!recoveryNames.includes(name) && !decision) || error instanceof AssistantError || error instanceof Closed)throw error
     throw new AssistantError(['AbortError','TimeoutError'].includes(error?.name)?'uncertain':'changed')
   }

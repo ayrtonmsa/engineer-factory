@@ -4,7 +4,7 @@ import {checkInstalled} from '../packaging/ubuntu/check-installed.mjs'
 
 function makeSut(){
   const name='engineer-factory-'+'a'.repeat(16)
-  const recovery=['capabilities','diagnose','revise_plan','answer','evidence','budget','resume'].map(name=>'factory_'+name)
+  const recovery=['capabilities','diagnose','revise_plan','answer','evidence','budget','change_model','resume'].map(name=>'factory_'+name)
   const fixture={version:'1.2.3',self:{registered:true,ready:true,missing:[],projectId:'fixture',
     skills:['a','b','c','d','e','f'],revision:'b'.repeat(64)},selection:{defaultProvider:'gemini',routed:false},
     launcher:{name,hash:'c'.repeat(64),inode:'1',device:'2',created:'3'},scope:['fixture'],
@@ -122,4 +122,13 @@ for(const [name,change] of [
 ])test('upgrade refuses '+name,async()=>{
   const sut=makeSut();await sut.check('before');change(sut)
   await assert.rejects(sut.check('after'))
+})
+
+test('the original recovery catalog is valid only before upgrading to activity routing',async()=>{
+  const {fixture,check}=makeSut()
+  fixture.catalog=['factory_onboard','factory_capabilities','factory_diagnose','factory_revise_plan','factory_answer','factory_evidence','factory_budget','factory_resume']
+  await check('before')
+  await assert.rejects(check('after'),/Incomplete administrative MCP catalog/)
+  fixture.catalog.push('factory_change_model')
+  await check('after')
 })

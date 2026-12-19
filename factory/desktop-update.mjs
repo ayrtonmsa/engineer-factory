@@ -9,7 +9,7 @@ import {homedir} from 'node:os'
 import manifest from '../package.json' with {type:'json'}
 import {readJson,writeJson} from '../src/files.mjs'
 import {architecture,due,latest,downloadRelease} from './release-updates.mjs'
-import {backupState,restoreState} from './state-backup.mjs'
+import {backupState,restoreState,rotateBackups,storageSummary} from './state-backup.mjs'
 import {Closed,command,dialog,ui} from './local-dialog.mjs'
 
 const read=(bin,args)=>execFileSync(bin,args,{stdio:'pipe',encoding:'utf8',timeout:120000}).trim()
@@ -57,12 +57,22 @@ export async function prepareUpgrade({source,sha,confirm,open,current=installed,
 const home=homedir()
 const root=join(home,'.local/share/engineer-factory/desktop')
 const settings=join(home,'.config/engineer-factory/release-check.json')
+const retention=join(home,'.config/engineer-factory/backup-retention.json')
 const {tr,info}=ui
 
+export function configureRetention(keep,confirm,file=retention){
+  if(!Number.isInteger(keep) || (keep!==0 && (keep<2 || keep>100)))throw Error('Invalid retention count.')
+  if(confirm({keep,enabled:keep!==0})!==true)return false
+  writeJson(file,{keep})
+  return readJson(file).keep===keep
+}
+
 async function backup(){
-  const copy=await backupState(root,packet=>ui.confirm(tr(
+  const storage=await storageSummary(root)
+  if(storage.lowSpace && !ui.confirm(tr('Pouco espaço disponível. Continuar o backup?','Low disk space. Continue backup?'),storage))return null
+  const copy=await backupState(root,packet=>ui.confirm(packet.reused?tr('Reutilizar backup idêntico verificado','Reuse identical verified backup'):tr(
     'Criar cópia privada do estado local, incluindo dados sensíveis. Manter fora do Git.',
-    'Make a private copy of local state including sensitive data. Keep it outside Git.'),packet))
+    'Make a private copy of local state including sensitive data. Keep it outside Git.'),packet),{reuse:true})
   if(copy)info(tr('Backup verificado','Verified backup')+'\n'+copy.directory+'\nSHA-256 '+copy.digest)
   return copy
 }
@@ -106,6 +116,8 @@ async function main(){
     ['github',tr('Consultar versão estável no GitHub','Check stable release on GitHub')],
     ['auto',enabled?tr('Desativar consulta diária','Disable daily check'):tr('Ativar consulta diária no GitHub ao abrir','Enable daily GitHub check at launch')],
     ['stop',tr('Parar serviço ocioso para manutenção','Stop idle service for maintenance')],
+    ['retention',tr('Configurar retenção automática','Set automatic backup retention')],
+    ['storage',tr('Espaço e retenção de backups','Storage and backup retention')],
     ['backup',tr('Criar backup local','Create local backup')],
     ['restore',tr('Restaurar backup local','Restore local backup')],
   ])
@@ -125,6 +137,19 @@ async function main(){
     if(result==='cancelled')return
     return info(result==='stopped'?tr('Serviço parado. Reabra Atualizações e backup.','Service stopped. Reopen Updates and backup.'):
       tr('Conclua as atividades e desative as políticas primeiro.','Finish work and disable policies first.'))
+  }
+  if(choice==='retention'){
+    const keep=Number(ui.entry(tr('Backups verificados a manter após um novo backup local (2 a 100, 0 desativa)',
+      'Verified copies to keep after a new desktop backup (2 to 100, 0 disables)'), '2'))
+    configureRetention(keep,packet=>ui.confirm(tr('Salvar política local de exclusão automática de backups antigos verificados',
+      'Save local policy for automatically removing old verified backups'),packet))
+    return
+  }
+  if(choice==='storage'){
+    ui.show(await storageSummary(root))
+    const keep=Number(ui.entry(tr('Quantos backups verificados manter? Mínimo 2.','How many verified backups to keep? Minimum 2.')))
+    const result=await rotateBackups(root,keep,packet=>ui.confirm(tr('Excluir permanentemente as cópias listadas','Permanently remove listed copies'),packet))
+    return ui.show(result)
   }
   if(choice==='backup')return backup()
   if(choice==='restore'){

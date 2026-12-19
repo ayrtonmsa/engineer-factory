@@ -73,14 +73,14 @@ const testPath = /(?:^|\/)(?:tests?|__tests__)\/|[._](?:spec|test)\.|Test\.php$/
 
 // Hunks inside a function body expose no symbol to search. Pair changed sources with tests
 // that share their file name so reviewers still see the matching suite.
-export function namedTestCandidates(cwd, paths) {
+export function namedTestCandidates(cwd, paths,limit=12) {
   const stems = [...new Set(paths.filter(path => !testPath.test(path)).map(path => posix.basename(path).replace(/\.[^.]+$/, '').toLowerCase()).filter(stem => stem.length >= 3))]
   if (!stems.length) return []
   let tracked
   try { tracked = git(cwd, ['ls-files', '-z']).split('\0').filter(Boolean) } catch { return [] }
   return tracked.filter(path => testPath.test(path) && !paths.includes(path) &&
     stems.includes(posix.basename(path).toLowerCase().replace(/(?:[._](?:spec|test))?\.[^.]+$/, '').replace(/test$/, '')))
-    .slice(0, 12).map(path => ({ path, line: null, symbol: null, match: 'file_name' }))
+    .slice(0, limit).map(path => ({ path, line: null, symbol: null, match: 'file_name' }))
 }
 
 export function changeEvidence(store, task, frozen) {

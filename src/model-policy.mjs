@@ -110,7 +110,7 @@ function stageContext(project, stage, task) {
   const customStep = currentCustomStep(task, stage)
   const policy = project?.providerPolicy
   const stageDefault = policy?.stageDefaults?.[stage]
-  const provider = customStep?.provider ?? policy?.stages?.[stage] ?? stageDefault?.provider ?? policy?.provider ?? project?.provider ?? 'codex'
+  const provider = project?.activityRoutes?.[stage]?.provider ?? customStep?.provider ?? policy?.stages?.[stage] ?? stageDefault?.provider ?? policy?.provider ?? project?.provider ?? 'codex'
   return { customStep, policy, stageDefault, provider }
 }
 
@@ -134,6 +134,13 @@ export function stagePolicy(project, stage, risk = 'yellow', decisions = {}, tas
     requestedServiceTier,
     serviceTier: isCodex ? requestedServiceTier ?? 'default' : null,
     serviceTierApplied: isCodex,
+  }
+  const override = project.activityRoutes?.[stage]
+  if (override) {
+    const {model,reasoning} = override
+    const {serviceTier:_,...base} = project
+    return {stage,provider,model,reasoning,source:'activity_route',...tier,escalation:null,
+      project:{...base,provider,model,reasoning,...(isCodex ? {serviceTier:tier.serviceTier} : {})}}
   }
   const primary = policy?.provider ?? project.provider ?? 'codex'
   const useActivitySettings = (modelProviderHint(settings.model) || primary) === provider

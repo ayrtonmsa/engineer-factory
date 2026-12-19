@@ -725,6 +725,94 @@ for (const locale of ['pt-BR','en']) test('search keeps title matches on an olde
 
 for(const locale of ['pt-BR','en']){
   const en=locale==='en'
+  async function makeFeedbackPlanSut(t,feedback,digest,requestedConduct){
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{'task.approve-plan':input=>input}})
+    Object.assign(sut.task,{status:'awaiting_plan_approval',stage:'plan',feedbackProtocol:1,requestedConduct,
+      plan:{digest,paths:['result.txt'],feedback}})
+    sut.state.tasks=[sut.task]
+    const open=async()=>{
+      sut.document.querySelector('#dialog').close()
+      await sut.navigate('tasks')
+      await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+      return sut.document.querySelector('#dialog [data-next-action]')
+    }
+    const approvals=()=>sut.calls.filter(call=>call.command==='task.approve-plan')
+    return {sut,open,approvals}
+  }
+
+  test('feedback contract approval is explicit and bound to the displayed plan in '+locale,async t=>{
+    const feedback={assessments:[{id:'1',kind:'comment',intent:'mixed',applicability:'applicable',observed:'before',intended:'after',
+      impact:'change',explanation:'The peer defines the observable result.',coverage:'Check empty input',support:['src/peer.js:1'],contrary:[]}],
+      evidence:{truncated:false}}
+    const {sut,open,approvals}=await makeFeedbackPlanSut(t,feedback,'displayed')
+    let panel=await open()
+    assert.match(panel.textContent,en?/Changes the public contract/:/Altera o contrato público/)
+    assert.match(panel.textContent,/src\/peer.js:1/)
+    const check=panel.querySelector('[name=confirmPublicContract]')
+    assert.equal(check.checked,false)
+    await sut.click('Aprovar este plano')
+    assert.equal(approvals().length,0)
+    check.checked=true
+    await sut.click('Aprovar este plano')
+    assert.equal(approvals().length,0)
+    panel.querySelector('[name=contractDecisionReason]').value='Reviewed the intended result'
+    sut.task.plan={...sut.task.plan,digest:'changed'}
+    await sut.click('Aprovar este plano')
+    assert.equal(approvals().length,0)
+    panel=await open()
+    panel.querySelector('[name=confirmPublicContract]').checked=true
+    panel.querySelector('[name=contractDecisionReason]').value='Reviewed the intended result'
+    await sut.click('Aprovar este plano')
+    assert.deepEqual(approvals()[0].input.contractDecision,{confirmed:true,digest:'changed',reason:'Reviewed the intended result'})
+  })
+
+  for(const conduct of ['assisted','automatic']){
+    test('feedback plans require human application confirmation with '+conduct+' conduct in '+locale,async t=>{
+      const feedback={assessments:[{id:'1',kind:'comment',intent:'coverage',applicability:'applicable',
+        observed:'before',intended:'before',impact:'preserve',coverage:'Check the result',explanation:'Existing behavior',support:['src/peer.js:1'],contrary:[]}],
+        evidence:{truncated:false}}
+      const {sut,open,approvals}=await makeFeedbackPlanSut(t,feedback,'initial',conduct)
+      const assertNotice=panel=>{
+        const mode=conduct==='automatic'?(en?'Automatic':'Automática'):(en?'Assisted':'Assistida')
+        assert.ok(panel.textContent.includes((en?'Conduct preference':'Preferência de condução')+' · '+mode))
+        assert.match(panel.textContent,en?/confirm each proposal before application, including ESLint fixes/:/confirmar cada proposta antes da aplicação, inclusive as correções do ESLint/)
+        assert.doesNotMatch(panel.textContent,en?/Approval allows|Approval preserves these permissions|Delegated proposals · yes|Automatic ESLint fixes · yes/:/A aprovação permite aplicar|A aprovação mantém estas permissões|Propostas delegadas · sim|Correções automáticas do ESLint · sim/)
+      }
+      assertNotice(await open())
+      await sut.click('Aprovar este plano')
+      assert.equal(approvals()[0].input.conduct,conduct)
+      assert.equal(Object.hasOwn(approvals()[0].input,'contractDecision'),false)
+      const previous={...sut.task.plan,approval:{digest:'initial',conduct}}
+      Object.assign(sut.task,{planRevisions:[{plan:previous}],plan:{...sut.task.plan,digest:'revised'},
+        autoConduct:conduct==='automatic',assistedConduct:conduct==='assisted',delegateProposals:true,delegateLintFixes:true,
+        requestedConduct:conduct==='automatic'?'assisted':'automatic'})
+      assertNotice(await open())
+      await sut.click('Aprovar este plano')
+      assert.equal(approvals().length,2)
+      assert.equal(approvals()[1].input.digest,'revised')
+      assert.equal(Object.hasOwn(approvals()[1].input,'conduct'),false)
+      assert.equal(Object.hasOwn(approvals()[1].input,'contractDecision'),false)
+    })
+  }
+
+  test('feedback proposal confirmation can be cancelled in '+locale,async t=>{
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}}})
+    sut.task.feedbackProtocol=1
+    sut.task.plan={digest:'plan',paths:['file.txt'],feedback:{assessments:[{id:'1',kind:'comment',intent:'coverage',applicability:'applicable',
+      observed:'before',intended:'before',impact:'preserve',coverage:'Check the value',explanation:'Existing result',support:['src/peer.js:1'],contrary:[]}],evidence:{truncated:false}}}
+    sut.state.tasks=[sut.task]
+    await sut.navigate('tasks')
+    await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+    const approveLabel=en?'Approve & apply':'Aprovar e aplicar'
+    sut.dom.window.confirm=()=>false
+    await sut.click(approveLabel)
+    assert.equal(sut.calls.some(call=>call.command==='proposal.decide'),false)
+    sut.dom.window.confirm=()=>true
+    await sut.click(approveLabel)
+    const decision=sut.calls.find(call=>call.command==='proposal.decide')
+    assert.deepEqual(decision.input.feedbackMatch,{confirmed:true,planDigest:'plan',proposalDigest:'reviewed-digest'})
+  })
+
   test('revised plan approval preserves current delegation and rejects stale decisions in '+locale,async t=>{
     const {app,project,task:{id}}=makeWorkflowSut(t)
     await app.command('task.validation-check',{id})
@@ -5579,4 +5667,33 @@ test('a dashboard revision refreshes the current screen before its periodic time
   assert.match(sut.document.querySelector('#activity-list').textContent,/Trabalho em andamento/)
   assert.deepEqual(sut.calls.at(-1),{command:'activity.wait',input:{revision:'new'}})
   wake({})
+})
+
+test('dashboard distinguishes logical backup totals and local free space in each language',async t=>{
+  const sut=await makeSut(t)
+  sut.state.storage={freeBytes:1024**3,backupCount:2,logicalBytes:3*1024**3,lowSpace:true}
+  await sut.navigate('tasks')
+  const text=()=>sut.document.querySelector('#factory-storage').textContent
+  assert.match(text(),/Pouco espaço · 1\.00 GiB livres · 2 backups · 3\.00 GiB de tamanho lógico/)
+  await sut.click('EN')
+  assert.match(text(),/Low space · 1\.00 GiB free · 2 backups · 3\.00 GiB logical size/)
+})
+
+for(const locale of ['pt-BR','en'])test('dashboard batch decision shares one reason and binds both proposal digests in '+locale,async t=>{
+  const sut=await makeSut(t,{state:{settings:{locale}},commands:{
+    'task.inspect':()=>({task:sut.task,operatorDigest:'view',events:[],instructions:{changed:false},
+      proposals:[sut.proposal,{...sut.proposal,id:'other',digest:'second',changes:[{path:'extra.txt',before:null,after:'new'}]}]})
+  }})
+  sut.state.tasks=[sut.task]
+  sut.task.target='workspace'
+  sut.task.proposalIds.push('other')
+  await sut.navigate('tasks')
+  await sut.click(locale==='en'?'Review changes':'Revisar alterações')
+  sut.document.querySelector('[name=batchReason]').value='Reviewed together'
+  await sut.click(locale==='en'?'Approve all':'Aprovar todas')
+  const writes=sut.calls.filter(call=>call.command==='proposal.decide')
+  assert.equal(writes.length,1)
+  assert.equal(writes[0].input.note,'Reviewed together')
+  assert.equal(writes[0].input.operatorDigest,'view')
+  assert.deepEqual(writes[0].input.batch,[{id:'proposal',digest:'reviewed-digest'},{id:'other',digest:'second'}])
 })

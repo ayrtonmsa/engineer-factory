@@ -1,5 +1,51 @@
 # Engineer Factory changelog
 
+## 0.3.2 · Local candidate
+
+- Inherit saved stage routing for grouped PR reviews and expose the selected workers.
+- Add locally confirmed commit planning, commit execution and worktree maintenance to MCP.
+- Identify local prompts, serialize desktop decisions and simulate local package installs before elevation.
+
+## 0.3.1 · Local candidate
+
+- Preview quota fallbacks and change individual activity stages from administrative MCP, with local or trusted mobile approval and a separate resume decision.
+
+## 0.3.0 · Local candidate
+
+- Reconcile feedback assessment with verified automatic application, grouped decisions, mandatory contract consent and technical reviews.
+- Recheck the checkout after remote waits, exclude planned files from independent precedents and guard automatic test triage.
+- Preserve test coverage of review-only deletions without requesting lint for an absent file.
+
+## 0.2.5 · Local candidate
+
+- Review proposal groups and finding clusters through local and trusted mobile decisions. Reconcile lost decision receipts without replaying writes.
+- Reuse compatible review evidence, track optional improvements and verify applied test fixes before advancing to Quality.
+
+## 0.2.4 · Local candidate
+
+- Replace manual digest entry with explicit mobile confirmation, allow 15 minutes per form and recognize expired prompts without retaining consent.
+
+- Preview lockfile-matched Prettier formatting in the offline lint sandbox and verify proposals with ESLint.
+- Support trusted mobile workspace and provider start forms and inherited automatic PR import consent.
+- Reference identical PR fix summaries once and show cached storage totals on the dashboard.
+
+## 0.2.3 · Local candidate
+
+- Verify identical backups before reuse, support offline retention and warn on low disk space.
+- Pin policy references and read the pull request merge base throughout planning and review.
+- Offer a smaller approved test-only PR route, keep verified ESLint fixes per file and support focused offline test setup.
+- Expose Codex speed and validation evidence, scoped automatic PR reads and interactive plan revision requests.
+
+## 0.2.2 · Local candidate
+
+- Read verified development configuration during planning, freeze referenced instruction guides and allow trusted forms to answer planner questions and reopen timed-out drafts.
+
+- Allow a fast-forward of the target branch for imported PR feedback only when the head and unique merge base stay unchanged.
+- Prepare conflict resolutions in isolated workspaces and recover the original branch for PR feedback.
+- Add optional interactive MCP decisions, Codex speed settings and a bounded incomplete-proposal retry.
+- Focus follow-up reviews on verified changes, pause recurring remediation, and prepare deletion-only proposals locally.
+- Select related tests, reuse matching independent evidence and support a mandatory full suite before commit.
+
 ## [0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0) · Stable
 
 - Set the stable distribution version to 0.2.0 based on 0.2.0-alpha.5. Release requirements include final package validation, an independent comparison of the release and reviewed trees, and a separate audit of the release revision and its full reachable history.

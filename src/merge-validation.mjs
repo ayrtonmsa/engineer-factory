@@ -54,7 +54,7 @@ export function validationLink(task, input) {
   const item = validation?.checks.find(check => check.id === input.validationItemId && check.kind !== 'external')
   assert(item && validation.baseline === input.digest, invalidLink)
   assert(item.status !== 'not_applicable', 'Evidence cannot be linked to a validation item that is not applicable.')
-  const categories = {eslint:'lint', isolated:'unit', integration:'integration', typecheck:'typecheck', openapi:'openapi'}
+  const categories = {eslint:'lint', isolated:'unit', integration:'integration', full:'unit', typecheck:'typecheck', openapi:'openapi'}
   assert(item.kind !== 'local' || input.category === categories[item.id], 'Evidence category must match the selected check.')
   if (item.kind === 'local' && item.id !== 'eslint') {
     assert(item.recipeDigest && input.recipeDigest === item.recipeDigest,

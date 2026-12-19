@@ -113,6 +113,34 @@ export function snapshot(project, allowEmpty = false) {
   const pinned = instructionRevision(project)
   const paths = [...new Set([...project.instructionPaths,reviewPolicyPath])]
   const files = instructionFiles({...project,instructionPaths:paths}, pinned)
+  if (project.includeInstructionReferences) {
+    // Only conventional guides named by the registered entry or selected skills.
+    // Never follow arbitrary links, relative traversal, or a target checkout.
+    const known = new Set(files.map(file=>file.path))
+    let extraBytes=0, referencedCount=0
+    // Iteration includes newly appended guides. Cycles terminate at known paths.
+    for (const file of files) {
+      if (file.path !== instructionPathKey(project, project.entryInstruction) && !file.path.endsWith('/SKILL.md') &&
+          !/^(?:RTK\.md|(?:\.(?:codex|claude|agents|gemini)|docs)\/(?:policies\/)?[\w.-]+\.md)$/.test(file.path)) continue
+      const refs=/(?:^|[\s`'"(])@?(?:\.\/)?(RTK\.md|(?:\.(?:codex|claude|agents|gemini)\/|docs\/)(?:(?:rules|RULES|COMMANDS|commands)|policies\/[a-zA-Z0-9][\w-]{0,99})\.md)(?=$|[\s`'"),.:;#])/gm
+      for (const [,path] of file.content.matchAll(refs)) {
+        if (known.has(path))continue
+        assert(++referencedCount<=64,'Too many instruction references.')
+        known.add(path)
+        const regular = pinned
+          ? /^100(?:644|755) blob /.test(git(project.instructionsRoot, ['ls-tree', pinned, '--', path]))
+          : lstatSync(safePath(project.instructionsRoot, path), {throwIfNoEntry:false})?.isFile()
+        if (!regular)continue
+        const extra = instructionFiles({...project, instructionPaths:[path]}, pinned)
+        assert(extra.length === 1 && extra[0].path === path, 'Expected one instruction guide.')
+        extraBytes+=Buffer.byteLength(extra[0].content)
+        assert(extraBytes<=3*1024*1024,'Instruction selection exceeds 3 MB.')
+        files.push(extra[0])
+      }
+    }
+    files.sort((a,b)=>a.path.localeCompare(b.path))
+    assert(files.reduce((sum,file)=>sum+Buffer.byteLength(file.content),0)<=3*1024*1024,'Instruction selection exceeds 3 MB.')
+  }
   const prTemplates = prTemplatePaths(project,pinned,files)
   const extraTemplates = prTemplates.filter(path=>!files.some(file=>file.path===path))
   if (extraTemplates.length) {

@@ -1473,6 +1473,8 @@ test('mixed fixes limited to tests and documentation return to independent revie
   assert.deepEqual(quality.reviewEdits.map(e=>e.added),[['corrected test'],['corrected docs']])
   const events=sut.store.events(task.id)
   const route=events.findLast(event=>event.type==='remediation_route').data
+  assert.deepEqual(events.filter(event=>event.type==='review_scope_selected').map(event=>[event.data.stage,event.data.mode]),
+    [['quality','incremental'],['review','full']])
   assert.deepEqual(route.stages,['quality','review','understanding'])
   const measured=measureWorkflow(sut,done,events)
   assert.deepEqual(measured.stages.slice(-5),['remediate','remediate','quality','review','understanding'])

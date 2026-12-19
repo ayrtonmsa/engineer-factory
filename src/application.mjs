@@ -1,3 +1,5 @@
+import { changeRequest, proposeRoutes, changePreview } from './activity-routing.mjs'
+import {storageSummary} from '../factory/state-backup.mjs'
 import manifest from '../package.json' with {type:'json'}
 import {configureDaily,dailyBudget,exhausted} from './daily-stage-budget.mjs'
 import {activityReplay,restoreActivity} from './activity-replay.mjs'
@@ -55,7 +57,9 @@ import { join } from 'node:path'
 import { loginPresentation } from './login-presentation.mjs'
 import { spawn, execFileSync } from 'node:child_process'
 import { Decisions } from './decisions.mjs'
-import {selectedFeedback,feedbackDigest,annotateThreads} from './pull-feedback.mjs'
+import {selectedFeedback,feedbackDigest,annotateThreads,looksLikePullFix,verifyFeedbackPlan} from './pull-feedback.mjs'
+import {verifyFeedbackEvidence} from './repository-precedents.mjs'
+import {proposalDigest} from './proposals.mjs'
 import {activitySummary,configureActivityLimits,resolveActivityLimits} from './activity-summary.mjs'
 import { activityAlert, sendDesktopAlert } from './desktop-notifications.mjs'
 import { Store } from './store.mjs'
@@ -86,6 +90,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     dashboardBaselines.set(cwd,{value,expires:Date.now()+15000})
     return value
   }
+  const activityRoutePreviews = new Map()
   const routingPreviews = new Map()
   let routingRevision = 0
   const routingState = () => digest([routingRevision, factoryProvider(store), factoryRouting(store), openaiCompatibleTarget(root), local.settings().codex])
@@ -177,6 +182,14 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     },
   })
   workflows.providerConsent = consent
+  workflows.isolatedDecision = async (task,expected) => {
+    const current=store.get('tasks',task.id)
+    assert(digest(task)===digest(current) && workspaceDigest(current.cwd)===task.baseline &&
+      digest(workspaceDependencies.withCurrentTestRecipes(current).project.testRecipes.isolated)===
+        digest(task.project.testRecipes.isolated),'Refresh the isolated test authorization.')
+    const input={id:task.id,mode:'isolated',runTriage:false}
+    return expected?command('task.tests.run',{...input,digest:expected}):command('task.tests.preview',input)
+  }
   const workspaceDependencies = workflows.workspaceDependencies
   const mergeValidation = new MergeValidation(store,workflows)
   function completedReceiptFor(task) {
@@ -262,14 +275,22 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
   }
   function activitySource(input) {
     const result = { ...input, source: null, card: null, baseContext: null }
+    if(settings.codexSpeed==='fast' && !input.activityModel?.serviceTier)result.activityModel={...input.activityModel,serviceTier:'fast'}
     assert(!result.cardUrl || result.sourceImportId, 'Importe o card antes de selecionar sua branch.')
-    if (!result.sourceImportId) return result
+    if(input.profile==='feature' && !input.feedbackSelection){
+      assert(!looksLikePullFix(input),'Use pr-fix with the pull request URL for review feedback.')
+    }
+    if (!result.sourceImportId) {
+      assert(!input.feedbackSelection,'Import the selected feedback first.')
+      return result
+    }
     const source = store.get('source-imports', result.sourceImportId)
     assert(source.projectId === result.projectId && source.items.length && !source.errors.length, 'Importe todos os links com sucesso antes de criar a atividade.')
     result.source = source
+    assert(input.profile!=='feature' || input.feedbackSelection || !source.items.some(item=>item.kind==='pull'), 'Use pr-fix for imported pull requests.')
     if(input.feedbackSelection){
       const snapshot=store.get('git-snapshots',input.gitSnapshotId)
-      assert(input.profile==='feature' && snapshot.sourceImportId===source.id && snapshot.pullUrl===input.feedbackSelection.url &&
+      assert(['feature','review-fix','fix-code-review'].includes(input.profile) && snapshot.sourceImportId===source.id && snapshot.pullUrl===input.feedbackSelection.url &&
         snapshot.headSha===input.feedbackSelection.headSha,'Select the displayed PR snapshot.')
       result.source=selectedFeedback(source,input.feedbackSelection)
     }
@@ -581,6 +602,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       if (inventory?.visible) {
         for (const path of allowed) {
           if (!/\.[cm]?[jt]sx?$/.test(path)) continue
+          if(inventory.reviewOnlyDeletions?.has(path))continue
           if (inventory.restoredFiles?.has(path)) {
             // The retained operation supplies a regular file even when it is absent now.
             if (inventory.restoredFiles.get(path) !== false) lintPaths.add(path)
@@ -716,6 +738,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     const creations = []
     const restoredRules = new Map()
     const restoredFiles = new Map()
+    const reviewOnlyDeletions=new Set()
     const removed = new Set()
     const base = task.reviewProvenance?.mergeBase || task.baseSha
     let mandatoryChange = false
@@ -792,24 +815,33 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         try {
           if (git(task.cwd,['ls-files','--cached','-z','--',':(literal)'+path])) continue
           if (ignoreRule(path)) restoredRules.set(path,null)
-          if (base !== task.baseSha && git(task.cwd,['ls-tree','-z',base,'--',':(literal)'+path])) continue
+          if (base !== task.baseSha && git(task.cwd,['ls-tree','-z',base,'--',':(literal)'+path])) {
+            // Keep the deletion in review coverage. There is no file to lint after transmission.
+            reviewOnlyDeletions.add(path)
+            continue
+          }
           removed.add(path)
         } catch { /* An uncertain index or tree cannot prove permanent removal. */ }
       }
     }
     // Build the full-route inventory even without an exact rule restoration.
     // Mutable rules can reveal approved files outside the transmission itself.
-    const fixed = new Set([...restoredFiles.keys(),...restoredRules.keys(),...removed])
+    const fixed = new Set([...restoredFiles.keys(),...restoredRules.keys(),...removed,...reviewOnlyDeletions])
     const inventory = restoredReviewInventory(task,new Set(fixed),null,{retained:restoredRules})
     const outcome = {creations,verifyAfterApplication:verifyAfterApplication || inventory.unknown,
       requiresSimplify:mandatoryChange || creations.length > 0,
       changedRestoredRules:changedRules.filter(rule=>restoredRules.has(rule)),
-      restoredFiles,fixed,removed,visible:inventory.visible,required:inventory.required,unknown:inventory.unknown}
+      restoredFiles,fixed,removed,reviewOnlyDeletions,visible:inventory.visible,required:inventory.required,unknown:inventory.unknown}
     applyRetainedInventory(outcome,outcome)
     return outcome
   }
   function applyRetainedInventory(inventory,outcome) {
     inventory.removed = outcome.removed
+    inventory.reviewOnlyDeletions=outcome.reviewOnlyDeletions
+    for (const path of outcome.reviewOnlyDeletions) {
+      inventory.visible.add(path)
+      inventory.required.add(path)
+    }
     inventory.restoredFiles = outcome.restoredFiles
     for (const path of outcome.removed) {
       inventory.visible.delete(path)
@@ -1179,11 +1211,12 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     const {assistantClient:client,projectId} = input
     const continuing = ['task.approve-plan','findings.select'].includes(name) ||
       (name === 'proposal.decide' && input.decision === 'approve')
-    const taskId = continuing ? input.operatorTaskId : input.id
+    const planning = name==='git.suggest' && Boolean(input.operatorDigest)
+    const taskId = continuing || planning ? input.operatorTaskId : input.id
     const start = ['task.start-preview','task.start'].includes(name) && input.reviewDelegation === true &&
       !Object.hasOwn(input,'reviewDigest') && (name === 'task.start-preview' || Boolean(input.startDigest))
     const recovery = ['task.answer','task.resume-output'].includes(name) && Boolean(input.recoveryDigest)
-    assert((start || recovery || (continuing && input.operatorDigest)) &&
+    assert((start || recovery || planning || ['task.change-model-preview','task.change-model'].includes(name) || (continuing && input.operatorDigest)) &&
       typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client) &&
       typeof projectId === 'string' && projectId && typeof taskId === 'string' && taskId, 'Invalid administrative execution request.')
     const verify = task => {
@@ -1214,6 +1247,14 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         attemptReportId:completed.attemptReportId,reportDigest:completed.reportDigest,baseline:task.baseline})}))
     return {startDigest,modelDigest:digest(settings),recipients,verifyGrant:access?.verify,grantDigest:access?.grantDigest}
   }
+  let storageRead, storageExpires=0
+  function dashboardStorage(){
+    if(!storageRead || Date.now()>=storageExpires){
+      storageExpires=Date.now()+60000
+      storageRead=storageSummary(root).catch(()=>null)
+    }
+    return storageRead
+  }
   async function command(name, input = {}, policyDigest, requestSignal, authorizeStart) {
     if (name === 'task.local-revoke' || name === 'task.local-start') {
       const starting = name === 'task.local-start'
@@ -1242,7 +1283,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
     if (name === 'factory.capabilities') {
       assert(input && typeof input === 'object' && !Array.isArray(input) && !Object.keys(input).length, 'Capabilities require an empty input.')
-      return {version:manifest.version,administrativeRevision:1}
+      return {version:manifest.version,administrativeRevision:1,activityRouting:true}
     }
     const access = assistantAccess(name,input)
     let recoveryStart
@@ -1257,16 +1298,44 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       requestSignal?.throwIfAborted()
     }
     let affectedTask = name === 'task.stop' ? input.id : input.taskId || input.id
-    const collection = name.startsWith('proposal.') ? 'proposals' : name.startsWith('artifact.') && name !== 'artifact.import' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : ['pr.publish','pr.reconcile'].includes(name) ? 'pull-requests' : null
+    const collection = name.startsWith('proposal.') ? 'proposals' : name === 'artifact.approve' ? 'artifacts' : ['git.commit','git.replan','git.replan-preview','git.correct-hook'].includes(name) ? 'deliveries' : name === 'git.publish' ? 'publications' : ['pr.publish','pr.reconcile'].includes(name) ? 'pull-requests' : null
     const related = name === 'git.publish-plan' ? store.get('deliveries',input.deliveryId)
       : name === 'pr.plan' ? store.get('publications',input.publicationId)
       : name === 'dependencies.approve' ? store.get('integrations',input.id)
       : collection && input.id ? store.get(collection,input.id) : null
     if (related) affectedTask = related.taskId
+    const feedbackApproval=name==='task.approve-plan' || name==='proposal.decide' && input.decision==='approve'
+    const feedbackRecovery=name==='proposal.recover' && input.digest && input.action==='finish'
+    const feedbackScope=['task.scope-amend','findings.scope-approve','artifact.import','artifact.path-preview','artifact.path-approve','artifact.approve','split.approve','proposal.transfer'].includes(name)
+    if (feedbackApproval || feedbackRecovery || feedbackScope) {
+      const taskId=name==='task.approve-plan'?input.id:related?.taskId || input.taskId
+      const current=store.get('tasks',taskId)
+      if (current.feedbackProtocol || current.plan?.feedback) {
+        assert(!policyDigest && !input.delegated && (!access || feedbackApproval && input.operatorDigest),
+          'Review the selected feedback locally without delegation.')
+        assert(!feedbackScope,'Review a new feedback plan before changing scope, importing artifacts, splitting or transferring work.')
+        const before=digest(current)
+        const fresh=await workflows.checkPullFeedback(current).catch(()=>null)
+        assert(fresh===true,fresh===false?'PR feedback or HEAD changed. Review a fresh snapshot.':'Cannot verify PR feedback. Check GitHub access.')
+        assert(digest(store.get('tasks',taskId))===before,'Activity changed during feedback verification.')
+        if (feedbackRecovery) {
+          verifyFeedbackPlan(current)
+          verifyFeedbackEvidence(current)
+          const proposal=store.get('proposals',input.id)
+          assert(proposal.feedbackMatch?.actor==='local_operator' && proposal.feedbackMatch.confirmed===true &&
+            proposal.feedbackMatch.planDigest===current.plan.digest && proposal.feedbackMatch.selection===current.plan.feedback.selection &&
+            proposal.feedbackMatch.proposalDigest===proposal.digest && proposal.digest===proposalDigest(proposal) &&
+            proposal.decision?.digest===proposal.digest && proposal.decision.actor==='local_operator' &&
+            proposal.changes.every(change=>current.plan.paths.includes(change.path)),
+            'Review a fresh feedback proposal before finishing recovery.')
+        }
+      }
+    }
     if (Object.hasOwn(input,'operatorDigest')) {
+      if(name==='git.suggest')assert(input.taskId && input.taskId===input.operatorTaskId && !input.id,'Confirm the reviewed activity.')
       const recoveryDecision = ['task.revise-plan','task.evidence','task.budget','task.resume-output'].includes(name) ||
-        (access?.continuing && name === 'findings.select')
-      assert(recoveryDecision || ['task.stop','task.approve-plan','proposal.decide','task.answer','split.approve','split.advance'].includes(name), 'Unsupported operator decision.')
+        (name === 'findings.select' && (access?.continuing || !access && input.operatorTaskId && input.operatorDigest))
+      assert(recoveryDecision || ['git.suggest','task.stop','task.approve-plan','proposal.decide','task.answer','split.approve','split.advance'].includes(name), 'Unsupported operator decision.')
       if (recoveryDecision || name === 'task.answer') {
         const key = ['task.revise-plan','task.budget','findings.select'].includes(name) ? input.taskId : input.id
         assert(key && key === input.operatorTaskId && (!Object.hasOwn(input,'id') || input.id === key) &&
@@ -1289,6 +1358,10 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       }
       assert(current.projectId === input.projectId && current.id === input.operatorTaskId &&
         digest(current) === input.operatorDigest, 'Activity changed. Review the current activity again.')
+      if(name==='git.suggest'){
+        access?.verify(current)
+        assert(current.status==='ready_for_manual_review' && current.target==='workspace','Finish review before planning commits.')
+      }
       if (access?.continuing) {
         access.verify(current)
         assert(current.subscriptionStartDigest && current.subscriptionGrantDigest === access.grantDigest &&
@@ -1307,7 +1380,8 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           !current.questions?.length && !input.conduct && !input.runnerChange && !input.activityModel &&
           input.selectedStages === undefined && input.useRecommended === undefined &&
           input.lintBeforeReview === undefined && input.testBeforeReview === undefined
-        assert(name==='task.answer' || recoveryDecision || revisedPlan || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
+        const manualFeedback=current.feedbackProtocol===1 && name==='proposal.decide' && !input.delegated && !policyDigest
+        assert(name==='task.answer' || name==='git.suggest' || recoveryDecision || revisedPlan || manualFeedback || (!current.autoConduct && !current.delegateProposals && !current.delegateLintFixes), 'Delegated activity requires separate review.')
       }
       if (name === 'task.approve-plan') {
         const {digest:recorded,...plan} = current.plan || {}
@@ -1341,7 +1415,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       'task.scope-preview','task.scope-amend',
       'task.documentation-omit-preview','task.omit-documentation','task.documentation-retry-preview','task.retry-documentation',
       'task.recovery-preview','task.recover-delivery','task.plan-retry-preview','task.plan-retry-prepare']
-    const checkoutById = ['task.start','task.resume-output','task.approve-plan','task.answer','task.findings','task.integrate','task.delegation',
+    const checkoutById = ['task.change-model-preview','task.change-model','task.start','task.resume-output','task.approve-plan','task.answer','task.findings','task.integrate','task.delegation',
       'task.evidence','task.reconcile-instructions','task.review-response','review.ask-finding','task.validation-check',
       'task.install-preview','task.install-approve','task.merge-validation-preview','task.merge-validation-run',
       'task.tests.preview','task.tests.run']
@@ -1449,7 +1523,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
           ...task, ...(history.unavailable(task) && {checkoutUnavailable:true}), handoff:handoffFor(task,history.unavailable(task)), progress:progressFor(task),
           timing:activityTiming(task,store.timingEvents(task.id)), usage:taskUsage(task,store.stageUsageEvents(task.id))
         }))
-        return {...(compact && {activityRevision:updates.revision}),projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
+        return {...(compact && {activityRevision:updates.revision,storage:await dashboardStorage()}),projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
         factoryRouting: activeRouting,
         openaiCompatible: readSavedOpenAiCompatible(root),
         compatibleModel: openaiCompatibleTarget(root)?.model || null,
@@ -1468,11 +1542,16 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         }
         return usageDistribution(measurements())
       }
+      case 'settings.codex-speed': {
+        assert(['fast','default'].includes(input.serviceTier),'Invalid Codex speed.')
+        settings=store.put('settings',{...settings,codexSpeed:input.serviceTier})
+        return {serviceTier:settings.codexSpeed}
+      }
       case 'factory.setup-status': {
         const {codex,github}=local.connectionStatus()
         const jira=store.list('connectors').filter(c=>c.kind==='jira')
         const project=input.projectId?store.get('projects',input.projectId):null
-        return {locale:settings.locale,notifications:settings.desktopNotifications===true,
+        return {locale:settings.locale,...(settings.codexSpeed && {codexSpeed:settings.codexSpeed}),notifications:settings.desktopNotifications===true,
           codex:codex.status,github:github.status,
           jira:jira.some(c=>c.jiraSite && c.connection?.status==='connected')?'connected':
             jira.length?(jira.at(-1).connection?.status==='connected'?'select_site':jira.at(-1).connection?.status || 'not_verified'):'not_configured',
@@ -1579,7 +1658,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         if (name === 'project.checks') return {revision, recipes:current}
         const {mode, recipe} = input
         assert(input.revision === revision, 'Project checks changed. Review again.')
-        assert(['isolated','typecheck','openapi'].includes(mode), 'Choose an offline check.')
+        assert(['isolated','typecheck','openapi','full'].includes(mode), 'Choose an offline check.')
         assert(recipe === null || (recipe && typeof recipe === 'object'), 'Choose a check or explicit removal.')
         const {recipes, digest:recipeDigest} = validateTestRecipes({...current, [mode]:recipe})
         const packet = {id:project.id, revision, mode, before:current[mode] || null, after:recipes[mode] || null}
@@ -2016,6 +2095,67 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         }
         return workflows.create(input)
       }
+      case 'task.change-model-preview':
+      case 'task.change-model': {
+        const apply = name === 'task.change-model'
+        const allowed = ['id','projectId','assistantClient',...(apply ? ['digest'] : ['stage','provider','model','reasoning','fallbackOrder'])]
+        assert(Object.keys(input).every(key=>allowed.includes(key)),'Unexpected routing inputs.')
+        const cached = apply && activityRoutePreviews.get(input.digest)
+        assert(!apply || cached, 'Review a new model change preview.')
+        const request = apply ? cached.request : changeRequest(input)
+        const inspect = () => {
+          const task = store.get('tasks',input.id)
+          access?.verify(task)
+          assert(!task.pendingRouteChange?.grant || task.pendingRouteChange.grant===access?.grantDigest,
+            'Use the connection that approved the pending model change.')
+          assert(task.projectId === input.projectId && ['draft','failed','blocked','interrupted'].includes(task.status) &&
+            !['closed','archived'].includes(task.organization?.state) && !task.currentResearch && !hasActiveRecoveryOperation(task) &&
+            !task.customSteps?.length && !task.repeatedReviewId && !workflows.scheduledModel(task.id) &&
+            ((task.profile==='feature' && task.target==='workspace') || (task.profile==='code-review' && task.target==='read')),
+            'Select an idle, resumable activity without a scheduled model.')
+          // Planning recovery checks the failed attempt against its original provider.
+          assert(!(task.status==='failed' && task.stage==='plan' && !task.plan),'Prepare the planning retry before switching models.')
+          workflows.assertRuntime(task)
+          workflows.assertReservationHistory(task.id)
+          assert(!unavailableCheckout(task) && workspaceDigest(task.cwd)===task.baseline &&
+            !workflows.instructionStatus(task).changed, 'Activity inputs changed.')
+          const {stages} = startModels(task)
+          assert(isSubscriptionRoute(stages),'Select a subscription activity.')
+          return {task,stages}
+        }
+        const before = inspect()
+        if(!apply && !request.route && !input.fallbackOrder && before.task.fallbackOrder)
+          request.order=before.task.fallbackOrder
+        const required = request.route ? [request.route.provider] :
+          [...new Set([...before.stages.map(item=>item.provider),...request.order])]
+        const availability = await probeAvailableProviders({root,cwd:root,probe:providerReadiness,local,signal:requestSignal,required})
+        requestSignal?.throwIfAborted()
+        const {task,stages} = inspect()
+        assert(digest(before)===digest({task,stages}),'Activity changed during availability checks.')
+        const events = store.stageUsageEvents(task.id)
+        const candidates = availability.map(item=>item.status==='ready' && budgetStop(task,events,item.provider)
+          ? {...item,status:'blocked',reason:'activity_budget'} : item)
+        const {changes,blocked} = proposeRoutes(stages,request,candidates)
+        if(blocked && !apply)return {blocked}
+        assert(changes,'Model availability changed. Review a new preview.')
+        const expiresAt = apply ? cached.expiresAt : Date.now()+15*60_000
+        const preview = changePreview(task,request,changes,access?.grantDigest,expiresAt)
+        if(!apply){
+          activityRoutePreviews.set(preview.digest,{request,expiresAt})
+          if(activityRoutePreviews.size>64)activityRoutePreviews.delete(activityRoutePreviews.keys().next().value)
+          return preview
+        }
+        assert(Date.now()<expiresAt && activityRoutePreviews.get(input.digest)===cached &&
+          preview.digest===input.digest,'Model selection changed or expired.')
+        activityRoutePreviews.delete(input.digest)
+        // Keep the old subscription receipt intact. Only a fresh start can authorize new recipients.
+        task.pendingRouteChange={digest:preview.digest,grant:access?.grantDigest}
+        if(request.order)task.fallbackOrder=request.order
+        task.project.activityRoutes ??= {}
+        for(const {stage,to} of changes)task.project.activityRoutes[stage]=to
+        workflows.save(task,'activity_routing_changed',{digest:preview.digest,changes,order:request.order,reason:preview.selection.reason})
+        return {id:task.id,changes,started:false}
+      }
       case 'task.model': return workflows.configureActivityModel(input.id, input.activityModel)
       case 'task.resume-output': return workflows.resumeOutput(input.id, input.digest, recoveryStart)
       case 'task.review-preview':
@@ -2056,7 +2196,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         const daily=dailyBudget(store)
         const selectedBudget = selectedDailyBudget(daily) ? {dailyStageCalls:daily} : {}
         const selection = {id:task.id,projectId:task.projectId,goal:task.goal,repository:task.cwd,revision:task.baseSha,
-          ...selectedBudget, ...(recoveryAction && {recoveryAction}), ...(access && {assistantGrant:access.grantDigest}),
+          ...selectedBudget, ...(task.retryIncomplete && {retryIncomplete:true}), ...(recoveryAction && {recoveryAction}), ...(access && {assistantGrant:access.grantDigest}),
           baseline:task.baseline,instructionDigest:instructions.digest,...models,
           ...(!legacyReview && {profile:task.profile,status:task.status,sourceLinks:task.source?.items?.map(item=>item.url),
             comparisonBase:task.reviewProvenance?.baseSha,reviewHead:task.reviewProvenance?.headSha,branch:task.branch,attempts:task.attempts,
@@ -2170,6 +2310,11 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
             recoveryState.decisionsRequiresReview = Boolean(decisionsRouting)
             recoveryState.budgetExhausted ||= conditionalBudgetBlocks(task,stages,events).length > 0
           }
+          if (current && !recoveryState.runtimeCurrent && task.profile==='feature' && task.status==='awaiting_answers' && task.stage==='plan' && !task.plan) {
+            try {
+              recoveryState.planningRunnerChange = recovery.planRetryPreview({taskId:task.id,projectId:task.projectId,preserveQuestions:true}).digest
+            } catch { recoveryState.planningRunnerChange = null }
+          }
           if (current && task.profile === 'feature' && task.status === 'failed' && task.stage === 'plan' && !task.plan) {
             // Check the smallest viable budget without approving or changing any limit.
             const tokens = Math.max(task.limits.tokens,taskUsage(task,events).budgetTokens + 1)
@@ -2208,13 +2353,17 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
         (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
           ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, testBeforeReview: input.testBeforeReview, useRecommended: input.useRecommended }
-          : undefined,policyDigest,input.conduct)
+          : undefined,policyDigest,input.conduct,input.contractDecision)
       case 'task.answer': return workflows.answer(input.id, input.text, recoveryStart)
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
       case 'task.integrate': return workflows.integrate(input.id, input.note)
       case 'task.evidence': return workflows.evidence(input.id, input)
       case 'task.reconcile-instructions': return workflows.reconcileInstructions(input.id)
-      case 'proposal.decide': return workflows.decide(input.id, input,policyDigest)
+      case 'proposal.decide': {
+        if (!Object.hasOwn(input,'batch')) return workflows.decide(input.id,input,policyDigest)
+        assert(!policyDigest && !input.delegated && input.operatorDigest && input.operatorTaskId, 'Review the current batch locally.')
+        return workflows.decideBatch(input)
+      }
       case 'proposal.hunks': return proposalHunks(store.get('proposals', input.id), input.digest)
       case 'proposal.revise': return workflows.reviseProposal(input.id, input.changes, input.note, input.digest, input.outsideScope)
       case 'proposal.revert': return workflows.proposeRevert(input.id)

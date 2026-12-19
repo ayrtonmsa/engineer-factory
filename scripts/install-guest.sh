@@ -44,10 +44,11 @@ if current=$(dpkg-query -W -f='${db:Status-Status} ${Version}' engineer-factory 
 fi
 if [[ $mode == --preview ]]; then
   echo 'Preview only. Review the dependency changes before using --install.'
-  apt-get --simulate --no-remove install "$deb"
-  exit
 fi
-sudo apt-get --no-remove install "$deb"
+install_args=(--no-remove install "$deb")
+apt-get --simulate "${install_args[@]}"
+if [[ $mode == --preview ]]; then exit; fi
+sudo apt-get "${install_args[@]}"
 [[ $(dpkg-query -W -f='${db:Status-Status} ${Version}' engineer-factory) == "installed $version" && -x /opt/engineer-factory/bin/launch ]] ||
   fail 'Check package status and launcher.'
 echo 'Open Engineer Factory in the guest to finish setup.'
