@@ -734,10 +734,10 @@ tool('token_defaults','Inspect or set future activity token defaults for a share
     requireAction((args.operation==='set')===Object.hasOwn(args,'tokens'))
     return defaults(context,args,'factory_token_defaults')
   })
-tool('full_auto_policy','Inspect, enable or disable this connection’s project policy. Disable any active policy first. Enable requires explicit relative paths. Codex Fast subscription only, no paid credits, stop at human review. No goal execution. Never retry a write.',
-  {...project,operation:one('status','enable','disable')},{paths:{type:'array',items:string(500),minItems:1,maxItems:50,uniqueItems:true}},
+tool('full_auto_policy','Inspect, enable or disable this connection’s project policy. Disable an active policy first. Enable requires relative paths and a trusted confirmation. Temporary lasts up to 24 hours in this service session. Persistent has no expiration and survives restart. Codex Fast or default, Gemini and Claude subscriptions only. No paid credits. Stop at human review. Never retry a write.',
+  {...project,operation:one('status','enable','disable')},{mode:one('temporary','persistent'),paths:{type:'array',items:string(500),minItems:1,maxItems:50,uniqueItems:true}},
   (context,args)=>{
-    requireAction(args.operation==='enable'?validDefaultPaths(args.paths):!Object.hasOwn(args,'paths'))
+    requireAction(args.operation==='enable'?validDefaultPaths(args.paths):!Object.hasOwn(args,'paths') && !Object.hasOwn(args,'mode'))
     return defaults(context,args,'factory_full_auto_policy')
   })
 tool('mobile','Check interactive form support and persistent trust for this connection and project. Enable or disable an eight-hour session with local confirmation. Manage persistent trust in the local assistant picker. Every activity form requires a fresh human decision within 15 minutes, including budget and evidence. Inspect state before reopening. Never approve by chat or replay a write.',
@@ -896,6 +896,9 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
         !value.selection.decisionsRouting,'unavailable')
       requireAction(value?.selection?.assistantGrant===digest([client,projectId]) &&
         value.startDigest===digest(value.selection),'incompatible')
+    }
+    if(['factory.activities','factory.inbox'].includes(operation) && Array.isArray(value)){
+      return value.map(({policyDigest,authorizationExpiresAt,...summary})=>summary)
     }
     return value
   }

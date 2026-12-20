@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { assert, digest, git, id, now, safePath, textFile, workspaceDigest } from './files.mjs'
-import { snapshot } from './projects.mjs'
+import { instructionPathKey, matchesSelectedInstructionPath, snapshot } from './projects.mjs'
 import { stagePolicy } from './model-policy.mjs'
 import { SUBSCRIPTION_PROVIDERS } from './provider-routing.mjs'
 import { resolveActivityLimits } from './activity-summary.mjs'
@@ -9,11 +9,22 @@ import { assertProposalPath, proposalDigest } from './proposals.mjs'
 import { proposalPaths } from './documentation.mjs'
 import { secret } from './workspace-context.mjs'
 
-const policies = 'full-auto-policies'
+const legacyPolicies = 'full-auto-policies'
+const policies = 'full-auto-delegations'
+const previewLifetime = 300000
+const policyKey = (projectId,client) => digest([projectId,client])
+const validClient = client => typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client)
 const runs = 'full-auto-runs'
 const lifetime = 24 * 60 * 60 * 1000
 const stages = ['intake','plan','execute','simplify','documentation-check','openapi','documentation','quality','review','remediate','understanding']
 const actor = 'full_auto_policy'
+
+const accessLosses = 'full-auto-access-losses'
+const accessLossKey = policy => digest([policy.projectId,policy.client,policy.digest])
+
+function policyLimitsDigest({projectId,profile,limits,origins}) {
+  return digest({projectId,profile,limits,origins})
+}
 
 function fields(input, names) {
   assert(input && typeof input === 'object' && !Array.isArray(input) &&
@@ -31,6 +42,10 @@ function checkPath(project, path, directory = false) {
   const name = directory && path.endsWith('/') ? path.slice(0,-1) : path
   assert(/^[a-zA-Z0-9_@-][a-zA-Z0-9_@./-]*$/.test(name) &&
     name.split('/').every(part => part && !part.startsWith('.')), 'Choose an unambiguous relative path.')
+  const key = instructionPathKey(project,name)
+  assert(!project.instructionPaths.some(selected =>
+    matchesSelectedInstructionPath(project,key,instructionPathKey(project,selected))),
+    'Full Auto cannot modify selected instructions.')
   assertProposalPath(project,'workspace',name,[name])
   safePath(project.repository,name)
 }
@@ -91,18 +106,58 @@ export function fullAutoService({store,workflows,command,routingState}) {
   const previews = new Map()
   const enabled = new Map()
 
-  function read(projectId) {
-    return existsSync(store.path(policies,projectId)) ? store.get(policies,projectId) : null
+  function read(projectId,client) {
+    assert(validClient(client),'Select a trusted administrative connection.')
+    const key = policyKey(projectId,client)
+    if (existsSync(store.path(policies,key))) {
+      const policy = store.get(policies,key)
+      assert(policy.id === key && policy.projectId === projectId && policy.client === client,
+        'Full Auto policy identity changed.')
+      return policy
+    }
+    if (!existsSync(store.path(legacyPolicies,projectId))) return null
+    const legacy = store.get(legacyPolicies,projectId)
+    return legacy.projectId === projectId && legacy.client === client ? legacy : null
   }
 
-  function packet({projectId,client,paths}, nonce, expiresAt) {
-    assert(typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client), 'Select a trusted administrative connection.')
-    const project = store.get('projects',projectId)
+  function localClient(projectId,expected) {
+    const clients = new Set(store.list(policies).filter(item => item.projectId === projectId).map(item => item.client))
+    if (existsSync(store.path(legacyPolicies,projectId))) clients.add(store.get(legacyPolicies,projectId).client)
+    const matches = [...clients].filter(client => validClient(client) &&
+      (expected === undefined || read(projectId,client)?.digest === expected))
+    assert(matches.length <= 1,'Select the Full Auto client for this project.')
+    return matches[0]
+  }
+
+  function accessDigest(projectId,client) {
     const connection = file => JSON.parse(textFile(safePath(store.root,join('clients',client,file))))
     const grant = connection('grant.json')
     const shared = connection('projects.json')
-    assert(grant?.active === true && grant.name === client && Array.isArray(shared) && shared.includes(projectId),
-      'Full Auto administrative access changed.')
+    const active = grant?.active === true && grant.name === client && Array.isArray(shared) && shared.includes(projectId)
+    if (!active) {
+      const key = policyKey(projectId,client)
+      previews.delete(key)
+      enabled.delete(key)
+      const policy = read(projectId,client)
+      if (policy?.version === 2 && !policy.revokedAt) {
+        // A later share must not restore an authorization that lost access.
+        const loss = accessLossKey(policy)
+        if (!existsSync(store.path(accessLosses,loss))) store.put(accessLosses,{id:loss,at:now()})
+      }
+    }
+    assert(active && shared.every(value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) &&
+      new Set(shared).size === shared.length, 'Full Auto administrative access changed.')
+    return digest([grant,projectId])
+  }
+
+  function packet({projectId,client,paths,mode = 'temporary'}, nonce, issuedAt) {
+    assert(validClient(client), 'Select a trusted administrative connection.')
+    assert(['temporary','persistent'].includes(mode) && Number.isSafeInteger(issuedAt) && issuedAt > 0,
+      'Choose a valid Full Auto duration.')
+    const expiresAt = mode === 'persistent' ? null : new Date(issuedAt+lifetime).toISOString()
+    const project = store.get('projects',projectId)
+    assert(project.id === projectId,'Project registration changed.')
+    const grantDigest = accessDigest(projectId,client)
     assert(!project.worktree?.createScript && !project.agentHookDigest,
       'Full Auto requires workspace creation without a project wrapper or executable agent hooks.')
     assert(Array.isArray(paths) && paths.length && paths.length <= 50 && new Set(paths).size === paths.length,
@@ -114,10 +169,13 @@ export function fullAutoService({store,workflows,command,routingState}) {
     const providerPolicy = workflows.activityProviderPolicy({})
     const limits = resolveActivityLimits(store,{projectId,profile:'feature'})
     const routes = recipients({...project,providerPolicy,activityModel:{}},limits.limits)
-    const body = {version:1,nonce,projectId,client,paths:[...paths].sort(),branch,sha,
-      grantDigest:digest([grant,shared]),projectDigest:digest(project),instructionDigest:frozen.digest,
+    assert(!paths.some(path => !path.endsWith('/') && frozen.files.some(file => file.path === path)),
+      'Full Auto cannot modify frozen instructions.')
+    assert(accessDigest(projectId,client) === grantDigest, 'Full Auto administrative access changed.')
+    const body = {version:2,mode,issuedAt,nonce,projectId,client,paths:[...paths].sort(),branch,sha,
+      grantDigest,projectDigest:digest(project),instructionDigest:frozen.digest,
       instructionRevision:frozen.revision,runtimeDigest:workflows.runtime.digest,routingDigest:routingState(),
-      providerPolicyDigest:digest(providerPolicy),routes,limitsDigest:limits.digest,expiresAt,
+      providerPolicyDigest:digest(providerPolicy),routes,limitsDigest:policyLimitsDigest(limits),expiresAt,
       profile:'feature',risk:'yellow',intakeMode:'compact',lintBeforeReview:true,
       testBeforeReview:Boolean(project.testRecipes?.isolated),splitPolicy:false,
       destination:'ready_for_manual_review',subscriptionOnly:true,
@@ -125,23 +183,29 @@ export function fullAutoService({store,workflows,command,routingState}) {
     return {...body,digest:digest(body)}
   }
 
-  function current(projectId, expected) {
-    const policy = read(projectId)
-    assert(policy && !policy.revokedAt && enabled.get(projectId) === policy.digest &&
-      policy.digest === expected && Date.parse(policy.expiresAt) > Date.now(),
+  function current(projectId,client,expected) {
+    const policy = read(projectId,client)
+    const key = policyKey(projectId,client)
+    assert(policy?.version === 2 && policy.id === key && !Object.hasOwn(policy,'revokedAt') &&
+      policy.digest === expected && typeof expected === 'string' &&
+      !existsSync(store.path(accessLosses,accessLossKey(policy))) &&
+      (policy.mode === 'persistent' ? policy.expiresAt === null :
+        policy.mode === 'temporary' && enabled.get(key) === expected && Date.parse(policy.expiresAt) > Date.now()),
       'Full Auto authorization expired, was revoked or requires local confirmation after restart.')
     const {id:_,approvedAt,approval,...saved} = policy
-    assert(approval?.actor === 'local_operator' && approval.digest === expected && approvedAt &&
-      digest(saved) === digest(packet(policy,policy.nonce,policy.expiresAt)), 'Full Auto policy or execution inputs changed.')
+    const approved = Date.parse(approvedAt)
+    assert(typeof approvedAt === 'string' && approved >= policy.issuedAt && approved < policy.issuedAt+previewLifetime &&
+      approved <= Date.now() && digest(approval ?? null) === digest({actor:'local_operator',digest:expected,at:approvedAt}) &&
+      digest(saved) === digest(packet(policy,policy.nonce,policy.issuedAt)), 'Full Auto policy or execution inputs changed.')
     return policy
   }
 
-  function status(projectId) {
-    const policy = read(projectId)
+  function status(projectId,client) {
+    const policy = client === undefined ? null : read(projectId,client)
     if (!policy) return {status:'disabled',policy:null}
-    let state = policy.revokedAt ? 'revoked' : Date.parse(policy.expiresAt) <= Date.now() ? 'expired' : 'active'
+    let state = policy.revokedAt ? 'revoked' : policy.expiresAt !== null && Date.parse(policy.expiresAt) <= Date.now() ? 'expired' : 'active'
     if (state === 'active') {
-      try { current(projectId,policy.digest) } catch { state = 'stale' }
+      try { current(projectId,client,policy.digest) } catch { state = 'stale' }
     }
     return {status:state,policy}
   }
@@ -151,8 +215,7 @@ export function fullAutoService({store,workflows,command,routingState}) {
     const {projectId,assistantClient,goal} = input
     assert(typeof goal === 'string' && goal.trim() && goal.length <= 12000 && !goal.includes('\0') && !secret.test(goal),
       'Provide one bounded, credential-free Full Auto goal.')
-    const policy = current(projectId,enabled.get(projectId))
-    assert(policy.client === assistantClient,'Full Auto belongs to another administrative connection.')
+    const policy = current(projectId,assistantClient,read(projectId,assistantClient)?.digest)
     const runId = digest([policy.digest,goal.trim()])
     if (existsSync(store.path(runs,runId))) {
       const previous = store.get(runs,runId)
@@ -165,9 +228,9 @@ export function fullAutoService({store,workflows,command,routingState}) {
       intakeMode:'compact',risk:'yellow',requestedConduct:'automatic',autoConduct:true,delegateLintFixes:true,
       lintBeforeReview:true,splitPolicy:false,limits:limits.limits,limitSelection:{digest:limits.digest,overrides:{}}}
     const base = workflows.implementationBase(creation)
-    assert(!base.conflicts.length && base.headSha === policy.sha && limits.digest === policy.limitsDigest,
+    assert(!base.conflicts.length && base.headSha === policy.sha && policyLimitsDigest(limits) === policy.limitsDigest,
       'Full Auto base or limits changed.')
-    current(projectId,policy.digest)
+    current(projectId,assistantClient,policy.digest)
     store.put(runs,run)
     let created
     try {
@@ -181,9 +244,10 @@ export function fullAutoService({store,workflows,command,routingState}) {
       run.identity = initial
       store.put(runs,run)
       const verify = task => {
-        const active = current(projectId,policy.digest)
+        const active = current(projectId,assistantClient,policy.digest)
         const stored = store.get(runs,runId)
-        assert(stored.taskId === task.id && stored.identity === initial && stored.policyDigest === active.digest &&
+        assert(stored.id === runId && stored.projectId === projectId && ['created','started'].includes(stored.status) &&
+          stored.taskId === task.id && stored.identity === initial && stored.policyDigest === active.digest &&
           identity(task) === initial && task.baseSha === active.sha && task.implementationBase?.actor === actor &&
           task.implementationBase.policyDigest === active.digest && task.implementationBase.digest === base.digest &&
           digest(task.project.providerPolicy) === active.providerPolicyDigest && task.runtime?.digest === active.runtimeDigest &&
@@ -204,7 +268,12 @@ export function fullAutoService({store,workflows,command,routingState}) {
         const actual = stagePolicy(task.project,task.stage,task.risk,{},task)
         assert(route && route.provider === actual.provider && route.model === (actual.model || null) &&
           route.serviceTier === (actual.serviceTier || null), 'Full Auto execution recipient changed.')
-        if (task.plan) verifyFullAutoPlan(task,active)
+        if (task.plan) {
+          verifyFullAutoPlan(task,active)
+          const frozen = store.get('snapshots',task.snapshotId)
+          assert(!task.plan.paths.some(path => frozen.files.some(file => file.path === path)),
+            'Full Auto cannot modify frozen instructions.')
+        }
         else assert(['intake','plan'].includes(task.stage), 'Full Auto requires a verified plan.')
         for (const key of task.proposalIds) {
           const proposal = store.get('proposals',key)
@@ -221,7 +290,8 @@ export function fullAutoService({store,workflows,command,routingState}) {
       verify(store.get('tasks',taskId))
       const preview = await command('task.start-preview',selection)
       assert(!preview.blocked.length && !preview.selection.decisionsRouting &&
-        preview.selection.stages.every(item => policy.routes.some(route => route.stage === item.stage && route.provider === item.provider)),
+        preview.selection.stages.every(item => policy.routes.some(route => route.stage === item.stage &&
+          route.provider === item.provider && route.model === (item.model || null) && route.serviceTier === (item.serviceTier || null))),
         'Full Auto subscription, budget or routing is unavailable.')
       verify(store.get('tasks',taskId))
       await command('task.start',{...selection,startDigest:preview.startDigest},undefined,undefined,undefined,verify)
@@ -247,40 +317,55 @@ export function fullAutoService({store,workflows,command,routingState}) {
 
   return function handle(name,input) {
     if (name === 'full-auto.start') return start(input)
+    const {projectId} = input
+    const explicit = Object.hasOwn(input,'client')
+    const owner = explicit ? ['client'] : []
+    if (explicit) assert(validClient(input.client),'Select a trusted administrative connection.')
     if (name === 'full-auto.status') {
-      fields(input,['projectId'])
-      store.get('projects',input.projectId)
-      return status(input.projectId)
+      fields(input,['projectId',...owner])
+      store.get('projects',projectId)
+      return status(projectId,explicit ? input.client : localClient(projectId))
     }
     if (name === 'full-auto.preview') {
-      fields(input,['projectId','client','paths'])
-      assert(status(input.projectId).status !== 'active','Revoke the active Full Auto policy first.')
-      const preview = packet(input,id(),new Date(Date.now()+lifetime).toISOString())
-      previews.set(input.projectId,{preview,until:Date.now()+300000})
+      fields(input,['projectId','client','paths',...(Object.hasOwn(input,'mode') ? ['mode'] : [])])
+      const {client} = input
+      const previous = status(projectId,client)
+      assert(previous.status !== 'active','Revoke the active Full Auto policy first.')
+      const preview = packet(input,id(),Date.now())
+      for (const [key,item] of previews) if (item.until <= Date.now()) previews.delete(key)
+      previews.set(policyKey(projectId,client),{preview,previous:digest(previous.policy),until:preview.issuedAt+previewLifetime})
       return structuredClone(preview)
     }
     if (name === 'full-auto.enable') {
-      fields(input,['projectId','digest','confirm'])
-      const {projectId} = input
-      const pending = previews.get(projectId)
-      assert(input.confirm === true && pending && pending.until > Date.now() && pending.preview.digest === input.digest &&
-        status(projectId).status !== 'active','Confirm the current Full Auto preview locally.')
-      const preview = pending.preview
-      const checked = packet(preview,preview.nonce,preview.expiresAt)
-      assert(checked.digest === input.digest,'Full Auto preview changed.')
-      previews.delete(projectId)
+      fields(input,['projectId','digest','confirm',...owner])
+      const pending = explicit ? previews.get(policyKey(projectId,input.client)) :
+        [...previews.values()].find(item => item.preview.projectId === projectId && item.preview.digest === input.digest)
+      assert(input.confirm === true && pending && pending.until > Date.now() && pending.preview.digest === input.digest,
+        'Confirm the current Full Auto preview locally.')
+      const {preview} = pending
+      const {client} = preview
+      const key = policyKey(projectId,client)
+      previews.delete(key)
+      const previous = status(projectId,client)
+      assert(previous.status !== 'active' && digest(previous.policy) === pending.previous,'Full Auto policy changed.')
+      const checked = packet(preview,preview.nonce,preview.issuedAt)
       const approvedAt = now()
-      store.put(policies,{id:projectId,...checked,approvedAt,approval:{actor:'local_operator',digest:checked.digest,at:approvedAt}})
-      enabled.set(projectId,checked.digest)
-      return status(projectId)
+      assert(checked.digest === input.digest && Date.parse(approvedAt) >= preview.issuedAt &&
+        Date.parse(approvedAt) < pending.until && Date.now() < pending.until,'Full Auto preview changed.')
+      store.put(policies,{id:key,...checked,approvedAt,approval:{actor:'local_operator',digest:checked.digest,at:approvedAt}})
+      if (checked.mode === 'temporary') enabled.set(key,checked.digest)
+      else enabled.delete(key)
+      return status(projectId,client)
     }
     assert(name === 'full-auto.disable','Unknown Full Auto command.')
-    fields(input,['projectId','digest'])
-    const policy = read(input.projectId)
-    assert(policy && !policy.revokedAt && policy.digest === input.digest,'Full Auto policy changed.')
-    enabled.delete(input.projectId)
-    previews.delete(input.projectId)
-    store.put(policies,{...policy,revokedAt:now()})
-    return status(input.projectId)
+    fields(input,['projectId','digest',...owner])
+    const client = explicit ? input.client : localClient(projectId,input.digest)
+    const policy = client && read(projectId,client)
+    assert(policy && !policy.revokedAt && typeof input.digest === 'string' && policy.digest === input.digest,'Full Auto policy changed.')
+    const key = policyKey(projectId,client)
+    enabled.delete(key)
+    previews.delete(key)
+    store.put(policy.id === key ? policies : legacyPolicies,{...policy,revokedAt:now()})
+    return status(projectId,client)
   }
 }

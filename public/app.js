@@ -1273,51 +1273,86 @@ function activityBucket(task){
   if(task.organization?.state==='closed'||task.status==='completed')return 'closed'
   return ['running','queued'].includes(task.status)?'running':'pending'
 }
-async function fullAutoForm(projectId){
+async function fullAutoForm(projectId,selectedClient=''){
   const copy=validationCopy
-  const state=await api('full-auto.status',{projectId})
   const body=modal('Full Auto')
   const labels={disabled:copy('Desativado','Disabled'),active:copy('Ativo','Active'),revoked:copy('Revogado','Revoked'),
     expired:copy('Expirado','Expired'),stale:copy('Autorização desatualizada','Stale authorization')}
-  append(body,literal('p',project(projectId).name),el('p',labels[state.status]),
-    el('p',copy('A autorização vale por até 24 horas nesta sessão do serviço. O cliente poderá solicitar objetivos para este projeto. A Factory poderá aprovar o plano, aplicar propostas e correções dentro dos caminhos autorizados e executar as revisões. A execução termina na revisão humana.',
-      'Authorization lasts up to 24 hours in this service session. The client can request goals for this project. Factory can approve the plan, apply proposals and corrections within authorized paths and run reviews. Execution ends at human review.')),
+  append(body,literal('p',project(projectId).name),
+    el('p',copy('Escolha um cliente administrativo que já tenha acesso a este projeto. A Factory poderá aprovar o plano, aplicar propostas nos caminhos autorizados e executar as revisões. A execução termina na revisão humana.',
+      'Choose an administrative client that already has access to this project. Factory can approve the plan, apply proposals within authorized paths and run reviews. Execution ends at human review.')),
     el('p',copy('Somente assinaturas. Sem exclusões, instalação, troca de provedor, créditos pagos, commits ou publicação. Confira a recarga automática na conta antes de autorizar. A verificação de cota não confirma essa configuração.',
       'Subscriptions only. No deletions, installation, provider fallback, paid credits, commits or publication. Check account auto-reload before authorizing. The allowance check cannot verify that setting.')))
-  if(state.policy){
-    body.append(literal('pre',JSON.stringify(state.policy,null,2),'path'))
-    if(!state.policy.revokedAt)body.append(button(copy('Revogar Full Auto','Revoke Full Auto'),async()=>{
-      await api('full-auto.disable',{projectId,digest:state.policy.digest})
-      await fullAutoForm(projectId)
-    },'quiet'))
+  const client=el('input'),paths=el('textarea'),previewPanel=el('section'),statusPanel=el('section')
+  const mode=el('select')
+  for(const [value,label] of [['temporary',copy('Temporário — até 24 horas nesta sessão','Temporary — up to 24 hours in this session')],
+    ['persistent',copy('Persistente — sem expiração, inclusive após reiniciar','Persistent — no expiration, including after restart')]]){
+    const option=el('option',label);option.value=value;mode.append(option)
   }
-  if(state.status==='active')return
-  const client=el('input'),paths=el('textarea'),previewPanel=el('section')
+  client.value=selectedClient
   client.placeholder='engineer-factory-…'
   paths.placeholder='src/example.mjs\ntests/'
   paths.rows=4
   const invalidate=()=>{revision++;previewPanel.replaceChildren()}
   let revision=0
-  client.oninput=paths.oninput=invalidate
+  const checkPolicy=()=>button(copy('Consultar política','Check policy'),inspect,'quiet')
+  let checkButton=checkPolicy()
+  client.oninput=()=>{
+    invalidate()
+    statusPanel.replaceChildren()
+    // A pending read belongs to the previous client. Keep the new selection usable.
+    if(checkButton.disabled){
+      const replacement=checkPolicy()
+      checkButton.replaceWith(replacement)
+      checkButton=replacement
+    }
+  }
+  paths.oninput=mode.onchange=invalidate
+  async function inspect(){
+    invalidate()
+    statusPanel.replaceChildren()
+    const request=revision,owner=client.value.trim()
+    const state=await api('full-auto.status',{projectId,client:owner})
+    if(request!==revision || !statusPanel.isConnected || client.value.trim()!==owner)return
+    if(state.policy && (state.policy.client!==owner || state.policy.projectId!==projectId))return
+    statusPanel.append(el('p',labels[state.status]))
+    if(!state.policy)return
+    statusPanel.append(literal('pre',JSON.stringify(state.policy,null,2),'path'))
+    if(!state.policy.revokedAt)statusPanel.append(button(copy('Revogar Full Auto','Revoke Full Auto'),async()=>{
+      if(!statusPanel.isConnected || client.value.trim()!==owner)return
+      invalidate()
+      const decision=revision
+      await api('full-auto.disable',{projectId,client:owner,digest:state.policy.digest})
+      if(decision===revision && statusPanel.isConnected)await inspect()
+    },'quiet'))
+  }
   append(body,append(el('label'),el('span',copy('Cliente administrativo confiável','Trusted administrative client')),client),
+    checkButton,statusPanel,
+    append(el('label'),el('span',copy('Duração da autorização','Authorization duration')),mode),
+    el('p',copy('A opção persistente continua ativa até a revogação ou uma mudança nas condições aprovadas. Cada nova autorização exige sua confirmação.',
+      'Persistent authorization remains active until revoked or approved conditions change. Each new authorization requires your confirmation.')),
     append(el('label'),el('span',copy('Um caminho por linha. Termine diretórios com /.','One path per line. End directories with /.')),paths),
     button(copy('Ver política','Preview policy'),async()=>{
       invalidate()
       const request=revision
-      const input={projectId,client:client.value.trim(),paths:paths.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean)}
+      const input={projectId,client:client.value.trim(),mode:mode.value,paths:paths.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean)}
       const policy=await api('full-auto.preview',input)
-      if(request!==revision || !previewPanel.isConnected)return
+      if(request!==revision || !previewPanel.isConnected || policy.projectId!==projectId || policy.client!==input.client ||
+        policy.mode!==input.mode || policy.version!==2 || (input.mode==='persistent'?policy.expiresAt!==null:!(Date.parse(policy.expiresAt)>Date.now())))return
       const confirm=el('input');confirm.type='checkbox'
       const authorize=button(copy('Autorizar Full Auto','Authorize Full Auto'),async()=>{
-        if(request!==revision || !confirm.checked)return
-        await api('full-auto.enable',{projectId,digest:policy.digest,confirm:true})
-        await fullAutoForm(projectId)
+        if(request!==revision || !previewPanel.isConnected || !confirm.checked || client.value.trim()!==input.client || mode.value!==input.mode)return
+        invalidate()
+        const decision=revision
+        await api('full-auto.enable',{projectId,client:input.client,digest:policy.digest,confirm:true})
+        if(decision===revision && statusPanel.isConnected)await inspect()
       },'',()=>!confirm.checked)
       authorize.disabled=true
       confirm.onchange=()=>{authorize.disabled=!confirm.checked}
       append(previewPanel,literal('pre',JSON.stringify(policy,null,2),'path'),
         append(el('label'),confirm,el('span',copy('Confirmo esta política e o digest exibido.','I confirm this policy and the displayed digest.'))),authorize)
     },'quiet'),previewPanel)
+  if(selectedClient)await inspect()
 }
 function cleanupButton(projectId){
   return button(validationCopy('Limpar worktrees','Clean up worktrees'),()=>cleanupForm(projectId),'quiet')

@@ -1,4 +1,5 @@
 import {digest} from '../src/files.mjs'
+import {modelProviderHint,reasoningEfforts} from '../src/model-policy.mjs'
 import {secret} from '../src/workspace-context.mjs'
 
 export const defaultsTools=['factory_token_defaults','factory_full_auto_policy']
@@ -44,8 +45,53 @@ function tokenPacket(value,scope,limits,check){
   return structuredClone({...packet,digest:value.digest})
 }
 
+const policyStages=['intake','plan','execute','simplify','documentation-check','openapi','documentation','quality','review','remediate','understanding']
+const policyRestrictions=['no_deletions','no_external_artifacts','no_install','no_provider_fallback','no_paid_credits','no_commit','no_push','no_publication']
+const policyFields=['version','mode','issuedAt','nonce','projectId','client','paths','branch','sha','grantDigest','projectDigest',
+  'instructionDigest','instructionRevision','runtimeDigest','routingDigest','providerPolicyDigest','routes','limitsDigest','expiresAt',
+  'profile','risk','intakeMode','lintBeforeReview','testBeforeReview','splitPolicy','destination','subscriptionOnly','restrictions']
+
+function subscriptionRoute(route){
+  if(!keys(route,['stage','provider','model','reasoning','serviceTier','source']) || Object.keys(route).length!==6)return false
+  const {provider,model,reasoning,serviceTier,source}=route
+  const hint=modelProviderHint(model)
+  return (provider==='codex'?['default','fast'].includes(serviceTier):['gemini','claude'].includes(provider) && serviceTier===null) &&
+    (model===null || typeof model==='string' && /^[a-zA-Z0-9._:/-]{1,120}$/.test(model) && (!hint || hint===provider)) &&
+    ['default',...reasoningEfforts].includes(reasoning) &&
+    ['risk','stage','project','factory_routing','automatic','executor'].includes(source)
+}
+
 // The service owns the policy digest. Accept only routes and restrictions we can display and verify.
-function policyPacket(value,projectId,client,check){
+function policyPacket(value,projectId,client,check,stored=false){
+  if(value?.version===2){
+    const {id,approvedAt,approval,digest:hash,...body}=value
+    check(keys(body,policyFields) && Object.keys(body).length===policyFields.length &&
+      body.projectId===projectId && body.client===client && hash===digest(body) &&
+      typeof body.nonce==='string' && /^[a-f0-9-]{36}$/.test(body.nonce) &&
+      ['grantDigest','projectDigest','instructionDigest','runtimeDigest','routingDigest','providerPolicyDigest','limitsDigest'].every(key=>pinned(body[key])) &&
+      (body.instructionRevision===null || typeof body.instructionRevision==='string' && /^[a-f0-9]{40}$/.test(body.instructionRevision)))
+    const {issuedAt,expiresAt,mode,branch,sha,paths,routes}=body
+    check(Number.isSafeInteger(issuedAt) && issuedAt>0 && issuedAt<=Date.now() &&
+      (mode==='persistent'?expiresAt===null:mode==='temporary' && typeof expiresAt==='string' &&
+        Date.parse(expiresAt)===issuedAt+86400000 && Date.parse(expiresAt)>Date.now()))
+    if(stored){
+      check(id===digest([projectId,client]) && typeof approvedAt==='string' && Date.parse(approvedAt)>=issuedAt &&
+        Date.parse(approvedAt)<issuedAt+300000 && Date.parse(approvedAt)<=Date.now() &&
+        same(approval,{actor:'local_operator',digest:hash,at:approvedAt}))
+    }else check(!Object.hasOwn(value,'id') && !Object.hasOwn(value,'approvedAt') && !Object.hasOwn(value,'approval') && issuedAt+300000>Date.now())
+    check(validDefaultPaths(paths) && same(paths,[...paths].sort()) && typeof branch==='string' &&
+      /^[A-Za-z0-9][A-Za-z0-9_./-]{0,199}$/.test(branch) && !branch.includes('..') &&
+      branch.split('/').every(part=>part && !part.startsWith('.') && !part.endsWith('.') && !part.endsWith('.lock')) &&
+      typeof sha==='string' && /^[a-f0-9]{40}$/.test(sha))
+    check(body.profile==='feature' && body.risk==='yellow' && body.intakeMode==='compact' && body.lintBeforeReview===true &&
+      typeof body.testBeforeReview==='boolean' && body.splitPolicy===false && body.subscriptionOnly===true &&
+      body.destination==='ready_for_manual_review' && same(body.restrictions,policyRestrictions),'unsupported')
+    check(Array.isArray(routes) && routes.every(subscriptionRoute) &&
+      (same(routes.map(item=>item.stage),policyStages) || body.testBeforeReview &&
+        same(routes.map(item=>item.stage),[...policyStages,'test-triage'])),'unsupported')
+    check(!secret.test(JSON.stringify(body)) && Buffer.byteLength(JSON.stringify(body,null,2))<=44000)
+    return structuredClone({...body,digest:hash})
+  }
   if(value?.version===1){
     const {id,approvedAt,approval,digest:hash,...body}=value
     check(body.projectId===projectId && body.client===client && hash===digest(body))
@@ -135,36 +181,54 @@ export async function administrativeDefaults({command,approve,client,compatible,
     check(same(tokenPacket(result,scope,limits,(ok)=>check(ok,'defaults_uncertain')),packet),'defaults_uncertain')
     return {...scope,status:'applied',tokens:args.tokens,limits,digest:packet.digest}
   }
+  const disabled={status:'disabled',policy:null}
   const status=async()=>{
-    const result=await read('full-auto.status',{projectId})
+    const result=await read('full-auto.status',{projectId,client})
     check(record(result))
-    if(result.status==='disabled' && result.policy===null)return null
-    if(['revoked','expired','stale'].includes(result.status) && result.policy?.projectId===projectId)return null
-    check(['enabled','active'].includes(result.status) && result.policy?.projectId===projectId && result.policy.client===client)
-    return policyPacket(result.policy,projectId,client,check)
+    if(result.status==='disabled' && result.policy===null)return disabled
+    check(result.policy?.projectId===projectId && result.policy.client===client)
+    if(['revoked','expired'].includes(result.status) || result.status==='stale' && result.policy.version===1)return disabled
+    const stale=result.status==='stale'
+    check(stale?result.policy.version===2:['enabled','active'].includes(result.status))
+    return {status:stale?'stale':'enabled',policy:policyPacket(result.policy,projectId,client,check,true)}
   }
-  const current=await status()
-  if(operation==='status')return {projectId,status:current?'enabled':'disabled',policy:current}
+  const initial=await status()
+  if(operation==='status')return {projectId,...initial}
+  const current=initial.policy
   const enable=operation==='enable'
   check(enable || current)
   const paths=enable?[...args.paths]:null
-  if(enable && current?.version===1)check(false)
-  const proposed=enable?policyPacket(await read('full-auto.preview',{projectId,client,paths:[...paths]}),projectId,client,check):null
-  if(enable)check(same(proposed.paths,proposed.version===1?[...paths].sort():paths))
+  if(enable && current?.version)check(initial.status==='stale')
+  const requestedMode=args.mode ?? 'temporary'
+  const proposed=enable?policyPacket(await read('full-auto.preview',{projectId,client,paths:[...paths],
+    ...(Object.hasOwn(args,'mode') && {mode:requestedMode})}),projectId,client,check):null
+  if(enable)check(same(proposed.paths,proposed.version?[...paths].sort():paths) &&
+    (proposed.version===2?proposed.mode===requestedMode:requestedMode==='temporary'))
   const selected=proposed ?? current
-  const details={tool,projectId,client,operation,current,proposed,digest:selected.digest}
-  const fresh=await authorize(enable?'Ativar ou substituir a política Full Auto deste cliente':'Desativar a política Full Auto deste cliente',
-    enable?'Enable or replace this client’s Full Auto policy':'Disable this client’s Full Auto policy',details,Math.min(Date.parse(selected.expiresAt),enable && proposed.version===1?Date.now()+300000:Infinity))
-  check(same(await status(),current))
+  const details={tool,projectId,client,operation,current,proposed,digest:selected.digest,
+    ...(initial.status==='stale' && {currentStatus:initial.status})}
+  const persistent=selected.version===2 && selected.mode==='persistent'
+  const deadline=enable && proposed.version===2?proposed.issuedAt+300000:
+    enable && proposed.version===1?Date.now()+300000:Infinity
+  const fresh=await authorize(enable?(persistent?'Ativar Full Auto sem expiração, inclusive após reiniciar':'Ativar Full Auto temporário para este cliente'):'Desativar a política Full Auto deste cliente',
+    enable?(persistent?'Enable Full Auto without expiration, including after restart':'Enable temporary Full Auto for this client'):'Disable this client’s Full Auto policy',
+    details,Math.min(persistent?Infinity:Date.parse(selected.expiresAt),deadline))
+  check(same(await status(),initial))
   fresh()
   const receipt=await write(enable?'full-auto.enable':'full-auto.disable',{
-    projectId,digest:selected.digest,...(enable && {confirm:true})},fresh)
+    projectId,client,digest:selected.digest,...(enable && {confirm:true})},fresh)
   const expected=enable?'enabled':'disabled'
   if(enable && receipt?.status==='active'){
-    check(same(policyPacket(receipt.policy,projectId,client,check),proposed),'defaults_uncertain')
+    check(same(policyPacket(receipt.policy,projectId,client,ok=>check(ok,'defaults_uncertain'),true),proposed),'defaults_uncertain')
   }else if(!enable && receipt?.status==='revoked'){
     check(receipt.policy?.digest===selected.digest && receipt.policy.client===client && receipt.policy.projectId===projectId,'defaults_uncertain')
-  }else check(receipt?.status===expected && same(receipt.policy,proposed) &&
+    if(selected.version===2){
+      const {revokedAt,...saved}=receipt.policy
+      check(typeof revokedAt==='string' && Number.isFinite(Date.parse(revokedAt)) &&
+        same(policyPacket(saved,projectId,client,ok=>check(ok,'defaults_uncertain'),true),selected),'defaults_uncertain')
+    }
+  }else check(selected.version!==2 && receipt?.status===expected && same(receipt.policy,proposed) &&
     (receipt.digest===undefined || receipt.digest===selected.digest),'defaults_uncertain')
-  return {projectId,client,status:expected,digest:selected.digest,paths:selected.paths}
+  return {projectId,client,status:expected,digest:selected.digest,paths:selected.paths,
+    ...(selected.version===2 && {mode:selected.mode,expiresAt:selected.expiresAt})}
 }

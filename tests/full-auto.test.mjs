@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { makeSut } from './parity-fixture.mjs'
+import { application } from '../src/application.mjs'
+import { mobileDecisions, mobilePrompt } from '../factory/mobile-decisions.mjs'
 import { createClient } from '../factory/client-setup.mjs'
 import { dispatch, tools } from '../factory/assistant-actions.mjs'
 import { digest, git, writeJson } from '../src/files.mjs'
@@ -82,6 +84,152 @@ test('Full Auto is opt-in and binds the exact local policy to one administrative
   await disable(policy)
   await assert.rejects(request('Change the fixture'))
   assert.equal(app.store.list('full-auto-runs').length,0)
+})
+
+test('persistent policies survive restart independently across clients and projects',async t=>{
+  const {app,projectId,client,share,command,repository,ctx}=await fixture(t,success())
+  const second=app.projects.save({repository,instructionsRoot:repository,instructionPaths:['AGENTS.md'],name:'Second fixture'})
+  const other=createClient(app.store.root,'manual')
+  writeJson(join(app.store.root,'clients',other,'projects.json'),[projectId])
+  const routing=await command('factory.routing.preview',{mode:'mixed',defaultProvider:'codex',
+    stages:{quality:{provider:'gemini'},review:{provider:'claude'}},providers:['codex','gemini','claude']})
+  await command('factory.routing.apply',{digest:routing.digest})
+  const scope={projectId,client}
+  const peer={projectId,client:other}
+  const additional={projectId:second.id,client}
+  const prepare=(owner,mode='persistent')=>command('full-auto.preview',{...owner,mode,paths:['file.txt']})
+  const first=await prepare(scope),next=await prepare(peer)
+  assert.equal(first.expiresAt,null)
+  assert.equal(first.version,2)
+  const approve=(owner,policy)=>command('full-auto.enable',{...owner,digest:policy.digest,confirm:true})
+  await assert.rejects(approve(peer,first))
+  for(const [owner,policy] of [[scope,first],[peer,next]]){
+    assert.equal((await approve(owner,policy)).status,'active')
+    await assert.rejects(approve(owner,policy))
+  }
+  await assert.rejects(prepare(additional))
+  share([projectId])
+  assert.equal((await command('full-auto.status',scope)).status,'active')
+  share([projectId,second.id])
+  assert.equal((await command('full-auto.status',scope)).status,'active')
+  const defaults={projectId:second.id,limits:{tokens:2000000}}
+  const selection=await command('settings.activity-preview',defaults)
+  await command('settings.activity-apply',{...defaults,digest:selection.digest,confirm:true})
+  for(const [owner,policy] of [[scope,first],[peer,next]]){
+    const current=await command('full-auto.status',owner)
+    assert.equal(current.status,'active')
+    assert.equal(current.policy.digest,policy.digest)
+  }
+  const temporary=await prepare(additional,'temporary')
+  assert.equal(Date.parse(temporary.expiresAt)-temporary.issuedAt,86400000)
+  assert.equal((await approve(additional,temporary)).status,'active')
+  await assert.rejects(approve(additional,temporary))
+  await assert.rejects(command('full-auto.status',{projectId}))
+  await assert.rejects(prepare({...additional,client:other}))
+  const pendingOwner={projectId,client:createClient(app.store.root,'manual')}
+  writeJson(join(app.store.root,'clients',pendingOwner.client,'projects.json'),[projectId])
+  const pending=await prepare(pendingOwner)
+  const root=app.store.root,model=app.workflows.model
+  await app.close()
+  const resumed=application({root,origin:'http://127.0.0.1:4338',model,providerReadiness:async()=>({status:'ready'})})
+  t.after(()=>resumed.close())
+  const send=(...args)=>resumed.command(...args)
+  const status=owner=>send('full-auto.status',owner)
+  assert.equal((await status(scope)).policy.digest,first.digest)
+  assert.equal((await status(scope)).status,'active')
+  assert.equal((await status(peer)).status,'active')
+  assert.equal((await status(additional)).status,'stale')
+  await assert.rejects(send('full-auto.enable',{...pendingOwner,digest:pending.digest,confirm:true}))
+  assert.equal((await status(pendingOwner)).policy,null)
+  const reconnected={...ctx,command:send}
+  const inspect=client=>dispatch({...reconnected,client},'factory_full_auto_policy',{projectId,operation:'status'})
+  assert.equal((await inspect(client)).policy.digest,first.digest)
+  assert.equal((await inspect(other)).policy.digest,next.digest)
+  assert.equal((await inspect(pendingOwner.client)).policy,null)
+  await assert.rejects(send('full-auto.disable',{...peer,digest:first.digest}))
+  await send('full-auto.disable',{...scope,digest:first.digest})
+  await assert.rejects(send('full-auto.disable',{...scope,digest:first.digest}))
+  assert.equal((await status(peer)).status,'active')
+  await assert.rejects(dispatch(reconnected,'factory_full_auto',{projectId,goal:'Revoked goal'}))
+  const result=await dispatch({...reconnected,client:other},'factory_full_auto',{projectId,goal:'Mixed subscription review'})
+  assert.equal(result.started,true)
+  for(let i=0;i<500;i++){
+    const task=resumed.store.get('tasks',result.id)
+    if(!resumed.workflows.active.has(result.id) && !['running','queued'].includes(task.status))break
+    await delay(20)
+  }
+  const task=resumed.store.get('tasks',result.id)
+  assert.equal(task.status,'ready_for_manual_review',task.error || task.automaticHold)
+  assert.equal(task.plan.approval.policyDigest,next.digest)
+  const rows=await dispatch(reconnected,'factory_activities',{projectId})
+  assert.ok(!JSON.stringify(rows).includes(next.digest))
+  assert.ok(!JSON.stringify(rows).includes('authorizationExpiresAt'))
+  await send('factory.provider',{provider:'codex'})
+  const restored=await send('factory.routing.preview',{mode:'mixed',defaultProvider:'codex',
+    stages:{quality:{provider:'gemini'},review:{provider:'claude'}},providers:['codex','gemini','claude']})
+  await send('factory.routing.apply',{digest:restored.digest})
+  assert.equal((await status(peer)).status,'stale')
+})
+
+test('legacy policy evidence cannot confer persistent authority or revive an expired preview',async t=>{
+  const {app,projectId,client,command,request,preview}=await fixture(t)
+  const owner={projectId,client}
+  const packet=await preview()
+  const {mode,issuedAt,digest:old,...body}=packet
+  const legacy={...body,version:1}
+  const hash=digest(legacy),at=new Date().toISOString()
+  app.store.put('full-auto-policies',{id:projectId,...legacy,digest:hash,approvedAt:at,approval:{actor:'local_operator',digest:hash,at}})
+  assert.equal((await command('full-auto.status',owner)).status,'stale')
+  await assert.rejects(request('Legacy goal'))
+  await assert.rejects(command('full-auto.enable',{...owner,digest:old,confirm:true}))
+  await assert.rejects(command('full-auto.preview',{...owner,paths:['AGENTS.md']}))
+  await assert.rejects(command('full-auto.preview',{...owner,paths:['file.txt'],mode:'forever'}))
+  const current=await command('full-auto.preview',{...owner,paths:['file.txt'],mode:'persistent'})
+  t.mock.method(Date,'now',()=>current.issuedAt+300000)
+  await assert.rejects(command('full-auto.enable',{...owner,digest:current.digest,confirm:true}))
+  assert.equal(app.store.list('full-auto-delegations').length,0)
+})
+
+test('persistent consent and grant revisions are checked again before every use',async t=>{
+  const {app,projectId,client,command,request,share}=await fixture(t)
+  const owner={projectId,client}
+  const preview=await command('full-auto.preview',{...owner,mode:'persistent',paths:['file.txt']})
+  const {policy}=await command('full-auto.enable',{...owner,digest:preview.digest,confirm:true})
+  for(const change of [{approval:{...policy.approval,at:'invalid'}},{mode:'temporary'},{version:1},
+    {expiresAt:new Date(Date.now()+86400000).toISOString()},{extra:true},{routes:policy.routes.slice(1)}]){
+    app.store.put('full-auto-delegations',{...policy,...change})
+    assert.equal((await command('full-auto.status',owner)).status,'stale')
+    await assert.rejects(request('Tampered consent'))
+  }
+  app.store.put('full-auto-delegations',policy)
+  share([])
+  await assert.rejects(request('Unshared goal'))
+  share([projectId])
+  assert.equal((await command('full-auto.status',owner)).status,'stale')
+  assert.equal(app.store.list('full-auto-runs').length,0)
+  const root=app.store.root,model=app.workflows.model
+  await app.close()
+  const resumed=application({root,origin:'http://127.0.0.1:4338',model,providerReadiness:async()=>({status:'ready'})})
+  t.after(()=>resumed.close())
+  assert.equal((await resumed.command('full-auto.status',owner)).status,'stale')
+  await assert.rejects(resumed.command('full-auto.start',{projectId,assistantClient:client,goal:'Restored share'}))
+  assert.equal(resumed.store.list('full-auto-runs').length,0)
+  const replacement=await resumed.command('full-auto.preview',{...owner,mode:'persistent',paths:['file.txt']})
+  assert.notEqual(replacement.digest,policy.digest)
+  assert.equal((await resumed.command('full-auto.enable',{...owner,digest:replacement.digest,confirm:true})).status,'active')
+})
+
+test('a directory policy cannot authorize selected instruction descendants',async t=>{
+  const {app,projectId,repository,request,enable,wait,calls}=await fixture(t,[output({paths:['docs/guide.md']})])
+  mkdirSync(join(repository,'docs'),{recursive:true})
+  writeFileSync(join(repository,'docs','guide.md'),'Protected guide')
+  const project=app.store.get('projects',projectId)
+  app.projects.save({...project,instructionPaths:[...project.instructionPaths,'docs/guide.md']})
+  await enable(['docs/'])
+  const task=await wait((await request('Change the protected guide')).id)
+  assert.ok(task.automaticHold)
+  assert.ok(!task.plan.approval)
+  assert.equal(calls.length,1)
 })
 
 test('one policy runs distinct goals through review and records exact delegated receipts',async t=>{
@@ -204,6 +352,71 @@ test('concurrent identical requests reserve one activity and a failed probe pres
   assert.equal(requests[0].id,requests[1].id)
   assert.equal(app.store.list('full-auto-runs').length,1)
   assert.equal(read(requests[0].id).status,'blocked')
+  assert.equal(calls.length,0)
+})
+
+test('trusted mobile forms authorize real mixed service packets for the originating client only',async t=>{
+  const {app,ctx,command,client,projectId,calls,repository,request}=await fixture(t)
+  const owner={projectId,client}
+  const project=app.store.get('projects',projectId)
+  app.projects.save({...project,stageModels:{plan:{serviceTier:'fast'}}})
+  const routing=await command('factory.routing.preview',{mode:'mixed',defaultProvider:'codex',
+    stages:{quality:{provider:'gemini'},review:{provider:'claude'},documentation:{provider:'gemini'}},
+    providers:['codex','gemini','claude']})
+  await command('factory.routing.apply',{digest:routing.digest})
+  const trust=await command('factory.mobile-preview',{client,selected:[projectId]})
+  const granted=await command('factory.mobile-apply',{client,selected:[projectId],digest:trust.digest,confirm:true})
+  const messages=[]
+  const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async input=>{
+    messages.push(input.message)
+    return {action:'accept',content:{authorize:true,next:true}}
+  }})
+  mobile.sync(projectId,granted)
+  const mobileDecision=mobile.authorization(client,projectId)
+  const forms=[]
+  ctx.ui.confirm=async(label,packet)=>{
+    forms.push(packet.details)
+    return mobile.confirm(label,packet,new AbortController().signal,ctx.ui.tr,packet.details.tool)
+  }
+  ctx.command=(name,input)=>command(name,['full-auto.enable','full-auto.disable'].includes(name)?{...input,mobileDecision}:input)
+  const policy=(operation,extra={})=>dispatch(ctx,'factory_full_auto_policy',{projectId,operation,...extra})
+  const result=await policy('enable',{paths:['file.txt'],mode:'persistent'})
+  assert.equal(result.mode,'persistent')
+  assert.equal(result.expiresAt,null)
+  assert.ok(messages.join(' ').includes(result.digest))
+  assert.ok(!mobilePrompt('factory_full_auto_policy',forms[0]))
+  const {routes}=forms[0].proposed
+  assert.deepEqual(routes.filter(item=>item.provider!=='codex').map(item=>item.serviceTier),[null,null,null])
+  assert.ok(routes.some(item=>item.provider==='codex' && item.serviceTier==='fast'))
+  assert.ok(routes.some(item=>item.provider==='codex' && item.serviceTier==='default'))
+  const other=createClient(app.store.root,'manual')
+  writeJson(join(app.store.root,'clients',other,'projects.json'),[projectId])
+  await assert.rejects(command('full-auto.disable',{projectId,client:other,digest:result.digest,mobileDecision}))
+  await assert.rejects(command('full-auto.disable',{projectId,digest:result.digest,mobileDecision}))
+  assert.equal((await command('full-auto.status',owner)).status,'active')
+  const base=git(repository,['rev-parse','HEAD'])
+  git(repository,['commit','--allow-empty','-m','Advance the synthetic project base'])
+  const advanced=git(repository,['rev-parse','HEAD'])
+  const stale=await policy('status')
+  assert.equal(stale.status,'stale')
+  assert.equal(stale.policy.digest,result.digest)
+  assert.equal(stale.policy.client,client)
+  assert.equal(stale.policy.sha,base)
+  await assert.rejects(request('Use a stale authorization'))
+  const revoked=await policy('disable')
+  assert.equal(revoked.status,'disabled')
+  assert.equal(revoked.digest,result.digest)
+  assert.equal(forms[1].currentStatus,'stale')
+  assert.equal(forms[1].current.digest,result.digest)
+  assert.equal(forms[1].proposed,null)
+  assert.ok(!mobilePrompt('factory_full_auto_policy',forms[1]))
+  git(repository,['update-ref','refs/heads/develop',base,advanced])
+  assert.equal((await command('full-auto.status',owner)).status,'revoked')
+  assert.deepEqual(await policy('status'),{projectId,status:'disabled',policy:null})
+  await assert.rejects(policy('disable'),{code:'defaults_changed'})
+  await assert.rejects(request('Use a revoked authorization after restoring the base'))
+  assert.equal(forms.length,2)
+  assert.equal(app.store.list('full-auto-runs').length,0)
   assert.equal(calls.length,0)
 })
 

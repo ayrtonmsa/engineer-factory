@@ -67,14 +67,14 @@ async function makeSut(t, overrides = {}) {
 for (const locale of ['pt-BR','en']) {
   test('Full Auto requires the displayed policy and invalidates edited previews in '+locale,async t=>{
     const en=locale==='en'
-    const policy={projectId:'project',client:'engineer-factory-0123456789abcdef',paths:['file.txt'],
+    const policy={version:2,mode:'temporary',expiresAt:new Date(Date.now()+86400000).toISOString(),projectId:'project',client:'engineer-factory-0123456789abcdef',paths:['file.txt'],
       digest:'displayed-full-auto-digest',branch:'develop',sha:'a'.repeat(40),routes:[{stage:'plan',provider:'codex'}]}
     let status='disabled'
     const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
       'full-auto.status':()=>({status,policy:status==='disabled'?null:{...policy,...(status==='revoked'&&{revokedAt:'now'})}}),
-      'full-auto.preview':input=>{assert.deepEqual(input.paths,['file.txt']);return policy},
-      'full-auto.enable':input=>{assert.deepEqual(input,{projectId:'project',digest:policy.digest,confirm:true});status='active';return {status,policy}},
-      'full-auto.disable':input=>{assert.deepEqual(input,{projectId:'project',digest:policy.digest});status='revoked';return {status,policy}},
+      'full-auto.preview':input=>{assert.deepEqual(input.paths,['file.txt']);assert.equal(input.client,policy.client);return {...policy,mode:input.mode,expiresAt:input.mode==='persistent'?null:policy.expiresAt}},
+      'full-auto.enable':input=>{assert.deepEqual(input,{projectId:'project',client:policy.client,digest:policy.digest,confirm:true});status='active';return {status,policy}},
+      'full-auto.disable':input=>{assert.deepEqual(input,{projectId:'project',client:policy.client,digest:policy.digest});status='revoked';return {status,policy}},
     }})
     await sut.navigate('projects');await sut.click('Full Auto')
     const dialog=sut.document.querySelector('dialog[open]')
@@ -90,12 +90,54 @@ for (const locale of ['pt-BR','en']) {
     assert.ok(!dialog.textContent.includes(policy.digest))
     assert.ok(!sut.calls.some(item=>item.command==='full-auto.enable'))
     paths.value='file.txt';await sut.click(preview)
+    const mode=dialog.querySelector('select')
+    assert.equal(mode.value,'temporary')
+    mode.value='persistent';mode.dispatchEvent(new sut.dom.window.Event('change'))
+    assert.ok(!dialog.textContent.includes(policy.digest))
+    await sut.click(preview)
+    assert.ok(dialog.textContent.includes('"expiresAt": null'))
+    assert.equal(sut.calls.filter(item=>item.command==='full-auto.preview').at(-1).input.mode,'persistent')
+    client.value='engineer-factory-fedcba9876543210';client.dispatchEvent(new sut.dom.window.Event('input'))
+    assert.ok(!dialog.textContent.includes(policy.digest))
+    client.value=policy.client;client.dispatchEvent(new sut.dom.window.Event('input'))
+    await sut.click(preview)
+    policy.mode='persistent';policy.expiresAt=null
     dialog.querySelector('input[type=checkbox]').click()
     await sut.click(authorize)
     assert.equal(status,'active')
     await sut.click(en?'Revoke Full Auto':'Revogar Full Auto')
     assert.equal(status,'revoked')
     assert.ok(dialog.textContent.includes(en?'Revoked':'Revogado'))
+  })
+  test('Full Auto discards delayed status and preview responses for another client in '+locale,async t=>{
+    const en=locale==='en'
+    const first='engineer-factory-0123456789abcdef',second='engineer-factory-fedcba9876543210'
+    let release
+    const delayed=()=>new Promise(resolve=>{release=resolve})
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'full-auto.status':input=>input.client===first?delayed():{status:'disabled',policy:null},
+      'full-auto.preview':delayed,
+    }})
+    await sut.navigate('projects');await sut.click('Full Auto')
+    const dialog=sut.document.querySelector('dialog[open]')
+    const client=dialog.querySelector('input')
+    const choose=value=>{client.value=value;client.dispatchEvent(new sut.dom.window.Event('input'))}
+    const stale={projectId:'project',client:first,version:2,mode:'temporary',expiresAt:new Date(Date.now()+86400000).toISOString(),digest:'other-client-digest'}
+    choose(first)
+    const inspect=en?'Check policy':'Consultar política'
+    const pending=sut.click(inspect)
+    await new Promise(resolve=>setImmediate(resolve))
+    choose(second);await sut.click(inspect)
+    release({status:'active',policy:stale});await pending
+    assert.ok(!dialog.textContent.includes(stale.digest))
+    assert.ok(dialog.textContent.includes(en?'Disabled':'Desativado'))
+    choose(first);dialog.querySelector('textarea').value='file.txt'
+    const preview=sut.click(en?'Preview policy':'Ver política')
+    await new Promise(resolve=>setImmediate(resolve))
+    choose(second);release(stale);await preview
+    assert.ok(!dialog.textContent.includes(stale.digest))
+    assert.equal(dialog.querySelector('input[type=checkbox]'),null)
+    assert.ok(!sut.calls.some(item=>['full-auto.enable','full-auto.disable'].includes(item.command)))
   })
   test('optional cleanup requires a fresh selection and explicit confirmation in '+locale,async t=>{
     const en=locale==='en',title=en?'Clean up worktrees':'Limpar worktrees',apply=en?'Remove selected':'Remover selecionadas'

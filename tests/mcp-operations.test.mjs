@@ -50,6 +50,8 @@ test('project defaults expose closed tools and reject invalid scopes and operato
   for(const paths of [[],['.'],['../file'],['/file'],['src/*'],['src//file'],['.git/config'],['one','one']])
     await assert.rejects(call('full_auto_policy',{operation:'enable',paths}),{code:'invalid_fields'})
   await assert.rejects(call('full_auto_policy',{operation:'disable',paths:['one']}),{code:'invalid_fields'})
+  for(const operation of ['status','disable'])await assert.rejects(call('full_auto_policy',{operation,mode:'persistent'}),{code:'invalid_fields'})
+  for(const mode of ['forever',null,true])await assert.rejects(call('full_auto_policy',{operation:'enable',paths:['one'],mode}),{code:'invalid_fields'})
   assert.deepEqual(requests.map(row=>row.name),['factory.capabilities'])
   ctx.sessionVersion='0.0.1'
   await assert.rejects(call('token_defaults',{operation:'status'}),{code:'incompatible'})
@@ -183,18 +185,18 @@ function policyFixture(t){
   ctx.command=async(name,input)=>{
     if(!name.startsWith('full-auto.'))return send(name,input)
     if(name==='full-auto.status'){
-      assert.deepEqual(input,{projectId})
+      assert.deepEqual(input,{projectId,client})
       return {status:state.current?'enabled':'disabled',policy:structuredClone(state.current)}
     }
     if(name==='full-auto.preview'){
-      assert.deepEqual(input,{projectId,client,paths:input.paths})
+      assert.deepEqual(input,{projectId,client,paths:input.paths,...(input.mode && {mode:input.mode})})
       state.proposed=state.preview(input)
       return structuredClone(state.proposed)
     }
     state.writes.push({name,input})
     const enable=name==='full-auto.enable'
     assert.ok(enable || name==='full-auto.disable')
-    assert.deepEqual(input,{projectId,digest:(enable?state.proposed:state.current).digest,...(enable && {confirm:true})})
+    assert.deepEqual(input,{projectId,client,digest:(enable?state.proposed:state.current).digest,...(enable && {confirm:true})})
     state.current=enable?state.proposed:null
     const receipt={status:enable?'enabled':'disabled',policy:structuredClone(state.current)}
     return state.receipt?state.receipt(receipt):receipt
@@ -261,6 +263,102 @@ test('Full Auto rejects another client, expanded paths, expired policies and uns
   }
   state.preview=original
   ui.confirm=()=>{state.current=original({paths:['changed']});return true}
+  await assert.rejects(enable(),{code:'defaults_changed'})
+  assert.equal(state.writes.length,0)
+})
+
+test('stale Full Auto policies require valid owner receipts and a fresh decision for replacement',async t=>{
+  const {app,ctx,call,ui,projectId,requests,calls}=defaultsFixture(t)
+  const client=createClient(app.store.root,'manual')
+  ctx.client=client
+  writeJson(join(app.store.root,'clients',client,'projects.json'),[projectId])
+  const policy=(operation,extra={})=>call('full_auto_policy',{operation,...extra})
+  const enable=()=>policy('enable',{mode:'persistent',paths:['file.txt']})
+  const original=await enable()
+  const configure=async limits=>{
+    const input={projectId,limits}
+    const preview=await app.command('settings.activity-preview',input)
+    await app.command('settings.activity-apply',{...input,digest:preview.digest,confirm:true})
+  }
+  // The effective token value is unchanged, but its approved origin changed.
+  await configure({tokens:1000000})
+  const stale=await policy('status')
+  assert.equal(stale.status,'stale')
+  assert.equal(stale.policy.digest,original.digest)
+  assert.equal(stale.policy.client,client)
+  assert.ok(!Object.hasOwn(stale.policy,'approval'))
+  const send=ctx.command
+  let tamper
+  ctx.command=async(name,input)=>{
+    const result=await send(name,input)
+    if(name==='full-auto.status' && tamper)return {...result,policy:{...result.policy,...tamper}}
+    return result
+  }
+  ui.confirm=()=>assert.fail('Invalid policies cannot open a form')
+  for(tamper of [{client:'engineer-factory-ffffffffffffffff'},{projectId:'other'},
+    {approval:{actor:'local_operator',digest:original.digest,at:'invalid'}},{paths:['private/']},{digest:digest('changed')}]){
+    for(const operation of ['status','disable'])await assert.rejects(policy(operation),{code:'defaults_changed'})
+  }
+  tamper=undefined
+  ui.confirm=()=>false
+  await assert.rejects(policy('disable'),Closed)
+  ui.confirm=async(_,packet)=>{
+    assert.equal(packet.details.currentStatus,'stale')
+    assert.equal(packet.details.current.digest,original.digest)
+    await configure(null)
+    return true
+  }
+  await assert.rejects(policy('disable'),{code:'defaults_changed'})
+  assert.equal((await policy('status')).status,'enabled')
+  assert.equal(requests.filter(row=>row.name==='full-auto.disable').length,0)
+  await configure({tokens:2000000})
+  assert.equal((await policy('status')).status,'stale')
+  let shown
+  ui.confirm=(_,packet)=>{shown=structuredClone(packet.details);return true}
+  const replacement=await enable()
+  assert.equal(shown.currentStatus,'stale')
+  assert.equal(shown.current.digest,original.digest)
+  assert.equal(shown.proposed.digest,replacement.digest)
+  assert.notEqual(replacement.digest,original.digest)
+  assert.equal((await policy('status')).policy.digest,replacement.digest)
+  await assert.rejects(app.command('full-auto.disable',{projectId,client,digest:original.digest}))
+  await assert.rejects(enable(),{code:'defaults_changed'})
+  assert.equal(requests.filter(row=>row.name==='full-auto.enable').length,2)
+  assert.equal(calls.length,0)
+})
+
+test('persistent enrollment rejects compact packets, altered routes, weakened constraints and stale previews',async t=>{
+  const {call,state,ui,projectId,client}=policyFixture(t)
+  const enable=()=>call('full_auto_policy',{operation:'enable',mode:'persistent',paths:['src/a.mjs']})
+  ui.confirm=()=>assert.fail('Unexpected form')
+  await assert.rejects(enable(),{code:'defaults_changed'})
+  const stages=['intake','plan','execute','simplify','documentation-check','openapi','documentation','quality','review','remediate','understanding']
+  const hash=digest('fixture')
+  const body={version:2,mode:'persistent',issuedAt:Date.now(),nonce:crypto.randomUUID(),projectId,client,
+    paths:['src/a.mjs'],branch:'develop',sha:'a'.repeat(40),grantDigest:hash,projectDigest:hash,instructionDigest:hash,
+    instructionRevision:null,runtimeDigest:hash,routingDigest:hash,providerPolicyDigest:hash,limitsDigest:hash,expiresAt:null,
+    routes:stages.map(stage=>({stage,provider:'codex',model:null,reasoning:'medium',serviceTier:'default',source:'automatic'})),
+    profile:'feature',risk:'yellow',intakeMode:'compact',lintBeforeReview:true,testBeforeReview:false,splitPolicy:false,
+    destination:'ready_for_manual_review',subscriptionOnly:true,
+    restrictions:['no_deletions','no_external_artifacts','no_install','no_provider_fallback','no_paid_credits','no_commit','no_push','no_publication']}
+  const packet=changes=>{const value={...body,...changes};return {...value,digest:digest(value)}}
+  for(const changes of [{version:3},{issuedAt:Date.now()-300000},{expiresAt:new Date().toISOString()},{client:'other'},
+    {mode:'temporary'},{extra:'unexpected'},{paths:['src/']}]){
+    state.preview=()=>packet(changes)
+    await assert.rejects(enable(),{code:'defaults_changed'})
+  }
+  state.preview=()=>({...packet({}),routes:body.routes.slice(1)})
+  await assert.rejects(enable(),{code:'defaults_changed'})
+  for(const changes of [{subscriptionOnly:false},{lintBeforeReview:false},{splitPolicy:true},{restrictions:body.restrictions.slice(1)},
+    {routes:body.routes.slice(1)},...['claude','gemini','openai-compatible'].map(provider=>({routes:body.routes.map(item=>({...item,provider}))})),
+    {routes:body.routes.map(item=>({...item,serviceTier:null}))},{routes:body.routes.map(item=>({...item,model:'claude-opus'}))}]){
+    state.preview=()=>packet(changes)
+    assert.equal((await enable()).status,'unsupported')
+  }
+  let now=body.issuedAt
+  t.mock.method(Date,'now',()=>now)
+  state.preview=()=>packet({})
+  ui.confirm=()=>{now+=300000;return true}
   await assert.rejects(enable(),{code:'defaults_changed'})
   assert.equal(state.writes.length,0)
 })
@@ -361,7 +459,7 @@ test('administrative defaults enforce the original expiry immediately before dis
           const result=await apply()
           assert.equal(result.status,tokens?'applied':enable?'enabled':'disabled')
           assert.equal(result.digest,shown.digest)
-          const input={projectId,...(tokens && {limits:{tokens:8000}}),digest:shown.digest,...((tokens || enable) && {confirm:true})}
+          const input={projectId,...(tokens?{limits:{tokens:8000}}:{client:ctx.client}),digest:shown.digest,...((tokens || enable) && {confirm:true})}
           assert.deepEqual(writes,[{name:writeName,input,at:deadline-1}])
           assert.deepEqual(await current(),tokens?{tokens:8000}:shown.proposed)
         }else{

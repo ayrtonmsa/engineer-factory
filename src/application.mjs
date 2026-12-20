@@ -94,10 +94,24 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
   const activityRoutePreviews = new Map()
   const routingPreviews = new Map()
   let routingRevision = 0
-  const routingState = () => digest([routingRevision, factoryProvider(store), factoryRouting(store), openaiCompatibleTarget(root), local.settings().codex])
+  const routingInputs = () => [factoryProvider(store), factoryRouting(store), openaiCompatibleTarget(root), local.settings().codex]
+  const routingState = () => digest([routingRevision,...routingInputs()])
+  const fullAutoRoutingState = () => {
+    const key = 'full-auto-routing'
+    const revision = existsSync(store.path('settings',key)) ? store.get('settings',key).revision : null
+    assert(revision === null || typeof revision === 'string' && /^[a-f0-9-]{36}$/.test(revision),
+      'Full Auto routing revision is unavailable.')
+    const inputs = routingInputs()
+    const identity = local.consentIdentity()
+    assert(inputs[3].mode !== 'local' || identity,'Selected Codex account could not be verified.')
+    return digest([revision,...inputs,identity])
+  }
   const updates = new ActivityUpdates()
   store.onRecordSaved = (collection, record, previous) => {
     if (collection === 'tasks') updates.saved(record, previous)
+    if (collection === 'settings' && ['provider','routing','openai-compatible','local-integrations'].includes(record.id)) {
+      store.put('settings',{id:'full-auto-routing',revision:id()})
+    }
     if (collection === 'settings' && ['provider', 'routing', 'openai-compatible'].includes(record.id)) {
       routingRevision++
       routingPreviews.clear()
@@ -154,7 +168,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
   }
   const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
-  const fullAuto = fullAutoService({store,workflows,command,routingState})
+  const fullAuto = fullAutoService({store,workflows,command,routingState:fullAutoRoutingState})
   // beforeSend is synchronous. Use the SDK-resolved launcher, never a PATH lookup.
   workflows.finalCodexIdentity = () => {
     const file = realpathSync(runtimes.codexCli())
@@ -1300,7 +1314,9 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         temporary.revision === revision && temporary.until > Date.now() : preview.trusted.includes(projectId)),
       'Mobile authorization changed. Review a fresh form.')
     assert((!input.assistantClient || input.assistantClient === client) &&
-      (!input.projectId || input.projectId === projectId), 'Mobile connection or project changed.')
+      (!input.projectId || input.projectId === projectId) &&
+      (!name.startsWith('full-auto.') || (name === 'full-auto.start' ? input.assistantClient : input.client) === client),
+      'Mobile connection or project changed.')
     const taskId = name === 'proposal.decide' ? store.get('proposals',input.id).taskId :
       name === 'task.create' || name === 'source.import' || name === 'git.prepare-imported-pr' ? null :
       input.operatorTaskId || input.taskId || input.id

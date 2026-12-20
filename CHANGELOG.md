@@ -1,5 +1,11 @@
 # Engineer Factory changelog
 
+## 0.4.1 · Local candidate
+
+- Allow independent temporary or persistent Full Auto policies per client and project.
+- Manage mixed subscription routes from the dashboard and trusted MCP forms.
+- Revalidate stored approvals on use and discard stale client selections.
+
 ## 0.4.0 · Local candidate
 
 - Add an MCP guide, visual demonstrations and an activity board.

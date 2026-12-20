@@ -60,6 +60,25 @@ Call factory_select with empty input to open the local share picker. After I con
 
 On a **project-scoped** connection, list activities with empty input and use only an `id` returned by that server for progress and reports. If the interactive feature request is listed, it opens a local form. The administrative draft example below uses the administrative schema.
 
+## Manage Full Auto from a phone
+
+Use the same administrative connection that already has access to the shared project. On the desktop, grant the connection trusted mobile access for that project. On the phone, use a client that displays MCP forms directly to you. Check `factory_capabilities` for `factory_full_auto_policy` and call `factory_mobile` with `{"projectId":"PROJECT_ID","operation":"status"}` to check mobile access. The mobile grant and Full Auto policy are separate decisions.
+
+Use these inputs with `factory_full_auto_policy` for the fictional Paper Lantern project. Replace `PROJECT_ID` with the shared project ID.
+
+| Action | Input |
+| --- | --- |
+| Check this connection's policy | `{"projectId":"PROJECT_ID","operation":"status"}` |
+| Request a temporary policy | `{"projectId":"PROJECT_ID","operation":"enable","paths":["src/"]}` |
+| Request a policy without expiration | `{"projectId":"PROJECT_ID","operation":"enable","mode":"persistent","paths":["src/"]}` |
+| Revoke this connection's active or stale versioned policy | `{"projectId":"PROJECT_ID","operation":"disable"}` |
+
+Use the exact file paths or directory prefixes you intend to authorize. If `status` returns `enabled` for a versioned policy, revoke it before enabling a replacement. If it returns `stale` with a policy, the saved authorization is currently blocked. Use `disable` and confirm the displayed policy to prevent it from becoming usable again if the approved conditions return. To replace it, use `enable` with the intended paths and duration and confirm the fresh preview. If the policy status changes while the form is open, check `status` again before requesting a new decision. In the trusted form, check the project and connection, paths, base branch and SHA, all stage recipients, duration, restrictions and digest. Confirm only from the final page. The activation preview lasts five minutes and the form has a single-use deadline even for a policy without expiration. The connection supplies the client identity. The form supplies the approval and binds it to the packet. Leave `client`, `digest` and `confirm` out of the tool input.
+
+A temporary policy ends at service restart or 24 hours from its preview, whichever comes first. A valid persistent policy remains available to the same authorized pair after service restart and MCP reconnection. The service rechecks current access and the approved execution conditions on use. Reconnection grants no policy to another client and restores no pending decision or interrupted activity. Manage each shared project separately. If a decision expires or its result is uncertain, check `status` from the same connection before requesting a fresh decision. Avoid automatic retries.
+
+Policy administration starts no activity. To run a goal under an active policy, use `factory_full_auto` with just `projectId` and `goal`. Eligible stage routes use subscriptions, including Codex Fast or default, Gemini and Claude. Full Auto stops at human review and grants no installation, provider fallback, paid credits or Git delivery. See [Full Auto delegation](GUIDED_OPERATIONS.md#full-auto-delegation) for receipts and recovery.
+
 ## Request implementation as a draft
 
 ```text
