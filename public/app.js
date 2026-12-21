@@ -3076,9 +3076,10 @@ function renderReviewPrevention(body,task) {
   panel.dataset.reviewPrevention=''
   const reportArea=el('div'), confirmation=el('div')
   const generation=modalGeneration, project=selected, language=locale, projectId=task.projectId
-  let version=0
-  const current=ticket=>ticket===version && generation===modalGeneration && project===selected &&
+  let version=0, historyVersion=0
+  const contextCurrent=()=>generation===modalGeneration && project===selected &&
     language===locale && currentTask===task.id && dialog.open && panel.isConnected
+  const current=ticket=>ticket===version && contextCurrent()
   const list=el('select'), picker=el('div'), paging=el('div')
   picker.hidden=true
   list.setAttribute('aria-label',copy('Atividade de origem','Source activity'))
@@ -3100,13 +3101,13 @@ function renderReviewPrevention(body,task) {
     future_debt:copy('Débito futuro','Future debt'),before_merge:copy('Antes do merge','Before merge'),
     optional:copy('Opcional','Optional'),conflicting:copy('Decisões divergentes','Conflicting decisions'),untriaged:copy('Sem triagem','Untriaged'),
   }
-  async function requestCurrent(reading,command,input) {
-    if(!current(reading))return null
+  async function requestCurrent(isCurrent,command,input) {
+    if(!isCurrent())return null
     try {
       const result=await api(command,input)
-      return current(reading) ? result : null
+      return isCurrent() ? result : null
     } catch(error) {
-      if(current(reading))throw error
+      if(isCurrent())throw error
       return null
     }
   }
@@ -3114,7 +3115,7 @@ function renderReviewPrevention(body,task) {
     const reading=++version, id=list.value
     reportArea.replaceChildren()
     confirmation.replaceChildren()
-    const result=await requestCurrent(reading,'task.prevention-report',{projectId,id,...(offset && {offset,digest})})
+    const result=await requestCurrent(()=>current(reading),'task.prevention-report',{projectId,id,...(offset && {offset,digest})})
     if(!result)return
     const report=result.report
     if(!report){
@@ -3175,14 +3176,22 @@ function renderReviewPrevention(body,task) {
         const destinationPaths=Object.fromEntries(checked.flatMap(({kind})=>destinations[kind].value.trim()
           ? [[kind,destinations[kind].value.trim()]] : []))
         const reading=++version, input={projectId,id,recommendationIds,...(Object.keys(destinationPaths).length && {destinationPaths})}
+        const isCurrent=()=>current(reading)
         confirmation.replaceChildren()
-        const preview=await requestCurrent(reading,'task.prevention-followup-preview',input)
+        const preview=await requestCurrent(isCurrent,'task.prevention-followup-preview',input)
         if(!preview)return
         if(preview.reportDigest!==report.digest)invalid(copy('O relatório mudou. Consulte a atividade novamente.','The report changed. Read the activity again.'))
         confirmation.dataset.preventionConfirmation=''
         append(confirmation,el('h4',copy('Confirmar destino do rascunho','Confirm draft destination')),
           el('p',preview.id+' · '+preview.reportDigest,'path'),el('p',preview.base.revision,'path'),
           el('p',preview.paths.join(', '),'path'),el('p',preview.digest,'path'))
+        const {tokens,maxAttempts,maxRemediationRounds,maxCallsPerProvider}=preview.limits
+        append(confirmation,
+          el('h4',copy('Limites da atividade','Activity limits')),
+          el('p',copy('Tokens','Tokens')+' · '+tokenLimitLabel(tokens)),
+          el('p',copy('Máximo de etapas','Maximum stage attempts')+' · '+maxAttempts),
+          el('p',copy('Rodadas de ajustes','Remediation rounds')+' · '+maxRemediationRounds),
+          el('p',copy('Chamadas por provedor','Calls per provider')+' · '+maxCallsPerProvider))
         if(preview.base.instructionRef)confirmation.append(el('p',preview.base.instructionRef,'path'))
         if(preview.base.conflicts.length)confirmation.append(el('p',copy(
           'A revisão escolhida difere da base padrão do projeto. Justifique a exceção.',
@@ -3190,9 +3199,9 @@ function renderReviewPrevention(body,task) {
         const note=field(confirmation,copy('Motivo da decisão','Decision reason'),'preventionNote','','textarea')
         note.maxLength=4000
         append(confirmation,button(copy('Criar rascunho vinculado','Create linked draft'),async()=>{
-          if(!current(reading))return
+          if(!isCurrent())return
           if(!note.value.trim())invalid(copy('Registre o motivo da decisão.','Record the decision reason.'),note)
-          const draft=await requestCurrent(reading,'task.prevention-followup-prepare',{...input,digest:preview.digest,note:note.value,confirm:true})
+          const draft=await requestCurrent(isCurrent,'task.prevention-followup-prepare',{...input,digest:preview.digest,note:note.value,confirm:true})
           if(draft)await inspect(draft.id)
         }),button(copy('Cancelar','Cancel'),invalidate,'quiet'))
       },'quiet'))
@@ -3201,8 +3210,8 @@ function renderReviewPrevention(body,task) {
     if(report.nextOffset!=null)reportArea.append(button(copy('Mais ocorrências','More occurrences'),()=>readReport(report.nextOffset,report.digest),'quiet'))
   }
   list.onchange=()=>guard(()=>readReport())
-  const loadHistory=async(offset=0)=>{
-    const result=await requestCurrent(version,'task.prevention-list',{projectId,...(offset && {offset})})
+  const loadHistory=async(offset=0,reading=++historyVersion)=>{
+    const result=await requestCurrent(()=>reading===historyVersion && contextCurrent(),'task.prevention-list',{projectId,...(offset && {offset})})
     if(!result)return
     for(const row of result.activities)addOption(row.id)
     paging.replaceChildren()
@@ -3214,8 +3223,9 @@ function renderReviewPrevention(body,task) {
   if(task.preventionFollowup)panel.append(button(copy('Abrir atividade de origem','Open source activity'),()=>inspect(task.preventionFollowup.sourceId),'quiet'))
   panel.append(button(copy('Consultar histórico de prevenção','Browse prevention history'),async()=>{
     picker.hidden=false
+    const reading=++historyVersion
     await readReport()
-    if(current(version))await loadHistory()
+    await loadHistory(0,reading)
   },'quiet'),picker)
   body.append(panel)
 }

@@ -1749,10 +1749,15 @@ export function application({ root, origin, model, providerDialog, confirmDialog
             return {...dashboardTask(task), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task), usage:{warningMilestone,...(lastProvider && {lastProvider})}}
           }, () => dashboardBaselines.get(row.cwd)?.expires)
           return {...view, timing:activityTiming(view, journal.timing)}
-        }) : store.list('tasks').map(task => ({
-          ...task, ...(history.unavailable(task) && {checkoutUnavailable:true}), handoff:handoffFor(task,history.unavailable(task)), progress:progressFor(task),
-          timing:activityTiming(task,store.timingEvents(task.id)), usage:taskUsage(task,store.stageUsageEvents(task.id))
-        }))
+        }) : store.list('tasks').map(task => {
+          const unavailable = history.unavailable(task)
+          const handoff = handoffFor(task,unavailable)
+          return {
+            ...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task),
+            ...(Object.hasOwn(task,'prevention') && {prevention:currentPreventionSummary(task,handoff?.baseline)}),
+            timing:activityTiming(task,store.timingEvents(task.id)), usage:taskUsage(task,store.stageUsageEvents(task.id))
+          }
+        })
         return {...(compact && {activityRevision:updates.revision,storage:await dashboardStorage()}),projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
         factoryRouting: activeRouting,
         openaiCompatible: readSavedOpenAiCompatible(root),

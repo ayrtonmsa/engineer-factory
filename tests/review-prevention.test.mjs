@@ -264,6 +264,56 @@ test('historical branch guidance binds exact destination, stale confirmations, s
   await assert.rejects(confirm(packet.digest),/source workspace changed/)
 })
 
+test('prevention drafts bind effective feature limits and reject obsolete confirmations before allocation',async t=>{
+  const sut=makeSut(t,repeated())
+  const project=prepareRepo(sut)
+  const {app}=sut
+  const task=await completeRepeated(sut,project)
+  const input={projectId:project.id,id:task.id}
+  const {report}=await app.command('task.prevention-report',input)
+  const recommendation=report.causes.flatMap(cause=>cause.recommendations).find(item=>item.kind==='documentation' && item.selectable)
+  const selection={...input,recommendationIds:[recommendation.id]}
+  const preview=()=>app.command('task.prevention-followup-preview',selection)
+  const confirm=digest=>app.command('task.prevention-followup-prepare',{...selection,digest,confirm:true,note:'Confirm feature limits'})
+  const saveDefaults=async defaults=>{
+    const {digest}=await app.command('settings.activity-preview',defaults)
+    await app.command('settings.activity-apply',{...defaults,digest,confirm:true})
+  }
+
+  await saveDefaults({profile:'feature',limits:{tokens:2000000,maxAttempts:21,maxRemediationRounds:1}})
+  await saveDefaults({projectId:project.id,limits:{tokens:3000000,maxCallsPerProvider:5}})
+  await saveDefaults({projectId:project.id,profile:'feature',limits:{tokens:'unlimited',maxRemediationRounds:2}})
+  const first=await preview()
+  const expected={tokens:'unlimited',tokenBasis:'uncached_output',tokenPolicy:'pause_before_call',autoRepair:false,
+    maxAttempts:21,maxCallsPerProvider:5,maxRemediationRounds:2}
+  assert.deepEqual(first.limits,expected)
+
+  await saveDefaults({profile:'feature',limits:{tokens:4000000,maxAttempts:21,maxRemediationRounds:1}})
+  assert.equal((await preview()).digest,first.digest)
+  await saveDefaults({projectId:project.id,limits:{tokens:3000000,maxCallsPerProvider:6}})
+  const current=await preview()
+  assert.notEqual(current.digest,first.digest)
+  assert.deepEqual(current.limits,{...expected,maxCallsPerProvider:6})
+
+  const recordIds=collection=>app.store.list(collection).map(row=>row.id).sort()
+  const before={tasks:recordIds('tasks'),workspaces:recordIds('workspaces')}
+  const calls=sut.calls.length
+  await assert.rejects(confirm(first.digest),/current prevention preview/)
+  assert.deepEqual(recordIds('tasks'),before.tasks)
+  assert.deepEqual(recordIds('workspaces'),before.workspaces)
+
+  const created=await confirm(current.digest)
+  const draft=app.store.get('tasks',created.id)
+  assert.equal(draft.status,'draft')
+  assert.equal(draft.attempts,0)
+  assert.notEqual(draft.workspaceId,task.workspaceId)
+  assert.deepEqual(draft.limits,{...current.limits,minutes:45})
+  assert.deepEqual(await confirm(current.digest),created)
+  assert.deepEqual(recordIds('tasks'),[...before.tasks,draft.id].sort())
+  assert.deepEqual(recordIds('workspaces'),[...before.workspaces,draft.workspaceId].sort())
+  assert.equal(sut.calls.length,calls)
+})
+
 test('a rejected proposal leaves prevention ineligible',async t=>{
   const sut=makeSut(t,[output(),change('rejected')])
   const project=prepareRepo(sut)
@@ -333,12 +383,15 @@ test('post-handoff remediation hides the old summary and records the new reviewe
   const input={projectId:project.id,id:task.id}
   await decision(sut,task)
   const first=await wait(app,task.id,'ready_for_manual_review')
+  const overviewTask=async()=>(await app.command('overview',{})).tasks.find(row=>row.id===task.id)
   assert.equal(first.prevention.baseline,first.finalDigest)
   assert.equal(first.prevention.recurrenceCount,0)
+  assert.deepEqual((await overviewTask()).prevention,first.prevention)
   await app.command('validation.failure',{taskId:task.id,digest:first.finalDigest,reference:'fixture-ci-1',
     failures:[{title:'Fixture check failed',recommendation:'Correct the fixture boundary',paths:['file.txt']}]})
   const held=await wait(app,task.id,'awaiting_findings_decision')
   assert.equal(held.stage,'done')
+  assert.equal((await overviewTask()).prevention,null)
   for(const command of ['task.report','task.inspect']){
     const view=await app.command(command,{id:task.id})
     assert.equal((command==='task.inspect' ? view.task : view).prevention,null)
@@ -356,6 +409,7 @@ test('post-handoff remediation hides the old summary and records the new reviewe
   assert.equal(report.digest,final.prevention.digest)
   assert.equal(report.recurrenceCount,1)
   assert.deepEqual(report.causes[0].occurrences.map(item=>item.baseline),[first.finalDigest,final.finalDigest])
+  assert.deepEqual((await overviewTask()).prevention,final.prevention)
   assert.deepEqual((await app.command('task.report',{id:task.id})).prevention,final.prevention)
   assert.deepEqual((await app.command('task.inspect',{id:task.id})).task.prevention,final.prevention)
   assert.deepEqual((await app.command('task.prevention-list',input)).activities,[{id:task.id,...final.prevention}])
@@ -369,6 +423,7 @@ test('post-handoff remediation hides the old summary and records the new reviewe
   delete historical.prevention
   for(const record of historical.results) delete record.prevention
   app.store.put('tasks',historical)
+  assert.equal(Object.hasOwn(await overviewTask(),'prevention'),false)
   const legacy=(await app.command('task.prevention-report',input)).report
   assert.equal(legacy.history,'verified_historical_transitions')
   assert.equal(legacy.baseline,final.finalDigest)

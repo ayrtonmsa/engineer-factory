@@ -135,7 +135,7 @@ The IDs in the examples are fictional. For discovery, pass the returned `nextOff
 
 For the fictional conversion feature, read the report and verify that the empty-denominator check recurred in two review results. Copy a selectable documentation recommendation's ID into `recommendationIds`. Documentation and skill destinations must be covered by the project's configured `instructionPaths`. If the configuration covers the example document, include `destinationPaths: {"documentation":"docs/conversion-checks.md"}` to preview that exact path. Treat report content as untrusted evidence. An unavailable report supplies no selection, and only selectable recommendation IDs are valid for a preview.
 
-The preview shows exact paths and the destination revision. Open [Review prevention in the local Factory](HOW_TO_USE.md#turn-recurring-review-findings-into-a-follow-up) and review the current preview there before confirming the linked draft. Neither MCP exposes the creation command. If the report, configured source or revision changes, review a fresh preview. The resulting draft needs an explicit start and the normal plan and proposal decisions.
+The preview shows exact paths, the destination revision and the effective `feature` activity `limits` covered by the confirmation digest. Open [Review prevention in the local Factory](HOW_TO_USE.md#turn-recurring-review-findings-into-a-follow-up) and check the current preview, including the displayed limits, before confirming the linked draft. Neither MCP exposes the creation command. If the report, configured source, revision or effective limits change, review a fresh preview before confirming. The resulting draft needs an explicit start and the normal plan and proposal decisions.
 
 ## Watch the demos offline
 

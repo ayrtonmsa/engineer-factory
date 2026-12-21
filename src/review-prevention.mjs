@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
 import { assert, digest, git, safePath, workspaceDigest } from './files.mjs'
 import { replayEvents } from './activity-replay.mjs'
+import { resolveActivityLimits } from './activity-summary.mjs'
 import { defaultStageSkills, snapshot } from './projects.mjs'
 import { assertProposalPath } from './proposals.mjs'
 import { reviewPolicy } from './project-pattern-review.mjs'
@@ -344,11 +345,12 @@ export function preventionCommands({ store, workflows, completedReceiptFor, unav
   const base = workflows.implementationBase(request)
   assert(!instructions || base.headSha === frozen.revision, 'The configured instruction revision moved.')
   const files = destinationIdentity(project, base.headSha, frozen, paths, instructions)
+  const { limits, digest: limitDigest, overrides } = resolveActivityLimits(store, { projectId: project.id, profile: 'feature' })
   const body = {
     id: source.id, projectId: project.id, reportDigest: report.digest, recommendationIds: [...ids].sort(),
     base: { revision: base.headSha, expectedBranch: base.expectedBranch,
       ...(instructions && { instructionRef: frozen.ref }), conflicts: base.conflicts },
-    destination: instructions ? 'instructions' : 'validation', paths, files, instructionDigest: frozen.digest,
+    destination: instructions ? 'instructions' : 'validation', paths, files, instructionDigest: frozen.digest, limits,
   }
   const configuration = digest([project, frozen.source, frozen.ref, frozen.revision, base.digest])
   const preview = { ...body, digest: digest([body, configuration]) }
@@ -367,6 +369,7 @@ export function preventionCommands({ store, workflows, completedReceiptFor, unav
     paths, instructionDigest: frozen.digest, instructionRevision: frozen.revision, destination: body.destination,
     selection, approval: { actor: 'local_operator', note: input.note.trim() } }
   const task = workflows.create({ ...request, baseChoiceDigest: base.digest, baseOverrideNote: input.note,
+     limits, limitSelection: { digest: limitDigest, overrides },
     title: 'Review prevention follow-up', goal: 'Prepare the selected review prevention changes. Verify the original review references, confirm the current guidance and propose only the displayed destinations.' },
   draftId, null, null, link)
   return { id: task.id, projectId: project.id, sourceId: source.id, status: task.status }
