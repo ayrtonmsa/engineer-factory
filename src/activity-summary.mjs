@@ -75,9 +75,9 @@ export function resolveActivityLimits(store,input) {
     Object.keys(input).every(key=>['projectId','profile','overrides','tokenOnly'].includes(key)),'Invalid activity limit request.')
   const {projectId,profile,overrides={},tokenOnly} = input
   assert(tokenOnly===undefined || tokenOnly===true,'Invalid activity limit request.')
-  const supported=creationProfiles.includes(profile) || (tokenOnly && (profile==='custom' || profiles.some(item=>item.id===profile)))
+  const supported=profile==='custom' || profiles.some(item=>item.id===profile)
   assert(projectId && supported,'Select a project and supported profile.')
-  checkScope(store,projectId,tokenOnly?undefined:profile)
+  checkScope(store,projectId)
   validateOverrides(overrides,profile)
   if (tokenOnly) assert(Object.keys(overrides).every(key=>key==='tokens'),'Select only the token limit.')
   const saved = limitDefaults(store)
@@ -93,7 +93,15 @@ export function resolveActivityLimits(store,input) {
     }
   }
   for (const [key,value] of Object.entries(overrides)) { selected[key]=value; origins[key]='activity' }
-  const limits = {...activityLimits(profile,selected.maxCallsPerProvider,selected.maxRemediationRounds),tokens:1000000,...selected}
+  const defaults=creationProfiles.includes(profile)?activityLimits(profile,selected.maxCallsPerProvider,selected.maxRemediationRounds):
+    {maxAttempts:12,maxRemediationRounds:profile==='hotfix'?1:2,minutes:45,
+      tokenBasis:unlimitedTokens(selected.tokens)?'uncached_output':'total'}
+  const limits = {...defaults,tokens:1000000,...selected}
+  if(profile==='hotfix' && limits.maxRemediationRounds>1){
+    limits.maxRemediationRounds=1
+    origins.maxRemediationRounds='hotfix'
+  }
+  if(limits.maxCallsPerProvider)limits.tokenPolicy='pause_before_call'
   for (const key of Object.keys(bounds)) origins[key] ??= 'legacy'
   const packet = tokenOnly
     ? {projectId,profile,tokenOnly:true,overrides,limits:{tokens:limits.tokens},origins:{tokens:origins.tokens},revision:saved.revision}

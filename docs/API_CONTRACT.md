@@ -26,7 +26,7 @@ Private credentials and authentication tokens are not returned by overview or ta
 
 ## Administrative decisions in 0.4.4
 
-See the administrative decisions section in the MCP guide for scoped drafts, forecasts, mobile confirmations, reserved guide paths and the digest-bound `task.agent-review` opinion. Supply id, projectId, client, baseline, operatorDigest, handoffDigest, reason and verdict. Both hold and recommend require personal confirmation. Only recommend requires passing assessments and checks with current passed operator evidence (source=operator) on this baseline. Changed evidence requires a fresh opinion. Human review remains separate.
+For `task.agent-review-preview` supply id, projectId, client, baseline, operatorDigest, handoffDigest, reason and verdict. After personal approval send the same fields with the one-use confirmation and confirm=true to `task.agent-review`. Both hold and recommend preserve human review. Only recommend requires passing assessments and checks with passed operator evidence (source=operator) on this baseline. Changed evidence requires a fresh opinion.
 
 ## Activity goal search
 

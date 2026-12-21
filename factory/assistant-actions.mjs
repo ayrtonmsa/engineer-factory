@@ -599,9 +599,10 @@ tool('agent_review','Record a one-time agent opinion on an exact handoff with pe
     const {task,operatorDigest,reviewStatus,mergeValidation}=await command('task.inspect',{id:a.id})
     requireAction(task.id===a.id && task.projectId===a.projectId && task.status==='ready_for_manual_review' && client,'scope_required')
     const request={...a,operatorDigest,baseline:task.baseline,client,handoffDigest:digest({reviewStatus,mergeValidation})}
+    const {confirmation}=await command('task.agent-review-preview',request)
     await approve('Autorizar este parecer do agente sem concluir a revisão humana','Authorize this agent opinion without completing human review',
       {...request,reviewStatus,mergeValidation})
-    return command('task.agent-review',request)
+    return command('task.agent-review',{...request,confirmation,confirm:true})
   })
 tool('forecast','Preview possible operator decisions before creating work or inspect current decision reasons.',project,
   {id,profile:one(...profiles.map(p=>p.id))},async({row},{id,profile})=>{
@@ -725,9 +726,9 @@ async function profileDraft({command,approve,client},a,spec){
     Object.keys(a).every(k=>['kind','projectId','goal','revision','workspaceBranch','sourceImportId','parentTaskId','findingIds','tokens','draftOnly','baseOverrideNote','customActivityId'].includes(k)) &&
     a.draftOnly!==false && (!a.customActivityId || profile==='workspace'))
   const overrides=a.tokens===undefined?{}:{tokens:a.tokens}
-  const {limits,origins,digest:bound}=await command('task.limits-preview',{projectId,profile:a.customActivityId?'custom':profile,tokenOnly:true,overrides})
+  const {limits,origins,digest:bound}=await command('task.limits-preview',{projectId,profile:a.customActivityId?'custom':profile,overrides})
   requireAction(typeof client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(client),'scope_required')
-  const input={projectId,goal,profile,...(spec.target!=='instructions' && !a.customActivityId && {draftConnection:digest([client,projectId])}),limits,limitSelection:{digest:bound,tokenOnly:true,overrides},
+  const input={projectId,goal,profile,...(spec.target!=='instructions' && !a.customActivityId && {draftConnection:digest([client,projectId])}),limits,limitSelection:{digest:bound,overrides},
     ...(a.sourceImportId && {sourceImportId:a.sourceImportId}),...(a.customActivityId && {customActivityId:a.customActivityId})}
   let parent
   if(a.parentTaskId){
@@ -946,7 +947,8 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
       (operation==='proposal.decide' && (params[1]?.decision==='approve' || args.manageHere===true)))
     if(decision){
       if(client && operation==='proposal.decide' && !continuing){
-        requireAction(decisionView?.task?.subscriptionGrantDigest===digest([client,projectId]),'scope_required')
+        const origin=decisionView?.task?.subscriptionGrantDigest
+        requireAction(decisionView?.task && (!origin || origin===digest([client,projectId])),'scope_required')
       }
       // Ordinary answers need factory_answer's recovery preview. Split startup
       // cannot bind each child to this activity's execution consent.

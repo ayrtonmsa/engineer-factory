@@ -652,8 +652,8 @@ test('compatible internal feature corrections retain scope only for a signed low
   assert(!compatibleReviewedPlan(task,previous))
 })
 
-for(const action of ['approve','reject','defer'])test('mobile release uses persistent project trust for '+action+' without transferring ownership',async t=>{
-  const {app,task,proposals}=await batchSut(t,true)
+for(const shared of [true,false])for(const action of (shared?['approve','reject','defer']:['reject','defer']))test('mobile release proposal '+action+' shared '+shared,async t=>{
+  const {app,task,proposals}=await batchSut(t,shared)
   const {createClient}=await import('../factory/client-setup.mjs')
   const client=createClient(app.store.root,'manual')
   const {projectId,id}=task
@@ -673,6 +673,11 @@ for(const action of ['approve','reject','defer'])test('mobile release uses persi
   const ui={mobile:forms,tr:(_,en)=>en,confirm:(label,packet)=>forms.confirm(label,packet,new AbortController().signal,(_,en)=>en,'factory_decision')}
   const command=(name,input)=>app.command(name,name==='proposal.decide'?{...input,mobileDecision:authorization}:input)
   const run=manageHere=>dispatch({client,scope:()=>[projectId],command,ui},'factory_decision',{projectId,id,manageHere,operation:'all'})
+  if(!shared){
+    assert.equal((await run(false)).acted,true)
+    assert(proposals.every(p=>app.store.get('proposals',p.id).status==={reject:'rejected',defer:'deferred'}[action]))
+    return
+  }
   await assert.rejects(run(false))
   const original=forms.status
   forms.status=key=>({...original(key),persistent:false})

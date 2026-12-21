@@ -15,7 +15,14 @@ export function approvalForecast(task){
     add(status==='revision_required' && stage==='documentation-check'?'documentation_scope':status,'pending')
   if(target==='workspace' && !['completed','ready_for_manual_review'].includes(status)){
     if(!plan?.approval && status!=='awaiting_plan_approval')add(fullAuto?'outside_policy':'plan_digest')
-    if(!delegateProposals && !fullAuto && (plan?.approval || task.requestedConduct!=='automatic'))add('proposal_changes')
+    const approved=plan?.approval || task.planRevisions?.some(r=>r.plan?.approval)
+    const automatic=approved?task.autoConduct && delegateProposals:task.requestedConduct==='automatic'
+    const protectedFeedback=task.feedbackProtocol || plan?.feedback
+    const delegated=protectedFeedback
+      ? automatic && plan?.feedback?.allowDelegation && plan.feedback.assessments?.every(a=>a.impact==='preserve') &&
+        (!plan.approval || plan.approval.conduct==='automatic') && !task.automaticHold && !task.questions?.length
+      : approved?delegateProposals:task.requestedConduct==='automatic'
+    if(!delegated && !fullAuto)add('proposal_changes')
     if(stage!=='documentation-check' || status!=='revision_required')add('documentation_scope')
     add('human_review','handoff')
   }

@@ -31,7 +31,7 @@ const server=new Server({name:'engineer-factory',version:manifest.version},{
 const mobile=mobileDecisions(server)
 const activityTools=new Set([...defaultsTools,'factory_agent_review','factory_create','factory_review_batch','factory_decision','factory_answer','factory_resume',
   'factory_change_model','factory_revise_plan','factory_budget','factory_evidence','factory_delegation','factory_verify','factory_acknowledge'])
-const mobileWrites=new Set(['task.agent-review','task.scope-preview','task.scope-amend','settings.activity-apply','full-auto.enable','full-auto.disable','task.create','source.import','git.prepare-imported-pr','task.start','task.stop','task.approve-plan',
+const mobileWrites=new Set(['task.agent-review-preview','task.agent-review','task.scope-preview','task.scope-amend','settings.activity-apply','full-auto.enable','full-auto.disable','task.create','source.import','git.prepare-imported-pr','task.start','task.stop','task.approve-plan',
   'proposal.decide','findings.select','task.answer','task.resume-output','task.revise-plan','task.budget','task.evidence',
   'task.delegation','task.change-model','task.plan-retry-prepare','task.intake-resolve','task.intake-plan-prepare',
   'task.install-approve','verification.run','factory.acknowledge'])

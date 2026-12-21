@@ -1708,20 +1708,40 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest('stale')}))
   await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest(task),
     reason:'ghp_'+'x'.repeat(20)}),/authorized agent opinion/)
+  const {reviewStatus,mergeValidation,operatorDigest}=await command('task.inspect',{id})
+  const opinion={...input,client,baseline:task.baseline,operatorDigest,handoffDigest:digest({reviewStatus,mergeValidation})}
+  await assert.rejects(command('task.agent-review',{...opinion,confirm:true}),/fresh agent/)
+  const {confirmation}=await command('task.agent-review-preview',opinion)
+  await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true,reason:'Changed'}),/fresh agent/)
+  await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true}),/fresh agent/)
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>false}},'factory_agent_review',input))
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',{...input,verdict:'recommend'}))
   assert.equal((await vote()).status,'ready_for_manual_review')
   assert.equal(read(id).agentReview.actor,'agent')
+  writeFileSync(join(task.cwd,'file.txt'),'Drift')
+  assert.equal((await command('task.inspect',{id})).agentReviewCurrent,false)
+  writeFileSync(join(task.cwd,'file.txt'),'after')
   await assert.rejects(vote())
 })
 
 test('mobile release previews approvals and creates isolated profile drafts without calling a provider',async t=>{
-  const {ctx,projectId,calls,read,repository}=await fixture(t)
+  const {ctx,projectId,calls,read,repository,command}=await fixture(t)
+  const configure=async maxAttempts=>{
+    const settings={projectId,limits:{maxAttempts,maxCallsPerProvider:5,maxRemediationRounds:3}}
+    const {digest}=await command('settings.activity-preview',settings)
+    await command('settings.activity-apply',{...settings,digest,confirm:true})
+  }
+  await configure(19)
   const create=args=>dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_create',{projectId,goal:'Inspect the fixture',...args})
   const {forecast}=await dispatch(ctx,'factory_forecast',{projectId,profile:'hotfix'})
   assert.ok(forecast.some(item=>item.reason==='plan_digest'))
   const a=await create({kind:'question'})
   assert.equal(read(a.id).status,'draft')
+  assert.equal(read(a.id).limits.maxAttempts,19)
+  assert.equal(read(a.id).limits.maxCallsPerProvider,5)
+  assert.equal(read(a.id).limits.maxRemediationRounds,3)
+  await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:async()=>{await configure(18);return true}}},
+    'factory_create',{projectId,goal:'Changed limits fixture',kind:'question'}),/limits changed/)
   const preview=await dispatch(ctx,'factory_diagnose',{id:a.id,projectId})
   assert(!preview.blockers.includes('unsupported_profile'))
   assert(!preview.eligible.includes('factory_change_model'))
@@ -1889,8 +1909,15 @@ test('mobile release forecasts provider consent and effective delegation by acti
     assert.deepEqual(await forecast({status:'completed',target}),[])
     for(const state of ['archived','closed'])assert.deepEqual(await forecast({status:'interrupted',target,organization:{state}}),[])
   }
+  for(const [conduct,impact] of [['automatic','preserve'],['assisted','preserve'],['automatic','change']]){
+    const gates=await forecast({status:'queued',feedbackProtocol:1,autoConduct:conduct==='automatic',delegateProposals:true,
+      plan:{approval:{conduct},feedback:{allowDelegation:true,assessments:[{impact}]}}})
+    assert.equal(gates.includes('proposal_changes'),conduct!=='automatic' || impact==='change')
+  }
   for(const delegateProposals of [true,false]){
     const gates=await forecast({status:'queued',requestedConduct:'automatic',delegateProposals,plan:{approval:{}}})
     assert.equal(gates.includes('proposal_changes'),!delegateProposals)
+    const revised=await forecast({status:'interrupted',requestedConduct:'automatic',delegateProposals,planRevisions:[{plan:{approval:{}}}]})
+    assert.equal(revised.includes('proposal_changes'),!delegateProposals)
   }
 })
