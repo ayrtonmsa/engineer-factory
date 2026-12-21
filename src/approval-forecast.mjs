@@ -20,3 +20,15 @@ export function approvalForecast(task){
   add('external_client_or_os','external')
   return gates
 }
+
+export function currentReviewFindings(task){
+  const records=Array.isArray(task.results)?task.results:[]
+  return ['quality','review'].flatMap(stage=>{
+    const last=records.findLast(row=>row?.stage===stage && row.baseline===task.baseline)
+    return Array.isArray(last?.result?.findings)?last.result.findings.filter(item=>item?.id && item.title):[]
+  })
+}
+
+export function initialReviewFix(task){
+  return task.profile==='review-fix' && task.stage==='review' && task.stageIndex===0 && !task.plan
+}

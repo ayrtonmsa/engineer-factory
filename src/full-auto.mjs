@@ -94,6 +94,12 @@ export function verifyFullAutoPlan(task, policy) {
     return permitted(path,policy.paths)
   }), 'Full Auto plan exceeds the authorized paths.')
   const reserved=body.reservedGuides || []
+  const requested=task.fullAuto?.guidePaths || []
+  if(requested.length)assert(requested.every(path=>policy.paths.includes(path) &&
+    body.guideOffer?.files.some(file=>file.path===path) && body.paths.includes(path) &&
+    !body.documentation.openApi.paths.includes(path) &&
+    (reserved.includes(path) || body.documentation.other.paths.includes(path))),
+    'A requested guide is unavailable or assigned to implementation.')
   if (reserved.length) assert(reserved.every(path=>policy.paths.includes(path) &&
     task.fullAuto.guidePaths?.includes(path) && body.guideOffer?.files.some(file=>file.path===path) &&
     body.paths.includes(path) && !body.documentation.other.paths.includes(path)), 'Full Auto guide authorization changed.')
@@ -102,6 +108,7 @@ export function verifyFullAutoPlan(task, policy) {
     assert(task.status === 'awaiting_plan_approval' && task.stage === 'plan' &&
       result?.stage === 'plan' && result.baseline === task.baseline && body.baseline === task.baseline &&
       !result.result.uncertainties?.length && !result.result.findings?.some(item => item.severity === 'required') &&
+      !reserved.some(path=>result.result.paths.includes(path)) &&
       digest([...new Set([...result.result.paths,...reserved])]) === digest(body.paths) &&
       digest(result.result.planDetails) === digest(body.details), 'Full Auto plan evidence changed.')
   } else {

@@ -1,5 +1,6 @@
 import {dailyBudget,exhausted,reserveStage} from './daily-stage-budget.mjs'
 import { assertPreventionPlan, preventionReport, preventionSummary, recordPreventionStage } from './review-prevention.mjs'
+import {initialReviewFix} from './approval-forecast.mjs'
 import { fullAutoReceipt, verifyFullAutoProposal } from './full-auto.mjs'
 import { createRequire } from 'node:module'
 import {templateRevision} from '../factory/templates.mjs'
@@ -447,7 +448,7 @@ export class Workflows {
     const task = {
       ...(spec.target === 'workspace' && {preventionProtocol:1}),
       ...(preventionFollowup && {preventionFollowup}),
-      ...(input.reviewSelection && {reviewSelection:input.reviewSelection}),
+      ...(input.reviewSelection && {reviewSelection:input.reviewSelection,selectedFindings:input.reviewSelection.selected}),
       ...(input.draftConnection && {draftConnection:input.draftConnection}),
       ...(implementationBase?.merge && {kind:'merge-conflict',merge:implementationBase.merge}),
       ...(fullAuto && {fullAuto,kind:'full-auto'}),
@@ -2037,7 +2038,9 @@ export class Workflows {
           const sha256 = proposalBaseHashes(task, [workflowPath])[workflowPath]
           if (sha256) task.plan.workflowSha256 = sha256
         }
-        const guides = guideInventory(task,frozen)
+        const requested=task.fullAuto?.guidePaths
+        const guidePlan=requested?.length?{...task.plan,paths:task.plan.paths.filter(path=>!requested.includes(path))}:task.plan
+        const guides = guideInventory(task,frozen,guidePlan)
         if (guides.length) {
           const {provider} = stagePolicy(task.project,'documentation',task.risk,{},task)
           const permitted = task.subscriptionStartDigest
@@ -2048,9 +2051,8 @@ export class Workflows {
           }
         }
         // Reserve eligible policy files for documentation only, before signing the plan.
-        const requested=task.fullAuto?.guidePaths
-        if(requested?.length && task.plan.guideOffer){
-          const paths=requested.filter(path=>task.plan.guideOffer.files.some(file=>file.path===path))
+        if(requested?.length){
+          const paths=requested.filter(path=>!task.plan.paths.includes(path))
           if(paths.length){
             task.plan.reservedGuides=paths
             task.plan.paths.push(...paths)
@@ -2822,7 +2824,7 @@ export class Workflows {
     assert(!original.length || decided.length, 'No current findings remain to decide.')
     if (task.stage === 'simplify') task.simplificationDecision = task.results.length
     if (decision === 'remediate') {
-      if(task.profile==='review-fix'&&!task.plan&&task.stageIndex===0){
+      if(initialReviewFix(task)){
         task.selectedFindings=decided;task.answers.push({questions:['Selected review corrections'],text:note});task.findingDecisions ||= [];task.findingDecisions.push({ids:task.selectedFindings.map(item=>item.id),decision,note,baseline:task.baseline,at:now()});task.stageIndex=1;task.stage='plan';task.status='queued';this.save(task,'review_corrections_authorized',{note,ids:task.selectedFindings.map(item=>item.id)});this.pump();return task
       }
       assert(task.target === 'workspace' && task.plan && task.remediationRounds < task.limits.maxRemediationRounds, 'Remediation is unavailable or exhausted.')

@@ -1,5 +1,5 @@
 import {secret as sensitiveText} from './workspace-context.mjs'
-import {approvalForecast,scopedProfile} from './approval-forecast.mjs'
+import {approvalForecast,scopedProfile,currentReviewFindings} from './approval-forecast.mjs'
 import {currentValidationFailures} from './model.mjs'
 import { changeRequest, proposeRoutes, changePreview } from './activity-routing.mjs'
 import { currentPreventionSummary, preventionCommands } from './review-prevention.mjs'
@@ -36,7 +36,7 @@ import { transferPreview, applyTransfer } from './proposal-transfer.mjs'
 import { projectReadiness } from './project-readiness.mjs'
 import { ProjectSetup } from './project-setup.mjs'
 import { SplitWorkflows } from './split-workflows.mjs'
-import { analysisSkills } from './feature-analysis.mjs'
+import { analysisSkills, splitStage } from './feature-analysis.mjs'
 import { findingOwner, internalCorrectionPaths, isTestPath, omittedDocumentationPaths, proposalPaths, remediationTail, guideInventory, hasUnusedGuideConsent } from './documentation.mjs'
 import { checkAppliedDiffEscalation } from './stage-routing.mjs'
 import { DeliveryPlanning } from './delivery-planning.mjs'
@@ -1179,10 +1179,10 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         }
       }
     }
-    if (task.profile === 'feature' && task.splitPolicy && !task.splitParentId) {
+    if (task.splitPolicy && !task.splitParentId) {
       const files = store.get('snapshots',task.snapshotId).files
       for (const [stage,kind] of [['plan','feature-decompose'],['review','feature-split-prs']]) {
-        if (!has(stage) || (stage === 'review' && !approved)) continue
+        if (splitStage(task,stage)!==kind || !has(stage) || (stage === 'review' && !approved)) continue
         if ((stage === 'plan' || !mayWrite) && task.splitChecks?.some(item=>item.kind === kind && item.baseline === task.baseline)) continue
         // The recommendation and the analysis each require their own attempt and reservation.
         if (!fits([...through(stage),kind])) continue
@@ -1475,14 +1475,17 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         (!mobile || input.client===mobile.client) && mobilePreview({client:input.client}).projects.some(p=>p.id===task.projectId) &&
         typeof input.reason==='string' && input.reason.trim() && input.reason.length<=2000 && !sensitiveText.test(input.reason) &&
         ['hold','recommend'].includes(input.verdict),'Select an authorized agent opinion.')
-      const {reviewStatus,mergeValidation}=handoffSummary(workspaceDependencies.withCurrentTestRecipes(task))
+      const {reviewStatus,mergeValidation}=validationViews(handoffFor(task,false))
+      assert(reviewStatus && mergeValidation && input.handoffDigest===digest({reviewStatus,mergeValidation}),
+        'Validation changed. Review the current handoff again.')
       if(input.verdict==='recommend')assert([reviewStatus,reviewStatus.quality].every(a=>a?.objectiveGate==='pass' &&
         a.verdict==='approved' && !a.remainingChecks.length) && mergeValidation.status==='passed' &&
-        task.validationEvidence?.some(e=>e.digest===task.baseline && e.status==='passed') &&
+        mergeValidation.checks.some(check=>check.status==='passed' && check.source==='operator' &&
+          check.evidence?.baseline===task.baseline && check.evidence.status==='passed') &&
         !currentValidationFailures(task).length,
         'Resolve open gates and provide current validation evidence.')
       task.agentReview={actor:'agent',connection:digest([input.client,task.projectId]),baseline:task.baseline,
-        verdict:input.verdict,reason:input.reason.trim(),at:new Date().toISOString(),operatorDigest:input.operatorDigest}
+        verdict:input.verdict,reason:input.reason.trim(),at:new Date().toISOString(),operatorDigest:input.operatorDigest,handoffDigest:input.handoffDigest}
       task.updatedAt=task.agentReview.at
       store.put('tasks',task)
       store.event(task,'agent_opinion_recorded',task.agentReview)
@@ -2360,9 +2363,16 @@ export function application({ root, origin, model, providerDialog, confirmDialog
             (parent.reviewProvenance?.headSha || parent.baseSha)===workflows.implementationBase(input).headSha &&
             !unavailableCheckout(parent) &&
             workspaceDigest(parent.cwd)===parent.baseline,'Review selection changed.')
+          const ids=new Set(input.reviewSelection.selected.map(f=>f.id))
+          const selected=currentReviewFindings(parent).filter(f=>ids.has(f.id))
+          assert(!['closed','archived'].includes(parent.organization?.state) &&
+            ['completed','incomplete','ready_for_manual_review'].includes(parent.status) &&
+            ids.size && ids.size<=50 && selected.length && digest(selected.map(({id,title})=>({id,title})))===digest(input.reviewSelection.selected),
+            'Review the current findings again.')
           assert(!git(parent.cwd,['status','--porcelain','--untracked-files=all']) &&
             git(parent.cwd,['rev-parse','HEAD'])===(parent.reviewProvenance?.headSha || parent.baseSha),
             'The parent has uncommitted changes. Review a clean revision before creating a correction draft.')
+          input={...input,reviewSelection:{...input.reviewSelection,selected}}
         }
         assert(!input.rejectedPlanDigest && !input.continuePlanDigest, 'Use the rejected execution continuation command.')
         input = activitySource(input)
@@ -2616,7 +2626,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
             dailyExhausted:exhausted(dailyBudget(store)),budgetExhausted:Boolean(budgetStop(task,events,provider))}
           if (current && task.dependencies?.length) recoveryState.dependenciesReady = dependenciesReady(task)
           if (current && ['draft','interrupted','failed','blocked','awaiting_answers','revision_required'].includes(task.status) &&
-              ((task.profile === 'feature' && task.target === 'workspace') || (task.profile === 'code-review' && task.target === 'read'))) {
+              (scopedProfile(task) || (task.profile === 'feature' && task.target === 'workspace') || (task.profile === 'code-review' && task.target === 'read'))) {
             recoveryState.historyChanged = !workflows.reservationHistoryIntact(task.id)
             const {stages,decisionsRouting,validationChanged} = startModels(task)
             const repair = conditionalLintRepair(stages)

@@ -1,3 +1,4 @@
+import {initialReviewFix} from '../src/approval-forecast.mjs'
 import {expectsFindingBatches, pendingRequiredFindings} from '../src/task-recovery.mjs'
 import {assert,digest} from '../src/files.mjs'
 import {planApprovalStage} from '../src/checkpoints.mjs'
@@ -537,7 +538,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       const selected=findings.filter(item=>ids.includes(item.id))
       assert(new Set(selected.map(item=>item.id)).size===ids.length && !findings.some(item=>!ids.includes(item.id) &&
         selected.some(other=>other.rootCauseKey===item.rootCauseKey)), 'Select each complete finding cluster.')
-      if(disposition==='remediate'){
+      if(disposition==='remediate' && !initialReviewFix(task)){
         assert(task.remediationRounds<task.limits.maxRemediationRounds && !expectsFindingBatches(task,selected) &&
           selected.every(item=>item.disposition==='must_fix_in_scope' && item.repairPaths?.length &&
             item.repairPaths.every(path=>task.plan.paths.includes(path))),'Review the scope and budget locally.')
@@ -574,6 +575,14 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
     }
     if(task.status==='awaiting_findings_decision'){
       const required=pendingRequiredFindings(task)
+      if(required.length && initialReviewFix(task)){
+        const reply=await confirm(tr('Planejar correções dos apontamentos obrigatórios','Plan corrections for required findings'),
+          {...context,interactive:'triage',findings:required,decision:'remediate'})
+        if(!reply || !await findingDecisionCurrent())return
+        await command('findings.select',{taskId:id,ids:[...new Set(required.map(item=>item.id))],decision:'remediate',
+          note:reply.note || decisionReason(),...guard})
+        return id
+      }
       if(required.length && expectsFindingBatches(task,required)){
         ui.show({...context,hold:task.automaticHold,action:tr('Revise o escopo da correção no painel local.','Review the correction scope on the local dashboard.')})
         return

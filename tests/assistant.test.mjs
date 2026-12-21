@@ -2490,7 +2490,7 @@ for(const [stage,kind] of [['plan','feature-decompose'],['review','feature-split
   test('resume includes '+kind+' only when the frozen analysis can be scheduled',async t=>{
     const probes=[]
     let unavailable=false
-    const {app,call,activity,read,save,ui,repository,requests,calls}=await recoveryFixture(t,async provider=>{
+    const {app,call,activity,read,save,ui,repository,requests,calls,ctx}=await recoveryFixture(t,async provider=>{
       probes.push(provider)
       return unavailable && provider==='gemini'?{status:'blocked',reason:'probe_failed'}:{status:'ready'}
     })
@@ -2527,6 +2527,12 @@ for(const [stage,kind] of [['plan','feature-decompose'],['review','feature-split
     save({project:selected,snapshotId:frozen.id})
     assert.equal(app.workflows.instructionStatus(read()).changed,false)
     await check(true)
+    const previousTask=read()
+    for(const profile of ['fix-code-review','hotfix']){
+      save({profile,draftConnection:digest([ctx.client,activity.projectId])})
+      await check(profile!=='hotfix')
+    }
+    save({profile:previousTask.profile,draftConnection:previousTask.draftConnection})
     const budget=(remaining,provider='gemini',cap)=>{
       const limits={...task.limits,maxAttempts:task.attempts+remaining,
         ...(cap && {maxCallsPerProvider:cap,tokenPolicy:'pause_before_call'})}

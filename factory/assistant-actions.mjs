@@ -3,7 +3,7 @@ import {existsSync,realpathSync} from 'node:fs'
 import {isAbsolute,join} from 'node:path'
 import manifest from '../package.json' with {type:'json'}
 import {profiles} from '../src/profiles.mjs'
-import {approvalForecast,scopedProfile} from '../src/approval-forecast.mjs'
+import {approvalForecast,scopedProfile,currentReviewFindings} from '../src/approval-forecast.mjs'
 import {modelStages} from '../src/model-policy.mjs'
 import {assert,digest} from '../src/files.mjs'
 import {looksLikePullFix} from '../src/pull-feedback.mjs'
@@ -597,7 +597,7 @@ tool('agent_review','Record a one-time agent opinion on an exact handoff with pe
   {...activity,verdict:one('recommend','hold'),reason:string(2000)}, {},async({command,approve,client},a)=>{
     const {task,operatorDigest,reviewStatus,mergeValidation}=await command('task.inspect',{id:a.id})
     requireAction(task.id===a.id && task.projectId===a.projectId && task.status==='ready_for_manual_review' && client,'scope_required')
-    const request={...a,operatorDigest,baseline:task.baseline,client}
+    const request={...a,operatorDigest,baseline:task.baseline,client,handoffDigest:digest({reviewStatus,mergeValidation})}
     await approve('Autorizar este parecer do agente sem concluir a revisão humana','Authorize this agent opinion without completing human review',
       {...request,reviewStatus,mergeValidation})
     return command('task.agent-review',request)
@@ -612,7 +612,7 @@ tool('catalog','List project skills, missing bindings and global workflow revisi
   const flows=(await command('factory.templates')).map(({id,value:{name,profile}})=>({id,name,profile}))
   return {...catalog,flows,creation:profiles.map(({id,target})=>({id,target,
     route:['feature','code-review'].includes(id)?'create_and_start':'confirmed_draft',
-    requirements:[...(target==='workspace'?['revision']:[]),...(id==='backlog-triage'?['sourceImportId']:[]),
+    requirements:[...(target==='workspace'?['revision']:[]),...(id==='feature'?['workspaceBranch']:[]),...(id==='backlog-triage'?['sourceImportId']:[]),
       ...(id==='fix-code-review'?['parentTaskId','findingIds']:[])]}))}
 },true)
 tool('subscription','Check availability without calling a model.',{provider},{},async({command},a)=>{
@@ -712,8 +712,6 @@ tool('codex_speed','Set the Codex tier for future activities across projects aft
     await approve('Alterar velocidade do Codex para novas atividades em todos os projetos','Change Codex speed for new activities across all projects',{serviceTier})
     return command('settings.codex-speed',{serviceTier})
   })
-const reviewFindings=task=>task.results.filter(x=>['quality','review'].includes(x.stage)&&x.baseline===task.baseline)
-  .flatMap(x=>x.result.findings)
 const extraProfiles=profiles.filter(p=>!['feature','code-review'].includes(p.id))
 async function profileDraft({command,approve,client},a,spec){
   const {projectId,goal,kind:profile}=a
@@ -736,9 +734,9 @@ async function profileDraft({command,approve,client},a,spec){
     const t=view.task
     requireAction(t.id===a.parentTaskId && t.projectId===projectId && ['completed','incomplete','ready_for_manual_review'].includes(t.status) &&
       view.operatorDigest && !['closed','archived'].includes(t.organization?.state),'scope_required')
-    const findings=reviewFindings(t)
-    const chosen=a.findingIds.map(id=>findings.find(f=>f.id===id))
-    requireAction(chosen.every(Boolean),'changed')
+    const findings=currentReviewFindings(t)
+    const chosen=findings.filter(f=>a.findingIds.includes(f.id))
+    requireAction(a.findingIds.every(id=>chosen.some(item=>item.id===id)),'changed')
     parent={id:t.id,baseline:t.baseline,digest:view.operatorDigest,selected:chosen.map(f=>({id:f.id,title:f.title}))}
     input.parentTaskId=t.id
     input.reviewSelection=parent
@@ -903,7 +901,7 @@ tool('decision','Request a fresh decision after inspection, including after canc
       proposals:proposals.filter(p=>p.taskId===id && ['pending','deferred'].includes(p.status)).map(({id,title,digest,status})=>({id,title,digest,status})),
       findings:(task.status==='awaiting_findings_decision'?pendingRequiredFindings(task):
         ['completed','incomplete','ready_for_manual_review'].includes(task.status)?
-          reviewFindings(task):[])
+          currentReviewFindings(task):[])
         .map(({id,title,severity,rootCauseKey})=>({id,title,severity,rootCauseKey}))}
   }
   if(operation)requireAction(row.status===(triage?'awaiting_findings_decision':'awaiting_changes_approval'),'changed')

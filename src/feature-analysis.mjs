@@ -41,7 +41,11 @@ export const featureAnalysisInstructions = 'Return featureAnalysis with decision
 
 export function splitCandidate(task,result,stage){
   const assessment=result.splitAssessment
-  if(!task.splitPolicy||task.splitParentId||task.profile==='hotfix'||!assessment?.recommended||!assessment.reason?.trim()||!assessment.evidence?.length)return null
+  if(!assessment?.recommended||!assessment.reason?.trim()||!assessment.evidence?.length)return null
+  return splitStage(task,stage)
+}
+export function splitStage(task,stage){
+  if(!task.splitPolicy||task.splitParentId||task.profile==='hotfix')return null
   if(stage==='plan'&&['feature','workspace','review-fix','fix-code-review'].includes(task.profile))return 'feature-decompose'
   if(stage==='review'&&task.target==='workspace'&&['feature','workspace','review-fix','fix-code-review','simplify'].includes(task.profile)&&task.plan?.approval)return 'feature-split-prs'
   return null
