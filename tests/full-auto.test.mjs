@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
-import { cpSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, readdirSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { makeSut } from './parity-fixture.mjs'
 import { application } from '../src/application.mjs'
@@ -1704,8 +1704,20 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   const task=await wait((await request('Update content')).id)
   const id=task.id
   const input={id,projectId,reason:'Inspect remaining evidence',verdict:'hold'}
-  const reordered=(name,args)=>command(name,name==='task.agent-review'?Object.fromEntries(Object.entries(args).reverse()):args)
-  const vote=()=>dispatch({...ctx,command:reordered,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',input)
+  const receipts=()=>readdirSync(join(ctx.administrativeRoot,'clients',client)).filter(file=>file.startsWith('opinion-'))
+  let approved=false,fail=false
+  const reordered=async(name,args)=>{
+    if(name!=='task.agent-review')return command(name,args)
+    assert.equal(approved,true)
+    assert.deepEqual(receipts(),['opinion-'+args.confirmation])
+    if(fail)throw new Error('Interrupted fixture')
+    return command(name,Object.fromEntries(Object.entries(args).reverse()))
+  }
+  const vote=(accept=true)=>dispatch({...ctx,command:reordered,ui:{...ctx.ui,confirm:()=>{
+    assert.deepEqual(receipts(),[])
+    approved=accept
+    return accept
+  }}},'factory_agent_review',input)
   await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest('stale')}))
   await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest(task),
     reason:'ghp_'+'x'.repeat(20)}),/authorized agent opinion/)
@@ -1717,9 +1729,15 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   const {confirmation}=await command('task.agent-review-preview',opinion)
   await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true,reason:'Changed'}),/fresh agent/)
   await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true}),/fresh agent/)
-  await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>false}},'factory_agent_review',input))
+  await assert.rejects(vote(false))
+  assert.deepEqual(receipts(),[])
+  fail=true
+  await assert.rejects(vote(),/Interrupted fixture/)
+  assert.deepEqual(receipts(),[])
+  fail=false
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',{...input,verdict:'recommend'}))
   assert.equal((await vote()).status,'ready_for_manual_review')
+  assert.deepEqual(receipts(),[])
   assert.equal(read(id).agentReview.actor,'agent')
   writeFileSync(join(task.cwd,'file.txt'),'Drift')
   assert.equal((await command('task.inspect',{id})).agentReviewCurrent,false)
@@ -1923,6 +1941,16 @@ test('mobile release forecasts provider consent and effective delegation by acti
     assert.deepEqual(await forecast({status:'completed',target}),[])
     for(const state of ['archived','closed'])assert.deepEqual(await forecast({status:'interrupted',target,organization:{state}}),[])
   }
+  const other=await app.command('task.create',{projectId,profile:'question',goal:'Read this fixture'})
+  const protectedPlan={feedback:{allowDelegation:true,assessments:[{impact:'preserve'}]}}
+  const initial={status:'awaiting_plan_approval',feedbackProtocol:1,autoConduct:true,delegateProposals:true,plan:protectedPlan}
+  const incomplete={...initial,status:'awaiting_changes_approval',proposalIds:['missing'],requestedConduct:'automatic',
+    feedbackReceipts:{baseline:task.baseline,proposals:[{id:'missing'}]}}
+  assert.ok((await forecast(incomplete)).includes('proposal_changes'))
+  assert.ok((await ctx.command('factory.activities',{projectId,detail:true})).some(row=>row.id===other.id))
+  assert.ok((await forecast(initial)).includes('proposal_changes'))
+  assert.ok(!(await forecast({...initial,requestedConduct:'automatic'})).includes('proposal_changes'))
+  assert.ok(!(await forecast({...initial,status:'queued',plan:{...protectedPlan,approval:{conduct:'automatic'}}})).includes('proposal_changes'))
   const panel=await forecast({status:'draft',autoConduct:true,delegateProposals:true})
   assert.ok(!panel.includes('proposal_changes'))
   const automatic=await forecast({status:'draft',requestedConduct:'automatic'})

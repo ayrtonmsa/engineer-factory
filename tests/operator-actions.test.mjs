@@ -170,7 +170,7 @@ test('delegated Markdown at the round cap reserves the manual route and selects 
   ui.confirm=(_,value)=>{assert.deepEqual(value.projection,increased.budget.projection);return true}
   assert.equal(await manage(),id)
   assert.deepEqual(commands.map(item=>item.name),['task.inspect','task.inspect','findings.select'])
-  assert.deepEqual(commands.at(-1).input,{taskId:id,ids:['manual'],decision:'remediate',note:'Operator selected required in-plan findings.'})
+  assert.deepEqual(commands.at(-1).input,{taskId:id,operatorTaskId:id,projectId,operatorDigest:increased.operatorDigest,ids:['manual'],decision:'remediate',note:'Operator selected required in-plan findings.'})
   const selected=await app.command('task.inspect',{id})
   assert.equal(selected.task.status,'queued')
   assert.equal(selected.task.stage,'remediate')

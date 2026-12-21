@@ -20,10 +20,13 @@ export function approvalForecast(task,store){
   if(target==='workspace' && !['completed','ready_for_manual_review'].includes(status)){
     if(!plan?.approval && status!=='awaiting_plan_approval')add(fullAuto?'outside_policy':'plan_digest')
     const approved=plan?.approval || task.planRevisions?.some(r=>r.plan?.approval)
-    const automatic=approved || !task.requestedConduct?task.autoConduct && delegateProposals:task.requestedConduct==='automatic'
+    const automatic=approved?task.autoConduct && delegateProposals:task.requestedConduct==='automatic'
     const receipt=task.feedbackReceipts
-    const pending=task.feedbackProtocol && status==='awaiting_changes_approval' && store
-      ? task.proposalIds?.map(id=>store.get('proposals',id)).filter(p=>p.status==='pending') : null
+    let pending
+    if(task.feedbackProtocol && status==='awaiting_changes_approval' && store){
+      try{pending=task.proposalIds?.map(id=>store.get('proposals',id)).filter(p=>p.status==='pending')}
+      catch{pending=null} // An incomplete forecast must leave the decision visible.
+    }
     const pendingBound=status!=='awaiting_changes_approval' || (receipt && receipt.plan===plan?.digest &&
       receipt.baseline===task.baseline && pending?.length && receipt.proposals?.length===pending.length &&
       pending.every((p,i)=>p.id===receipt.proposals[i].id && p.digest===receipt.proposals[i].digest))
