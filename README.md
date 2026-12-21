@@ -1,6 +1,6 @@
 # Engineer Factory
 
-**[0.2.0 stable](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0)** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). Verify the release, package and checksum before installing or upgrading. Keep your existing installation if any of these checks cannot be completed.
+**[Versão estável mais recente · Latest stable release](https://github.com/ayrtonmsa/engineer-factory/releases/latest)** · [First run, grouped reviews and PR feedback](docs/GUIDED_OPERATIONS.md). Verify the release, package and checksum before installing or upgrading. Keep your existing installation if any of these checks cannot be completed.
 
 **[MCP quickstart · Guia prático de MCP (English)](docs/MCP_GUIDE.md)** · Connect an assistant, share a project, and follow an activity through local review.
 
@@ -36,11 +36,17 @@ O cliente de conversa e o provedor de cada etapa são independentes. Para testar
 
 Choose workers independently of the chat client. Ask for a private example to try setup. Review permissions in the local Factory windows. Agree on the call cap per worker before starting. The assistant defaults to one call per worker. A single-worker review needs two. Select a connection to **Test and repair** or **Revoke access**. See [tools and validation](docs/ORCHESTRATOR_CHECKLIST.md).
 
+### Destaques desde a 0.2.0 · Highlights since 0.2.0
+
+**PT-BR** — Um cliente móvel confiável pode exibir confirmações para decisões autorizadas. Uma política persistente de Full Auto pode continuar válida após reiniciar o serviço ou reconectar o MCP. Ela se limita ao cliente, ao projeto e aos caminhos aprovados, com nova conferência das condições a cada uso. O Full Auto para na revisão humana. A opção de tokens ilimitados remove o teto de tokens da atividade, mantém a contabilização e os demais limites e não autoriza créditos pagos. Revisões elegíveis registram recorrências sem uma chamada extra ao provedor e podem embasar um rascunho de prevenção separado. [Guia de MCP](docs/MCP_GUIDE.md) · [Prevenção de recorrências](docs/HOW_TO_USE.md#turn-recurring-review-findings-into-a-follow-up) · [Changelog](CHANGELOG.md).
+
+**EN** — A trusted mobile client can display confirmations for authorized decisions. A persistent Full Auto policy can remain valid after a service restart or MCP reconnection. It is limited to the approved client, project and paths, with conditions checked again on each use. Full Auto stops at human review. Unlimited tokens remove the activity token cap, preserve usage accounting and other limits, and grant no paid credits. Eligible reviews record recurring findings without an extra provider call and can inform a separate prevention draft. [MCP guide](docs/MCP_GUIDE.md) · [Review prevention](docs/HOW_TO_USE.md#turn-recurring-review-findings-into-a-follow-up) · [Changelog](CHANGELOG.md).
+
 ### Escolha como começar · Choose your entry point
 
 | Caminho / Entry point | PT-BR | EN |
 | --- | --- | --- |
-| Ubuntu Desktop amd64 / arm64 | Baixe o pacote correspondente e `SHA256SUMS` da [versão v0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Siga o [guia do Ubuntu](#ubuntu-desktop). | Download the matching package and `SHA256SUMS` from the [v0.2.0 release](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Follow the [Ubuntu guide](#ubuntu-desktop). |
+| Ubuntu Desktop amd64 / arm64 | Baixe o pacote correspondente e `SHA256SUMS` da mesma [versão estável](https://github.com/ayrtonmsa/engineer-factory/releases/latest). Siga o [guia do Ubuntu](#ubuntu-desktop). | Download the matching package and `SHA256SUMS` from the same [stable release](https://github.com/ayrtonmsa/engineer-factory/releases/latest). Follow the [Ubuntu guide](#ubuntu-desktop). |
 | Código-fonte / Source | Use [o checkout local](#start-the-dashboard-yourself) para desenvolvimento. O padrão usa a porta 4328 e `.data`. | Use the [source checkout](#start-the-dashboard-yourself) for development. It defaults to port 4328 and `.data`. |
 | MCP por projeto / Project MCP | Selecione o projeto → **Conexão MCP deste projeto**. No cliente stdio, use o comando, argumentos e variáveis exibidos. | Select a project → **MCP connection for this project**. Copy the displayed command, arguments and environment into your stdio client. |
 | Claude Code | Use o [plugin local](docs/LOCAL_PILOT.md#local-connections) com o mesmo diretório de dados e ID do projeto. | Load the [local plugin](docs/LOCAL_PILOT.md#local-connections) with the same data directory and project ID. |
@@ -53,14 +59,14 @@ Choose workers independently of the chat client. Ask for a private example to tr
 
 ### Ubuntu Desktop
 
-**PT-BR** — A versão estável 0.2.0 destina-se ao Ubuntu Desktop nativo 24.04 ou posterior, incluindo 26.04. Confira a arquitetura com `dpkg --print-architecture`. Na [página da versão v0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0), baixe o pacote correspondente e `SHA256SUMS`. Se faltar algum desses arquivos ou não for possível verificar a origem, interrompa a instalação.
+**PT-BR** — Os pacotes estáveis destinam-se ao Ubuntu Desktop nativo 24.04 ou posterior, incluindo 26.04. Confira a arquitetura com `dpkg --print-architecture`. Na [página da versão estável mais recente](https://github.com/ayrtonmsa/engineer-factory/releases/latest), confirme a versão desejada e baixe o pacote correspondente e `SHA256SUMS` dessa mesma versão. Na tabela, substitua `<version>` pelo número da versão, sem o prefixo `v`. Para instalar a 0.4.4, aguarde até que os artefatos dessa versão estejam disponíveis. Pare se faltar algum arquivo ou se a origem, a arquitetura ou o checksum não puderem ser verificados.
 
-**EN** — Stable version 0.2.0 targets native Ubuntu Desktop 24.04 and newer, including 26.04. Check your architecture with `dpkg --print-architecture`. Download the matching package and `SHA256SUMS` from the [v0.2.0 release page](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Stop if either file is missing or you cannot verify its source.
+**EN** — Stable packages target native Ubuntu Desktop 24.04 and newer, including 26.04. Check your architecture with `dpkg --print-architecture`. Confirm your intended version on the [latest stable release page](https://github.com/ayrtonmsa/engineer-factory/releases/latest) and download the matching package and `SHA256SUMS` from that same release. In the table, replace `<version>` with the version number without the `v` prefix. To install 0.4.4, wait until its artifacts are available. Stop if either file is missing or you cannot verify the source, architecture or checksum.
 
-| Architecture | v0.2.0 package |
+| Arquitetura / Architecture | Pacote / Package |
 | --- | --- |
-| amd64 | `engineer-factory_0.2.0_amd64.deb` |
-| arm64 | `engineer-factory_0.2.0_arm64.deb` |
+| amd64 | `engineer-factory_<version>_amd64.deb` |
+| arm64 | `engineer-factory_<version>_arm64.deb` |
 
 `Factory.exe` (Windows) and `Factory.zip` (macOS) are optional experimental host assistants. See the [platform requirements](docs/MULTIPLATFORM.md) before using them. The native Ubuntu version range does not change the guided Windows guest requirement or extend the optional Ubuntu 24.04 AppArmor exception.
 
@@ -78,21 +84,21 @@ Choose workers independently of the chat client. Ask for a private example to tr
 
 ### Atualizações · Updates
 
-**PT-BR** — Não há atualização automática. Uma mudança na `main` só fica disponível para instalação após a publicação do pacote.
+**PT-BR** — A consulta automática é opcional e vem desativada. Em segundo plano, ela só informa se há uma versão disponível. A instalação exige confirmação explícita e um pacote publicado. Para migrar da 0.2.0, use o [procedimento manual no Ubuntu nativo](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu).
 
 1. Conclua as atividades, desative as políticas automáticas e feche os clientes MCP. Em **Atualizações e backup**, pare o serviço ocioso e crie um backup privado verificado. Se o menu estiver indisponível, siga a [atualização manual](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu).
 2. Confira a origem, a versão e o SHA-256. Revise a simulação do APT e confirme a instalação localmente. Se o instalador antigo exigir Ubuntu 24.04 em um sistema mais recente, use o [procedimento manual com o helper da nova versão](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu). Não ignore a recusa nem remova a instalação anterior.
-3. Peça ao agente local que confira a versão instalada com `dpkg-query -W engineer-factory`. O App Center pode mostrar a versão do arquivo mesmo com a versão anterior instalada. Reabra o atalho e confira projetos, skills, provedores por etapa e `factory_onboard`. Use **Testar e reparar** se necessário. Se aparecer `updateAvailable`, revise as diferenças antes de atualizar a cópia privada do código.
+3. Peça ao agente local que confira a versão instalada com `dpkg-query -W engineer-factory`. O App Center pode mostrar a versão do arquivo mesmo com a versão anterior instalada. Reabra o atalho e reconecte o cliente MCP. Na conexão administrativa, use `factory_onboard` para conferir os projetos compartilhados. Na conexão por projeto, use `factory_activities {}` e compare o `projectId` retornado com o projeto configurado. Use **Testar e reparar** se necessário. Confira também as skills e os provedores por etapa. Antes de retomar a automação, revogue as políticas obsoletas e confirme uma nova autorização para as que ainda precisar. Se aparecer `updateAvailable`, revise as diferenças antes de atualizar a cópia privada do código.
 
-**EN** — Updates are manual. A merge to `main` still requires a published package.
+**EN** — Automatic checks are optional and off by default. A background check only reports that a version is available. Installation requires explicit confirmation and a published package. To migrate from 0.2.0, use the [manual native Ubuntu procedure](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu).
 
 1. Finish activities, disable automatic policies and close MCP clients. In **Updates and backup**, stop the idle service and create a verified private backup. If the menu is unavailable, follow the [manual upgrade procedure](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu).
 2. Verify the source, version and SHA-256. Review the simulated APT changes and confirm installation locally. If an older installer requires Ubuntu 24.04 on a newer system, follow the [manual procedure using the new release helper](docs/MULTIPLATFORM.md#first-manual-upgrade-on-native-ubuntu). Respect the refusal and keep the previous installation in place.
-3. Ask your local assistant to check the installed version with `dpkg-query -W engineer-factory`. App Center can display the file version while the old package is still installed. Relaunch and check projects, skills, stage routing and `factory_onboard`. Use **Test and repair** if needed. Review any `updateAvailable` differences before changing the private source checkout.
+3. Ask your local assistant to check the installed version with `dpkg-query -W engineer-factory`. App Center can display the file version while the old package is still installed. Relaunch and reconnect the MCP client. For an administrative connection, use `factory_onboard` to verify the shared projects. For a project-scoped connection, use `factory_activities {}` and compare the returned `projectId` with the configured project. Use **Test and repair** if needed. Check skills and stage routing as well. Before resuming automation, revoke stale policies and confirm a fresh authorization for any you still need. Review any `updateAvailable` differences before changing the private source checkout.
 
 [Validação do piloto · Pilot validation](docs/LOCAL_PILOT.md#packaging-and-validation)
 
-**Maintainers** — Use a reviewed branch and a passing CI run. Assign a new version in the package manifest, npm lockfile and plugin manifest. Both MCP servers and generated plugin directories read the package version. From the reviewed clean revision, build and [test the package](docs/LOCAL_PILOT.md#packaging-and-validation). Match the Git tag to that version, for example `v0.2.0`. Before publication, complete the [distribution and history checks](docs/LOCAL_PILOT.md#packaging-and-validation) on the standalone release revision and confirm its tree matches the reviewed tree. Publish both tested Debian packages, `SHA256SUMS`, release notes and migration instructions together. Include experimental host assistants only after their separate checks. Never attach private data, session files or local reports. The current validation workflow does not publish releases.
+**Maintainers** — Use a reviewed branch and a passing CI run. Assign a new version in the package manifest, npm lockfile and plugin manifest. Both MCP servers and generated plugin directories read the package version. From the reviewed clean revision, build and [test the package](docs/LOCAL_PILOT.md#packaging-and-validation). Match the Git tag to that version, for example `v0.4.4`. Before publication, complete the [distribution and history checks](docs/LOCAL_PILOT.md#packaging-and-validation) on the standalone release revision and confirm its tree matches the reviewed tree. Publish both tested Debian packages, `SHA256SUMS`, release notes and migration instructions together. Include experimental host assistants only after their separate checks. Never attach private data, session files or local reports. The current validation workflow does not publish releases.
 
 ### Espaço em disco · Disk space
 

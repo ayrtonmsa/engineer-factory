@@ -1,6 +1,6 @@
 # Ubuntu updates and experimental Windows and macOS assistants
 
-[Stable version 0.2.0](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0) targets native Ubuntu Desktop installation and updates on amd64 and arm64 with Ubuntu 24.04 and newer, including 26.04. The shared helper requires `ID=ubuntu` and a two-digit release year of at least 24 followed by `.04` or `.10`. It checks the graphical session and user systemd manager separately. The optional AppArmor exception remains specific to Ubuntu 24.04. Verify each release package and its platform acceptance evidence separately.
+The [latest stable release](https://github.com/ayrtonmsa/engineer-factory/releases/latest) targets native Ubuntu Desktop installation and updates on amd64 and arm64 with Ubuntu 24.04 and newer, including 26.04. The shared helper requires `ID=ubuntu` and a two-digit release year of at least 24 followed by `.04` or `.10`. It checks the graphical session and user systemd manager separately. The optional AppArmor exception remains specific to Ubuntu 24.04. Verify each release package and its platform acceptance evidence separately.
 
 The optional experimental host assistants keep one engine per Linux guest. The host runs an MCP stdio client. The guest owns the repositories, provider CLIs, login sessions, checks, approvals and private state. Host logins do not establish guest login. An existing Ubuntu installation on another machine remains separate.
 
@@ -27,10 +27,10 @@ For a distribution with a different name, use the manual path below.
 ### Windows from source
 
 1. In PowerShell, run `wsl -l -v`. Use an existing Ubuntu 24.04 distribution listed as version 2, with WSLg and user systemd. See [WSL commands](https://learn.microsoft.com/en-us/windows/wsl/basic-commands) and [Linux GUI apps](https://learn.microsoft.com/en-us/windows/wsl/tutorials/gui-apps).
-2. On Windows, use Node 24.12 or newer within major 24. Keep both scripts together on a drive accessible from WSL. Replace the example values. Review the preview before running the second command.
+2. On Windows, use Node 24.12 or newer within major 24. Keep both scripts together on a drive accessible from WSL. The example uses the 0.4.4 amd64 package. Use the verified package and its checksum from the same release, and the scripts from that verified release revision. Wait for the matching assets if you intend to install 0.4.4. Replace the example values and review the preview before running the second command.
 
 ```powershell
-$deb = 'C:\Downloads\engineer-factory_0.2.0_amd64.deb'
+$deb = 'C:\Downloads\engineer-factory_0.4.4_amd64.deb'
 $sha = '<trusted SHA-256>'
 node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha
 node .\scripts\install-wsl.mjs Ubuntu-24.04 $deb $sha --install
@@ -86,13 +86,13 @@ The desktop shortcut has offered **Updates and backup** since 0.2.0-alpha.3. Rig
 3. Review the version and release notes. Confirm before downloading. Choose a writable private folder on the Linux filesystem with enough space for the download, two staging copies and a full backup. An interrupted verification never hands the package to the installer.
 4. Confirm the simulated APT plan and the private backup. The updater rechecks the staged package, installed version and simulated plan. The system file handler opens the verified copy for a separate decision. Check the actual package version and dependencies there. Opening a file does not prove installation. Retain the backup until projects, history, skills, routing and client access have been checked. Remove redundant downloads and staging copies manually after validation.
 
-The daily check is **off by default**. Enable or disable it in the same menu. At launcher startup it checks at most once per 24 hours, displays an available version and never downloads, stops the service or installs in the background. Failed checks can be retried manually. The check setting lives outside the engine state under `~/.config/engineer-factory`.
+The daily check is **off by default**. Enable or disable it in the same menu. At launcher startup it checks at most once per 24 hours, displays an available version and never downloads, stops the service or installs in the background. Failed checks can be retried manually. Installation always requires an explicit local action. The check setting lives outside the engine state under `~/.config/engineer-factory`.
 
 ### First manual upgrade on native Ubuntu
 
-An older installed helper can reject a newer Ubuntu release before it can install its replacement. Use this procedure on native Ubuntu Desktop only. The guided Windows installation still requires Ubuntu-24.04. Stable `v0.2.0` is newer than both `0.1.4` and `0.2.0-alpha.5`. The release selector skips an equal or older stable version.
+An older installed helper can reject a newer Ubuntu release before it can install its replacement. Use this procedure to migrate from 0.2.0 or to replace an older helper on native Ubuntu Desktop. The guided Windows installation still requires Ubuntu-24.04 on amd64 under WSL 2. Stable `v0.2.0` is newer than both `0.1.4` and `0.2.0-alpha.5`. The release selector skips an equal or older stable version.
 
-1. Obtain the matching `.deb` and `SHA256SUMS` from the [v0.2.0 release page](https://github.com/ayrtonmsa/engineer-factory/releases/tag/v0.2.0). Stop if either file is missing. Use `dpkg --print-architecture` to choose `engineer-factory_0.2.0_amd64.deb` or `engineer-factory_0.2.0_arm64.deb`. Verify the release identity and compare `sha256sum` output for the package with its exact entry. Obtain `scripts/install-guest.sh` from the independently verified source revision for that same release. Stop if you cannot verify either input. Leave the installed helper untouched.
+1. Open the [latest stable release page](https://github.com/ayrtonmsa/engineer-factory/releases/latest) and confirm it lists the intended version. If you are upgrading to 0.4.4, wait for that release and its matching assets. Use `dpkg --print-architecture` to choose `engineer-factory_<version>_amd64.deb` or `engineer-factory_<version>_arm64.deb`, substituting the version number without the `v` prefix. Download the package and `SHA256SUMS` from the same release. Verify the release identity and compare `sha256sum` output for the package with its exact entry. Obtain `scripts/install-guest.sh` from the independently verified source revision for that same release. Stop if any required file is missing or if the source, version, architecture, checksum or helper cannot be verified. Leave the installed helper untouched.
 2. Finish work, disable automatic policies, close clients and confirm the service is idle. Use **Stop idle service for maintenance** where available. For an older launcher without this action, confirm that no work remains before running `systemctl --user stop engineer-factory-desktop.service`. Stop any pilot sharing the data directory as well. Check that both Factory user services are inactive and that no client can restart them during maintenance.
 3. Follow [Backup and restore](#backup-and-restore) and retain the verified backup and receipt. If the old launcher has no backup action, make a complete private offline copy of `~/.local/share/engineer-factory/desktop` outside Git, preserving permissions and symbolic links. Compare the copy with the stopped original, including file contents and link targets. Secure external data separately. Stop if the backup cannot be verified. A manual copy requires manual recovery.
 4. As your regular user in a graphical session with user systemd, open a terminal at the verified release source root. Set `deb` to the absolute path of the verified package and `sha` to its trusted 64-character SHA-256. Run the preview first.
@@ -101,13 +101,13 @@ An older installed helper can reject a newer Ubuntu release before it can instal
 bash scripts/install-guest.sh "$deb" "$sha" --preview
 ```
 
-5. Check the displayed version, architecture and simulated APT changes. Stop on any failure, unexpected dependency change or request to reinstall or downgrade. If the package, environment or plan changes, repeat the preview. Only after approving the preview, run the following command separately. The helper rechecks the package and system prerequisites. It does not create the backup or bind this separate invocation to the earlier APT plan. Review the actual APT transaction and cancel if it differs. Enter your password only at the local sudo prompt.
+5. Check the displayed version, architecture and simulated APT changes. Stop on any failure, unexpected dependency change or request to reinstall or downgrade. If the package, environment or plan changes, repeat the preview. Only after approving the preview, run the following command separately. The helper rechecks the package and system prerequisites and uses `--no-remove` for both simulation and installation. It does not create the backup or bind this separate invocation to the earlier APT plan. Review the actual APT transaction and cancel if it differs. Enter your password only at the local sudo prompt.
 
 ```sh
 bash scripts/install-guest.sh "$deb" "$sha" --install
 ```
 
-6. Check `dpkg-query -W engineer-factory` for `0.2.0`. Reopen the launcher and verify projects, history, skills, provider routing, client grants and isolation before resuming work. Retain the backup until these checks pass. Use the new maintenance menu for subsequent updates.
+6. Run `dpkg-query -W engineer-factory` and confirm the installed version matches the verified package. Reopen the launcher and verify projects, history, skills, provider routing, client grants and isolation. Reconnect each MCP client and verify from that client that it sees only the intended shared projects. Use **Test and repair** if needed. Follow the [MCP guide](MCP_GUIDE.md#manage-full-auto-from-a-phone) to check each Full Auto policy from its authorized connection. Revoke stale policies and confirm a fresh preview for each replacement, checking the client, project, paths and execution conditions. Keep automation disabled until the version, connection, project access and policy approvals are verified. Retain the backup until these checks pass. Use the maintenance menu for subsequent updates.
 
 ### Backup and restore
 

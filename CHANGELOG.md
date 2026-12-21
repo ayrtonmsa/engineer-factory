@@ -6,6 +6,7 @@
 - Added activity forecasts, confirmed profile drafts, scoped shared decisions, and agent opinions at handoff.
 - Added documentation-only reservations for exact guides named in a Full Auto policy.
 - Included the 0.4.3 prevention history, effective limits and handoff fixes.
+- Fixed the Ubuntu upgrade smoke test so archive extraction inside the container no longer restores the owners recorded in the tar archive (`tar --no-same-owner`).
 
 ## 0.4.3 · Local candidate
 
