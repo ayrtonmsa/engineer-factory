@@ -10,7 +10,7 @@ cp "$2" "$temp/new.deb"
 cp "$(dirname "$0")/check-installed.mjs" "$temp/check.mjs"
 tar -C "$temp" -cf - old.deb new.deb check.mjs | docker run --rm -i --platform "linux/$(dpkg --print-architecture)" ubuntu:24.04 bash -euc '
   cd /tmp
-  tar -xf -
+  tar --no-same-owner -xf -
   export DEBIAN_FRONTEND=noninteractive
   apt-get -qq update
   # Capture both payload versions before changing the synthetic control record.
