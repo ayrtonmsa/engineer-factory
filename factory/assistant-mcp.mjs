@@ -121,7 +121,7 @@ server.setRequestHandler(CallToolRequestSchema,async({params},{signal})=>{
     }}
     const args=params.arguments ?? {}
     assert(token && !JSON.stringify(args).includes(token) && Buffer.byteLength(JSON.stringify(args))<=96000,'Unsafe input.')
-    const result=await dispatch({command:send,verifyDefaults:authorization ? verify : undefined,scope:liveScope,grant,client,ui:localUi,sessionVersion},params.name,args)
+    const result=await dispatch({command:send,administrativeRoot:data,verifyDefaults:authorization ? verify : undefined,scope:liveScope,grant,client,ui:localUi,sessionVersion},params.name,args)
     liveScope()
     const text=JSON.stringify(result)
     assert(!text.includes(token) && !secret.test(text) && Buffer.byteLength(text)<=96000,'Unsafe output.')

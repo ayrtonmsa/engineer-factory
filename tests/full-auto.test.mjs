@@ -35,7 +35,7 @@ async function fixture(t, results=[], probe=async()=>({status:'ready'})) {
   const share=ids=>writeJson(join(app.store.root,'clients',client,'projects.json'),ids)
   share([projectId])
   const command=(...args)=>app.command(...args)
-  const ctx={command,client,scope:()=>[projectId],ui:{tr:(_,en)=>en,confirm:()=>assert.fail('Unexpected local prompt')}}
+  const ctx={command,client,administrativeRoot:app.store.root,scope:()=>[projectId],ui:{tr:(_,en)=>en,confirm:()=>assert.fail('Unexpected local prompt')}}
   const request=(goal,extra={})=>dispatch(ctx,'factory_full_auto',{projectId,goal,...extra})
   const preview=(paths=['file.txt'])=>command('full-auto.preview',{projectId,client,paths})
   const enable=async paths=>{
@@ -1704,13 +1704,16 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   const task=await wait((await request('Update content')).id)
   const id=task.id
   const input={id,projectId,reason:'Inspect remaining evidence',verdict:'hold'}
-  const vote=()=>dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',input)
+  const reordered=(name,args)=>command(name,name==='task.agent-review'?Object.fromEntries(Object.entries(args).reverse()):args)
+  const vote=()=>dispatch({...ctx,command:reordered,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',input)
   await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest('stale')}))
   await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest(task),
     reason:'ghp_'+'x'.repeat(20)}),/authorized agent opinion/)
   const {reviewStatus,mergeValidation,operatorDigest}=await command('task.inspect',{id})
   const opinion={...input,client,baseline:task.baseline,operatorDigest,handoffDigest:digest({reviewStatus,mergeValidation})}
   await assert.rejects(command('task.agent-review',{...opinion,confirm:true}),/fresh agent/)
+  const preview=await command('task.agent-review-preview',opinion)
+  await assert.rejects(command('task.agent-review',{...opinion,confirmation:preview.confirmation,confirm:true}),/administrative interface/)
   const {confirmation}=await command('task.agent-review-preview',opinion)
   await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true,reason:'Changed'}),/fresh agent/)
   await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true}),/fresh agent/)
@@ -1735,9 +1738,20 @@ test('mobile release previews approvals and creates isolated profile drafts with
   const create=args=>dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_create',{projectId,goal:'Inspect the fixture',...args})
   const {forecast}=await dispatch(ctx,'factory_forecast',{projectId,profile:'hotfix'})
   assert.ok(forecast.some(item=>item.reason==='plan_digest'))
+  const hotfix=await command('task.limits-preview',{projectId,profile:'hotfix'})
+  assert.equal(hotfix.origins.maxRemediationRounds,'hotfix')
+  assert.equal(hotfix.limits.maxRemediationRounds,1)
+  const hot=await create({kind:'hotfix',revision:git(repository,['rev-parse','HEAD']),baseOverrideNote:'Fixture hotfix'})
+  assert.equal(read(hot.id).limits.maxRemediationRounds,1)
   const a=await create({kind:'question'})
   assert.equal(read(a.id).status,'draft')
   assert.equal(read(a.id).limits.maxAttempts,19)
+  for(const tokens of [undefined,'unlimited',3000]){
+    const {limits}=await command('task.limits-preview',{projectId,profile:'question',overrides:tokens?{tokens}:{}})
+    const saved=tokens?await create({kind:'question',tokens}):a
+    assert.equal(limits.tokenBasis,tokens==='unlimited'?'uncached_output':'total')
+    assert.equal(read(saved.id).limits.tokenBasis,limits.tokenBasis)
+  }
   assert.equal(read(a.id).limits.maxCallsPerProvider,5)
   assert.equal(read(a.id).limits.maxRemediationRounds,3)
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:async()=>{await configure(18);return true}}},
@@ -1909,6 +1923,10 @@ test('mobile release forecasts provider consent and effective delegation by acti
     assert.deepEqual(await forecast({status:'completed',target}),[])
     for(const state of ['archived','closed'])assert.deepEqual(await forecast({status:'interrupted',target,organization:{state}}),[])
   }
+  const panel=await forecast({status:'draft',autoConduct:true,delegateProposals:true})
+  assert.ok(!panel.includes('proposal_changes'))
+  const automatic=await forecast({status:'draft',requestedConduct:'automatic'})
+  assert.ok(!automatic.includes('proposal_changes'))
   for(const [conduct,impact] of [['automatic','preserve'],['assisted','preserve'],['automatic','change']]){
     const gates=await forecast({status:'queued',feedbackProtocol:1,autoConduct:conduct==='automatic',delegateProposals:true,
       plan:{approval:{conduct},feedback:{allowDelegation:true,assessments:[{impact}]}}})

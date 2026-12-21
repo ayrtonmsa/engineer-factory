@@ -1,8 +1,12 @@
+export function opinionFields({id,projectId,client,baseline,operatorDigest,handoffDigest,reason,verdict}){
+  return {id,projectId,client,baseline,operatorDigest,handoffDigest,reason,verdict}
+}
+
 export const scopedProfile=task=>Boolean(task.draftConnection && !task.customActivity &&
   !task.feedbackProtocol && !task.merge && ['workspace','read'].includes(task.target))
 
 // A forecast is advisory. It never authorizes a transition.
-export function approvalForecast(task){
+export function approvalForecast(task,store){
   const {status='draft',target,fullAuto,delegateProposals,plan,stage}=task
   const gates=[]
   const add=(reason,when='conditional')=>gates.push({reason,when})
@@ -16,12 +20,18 @@ export function approvalForecast(task){
   if(target==='workspace' && !['completed','ready_for_manual_review'].includes(status)){
     if(!plan?.approval && status!=='awaiting_plan_approval')add(fullAuto?'outside_policy':'plan_digest')
     const approved=plan?.approval || task.planRevisions?.some(r=>r.plan?.approval)
-    const automatic=approved?task.autoConduct && delegateProposals:task.requestedConduct==='automatic'
+    const automatic=approved || !task.requestedConduct?task.autoConduct && delegateProposals:task.requestedConduct==='automatic'
+    const receipt=task.feedbackReceipts
+    const pending=task.feedbackProtocol && status==='awaiting_changes_approval' && store
+      ? task.proposalIds?.map(id=>store.get('proposals',id)).filter(p=>p.status==='pending') : null
+    const pendingBound=status!=='awaiting_changes_approval' || (receipt && receipt.plan===plan?.digest &&
+      receipt.baseline===task.baseline && pending?.length && receipt.proposals?.length===pending.length &&
+      pending.every((p,i)=>p.id===receipt.proposals[i].id && p.digest===receipt.proposals[i].digest))
     const protectedFeedback=task.feedbackProtocol || plan?.feedback
     const delegated=protectedFeedback
-      ? automatic && plan?.feedback?.allowDelegation && plan.feedback.assessments?.every(a=>a.impact==='preserve') &&
+      ? pendingBound && automatic && plan?.feedback?.allowDelegation && plan.feedback.assessments?.every(a=>a.impact==='preserve') &&
         (!plan.approval || plan.approval.conduct==='automatic') && !task.automaticHold && !task.questions?.length
-      : approved?delegateProposals:task.requestedConduct==='automatic'
+      : approved || !task.requestedConduct?delegateProposals:task.requestedConduct==='automatic'
     if(!delegated && !fullAuto)add('proposal_changes')
     if(stage!=='documentation-check' || status!=='revision_required')add('documentation_scope')
     add('human_review','handoff')

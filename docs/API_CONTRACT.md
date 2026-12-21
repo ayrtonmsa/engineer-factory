@@ -26,7 +26,7 @@ Private credentials and authentication tokens are not returned by overview or ta
 
 ## Administrative decisions in 0.4.4
 
-For `task.agent-review-preview` supply id, projectId, client, baseline, operatorDigest, handoffDigest, reason and verdict. After personal approval send the same fields with the one-use confirmation and confirm=true to `task.agent-review`. Both hold and recommend preserve human review. Only recommend requires passing assessments and checks with passed operator evidence (source=operator) on this baseline. Changed evidence requires a fresh opinion.
+For `task.agent-review-preview` supply id, projectId, client, baseline, operatorDigest, handoffDigest, reason and verdict. Only the administrative UI can acknowledge personal approval. Its ephemeral receipt, identical fields, one-use confirmation and confirm=true are required by `task.agent-review`. Both hold and recommend preserve human review. Only recommend requires passing assessments and checks with passed operator evidence (source=operator) on this baseline. Changed evidence requires a fresh opinion.
 
 ## Activity goal search
 

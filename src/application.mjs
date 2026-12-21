@@ -1,5 +1,5 @@
 import {secret as sensitiveText} from './workspace-context.mjs'
-import {approvalForecast,scopedProfile,currentReviewFindings} from './approval-forecast.mjs'
+import {opinionFields,approvalForecast,scopedProfile,currentReviewFindings} from './approval-forecast.mjs'
 import {currentValidationFailures} from './model.mjs'
 import { changeRequest, proposeRoutes, changePreview } from './activity-routing.mjs'
 import { currentPreventionSummary, preventionCommands } from './review-prevention.mjs'
@@ -1498,7 +1498,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           check.evidence?.baseline===task.baseline && check.evidence.status==='passed') &&
         !currentValidationFailures(task).length,
         'Resolve open gates and provide current validation evidence.')
-      const binding=digest({opinion,mobile:mobile || null})
+      const fields=opinionFields(opinion)
+      assert(Object.keys(opinion).every(k=>Object.hasOwn(fields,k)),'Unexpected opinion input.')
+      const binding=digest([fields,mobile?[mobile.client,mobile.projectId,mobile.revision,mobile.session]:null])
       if(name==='task.agent-review-preview'){
         assert(confirmation===undefined && confirm===undefined,'Request a new opinion preview.')
         const key=id()
@@ -1509,6 +1511,8 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       }
       assert(confirm===true && receipt?.binding===binding && Date.now()<receipt.expiresAt,
         'Confirm a fresh agent opinion preview.')
+      const acknowledgement=safePath(root,join('clients',input.client,'opinion-'+confirmation))
+      assert(textFile(acknowledgement)===digest([confirmation,fields]),'Confirm the opinion in the administrative interface.')
       task.agentReview={actor:'agent',connection:digest([input.client,task.projectId]),baseline:task.baseline,
         verdict:input.verdict,reason:input.reason.trim(),at:new Date().toISOString(),operatorDigest:input.operatorDigest,handoffDigest:input.handoffDigest}
       task.updatedAt=task.agentReview.at
@@ -2582,7 +2586,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           // A provider reservation limit must not revoke existing local consent as a failed probe.
           blocked.push(...conditionalBlocks)
           const {projection} = budgetView(task,store.stageUsageEvents(task.id),store,models.scheduledModel ?? null)
-          return {selection,[key]:expected,blocked,projection,...(!legacyReview && {forecast:approvalForecast(task)}),...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
+          return {selection,[key]:expected,blocked,projection,...(!legacyReview && {forecast:approvalForecast(task,store)}),...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
         }
         assert(!conditionalBlocks.length, 'Activity budget exhausted. Review the current limits.')
         assert(!blocked.length, 'Review provider unavailable. Check login and quota.')

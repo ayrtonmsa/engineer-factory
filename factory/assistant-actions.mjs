@@ -1,11 +1,11 @@
 import {AjvJsonSchemaValidator} from '@modelcontextprotocol/sdk/validation/ajv'
-import {existsSync,realpathSync} from 'node:fs'
+import {existsSync,realpathSync,writeFileSync,unlinkSync} from 'node:fs'
 import {isAbsolute,join} from 'node:path'
 import manifest from '../package.json' with {type:'json'}
 import {profiles} from '../src/profiles.mjs'
-import {approvalForecast,scopedProfile,currentReviewFindings} from '../src/approval-forecast.mjs'
+import {opinionFields,approvalForecast,scopedProfile,currentReviewFindings} from '../src/approval-forecast.mjs'
 import {modelStages} from '../src/model-policy.mjs'
-import {assert,digest} from '../src/files.mjs'
+import {assert,digest,safePath} from '../src/files.mjs'
 import {looksLikePullFix} from '../src/pull-feedback.mjs'
 import {assertWorkspaceBranch} from '../src/workflows.mjs'
 import {validationReference,validationText} from '../src/merge-validation.mjs'
@@ -594,7 +594,7 @@ tool('register','Authorize an existing or new Git repository by absolute path. O
   })
 
 tool('agent_review','Record a one-time agent opinion on an exact handoff with personal approval. Never accepts human review, commits or publishes.',
-  {...activity,verdict:one('recommend','hold'),reason:string(2000)}, {},async({command,approve,client},a)=>{
+  {...activity,verdict:one('recommend','hold'),reason:string(2000)}, {},async({command,approve,client,administrativeRoot},a)=>{
     requireAction(Boolean(validationText(a.reason,2000)),'invalid_fields')
     const {task,operatorDigest,reviewStatus,mergeValidation}=await command('task.inspect',{id:a.id})
     requireAction(task.id===a.id && task.projectId===a.projectId && task.status==='ready_for_manual_review' && client,'scope_required')
@@ -602,7 +602,12 @@ tool('agent_review','Record a one-time agent opinion on an exact handoff with pe
     const {confirmation}=await command('task.agent-review-preview',request)
     await approve('Autorizar este parecer do agente sem concluir a revisão humana','Authorize this agent opinion without completing human review',
       {...request,reviewStatus,mergeValidation})
-    return command('task.agent-review',{...request,confirmation,confirm:true})
+    // Only the trusted UI writes this short-lived acknowledgement. The command API cannot issue it.
+    requireAction(administrativeRoot && /^[a-f0-9-]{36}$/.test(confirmation),'unavailable')
+    const file=safePath(administrativeRoot,join('clients',client,'opinion-'+confirmation))
+    writeFileSync(file,digest([confirmation,opinionFields(request)]),{flag:'wx',mode:0o600})
+    try{return await command('task.agent-review',{...request,confirmation,confirm:true})}
+    finally{try{unlinkSync(file)}catch(error){if(error.code!=='ENOENT')throw error}}
   })
 tool('forecast','Preview possible operator decisions before creating work or inspect current decision reasons.',project,
   {id,profile:one(...profiles.map(p=>p.id))},async({row},{id,profile})=>{
@@ -876,7 +881,7 @@ tool('mobile','Check interactive form support and persistent trust for this conn
     const session=operation==='enable' && ui.mobileSession ? await ui.mobileSession() : undefined
     return ui.mobile.set(projectId,operation==='enable',session)
   })
-tool('decision','Request a fresh decision after inspection, including after cancellation or expiry. Use manageHere for one personally confirmed decision on an eligible local or shared workspace with persistent mobile trust. Use legacyForm only for clients without enum support. Use inspect for pending IDs, all or select for proposals, triage for findings, scope-preview for a documentation hold, then scope-amend with that exact digest to request human confirmation. Never retry a write.',activity,{
+tool('decision','Request a fresh decision after inspection, including after cancellation or expiry. Use manageHere for one personally confirmed decision on an eligible local or shared workspace with persistent mobile trust. legacyForm changes final authorization only. Proposal actions still need enum support. Otherwise use the local dashboard. Use inspect for pending IDs, all or select for proposals, triage for findings, scope-preview for a documentation hold, then scope-amend with that exact digest to request human confirmation. Never retry a write.',activity,{
   manageHere:{type:'boolean'},legacyForm:{type:'boolean'},operation:one('inspect','all','select','triage','scope-preview','scope-amend'),digest:{type:'string',pattern:'^[a-f0-9]{64}$'},
   ids:{type:'array',items:id,minItems:1,maxItems:100,uniqueItems:true},
   disposition:one('accept','false_positive','out_of_scope','remediate')
@@ -911,7 +916,7 @@ tool('decision','Request a fresh decision after inspection, including after canc
   return {id,acted:Boolean(result)}
 })
 
-export async function dispatch({command:send,ui,scope,grant,client,sessionVersion,verifyDefaults},name,args) {
+export async function dispatch({command:send,administrativeRoot,ui,scope,grant,client,sessionVersion,verifyDefaults},name,args) {
   const handler=handlers.get(name)
   requireAction(handler,'unsupported')
   requireAction(handler.validate(args).valid && !secret.test(JSON.stringify(args)))
@@ -1082,7 +1087,7 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
     const pull=args.url?.match(/\/pull\/(\d+)\/?$/)?.[1]
     const source=pull?'PR #'+pull:args.urls?.map(url=>'#'+url.split('/').filter(Boolean).at(-1)).join(', ')
     const parts=[projectName || projectId || 'Factory',row?.title || args.kind,source,row?.id?.slice(0,8),row?.stage,name]
-    const result=await withDialogContext(parts,()=>handler.run({command,actions,scope,grant,approve,row,ui:localUi,sessionVersion,client},args))
+    const result=await withDialogContext(parts,()=>handler.run({command,administrativeRoot,actions,scope,grant,approve,row,ui:localUi,sessionVersion,client},args))
     check()
     return reconciled?{...result,reconciled:true}:result
   } catch(error){

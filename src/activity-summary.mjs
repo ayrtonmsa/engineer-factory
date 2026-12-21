@@ -95,7 +95,7 @@ export function resolveActivityLimits(store,input) {
   for (const [key,value] of Object.entries(overrides)) { selected[key]=value; origins[key]='activity' }
   const defaults=creationProfiles.includes(profile)?activityLimits(profile,selected.maxCallsPerProvider,selected.maxRemediationRounds):
     {maxAttempts:12,maxRemediationRounds:profile==='hotfix'?1:2,minutes:45,
-      tokenBasis:unlimitedTokens(selected.tokens)?'uncached_output':'total'}
+      tokenBasis:unlimitedTokens(selected.tokens ?? 1000000)?'uncached_output':'total'}
   const limits = {...defaults,tokens:1000000,...selected}
   if(profile==='hotfix' && limits.maxRemediationRounds>1){
     limits.maxRemediationRounds=1
@@ -181,7 +181,7 @@ export function activitySummary(store,task,locale='pt-BR',client) {
   const next=done?(status==='completed'?'read_report':'human_review'):reason || (status.startsWith('awaiting_')?status.slice(9):status)
   const revision=digest([id,status,stage,attempts,updatedAt])
   return {id,status,stage,projectId,profile,createdAt,updatedAt,
-    forecast:approvalForecast(task),execution:executionFacts(task,events,projection,client),
+    forecast:approvalForecast(task,store),execution:executionFacts(task,events,projection,client),
     ...(task.fullAuto && {fullAuto:true,policyDigest:task.fullAuto.policyDigest,authorizationExpiresAt:task.fullAuto.expiresAt}),
     title:pr?'PR #'+pr:task.kind || profile,...(task.kind && {kind:task.kind}),interruptions,timing:activityTiming(task,history),
     ...(task.kind==='pr-fix' && {verification:{

@@ -5795,7 +5795,7 @@ for(const changed of ['local','remote','cancel'])test('feedback rechecks after a
   assert(!sent)
 })
 
-for(const fresh of [true,false])test('feedback automatic preservation verifies the live discussion before applying: '+fresh,async t=>{
+for(const fresh of [true,false,'replace'])test('feedback automatic preservation verifies the live discussion before applying: '+fresh,async t=>{
   const {app,task,approval,read}=await makeFeedbackSut(t,false)
   const {digest:old,...plan}=task.plan
   plan.feedback.allowDelegation=true
@@ -5810,6 +5810,15 @@ for(const fresh of [true,false])test('feedback automatic preservation verifies t
   current.proposalIds=[proposal.id]
   current.status='awaiting_changes_approval'
   app.store.put('tasks',current)
+  if(fresh==='replace'){
+    const decision=async()=> (await app.command('factory.activities',{projectId:current.projectId,detail:true}))
+      .find(row=>row.id===current.id).forecast.some(g=>g.reason==='proposal_changes')
+    assert.equal(await decision(),false)
+    await app.command('proposal.revise',{id:proposal.id,digest:proposal.digest,
+      changes:[{path:'result.txt',content:'Different'}],note:'Replace fixture'})
+    assert.equal(await decision(),true)
+    return
+  }
   app.workflows.checkPullFeedback=async()=>fresh
   await app.workflows.applyVerifiedFeedback(current)
   const saved=app.store.get('proposals',proposal.id)
