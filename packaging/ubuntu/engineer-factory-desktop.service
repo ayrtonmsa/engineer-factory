@@ -1,0 +1,10 @@
+[Unit]
+Description=Engineer Factory local service
+
+[Service]
+Type=simple
+Environment=ENGINEER_FACTORY_PORT=14328
+Environment=ENGINEER_FACTORY_DATA=%h/.local/share/engineer-factory/desktop
+Environment=PATH=/opt/engineer-factory/libexec:/opt/engineer-factory/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/engineer-factory/bin/node /opt/engineer-factory/factory/server.mjs
+UMask=0077

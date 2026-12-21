@@ -1,0 +1,6 @@
+{
+  "name": "engineer-factory",
+  "author": {"name": "Engineer Factory contributors"},
+  "version": "0.4.4",
+  "description": "Monitor reviews and implementations and request operator decisions on the local desktop."
+}

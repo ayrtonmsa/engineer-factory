@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.ayrtonmsa.EngineerFactory</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-FSL-1.1-MIT</project_license>
+  <name>Engineer Factory</name>
+  <summary>Plan and review software changes with local workflows</summary>
+  <summary xml:lang="pt-BR">Planeje e revise alterações de software com fluxos locais</summary>
+  <developer id="io.github.ayrtonmsa">
+    <name>Engineer Factory contributors</name>
+  </developer>
+  <description>
+    <p>Connect a coding assistant to local projects, choose a provider for each stage and inspect reports before approving changes. The desktop launcher manages a service for your user account.</p>
+    <p xml:lang="pt-BR">Conecte um assistente aos seus projetos locais, escolha um provedor por etapa e confira os relatórios antes de aprovar alterações. O atalho gerencia um serviço da sua conta de usuário.</p>
+  </description>
+  <launchable type="desktop-id">engineer-factory.desktop</launchable>
+  <url type="homepage">https://github.com/ayrtonmsa/engineer-factory</url>
+  <url type="bugtracker">https://github.com/ayrtonmsa/engineer-factory/issues</url>
+  <url type="help">https://github.com/ayrtonmsa/engineer-factory#readme</url>
+  <categories><category>Development</category></categories>
+</component>

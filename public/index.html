@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="pt-BR">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Engineer Factory</title><link rel="stylesheet" href="/styles.css"></head>
+<body>
+  <aside>
+    <a class="brand" href="#projects"><svg viewBox="0 0 32 32" aria-hidden="true" shape-rendering="crispEdges"><path fill="#ffce62" d="M2 13h4V4h5v10l8-5v5l9-5v17H2z"/><path fill="#ffe7a2" d="M6 2h5v3H6zM2 13h4v3H2zM11 14l8-5v3l-8 5zm8 0 9-5v3l-9 5z"/><path fill="#10162b" d="M6 19h4v4H6zm7 0h4v4h-4zm7 0h4v4h-4z"/><path fill="#75e3c2" d="M2 27h28v3H2zM14 3h4v3h-4zm5-2h5v3h-5z"/></svg><b>Engineer Factory</b><span>Seu trabalho, com contexto.</span></a>
+    <nav aria-label="Navegação principal">
+      <a href="#projects"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 3h9v11H3zM3 6V4h7l2 2h7v3"/></svg><span>Projetos</span></a>
+      <a href="#tasks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h3v3H4zm0 11h3v3H4zM11 6h9M11 17h9M4 12h16"/></svg><span>Atividades</span></a>
+      <a href="#factory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h13v5M4 4v16h8M8 9h5m-5 4h3"/><circle cx="16" cy="14" r="4"/><path d="m19 17 3 3"/></svg><span>Reviews da Factory</span></a>
+      <a href="#improvements"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20h18M5 16v-4h4v4m3 0V8h4v8m-5-9 5-5 5 5M16 2v6"/></svg><span>Melhorias do Engineer Factory</span></a>
+      <a href="#connections"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v3M9 12h6"/></svg><span>Conexões</span></a>
+    </nav><div class="locale-switch" role="group" aria-label="Idioma / Language"><button type="button" data-locale="pt-BR" aria-pressed="true">PT-BR</button><button type="button" data-locale="en" aria-pressed="false">EN</button></div><div class="aside-note">Execução local<br>Instruções por projeto<br>Decisões sob seu controle</div></aside>
+  <main><header><div><span class="eyebrow">ESPAÇO DE ENGENHARIA</span><h1 id="heading" aria-live="polite">Projetos</h1></div><div class="project-picker"><label for="project">Projeto ativo</label><select id="project"><option value="">Selecione um projeto</option></select><button id="refresh" class="quiet">Atualizar</button></div></header>
+    <section id="attention" class="attention" aria-label="Atenção em todos os projetos" hidden>
+      <details id="attention-details"><summary id="attention-summary">Atividades precisam de atenção</summary><p class="muted">Todos os projetos · abra uma atividade para responder ou continuar.</p><div id="attention-list"></div></details>
+      <p id="attention-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
+    </section>
+    <div id="notice" role="status" hidden></div><section id="view" aria-labelledby="heading"></section>
+  </main>
+  <dialog id="dialog"><form method="dialog"><button class="close" aria-label="Fechar">×</button></form><div id="dialog-content"></div></dialog>
+  <template id="station-art">
+    <span class="bay-art" aria-hidden="true">
+      <span class="bay-screen"></span>
+      <svg viewBox="0 0 200 120" preserveAspectRatio="none" shape-rendering="crispEdges">
+        <g fill="#253653"><path d="M0 0h200v5H0zM0 8h200v2H0zM3 5h5v90H3zm189 0h5v90h-5zM0 94h200v5H0z"/><path d="M8 10h22v3H17v5h-4v5H8zm184 0h-22v3h13v5h4v5h5z"/></g>
+        <path fill="#4c6485" d="M0 4h200v1H0zM5 10h1v82H5zm189 0h1v82h-1zM10 86h180v2H10zM0 94h200v2H0z"/>
+        <path fill="#080f22" d="M16 5h18v3H16zm54 0h60v3H70zm96 0h18v3h-18zM12 90h176v4H12z"/>
+        <path fill="currentColor" d="M17 6h15v1H17zm151 0h15v1h-15zM78 8h44v2H78z"/>
+        <g class="machine planning-machine">
+          <path fill="#1c3451" d="M21 73h46v19H21zm116 1h36v18h-36zM64 65h72v22H64z"/>
+          <path fill="#48658b" d="M20 72h48v4H20zm116 1h39v4h-39zM62 64h76v4H62zM72 71h56v13H72z"/>
+          <path fill="#071324" d="M27 79h34v8H27zm115 0h27v8h-27zM76 72h48v8H76z"/>
+          <path fill="#7bbadd" d="M77 62h46v3H77zM82 68h36v9H82zM75 80h50v9H75z"/>
+          <path fill="#c3edff" d="M79 79h42v8H79zM85 67h30v8H85z"/>
+          <path fill="#3277a4" d="M83 81h13v2H83zm15 0h18v1H98zm-15 3h24v1H83zm5-15h16v2H88zm20 0h4v4h-4z"/>
+          <path fill="currentColor" d="M30 81h9v2h-9zm113 0h3v3h-3zm5 0h3v3h-3zM48 65h10v5H48z"/>
+          <path fill="#e4ab59" d="M30 67h15v4H30zm119 1h17v4h-17z"/>
+        </g>
+        <g class="machine implementation-machine">
+          <path fill="#253b58" d="M20 82h42v11H20zm117 0h42v11h-42zM72 87h56v6H72z"/>
+          <path fill="#906434" d="M30 66h10v17H30zm8-5h26v8H38zm21 4h9v8h-9zm7 5h9v8h-9zm94-6h10v19h-10zm-23-4h26v8h-26zm-5 6h10v8h-10zm-7 6h10v7h-10z"/>
+          <path fill="#ffca63" d="M32 66h5v15h-5zm5-5h26v4H37zm25 5h5v6h-5zm6 6h5v5h-5zm95-7h5v16h-5zm-24-5h25v4h-25zm-4 6h5v6h-5zm-7 7h5v5h-5z"/>
+          <path fill="#5d7894" d="M27 81h20v4H27zm126 0h20v4h-20zM75 76h9v5h-9zm41 0h10v5h-10zM80 82h40v6H80z"/>
+          <path fill="#b6d4e8" d="M82 82h36v2H82zm-10-7h6v3h-6zm50 0h6v3h-6z"/>
+          <path fill="#fff1a6" d="M87 78h4v4h-4zm21 0h4v4h-4zM83 72h2v3h-2zm10 1h2v3h-2zm12-3h2v4h-2zm10 2h2v3h-2z"/>
+          <path fill="#79d9ef" d="M94 84h12v2H94zm-62 4h8v2h-8zm128 0h8v2h-8z"/>
+        </g>
+        <g class="machine review-machine">
+          <path fill="#263f55" d="M20 25h38v62H20zm122 0h38v62h-38zM63 76h74v16H63z"/>
+          <path fill="#56738d" d="M20 24h38v3H20zm122 0h38v3h-38zM62 75h76v3H62zM68 81h64v2H68z"/>
+          <path fill="#0b192b" d="M24 30h30v12H24zm0 16h30v12H24zm0 16h30v12H24zm122-32h30v12h-30zm0 16h30v12h-30zm0 16h30v12h-30zM77 84h46v6H77z"/>
+          <path fill="currentColor" d="M27 33h3v3h-3zm0 16h3v3h-3zm0 16h3v3h-3zm122-32h3v3h-3zm0 16h3v3h-3zm0 16h3v3h-3zM83 85h34v2H83z"/>
+          <path fill="#54768b" d="M35 33h15v2H35zm0 16h15v2H35zm0 16h15v2H35zm122-32h15v2h-15zm0 16h15v2h-15zm0 16h15v2h-15z"/>
+          <path fill="#99d8d4" d="M65 69h70v3H65zm-40 10h13v2H25zm137 0h13v2h-13z"/>
+        </g>
+        <path fill="#172741" d="M0 99h200v15H0z"/><path fill="#405573" d="M0 99h200v2H0zm0 12h200v2H0zM9 114h8v6H9zm174 0h8v6h-8z"/>
+        <path fill="#0b1226" d="M0 103h200v6H0z"/><path stroke="#69819b" stroke-width="4" stroke-dasharray="4 6" d="M0 106h200"/>
+        <path fill="#e9ac55" d="M10 95h5v2h-5zm8 0h5v2h-5zm159 0h5v2h-5zm8 0h5v2h-5z"/>
+      </svg>
+    </span>
+  </template>
+  <script type="module" src="/app.js"></script>
+</body></html>

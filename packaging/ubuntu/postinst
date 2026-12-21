@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Keep an opted-in copy synchronized with security updates to bubblewrap.
+cd /opt/engineer-factory
+if [ -f libexec/bwrap ] && ! cmp -s /usr/bin/bwrap libexec/bwrap; then
+  install -m755 /usr/bin/bwrap libexec/bwrap.new
+  mv -f libexec/bwrap.new libexec/bwrap
+fi
