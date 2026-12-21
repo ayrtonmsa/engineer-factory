@@ -1064,7 +1064,7 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
     if(!choice)throw new Closed()
     if(binding)requireAction(choice===true && digest(envelope)===binding,'defaults_changed')
     check()
-    return name==='factory_answer' || decision && packet.interactive ? choice : true
+    return name==='factory_answer' || decision && (packet.interactive || packet.status==='awaiting_plan_approval' && packet.plan) ? choice : true
   }
   const approve=(pt,en,packet)=>confirm(ui.tr(pt,en),packet)
   const localUi={...ui,confirm}

@@ -6,13 +6,16 @@ export function approvalForecast(task){
   const {status='draft',target,fullAuto,delegateProposals,plan,stage}=task
   const gates=[]
   const add=(reason,when='conditional')=>gates.push({reason,when})
+  if(['completed','incomplete'].includes(status) || ['closed','archived'].includes(task.organization?.state))return gates
+  if(!fullAuto && ['failed','interrupted','blocked','awaiting_answers','revision_required'].includes(status))
+    add('provider_consent','before_resume')
   if(status==='draft' && !fullAuto)add('provider_consent','before_start')
   if(status==='ready_for_manual_review')add('human_review','pending')
   else if(status.startsWith('awaiting_') || status==='revision_required')
     add(status==='revision_required' && stage==='documentation-check'?'documentation_scope':status,'pending')
   if(target==='workspace' && !['completed','ready_for_manual_review'].includes(status)){
     if(!plan?.approval && status!=='awaiting_plan_approval')add(fullAuto?'outside_policy':'plan_digest')
-    if(!delegateProposals && !fullAuto && task.requestedConduct!=='automatic')add('proposal_changes')
+    if(!delegateProposals && !fullAuto && (plan?.approval || task.requestedConduct!=='automatic'))add('proposal_changes')
     if(stage!=='documentation-check' || status!=='revision_required')add('documentation_scope')
     add('human_review','handoff')
   }

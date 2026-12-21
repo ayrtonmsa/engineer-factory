@@ -26,9 +26,10 @@ function forecastSteps(task, stages, offset, {optional = 0, assessing = false, a
   for (const [kind,stage] of [['openApi','openapi'],['other','documentation']]) {
     const topic = task.plan?.documentation?.[kind]
     const previous = after.find(step => step.stage === stage)
-    const delegated = kind === 'other' && hasUnusedGuideConsent(task)
+    const reserved = kind==='other' && task.fullAuto && task.plan?.reservedGuides?.length && !task.reservedGuideUse
+    const delegated = kind === 'other' && (reserved || hasUnusedGuideConsent(task))
     if (!delegated && topic?.status !== 'required' && (!previous || topic?.status === 'not_applicable')) continue
-    if (kind === 'other' && topic?.paths?.length && topic.paths.every(path => omitted.has(path))) continue
+    if (!reserved && kind === 'other' && topic?.paths?.length && topic.paths.every(path => omitted.has(path))) continue
     steps.push({stage,stageIndex:offset+steps.length,conditional:true,reassessed:true})
   }
   for (const step of after) {

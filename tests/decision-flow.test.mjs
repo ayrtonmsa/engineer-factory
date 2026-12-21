@@ -442,9 +442,17 @@ test('trusted mobile forms bind the complete amendment and require final approva
   await assert.rejects(run())
 })
 
-async function batchSut(t){
-  const {app,task,project}=makeSut(t)
+async function batchSut(t,origin=false){
+  const {app,task,project}=makeSut(t,[],async()=>({status:'ready'}))
   await app.command('task.validation-check',{id:task.id})
+  if(origin){
+    const {createClient}=await import('../factory/client-setup.mjs')
+    const client=createClient(app.store.root,'manual')
+    writeFileSync(join(app.store.root,'clients',client,'projects.json'),JSON.stringify([project.id]))
+    app.workflows.concurrency=0
+    await dispatch({client,scope:()=>[project.id],command:(...args)=>app.command(...args),ui:{tr:(_,en)=>en,confirm:()=>true}},
+      'factory_decision',{id:task.id,projectId:project.id})
+  }
   const current=app.store.get('tasks',task.id)
   const paths=['file.txt','second.txt']
   const plan={paths,baseline:current.baseline,instructionDigest:app.store.get('snapshots',current.snapshotId).digest,
@@ -537,11 +545,11 @@ test('MCP reconciles a lost acknowledgment without replaying the write',async t=
   assert.equal(reads,2)
 })
 
-test('MCP triage asks an operator to decide and rechecks the displayed digest',async t=>{
+for(const implicit of [true,false])test('mobile release MCP triage rechecks the displayed digest, implicit '+implicit,async t=>{
   const {task}=await batchSut(t)
   const client='engineer-factory-0123456789abcdef'
   const {id,projectId}=task
-  const findings=[{id:'first',rootCauseKey:'root',severity:'required',title:'Fixture'}]
+  const findings=[{id:'first',rootCauseKey:'root',severity:'required',title:'Fixture',disposition:'must_fix_in_scope',repairPaths:['file.txt']}]
   Object.assign(task,{status:'awaiting_findings_decision',stage:'simplify',results:[{stage:'simplify',result:{findings}}],
     subscriptionStartDigest:'start',subscriptionGrantDigest:digest([client,projectId])})
   let stale=false,confirmed=false,writes=0
@@ -550,15 +558,15 @@ test('MCP triage asks an operator to decide and rechecks the displayed digest',a
     if(name==='factory.capabilities')return {version:(await import('../package.json',{with:{type:'json'}})).default.version,administrativeRevision:1}
     if(name==='task.inspect')return {task,operatorDigest:stale && confirmed?'changed':digest(task),budget:{}}
     assert.equal(name,'findings.select')
-    assert.equal(input.decision,'accept')
+    assert.equal(input.decision,implicit?'remediate':'accept')
     assert.equal(input.note,'Evidence reviewed')
     assert.equal(input.operatorDigest,digest(task))
     assert(confirmed)
     writes++
   }
-  const ui={tr:x=>x,show:()=>{},confirm:async()=>{confirmed=true;return {note:'Evidence reviewed'}}}
+  const ui={tr:x=>x,show:()=>{},confirm:async(_,packet)=>{assert.equal(packet.details.interactive,'triage');confirmed=true;return {note:'Evidence reviewed'}}}
   const run=()=>dispatch({client,scope:()=>[projectId],command,ui},'factory_decision',
-    {projectId,id,operation:'triage',ids:['first'],disposition:'accept'})
+    {projectId,id,...(!implicit && {operation:'triage',ids:['first'],disposition:'accept'})})
   assert.equal((await run()).acted,true)
   stale=true
   confirmed=false
@@ -645,7 +653,7 @@ test('compatible internal feature corrections retain scope only for a signed low
 })
 
 for(const action of ['approve','reject','defer'])test('mobile release uses persistent project trust for '+action+' without transferring ownership',async t=>{
-  const {app,task,proposals}=await batchSut(t)
+  const {app,task,proposals}=await batchSut(t,true)
   const {createClient}=await import('../factory/client-setup.mjs')
   const client=createClient(app.store.root,'manual')
   const {projectId,id}=task
@@ -672,7 +680,9 @@ for(const action of ['approve','reject','defer'])test('mobile release uses persi
   forms.status=original
   assert.equal((await run(true)).acted,true)
   assert.equal(app.store.events(id).filter(e=>e.type==='shared_decision_requested').length,1)
-  assert.equal(app.store.get('tasks',id).subscriptionGrantDigest,undefined)
+  assert.ok(task.subscriptionGrantDigest)
+  assert.notEqual(task.subscriptionGrantDigest,digest([client,projectId]))
+  assert.equal(app.store.get('tasks',id).subscriptionGrantDigest,task.subscriptionGrantDigest)
   assert(proposals.every(p=>app.store.get('proposals',p.id).status==={approve:'applied',reject:'rejected',defer:'deferred'}[action]))
   if(action!=='defer')await assert.rejects(run(true))
 })

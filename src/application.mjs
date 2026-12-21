@@ -270,6 +270,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     }
     return handoffSummary(workspaceDependencies.withCurrentTestRecipes(task), {observeWorkspace})
   }
+  const currentOpinion=(task,handoff)=>Boolean(handoff && task.agentReview && task.agentReview.baseline===task.baseline &&
+    handoff.reviewStatus?.baseline===task.baseline && handoff.mergeValidation?.baseline===task.baseline &&
+    task.agentReview.handoffDigest===digest(validationViews(handoff)))
   const validationViews = handoff => ({reviewStatus:handoff?.reviewStatus || null, mergeValidation:handoff?.mergeValidation || null})
   const reviewReportFor = (task, handoff) => reviewReport({...task, baseline:handoff?.baseline || task.baseline})
   const splits = new SplitWorkflows(store, workflows, projects)
@@ -1469,7 +1472,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         task.status==='ready_for_manual_review' && !task.fullAutoBlock && task.finalDigest===task.baseline &&
         digest(task)===input.operatorDigest && task.baseline===input.baseline && !unavailableCheckout(task) &&
         !workflows.instructionStatus(task).changed && workspaceDigest(task.cwd)===task.baseline &&
-        !hasActiveRecoveryOperation(task) && task.agentReview?.baseline!==task.baseline &&
+        !hasActiveRecoveryOperation(task) &&
         !['closed','archived'].includes(task.organization?.state),'Review the current handoff.')
       assert(typeof input.client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(input.client) &&
         (!mobile || input.client===mobile.client) && mobilePreview({client:input.client}).projects.some(p=>p.id===task.projectId) &&
@@ -1477,8 +1480,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         ['hold','recommend'].includes(input.verdict),'Select an authorized agent opinion.')
       validationText(input.reason,2000)
       const {reviewStatus,mergeValidation}=validationViews(handoffFor(task,false))
-      assert(reviewStatus && mergeValidation && input.handoffDigest===digest({reviewStatus,mergeValidation}),
+      assert(reviewStatus?.baseline===task.baseline && mergeValidation?.baseline===task.baseline && input.handoffDigest===digest({reviewStatus,mergeValidation}),
         'Validation changed. Review the current handoff again.')
+      assert(!currentOpinion(task,{reviewStatus,mergeValidation}),'Review the current handoff.')
       if(input.verdict==='recommend')assert([reviewStatus,reviewStatus.quality].every(a=>a?.objectiveGate==='pass' &&
         a.verdict==='approved' && !a.remainingChecks.length) && mergeValidation.status==='passed' &&
         mergeValidation.checks.some(check=>check.status==='passed' && check.source==='operator' &&
@@ -2660,7 +2664,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         const scheduledModel = pendingModel && {
           ...pendingSettings, ...(serviceTierConfigured === true ? { serviceTier } : {}),
         }
-        return { operatorDigest:digest(task), ...(recoveryState && {recoveryState}), ...validationViews(handoff), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(task.prevention && {prevention:currentPreventionSummary(task,handoff?.baseline)}), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events,store), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
+        return { operatorDigest:digest(task), ...(recoveryState && {recoveryState}), ...validationViews(handoff), ...(task.agentReview && {agentReviewCurrent:!unavailable && currentOpinion(task,handoff)}), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(task.prevention && {prevention:currentPreventionSummary(task,handoff?.baseline)}), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events,store), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)

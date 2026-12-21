@@ -2080,6 +2080,8 @@ export class Workflows {
         const extra=impact.other.paths.filter(path=>!approved.other.paths.includes(path))
         const extension=reserved?.length && !task.reservedGuideUse && impact.other.status==='required' &&
           extra.length && extra.every(path=>reserved.includes(path)) &&
+          approved.other.paths.every(path=>impact.other.paths.includes(path)) &&
+          approved.other.targets.every(topic=>impact.other.targets.includes(topic)) &&
           (extra.length===impact.other.paths.length || impact.other.targets.every(target=>
             approved.other.targets.includes(target) || extra.some(path=>target===path ||
               (target.startsWith(path+' :: ') && target.slice(path.length+4).trim())))) &&

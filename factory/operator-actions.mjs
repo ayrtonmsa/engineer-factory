@@ -551,7 +551,7 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
       await command('findings.select',{taskId:id,ids,decision:disposition,note,...guard})
       return id
     }
-    if (task.status==='awaiting_findings_decision' && task.remediationRounds>=task.limits.maxRemediationRounds) {
+    if (task.status==='awaiting_findings_decision' && !initialReviewFix(task) && task.remediationRounds>=task.limits.maxRemediationRounds) {
       const rounds=task.remediationRounds+1
       if(rounds>5 || task.profile==='hotfix')return info(tr('É necessária uma continuação.','A continuation is required.'))
       const {projection,remediationEstimate}=budget
@@ -588,9 +588,10 @@ export function operatorActions(command, ui, {foreground=false} = {}) {
         return
       }
       if(required.length && required.every(f=>f.disposition==='must_fix_in_scope' && f.repairPaths?.length && f.repairPaths.every(path=>task.plan.paths.includes(path)))){
-        if(!await confirm(tr('Corrigir itens obrigatórios no plano','Correct required in-plan findings'),{...context,required}))return
-        if(!await findingDecisionCurrent())return
-        await command('findings.select',{taskId:id,ids:[...new Set(required.map(f=>f.id))],decision:'remediate',note:'Operator selected required in-plan findings.'})
+        const reply=await confirm(tr('Corrigir itens obrigatórios no plano','Correct required in-plan findings'),
+          {...context,interactive:'triage',findings:required,decision:'remediate',required})
+        if(!reply || !await findingDecisionCurrent())return
+        await command('findings.select',{taskId:id,ids:[...new Set(required.map(f=>f.id))],decision:'remediate',note:reply.note || 'Operator selected required in-plan findings.',...guard})
         return id
       }
     }

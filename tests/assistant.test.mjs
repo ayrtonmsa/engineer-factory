@@ -5998,8 +5998,9 @@ test('mobile inbox binds expiry to the displayed activity revision and never acc
   assert.equal(calls.length,0)
 })
 
-for(const revoked of [false,true])test('mobile release shares a plan decision while preserving origin consent, revoked '+revoked,async t=>{
-  const {app,activity,read,call,ctx}=await guidePlanningFixture(t)
+for(const revoked of [false,true,'custom','default','cancel'])test('mobile release shares a plan decision while preserving origin consent, revoked '+revoked,async t=>{
+  const {app,activity,read,call,ctx,save}=await guidePlanningFixture(t)
+  if(typeof revoked==='string')save({requestedConduct:'manual'})
   await call('decision',activity)
   await runQueuedRecovery(app)
   app.workflows.concurrency=0
@@ -6014,15 +6015,19 @@ for(const revoked of [false,true])test('mobile release shares a plan decision wh
   const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async({requestedSchema})=>{
     if(requestedSchema.properties.next)return {action:'accept',content:{next:true}}
     assert.deepEqual(requestedSchema.properties.authorize.enum,['Cancel','Confirm'])
-    if(revoked)writeJson(join(app.store.root,'clients',ctx.client,'projects.json'),[])
-    return {action:'accept',content:{authorize:'Confirm'}}
+    if(revoked===true)writeJson(join(app.store.root,'clients',ctx.client,'projects.json'),[])
+    if(revoked==='cancel')return {action:'cancel'}
+    return {action:'accept',content:{authorize:'Confirm',...(revoked==='custom' && {note:'Custom approval'})}}
   }})
   mobile.sync(projectId,grant)
   const ui={tr:(_,en)=>en,mobile,confirm:(label,packet)=>mobile.confirm(label,packet,new AbortController().signal,(_,en)=>en,'factory_decision')}
   const command=(name,input)=>app.command(name,name==='task.approve-plan'?{...input,mobileDecision:mobile.authorization(client,projectId)}:input)
   const approve=()=>dispatch({...ctx,client,command,ui},'factory_decision',{...activity,manageHere:true})
-  if(revoked)await assert.rejects(approve())
+  const stopped=revoked===true || revoked==='cancel'
+  if(stopped)await assert.rejects(approve())
   else assert.equal((await approve()).acted,true)
+  if(revoked==='custom')assert.equal(read().plan.approval.note,'Custom approval')
+  if(revoked==='default')assert.equal(read().plan.approval.note,'I reviewed the displayed action and scope.')
   assert.equal(read().subscriptionGrantDigest,task.subscriptionGrantDigest)
-  assert.equal(read().status,revoked?'awaiting_plan_approval':'queued')
+  assert.equal(read().status,stopped?'awaiting_plan_approval':'queued')
 })
