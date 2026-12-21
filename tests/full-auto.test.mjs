@@ -8,6 +8,7 @@ import { application } from '../src/application.mjs'
 import { grantProject } from '../src/full-auto-enrollment.mjs'
 import { mobileDecisions, mobilePrompt } from '../factory/mobile-decisions.mjs'
 import { clientMenu, createClient } from '../factory/client-setup.mjs'
+import { Closed } from '../factory/local-dialog.mjs'
 import { dispatch, tools } from '../factory/assistant-actions.mjs'
 import { digest, git, writeJson } from '../src/files.mjs'
 
@@ -1705,9 +1706,10 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   const id=task.id
   const input={id,projectId,reason:'Inspect remaining evidence',verdict:'hold'}
   const receipts=()=>readdirSync(join(ctx.administrativeRoot,'clients',client)).filter(file=>file.startsWith('opinion-'))
-  let approved=false,fail=false
+  let approved=false,fail=false,submissions=0,dialogs=0
   const reordered=async(name,args)=>{
     if(name!=='task.agent-review')return command(name,args)
+    submissions++
     assert.equal(approved,true)
     assert.deepEqual(receipts(),['opinion-'+args.confirmation])
     if(fail)throw new Error('Interrupted fixture')
@@ -1715,6 +1717,7 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   }
   const vote=(accept=true)=>dispatch({...ctx,command:reordered,ui:{...ctx.ui,confirm:()=>{
     assert.deepEqual(receipts(),[])
+    dialogs++
     approved=accept
     return accept
   }}},'factory_agent_review',input)
@@ -1729,15 +1732,20 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
   const {confirmation}=await command('task.agent-review-preview',opinion)
   await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true,reason:'Changed'}),/fresh agent/)
   await assert.rejects(command('task.agent-review',{...opinion,confirmation,confirm:true}),/fresh agent/)
-  await assert.rejects(vote(false))
+  await assert.rejects(vote(false),Closed)
+  assert.equal(dialogs,1)
+  assert.equal(submissions,0)
+  assert.equal(read(id).agentReview,undefined)
   assert.deepEqual(receipts(),[])
   fail=true
   await assert.rejects(vote(),/Interrupted fixture/)
+  assert.equal(submissions,1)
   assert.deepEqual(receipts(),[])
   fail=false
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',{...input,verdict:'recommend'}))
   assert.equal((await vote()).status,'ready_for_manual_review')
   assert.deepEqual(receipts(),[])
+  assert.equal(submissions,2)
   assert.equal(read(id).agentReview.actor,'agent')
   writeFileSync(join(task.cwd,'file.txt'),'Drift')
   assert.equal((await command('task.inspect',{id})).agentReviewCurrent,false)
