@@ -93,12 +93,16 @@ export function verifyFullAutoPlan(task, policy) {
     safePath(task.cwd,path)
     return permitted(path,policy.paths)
   }), 'Full Auto plan exceeds the authorized paths.')
+  const reserved=body.reservedGuides || []
+  if (reserved.length) assert(reserved.every(path=>policy.paths.includes(path) &&
+    task.fullAuto.guidePaths?.includes(path) && body.guideOffer?.files.some(file=>file.path===path) &&
+    body.paths.includes(path) && !body.documentation.other.paths.includes(path)), 'Full Auto guide authorization changed.')
   if (!approval) {
     const result = task.results.at(-1)
     assert(task.status === 'awaiting_plan_approval' && task.stage === 'plan' &&
       result?.stage === 'plan' && result.baseline === task.baseline && body.baseline === task.baseline &&
       !result.result.uncertainties?.length && !result.result.findings?.some(item => item.severity === 'required') &&
-      digest([...new Set(result.result.paths)]) === digest(body.paths) &&
+      digest([...new Set([...result.result.paths,...reserved])]) === digest(body.paths) &&
       digest(result.result.planDetails) === digest(body.details), 'Full Auto plan evidence changed.')
   } else {
     assert(approval.actor === actor && approval.digest === recorded && approval.policyDigest === policy.digest &&
@@ -368,11 +372,16 @@ export function fullAutoService({store,workflows,command,routingState,sharedProj
   }
 
   async function start(input) {
-    fields(input,['projectId','goal','assistantClient'])
+    fields(input,['projectId','goal','assistantClient',...(Object.hasOwn(input,'guidePaths')?['guidePaths']:[])])
     const {projectId,assistantClient,goal} = input
     assert(typeof goal === 'string' && goal.trim() && goal.length <= 12000 && !goal.includes('\0') && !secret.test(goal),
       'Provide one bounded, credential-free Full Auto goal.')
     const policy = current(projectId,assistantClient)
+    const guides=input.guidePaths
+    if(guides!==undefined)assert(Array.isArray(guides) && guides.length>0 && guides.length<=16 &&
+      new Set(guides).size===guides.length && guides.every(path=>typeof path==='string' &&
+        /^(README\.md|docs\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.md)$/.test(path) && policy.paths.includes(path)),
+      'Choose only guides individually named in the current Full Auto policy.')
     const runId = digest([policy.digest,goal.trim()])
     if (existsSync(store.path(runs,runId))) {
       const previous = store.get(runs,runId)
@@ -391,7 +400,7 @@ export function fullAutoService({store,workflows,command,routingState,sharedProj
     store.put(runs,run)
     let created
     try {
-      const binding = {policyDigest:policy.digest,runId,expiresAt:policy.expiresAt}
+      const binding = {policyDigest:policy.digest,runId,expiresAt:policy.expiresAt,...(guides && {guidePaths:[...guides]})}
       created = workflows.create({...creation,baseChoiceDigest:base.digest},taskId,null,binding)
       const identity = task => digest([task.id,task.projectId,task.workspaceId,task.cwd,task.goal,task.baseSha,
         task.branch,task.project,task.snapshotId,task.implementationBase,task.limits,task.risk,task.fullAuto,

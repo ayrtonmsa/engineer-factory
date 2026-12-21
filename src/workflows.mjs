@@ -447,6 +447,8 @@ export class Workflows {
     const task = {
       ...(spec.target === 'workspace' && {preventionProtocol:1}),
       ...(preventionFollowup && {preventionFollowup}),
+      ...(input.reviewSelection && {reviewSelection:input.reviewSelection}),
+      ...(input.draftConnection && {draftConnection:input.draftConnection}),
       ...(implementationBase?.merge && {kind:'merge-conflict',merge:implementationBase.merge}),
       ...(fullAuto && {fullAuto,kind:'full-auto'}),
       ...(input.feedbackSelection && {kind:'pr-fix'}),
@@ -2045,6 +2047,15 @@ export class Workflows {
             task.plan.guideOffer = {stage:'documentation',provider,files:guides}
           }
         }
+        // Reserve eligible policy files for documentation only, before signing the plan.
+        const requested=task.fullAuto?.guidePaths
+        if(requested?.length && task.plan.guideOffer){
+          const paths=requested.filter(path=>task.plan.guideOffer.files.some(file=>file.path===path))
+          if(paths.length){
+            task.plan.reservedGuides=paths
+            task.plan.paths.push(...paths)
+          }
+        }
         task.plan.digest = digest(task.plan); task.status = 'awaiting_plan_approval'
         task.recommendedStageRoute = recommendStageRoute(task, task.plan)
         if (task.plan.feedback && task.recommendedStageRoute) {
@@ -2062,9 +2073,22 @@ export class Workflows {
         assert(result.proposals.length === 0, 'Documentation assessment cannot propose file writes.')
         const impact = documentationImpact(result.documentation, result.paths, true)
         assert(!Object.values(impact).some(item => item.status === 'human_decision'), 'Return blocking documentation questions before reconciliation.')
-        if (documentationWritesExpand(impact, task.plan.documentation)) {
+        const approved=task.plan.documentation
+        const reserved=task.fullAuto && task.plan.reservedGuides
+        const extra=impact.other.paths.filter(path=>!approved.other.paths.includes(path))
+        const extension=reserved?.length && !task.reservedGuideUse && impact.other.status==='required' &&
+          extra.length && extra.every(path=>reserved.includes(path)) &&
+          (extra.length===impact.other.paths.length || impact.other.targets.every(target=>
+            approved.other.targets.includes(target) || extra.includes(target))) &&
+          !documentationWritesExpand({...impact,other:approved.other},approved)
+        if (documentationWritesExpand(impact, approved) && !extension) {
           task.status = 'revision_required'; task.error = documentationScopeHold
         } else {
+          if(extension){
+            this.verifyProtectedExecution(task)
+            task.reservedGuideUse={...fullAutoReceipt(task),paths:extra,baseline:task.baseline}
+            this.store.event(task,'reserved_guides_selected',task.reservedGuideUse)
+          }
           task.documentation = impact
           if (impact.openApi.status === 'required') documentationSkill(task.project, frozen)
           this.next(task)

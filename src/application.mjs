@@ -1,3 +1,6 @@
+import {secret as sensitiveText} from './workspace-context.mjs'
+import {approvalForecast,scopedProfile} from './approval-forecast.mjs'
+import {currentValidationFailures} from './model.mjs'
 import { changeRequest, proposeRoutes, changePreview } from './activity-routing.mjs'
 import { currentPreventionSummary, preventionCommands } from './review-prevention.mjs'
 import { fullAutoService } from './full-auto.mjs'
@@ -1331,6 +1334,14 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     const packet = {client,projects,trusted,selected:selection,revision}
     return {...packet,digest:digest(packet)}
   }
+  function managedDecision(name,input,mobile,task){
+    return input.manageHere===true && mobile && !mobile.session && input.assistantClient===mobile.client &&
+      input.operatorTaskId===task.id && input.projectId===task.projectId && input.operatorDigest===digest(task) &&
+      task.target==='workspace' && !task.fullAuto && !task.feedbackProtocol && !task.merge && !task.pendingOutput &&
+      !task.automaticHold && !task.plan?.feedback && !['archived','closed'].includes(task.organization?.state) &&
+      ['awaiting_plan_approval','awaiting_changes_approval','awaiting_findings_decision','revision_required'].includes(task.status) &&
+      ['task.approve-plan','task.scope-preview','task.scope-amend','findings.select','proposal.decide'].includes(name)
+  }
   function verifyMobile(name,input,mobile) {
     if (!mobile) return
     const {client,projectId,revision,session} = mobile
@@ -1350,14 +1361,14 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     if (taskId) {
       const task = store.get('tasks',taskId)
       assert(task.projectId === projectId && (!task.subscriptionGrantDigest ||
-        task.subscriptionGrantDigest === digest([client,projectId])), 'Use the originating administrative connection.')
+        task.subscriptionGrantDigest === digest([client,projectId]) || managedDecision(name,input,mobile,task)), 'Use the originating administrative connection.')
     }
   }
-  function assistantAccess(name,input) {
+  function assistantAccess(name,input,mobile) {
     if (!input || !Object.hasOwn(input,'assistantClient')) return undefined
     const {assistantClient:client,projectId} = input
     const continuing = ['task.approve-plan','findings.select','task.scope-preview','task.scope-amend'].includes(name) ||
-      (name === 'proposal.decide' && input.decision === 'approve')
+      (name === 'proposal.decide' && (input.decision === 'approve' || input.manageHere===true))
     const planning = name==='git.suggest' && Boolean(input.operatorDigest)
     const taskId = continuing || planning ? input.operatorTaskId : input.id
     const start = ['task.start-preview','task.start'].includes(name) && input.reviewDelegation === true &&
@@ -1375,7 +1386,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         active = grant?.active === true && grant.name === client && Array.isArray(shared) && shared.includes(projectId)
       } catch { /* Missing, malformed or unsafe grant records cannot authorize execution. */ }
       assert(active && task.id === taskId && task.projectId === projectId &&
-        (!task.subscriptionGrantDigest || task.subscriptionGrantDigest === digest([client,projectId])),
+        (!task.subscriptionGrantDigest || task.subscriptionGrantDigest === digest([client,projectId]) || managedDecision(name,input,mobile,task)),
         'Administrative connection or project access changed.')
     }
     return {client,grantDigest:digest([client,projectId]),verify,continuing}
@@ -1452,6 +1463,31 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       delete input.mobileDecision
       verifyMobile(name,input,mobile)
     }
+    if(name==='task.agent-review'){
+      const task=store.get('tasks',input.id)
+      assert(!policyDigest && task.projectId===input.projectId && task.target==='workspace' &&
+        task.status==='ready_for_manual_review' && !task.fullAutoBlock && task.finalDigest===task.baseline &&
+        digest(task)===input.operatorDigest && task.baseline===input.baseline && !unavailableCheckout(task) &&
+        !workflows.instructionStatus(task).changed && workspaceDigest(task.cwd)===task.baseline &&
+        !hasActiveRecoveryOperation(task) && task.agentReview?.baseline!==task.baseline &&
+        !['closed','archived'].includes(task.organization?.state),'Review the current handoff.')
+      assert(typeof input.client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(input.client) &&
+        (!mobile || input.client===mobile.client) && mobilePreview({client:input.client}).projects.some(p=>p.id===task.projectId) &&
+        typeof input.reason==='string' && input.reason.trim() && input.reason.length<=2000 && !sensitiveText.test(input.reason) &&
+        ['hold','recommend'].includes(input.verdict),'Select an authorized agent opinion.')
+      const {reviewStatus,mergeValidation}=handoffSummary(workspaceDependencies.withCurrentTestRecipes(task))
+      if(input.verdict==='recommend')assert([reviewStatus,reviewStatus.quality].every(a=>a?.objectiveGate==='pass' &&
+        a.verdict==='approved' && !a.remainingChecks.length) && mergeValidation.status==='passed' &&
+        task.validationEvidence?.some(e=>e.digest===task.baseline && e.status==='passed') &&
+        !currentValidationFailures(task).length,
+        'Resolve open gates and provide current validation evidence.')
+      task.agentReview={actor:'agent',connection:digest([input.client,task.projectId]),baseline:task.baseline,
+        verdict:input.verdict,reason:input.reason.trim(),at:new Date().toISOString(),operatorDigest:input.operatorDigest}
+      task.updatedAt=task.agentReview.at
+      store.put('tasks',task)
+      store.event(task,'agent_opinion_recorded',task.agentReview)
+      return {status:task.status,actor:'agent',verdict:input.verdict,baseline:task.baseline}
+    }
     if (name.startsWith('full-auto.')) return fullAuto.handle(name,input,requestSignal)
     if (name === 'task.local-revoke' || name === 'task.local-start') {
       const starting = name === 'task.local-start'
@@ -1482,7 +1518,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       assert(input && typeof input === 'object' && !Array.isArray(input) && !Object.keys(input).length, 'Capabilities require an empty input.')
       return {version:manifest.version,administrativeRevision:1,activityRouting:true}
     }
-    const access = assistantAccess(name,input)
+    const access = assistantAccess(name,input,mobile)
     if (fullAutoVerifier) {
       assert(name === 'task.start' && access && typeof fullAutoVerifier === 'function','Invalid Full Auto start.')
       const verifyAccess = access.verify
@@ -1575,10 +1611,21 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       }
       if (access?.continuing) {
         access.verify(current)
-        assert(current.subscriptionStartDigest && current.subscriptionGrantDigest === access.grantDigest &&
-          current.subscriptionPolicyDigest === workflows.subscriptionPolicy(current),
-          'Confirm the execution with the originating administrative connection.')
-        workflows.verifyProtectedExecution(current,mobile ? access : undefined)
+        if(managedDecision(name,input,mobile,current)){
+          assert(!unavailableCheckout(current) && workspaceDigest(current.cwd)===current.baseline &&
+            !workflows.instructionStatus(current).changed && dependenciesReady(current) && !hasActiveRecoveryOperation(current),
+            'Shared activity changed.')
+          workflows.assertRuntime(current)
+          // A different client never restores or replaces the original live grant.
+          workflows.verifyProtectedExecution(current)
+          if(name!=='task.scope-preview')store.event(current,'shared_decision_requested',
+            {operation:name,actor:'mcp_operator',connection:access.grantDigest,operatorDigest:input.operatorDigest})
+        }else{
+          assert(current.subscriptionStartDigest && current.subscriptionGrantDigest === access.grantDigest &&
+            current.subscriptionPolicyDigest === workflows.subscriptionPolicy(current),
+            'Confirm the execution with the originating administrative connection.')
+          workflows.verifyProtectedExecution(current,mobile ? access : undefined)
+        }
       }
       if (scopeDecision) {
         assert(!policyDigest && !current.feedbackProtocol && !current.plan?.feedback && !current.questions?.length &&
@@ -2304,6 +2351,19 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         return modelPreviewsByRisk({ ...project, providerPolicy: inheritedPolicy, activityModel: {} }, decisions.status(), explicitPolicy)
       }
       case 'task.create': {
+        if(input.reviewSelection){
+          assert(input.baseOrigin==='local' && input.baseChoiceDigest,'Review the selected revision.')
+          const parent=store.get('tasks',input.parentTaskId)
+          assert(input.profile==='fix-code-review' && parent.id===input.reviewSelection.id &&
+            parent.projectId===input.projectId && digest(parent)===input.reviewSelection.digest &&
+            parent.baseline===input.reviewSelection.baseline &&
+            (parent.reviewProvenance?.headSha || parent.baseSha)===workflows.implementationBase(input).headSha &&
+            !unavailableCheckout(parent) &&
+            workspaceDigest(parent.cwd)===parent.baseline,'Review selection changed.')
+          assert(!git(parent.cwd,['status','--porcelain','--untracked-files=all']) &&
+            git(parent.cwd,['rev-parse','HEAD'])===(parent.reviewProvenance?.headSha || parent.baseSha),
+            'The parent has uncommitted changes. Review a clean revision before creating a correction draft.')
+        }
         assert(!input.rejectedPlanDigest && !input.continuePlanDigest, 'Use the rejected execution continuation command.')
         input = activitySource(input)
         if (input.gitSnapshotId) {
@@ -2415,7 +2475,8 @@ export function application({ root, origin, model, providerDialog, confirmDialog
               ? task.status === 'revision_required' && task.stage === 'execute' && task.pendingOutput?.baseline === task.baseline &&
                 task.pendingOutput?.planDigest && task.pendingOutput.planDigest === task.plan?.digest && task.plan.approval?.digest === task.plan.digest
               : ['draft','interrupted','failed','blocked'].includes(task.status)
-          assert(task.projectId === input.projectId && (review || (task.target === 'workspace' && task.profile === 'feature')) &&
+          const scopedDraft=access && scopedProfile(task) && task.draftConnection===access.grantDigest
+          assert(task.projectId === input.projectId && (scopedDraft || review || (task.target === 'workspace' && task.profile === 'feature')) &&
             eligible && !['closed','archived'].includes(task.organization?.state), 'Select a resumable activity in this project.')
           assert(input.reviewDelegation===true || (!task.autoConduct && !task.delegateProposals && !task.delegateLintFixes), 'Delegated activity requires separate review.')
         }
@@ -2485,7 +2546,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           // A provider reservation limit must not revoke existing local consent as a failed probe.
           blocked.push(...conditionalBlocks)
           const {projection} = budgetView(task,store.stageUsageEvents(task.id),store,models.scheduledModel ?? null)
-          return {selection,[key]:expected,blocked,projection,...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
+          return {selection,[key]:expected,blocked,projection,...(!legacyReview && {forecast:approvalForecast(task)}),...(consent && !legacyReview && task.profile === 'feature' && {localDecision:true,localVersion})}
         }
         assert(!conditionalBlocks.length, 'Activity budget exhausted. Review the current limits.')
         assert(!blocked.length, 'Review provider unavailable. Check login and quota.')

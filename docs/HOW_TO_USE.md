@@ -1,5 +1,7 @@
 # How to Use Engineer Factory
 
+For mobile confirmations, scope reservations, cross-client decisions and agent opinions, see [Plan a phone session](MCP_GUIDE.md#plan-a-phone-session). Check the approval forecast before starting work.
+
 This step-by-step guide walks you through starting Engineer Factory, configuring workers and connectors, onboarding either a **brand-new repository (from scratch)** or an **existing configured repository**, running your first activities, and using **deterministic focused tests + pluggable failure triage**.
 
 ---

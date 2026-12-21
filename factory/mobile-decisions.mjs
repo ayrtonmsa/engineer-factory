@@ -12,6 +12,7 @@ function activityPrompt(tool,d){
   if(!d)return false
   if(['factory_create','factory_decision'].includes(tool) && d.details?.status==='workspace_validation' && pinned(d.plan?.digest))return true
   const bound=d.id && pinned(d.operatorDigest)
+  if(tool==='factory_agent_review')return bound && pinned(d.baseline) && d.reason && d.verdict
   if(tool==='factory_budget')return bound && d.input?.taskId===d.id && pinned(d.input.digest) && d.input.limits && d.proposed
   if(tool==='factory_evidence')return bound && d.input?.id===d.id && pinned(d.baseline) && d.input.digest===d.baseline && d.input.reference
   if(tool==='factory_answer')return bound && d.status==='awaiting_answers' &&
@@ -172,7 +173,9 @@ export function mobileDecisions(server,clock=Date.now) {
     const enabled=supported() && (persistent || until>clock())
     return {supported:supported(),enabled,persistent,...(!persistent && until>clock() && {until}),
       ...(!supported() && {next:'Use an authorized interactive MCP connection with elicitation.form. Protected activities require the originating connection. Reads and already delegated work remain available.'}),
-      ...(enabled && expired.has(projectId) && {reopen:{tool:pending.tool,until:pending.until}})}
+      ...(enabled && expired.has(projectId) && (pending.cancelled ?
+        {cancelled:{tool:pending.tool,until:pending.until,next:'inspect_then_request_fresh_form'}}:
+        {reopen:{tool:pending.tool,until:pending.until}}))}
   }
   function sync(projectId,preview){
     if(!preview?.revision || !preview.projects?.some(item=>item.id===projectId))throw new Closed()
@@ -206,6 +209,7 @@ export function mobileDecisions(server,clock=Date.now) {
     return {client,projectId,revision,...(grant.session && {session:grant.session})}
   }
   async function expiredFor(projectId,row,inspect){
+    if(expired.get(projectId)?.cancelled)return false
     if(row.execution?.humanDecision!=='pending' || !status(projectId).enabled)return false
     const entry=expired.get(projectId)
     if(!entry?.decision || entry.id!==row.id || !row.revision || entry.revision!==row.revision)return false
@@ -277,10 +281,15 @@ export function mobileDecisions(server,clock=Date.now) {
     const binding=()=>digest([tool,label,packet,revisions.get(projectId)])
     const expected=binding()
     const decisionIdentity=decisionKey(tool,details)
-    const reopened=expired.get(projectId)?.digest===expected
+    const reopened=!expired.get(projectId)?.cancelled && expired.get(projectId)?.digest===expected
     expired.delete(projectId)
-    const fields={authorize:{type:'boolean',title:tr('Autorizar esta ação','Authorize this action')}}
-    if(interactive)fields.note={type:'string',title:tr('Motivo da decisão','Decision reason'),minLength:1,maxLength:2000}
+    const planChoice=tool==='factory_decision' && details.status==='awaiting_plan_approval' && details.plan
+    const legacy=packet.legacyForm===true || !(interactive || planChoice)
+    const approve=tr('Confirmar','Confirm')
+    const fields=legacy?{authorize:{type:'boolean',title:tr('Autorizar esta ação','Authorize this action')}}:
+      {authorize:{type:'string',title:tr('Decisão','Decision'),enum:[tr('Cancelar','Cancel'),approve]}}
+    const suggested=tr('Revisei a ação e o escopo exibidos.','I reviewed the displayed action and scope.')
+    if(interactive)fields.note={type:'string',title:tr('Motivo da decisão','Decision reason'),default:suggested,minLength:1,maxLength:2000}
     if(guides)guides.forEach((file,index)=>{
       fields['pickGuide'+index]={type:'boolean',default:false,title:tr('Autorizar uma ampliação para ','Allow one extension for ')+file.path}
     })
@@ -293,7 +302,7 @@ export function mobileDecisions(server,clock=Date.now) {
     }
     if(answering)fields.answer={type:'string',title:tr('Resposta ao planejador','Planner answer'),default:details.text,minLength:1,maxLength:4000}
     const started=clock()
-    let response
+    let response,cancelled=false
     try {
       const pages=pagesOf(decisionMessage(label,display,tr,reopened),tr)
       for(const [index,message] of pages.entries()){
@@ -305,16 +314,22 @@ export function mobileDecisions(server,clock=Date.now) {
         const timeout=formTimeout-(clock()-started)
         if(timeout<=0)throw new DOMException('Form expired','TimeoutError')
         response=await server.elicitInput({mode:'form',message,
-          requestedSchema:{type:'object',properties,required:Object.keys(properties).filter(key=>!key.startsWith("pick"))}},{signal,timeout})
+          requestedSchema:{type:'object',properties,required:Object.keys(properties).filter(key=>!key.startsWith("pick") && key!=="note")}},{signal,timeout})
         signal.throwIfAborted()
         await verify?.()
         signal.throwIfAborted()
         if(clock()-started>=formTimeout)throw new DOMException('Form expired','TimeoutError')
         if(defaults && !defaultsPrompt(tool,details,projectId,packet.client))throw new Closed()
-        if(grants.get(projectId)!==grant || !status(projectId).enabled || binding()!==expected ||
-            response.action!=='accept' || response.content?.[final?'authorize':'next']!==true)throw new Closed()
+        if(grants.get(projectId)!==grant || !status(projectId).enabled || binding()!==expected)throw new Closed()
+        cancelled=['cancel','decline'].includes(response.action) || response.action==='accept' && final &&
+          response.content?.authorize===(legacy?false:tr('Cancelar','Cancel'))
+        if(response.action!=='accept' || response.content?.[final?'authorize':'next']!==(final&&!legacy?approve:true))throw new Closed()
       }
     }catch(error){
+      if(cancelled && error instanceof Closed && tool && grants.get(projectId)===grant && status(projectId).enabled){
+        expired.set(projectId,{tool,digest:expected,decision:decisionIdentity,id:row?.id,revision:row?.revision,
+          cancelled:true,until:Math.min(clock()+formTimeout,grant.until)})
+      }
       if(signal?.aborted || ['TimeoutError','AbortError'].includes(error.name) || error.code===-32001){
         // A fresh tool preview and a fresh human response are always required.
         if(tool && grants.get(projectId)===grant && status(projectId).enabled)
@@ -324,7 +339,7 @@ export function mobileDecisions(server,clock=Date.now) {
       throw error
     }
     if(interactive){
-      const {note,decision,all}=response.content
+      const {note=suggested,decision,all}=response.content
       if(typeof note!=='string' || !note.trim() || note.length>2000 || secret.test(note))throw new Closed()
       if(guides)return {note:note.trim(),paths:guides.filter((file,index)=>response.content['pickGuide'+index]===true).map(file=>file.path)}
       if(!proposals)return {note:note.trim()}

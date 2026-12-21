@@ -1233,7 +1233,7 @@ for(const english of [false,true])test('native enrollment confirmation and revoc
 test('Full Auto is opt-in and binds the exact local policy to one administrative client',async t=>{
   const {app,projectId,client,command,ctx,request,preview,enable,disable,share}=await fixture(t)
   assert.equal((await command('full-auto.status',{projectId})).status,'disabled')
-  assert.deepEqual(Object.keys(tools.find(tool=>tool.name==='factory_full_auto').inputSchema.properties),['projectId','goal'])
+  assert.deepEqual(Object.keys(tools.find(tool=>tool.name==='factory_full_auto').inputSchema.properties),['projectId','goal','guidePaths'])
   await assert.rejects(request('Change the fixture'))
   for(const extra of [{assistantClient:client},{paths:['file.txt']},{provider:'codex'},{limits:{}},{confirm:true}]) {
     await assert.rejects(request('Change the fixture',extra))
@@ -1667,4 +1667,138 @@ test('a failed proof write after sharing reports granted access separately witho
   assert.match(result.next,/Do not share again/)
   assert.deepEqual(scope().filter(id=>id===future.id),[future.id])
   assert.equal((await status(future)).status,'disabled')
+})
+
+test('mobile release reserves only individually authorized guides and preserves the signed handoff',async t=>{
+  const path='docs/HOW_TO_USE.md'
+  const docs={openApi:impact,other:{status:'required',paths:[path],targets:['Usage'],reason:'Update guidance',evidence:['file.txt']}}
+  const results=success()
+  results.splice(3,1,output({paths:[path],documentation:docs}),
+    output({paths:[path],proposals:[{title:'Explain changes',reason:'Update guidance',changes:[{path,content:'Updated guide'}]}]}))
+  const {request,enable,wait,repository}=await fixture(t,results)
+  mkdirSync(join(repository,'docs'),{recursive:true})
+  writeFileSync(join(repository,path),'Original')
+  git(repository,['add',path])
+  git(repository,['commit','-m','Synthetic guide'])
+  await enable(['file.txt',path])
+  await assert.rejects(request('Outside policy',{guidePaths:['docs/OTHER.md']}))
+  const task=await wait((await request('Update with docs',{guidePaths:[path]})).id)
+  assert.equal(task.status,'ready_for_manual_review',task.error || task.automaticHold)
+  assert.deepEqual(task.reservedGuideUse.paths,[path])
+  assert.equal(task.plan.digest,task.reservedGuideUse.planDigest)
+  assert.equal(readFileSync(join(task.cwd,path),'utf8'),'Updated guide')
+})
+
+test('mobile release requires exact agent handoff and leaves the human gate pending',async t=>{
+  const {projectId,request,enable,wait,ctx,read,command,client}=await fixture(t,success())
+  await enable()
+  const task=await wait((await request('Update content')).id)
+  const id=task.id
+  const input={id,projectId,reason:'Inspect remaining evidence',verdict:'hold'}
+  const vote=()=>dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',input)
+  await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest('stale')}))
+  await assert.rejects(command('task.agent-review',{...input,client,baseline:task.baseline,operatorDigest:digest(task),
+    reason:'ghp_'+'x'.repeat(20)}),/authorized agent opinion/)
+  await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>false}},'factory_agent_review',input))
+  await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',{...input,verdict:'recommend'}))
+  assert.equal((await vote()).status,'ready_for_manual_review')
+  assert.equal(read(id).agentReview.actor,'agent')
+  await assert.rejects(vote())
+})
+
+test('mobile release previews approvals and creates isolated profile drafts without calling a provider',async t=>{
+  const {ctx,projectId,calls,read,repository}=await fixture(t)
+  const create=args=>dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_create',{projectId,goal:'Inspect the fixture',...args})
+  const {forecast}=await dispatch(ctx,'factory_forecast',{projectId,profile:'hotfix'})
+  assert.ok(forecast.some(item=>item.reason==='plan_digest'))
+  const a=await create({kind:'question'})
+  assert.equal(read(a.id).status,'draft')
+  const preview=await dispatch(ctx,'factory_diagnose',{id:a.id,projectId})
+  assert(!preview.blockers.includes('unsupported_profile'))
+  assert(!preview.eligible.includes('factory_change_model'))
+  const approval=[]
+  await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:(_,packet)=>{approval.push(packet.details);return false}}},
+    'factory_decision',{id:a.id,projectId}))
+  assert.equal(approval.at(-1).forecast.some(x=>x.reason==='plan_digest'),false)
+  assert.equal(read(a.id).status,'draft')
+  const revision=git(repository,['rev-parse','HEAD'])
+  await assert.rejects(create({kind:'fix-code-review',revision}))
+  const b=await create({kind:'documentation',revision,baseOverrideNote:'Use the exact fixture revision'})
+  assert.equal(read(b.id).baseSha,revision)
+  assert.equal(calls.length,0)
+})
+
+for(const clean of [true,false])test('mobile release binds a correction draft to selected findings, clean '+clean,async t=>{
+  const results=success()
+  results[5]=output({findings:[{title:'Explain behavior',rootCauseKey:'explain',severity:'optional',
+    evidence:['file.txt'],recommendation:'Add a usage note'}]})
+  const {ctx,projectId,wait,request,enable,read,repository,command}=await fixture(t,clean?results.slice(4,6):results)
+  if(clean){
+    git(repository,['add','.codex'])
+    git(repository,['commit','-m','Synthetic skills'])
+  }
+  await enable()
+  const source=clean?await command('task.create',{projectId,profile:'code-review',goal:'Review the committed fixture'}):await request('Change fixture')
+  if(clean)await command('task.start',{id:source.id})
+  const parent=await wait(source.id)
+  assert.equal(parent.status,clean?'completed':'ready_for_manual_review',parent.error)
+  const context={...ctx,ui:{...ctx.ui,confirm:()=>true}}
+  const {findings}=await dispatch(context,'factory_decision',{projectId,id:parent.id,operation:'inspect'})
+  const revision=git(repository,['rev-parse','HEAD'])
+  const create=findingIds=>dispatch(context,'factory_create',{projectId,kind:'fix-code-review',parentTaskId:parent.id,revision,
+    goal:'Explain the selected behavior',baseOverrideNote:'Use the selected fixture revision',findingIds})
+  await assert.rejects(create(['missing']))
+  assert.ok(findings[0]?.id)
+  if(!clean)return assert.rejects(create([findings[0].id]))
+  const draft=read((await create([findings[0].id])).id)
+  assert.equal(readFileSync(join(draft.cwd,'file.txt'),'utf8'),readFileSync(join(parent.cwd,'file.txt'),'utf8'))
+  assert.equal(draft.parentTaskId,parent.id)
+  assert.equal(draft.reviewSelection.selected[0].id,findings[0].id)
+  assert.equal(draft.status,'draft')
+})
+
+for(const repeat of [false,true])test('mobile release reserves a guide alongside planned documentation, repeat '+repeat,async t=>{
+  const guide='docs/HOW_TO_USE.md',planned='guide.md'
+  const other={status:'required',reason:'Update fixture',paths:[planned],targets:['Guide'],evidence:['file.txt']}
+  const check=output({paths:[planned,guide],documentation:{openApi:impact,other:{...other,paths:[planned,guide],targets:['Guide',guide]}}})
+  const finding={title:'Correct fixture',rootCauseKey:'fixture-value',severity:'required',remediationSkill:'repo-execute',
+    repairPaths:['file.txt'],evidence:['file.txt'],recommendation:'Correct the approved fixture'}
+  const results=[output({paths:['file.txt',planned],documentation:{openApi:impact,other}}),
+    output({proposals:[change()]}),output(),check,
+    output({paths:[planned,guide],proposals:[{title:'Explain',reason:'Guides',changes:[planned,guide].map(path=>({path,content:'Updated'}))}]}),
+    ...(repeat?[output({findings:[finding]}),output({proposals:[change('corrected')]}),output(),check]:
+      [output(),output(),output({understanding:explanation})])]
+  const {request,enable,wait,repository}=await fixture(t,results)
+  mkdirSync(join(repository,'docs'),{recursive:true})
+  writeFileSync(join(repository,guide),'Original')
+  git(repository,['add',guide])
+  git(repository,['commit','-m','Guide fixture'])
+  await enable(['file.txt',planned,guide])
+  const task=await wait((await request('Update mixed fixture',{guidePaths:[guide]})).id)
+  assert.equal(task.status,repeat?'revision_required':'ready_for_manual_review',task.error || task.automaticHold)
+  assert.deepEqual(task.reservedGuideUse.paths,[guide])
+  assert.deepEqual(task.plan.documentation.other.paths,[planned])
+  assert.equal(task.results.filter(r=>r.stage==='documentation').length,1)
+})
+
+test('mobile release rechecks current evidence for the same validation identity',async t=>{
+  const {app,ctx,projectId,command,enable,wait,request}=await fixture(t,success())
+  const model=app.workflows.model
+  app.workflows.model={async run(input){
+    const response=await model.run(input)
+    if(response.result.reviewAssessment)response.result.reviewAssessment.verdict='approved'
+    return response
+  }}
+  await enable()
+  const task=await wait((await request('Update fixture with validation')).id)
+  const id=task.id
+  const vote=()=>dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',
+    {projectId,id,verdict:'recommend',reason:'Confirmed fixture checks'})
+  const evidence={digest:task.baseline,id,category:'integration',reference:'fixture/validation',suite:'Synthetic',environment:'Isolated'}
+  await command('task.evidence',{...evidence,status:'failed',failureKind:'code'})
+  await assert.rejects(vote())
+  await command('task.evidence',{...evidence,status:'passed'})
+  const v=await command('task.inspect',{id})
+  assert.equal(v.mergeValidation.status,'passed',JSON.stringify(v.mergeValidation.checks.map(x=>[x.id,x.status])))
+  assert.equal((await vote()).status,'ready_for_manual_review')
 })

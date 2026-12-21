@@ -24,6 +24,10 @@ The browser obtains a local token from `GET /api/session`. Commands use `POST /a
 
 Private credentials and authentication tokens are not returned by overview or task inspection. Device-auth codes and OAuth authorization URLs are intentionally shown only to complete an operator-initiated connection.
 
+## Administrative decisions in 0.4.4
+
+See the administrative decisions section in the MCP guide for scoped drafts, forecasts, mobile confirmations, reserved guide paths and the digest-bound `task.agent-review` opinion. A recorded opinion never changes human approval.
+
 ## Activity goal search
 
 `task.search-goals` uses the authenticated command endpoint. Its input must be a JSON object containing exactly two fields.

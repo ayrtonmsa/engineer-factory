@@ -1,3 +1,4 @@
+import {approvalForecast,scopedProfile} from './approval-forecast.mjs'
 import {reviewReport} from './review-report.mjs'
 import {budgetView} from './task-recovery.mjs'
 import {activityTiming} from './activity-progress.mjs'
@@ -119,9 +120,11 @@ function executionFacts(task,events,projection,client) {
   const model=value=>provider && typeof value==='string' && /^[a-zA-Z0-9._-]{1,100}$/.test(value) &&
     modelProviderHint(value)===provider && !/token|password|secret|credential|sk-proj-|ghp_|github_pat_/i.test(value) ? value : null
   const pending=status.startsWith('awaiting_') || status==='ready_for_manual_review'
-  const unsupported=!(task.profile==='feature' && task.target==='workspace' || task.profile==='code-review' && task.target==='read')
+  const scoped=scopedProfile(task)
+  const unsupported=!(scoped || task.profile==='feature' && task.target==='workspace' || task.profile==='code-review' && task.target==='read')
   const tests=baseline && task.testEvidence?.baseline===baseline ? task.testEvidence.status : null
-  const mismatch=client && task.subscriptionGrantDigest && task.subscriptionGrantDigest!==digest([client,projectId])
+  const origin=task.subscriptionGrantDigest || (scoped && task.draftConnection)
+  const mismatch=client && origin && origin!==digest([client,projectId])
   const providerBlock=limit || providerError?.[2].toLowerCase()==='included_usage_exhausted' ? 'subscription_quota' :
     providerError?.[2].toLowerCase()==='personal_login_or_quota_unverified' ? 'subscription_unverified' :
     providerError ? 'provider_login_required' : null
@@ -170,7 +173,7 @@ export function activitySummary(store,task,locale='pt-BR',client) {
   const next=done?(status==='completed'?'read_report':'human_review'):reason || (status.startsWith('awaiting_')?status.slice(9):status)
   const revision=digest([id,status,stage,attempts,updatedAt])
   return {id,status,stage,projectId,profile,createdAt,updatedAt,
-    execution:executionFacts(task,events,projection,client),
+    forecast:approvalForecast(task),execution:executionFacts(task,events,projection,client),
     ...(task.fullAuto && {fullAuto:true,policyDigest:task.fullAuto.policyDigest,authorizationExpiresAt:task.fullAuto.expiresAt}),
     title:pr?'PR #'+pr:task.kind || profile,...(task.kind && {kind:task.kind}),interruptions,timing:activityTiming(task,history),
     ...(task.kind==='pr-fix' && {verification:{

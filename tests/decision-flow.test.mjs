@@ -420,7 +420,20 @@ test('trusted mobile forms bind the complete amendment and require final approva
   forms.set(row.projectId,true)
   const run=()=>forms.confirm('Review',packet,new AbortController().signal,(_,en)=>en,'factory_decision')
   await assert.rejects(run())
+  assert.equal(forms.status(row.projectId).cancelled,undefined)
+  authorize='Cancel'
+  await assert.rejects(run())
+  assert.equal(forms.status(row.projectId).cancelled.tool,'factory_decision')
+  assert.equal(forms.status(row.projectId).reopen,undefined)
+  assert.equal(await forms.expiredFor(row.projectId,row,()=>assert.fail()),false)
   authorize=true
+  packet.legacyForm=true
+  assert.deepEqual(await run(),{note:'Reviewed'})
+  delete packet.legacyForm
+  assert(!forms.status(row.projectId).cancelled)
+  authorize='true'
+  await assert.rejects(run())
+  authorize='Confirm'
   assert.deepEqual(await run(),{note:'Reviewed'})
   preview.scope.added.push('extra.md')
   await assert.rejects(run())
@@ -470,7 +483,7 @@ test('batch records one reason and each digest, rejects replay',async t=>{
 })
 test('mobile group selection requires reason, final authorization and explicit choices',async t=>{
   const {task,proposals}=await batchSut(t)
-  let answer={authorize:true,decision:'approve',note:'Read both',all:false,pick1:true}
+  let answer={authorize:'Confirmar',decision:'approve',note:'Read both',all:false,pick1:true}
   const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async input=>{
     assert.match(input.message,/second.txt/)
     return {action:'accept',content:answer}
@@ -604,7 +617,7 @@ test('SDK transports the mobile batch selection and per-action reason',async t=>
   client.setRequestHandler(ElicitRequestSchema,({params})=>{
     assert.deepEqual(params.requestedSchema.properties.decision.enum,['approve','reject','defer'])
     assert(params.message.includes('changed text'))
-    return {action:'accept',content:{authorize:true,decision:'defer',note:'Inspect later',all:true}}
+    return {action:'accept',content:{authorize:'Confirmar',decision:'defer',note:'Inspect later',all:true}}
   })
   await server.connect(b)
   await client.connect(a)
@@ -629,4 +642,37 @@ test('compatible internal feature corrections retain scope only for a signed low
   assert(!compatibleReviewedPlan({...task,risk:'red'},previous))
   task.plan.details.acceptanceCriteria=['Expand output']
   assert(!compatibleReviewedPlan(task,previous))
+})
+
+for(const action of ['approve','reject','defer'])test('mobile release uses persistent project trust for '+action+' without transferring ownership',async t=>{
+  const {app,task,proposals}=await batchSut(t)
+  const {createClient}=await import('../factory/client-setup.mjs')
+  const client=createClient(app.store.root,'manual')
+  const {projectId,id}=task
+  writeFileSync(join(app.store.root,'clients',client,'projects.json'),JSON.stringify([projectId]))
+  const preview=await app.command('factory.mobile-preview',{client,selected:[projectId]})
+  await app.command('factory.mobile-apply',{client,selected:[projectId],digest:preview.digest,confirm:true})
+  const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async({requestedSchema})=>{
+    if(requestedSchema.properties.next)return {action:'accept',content:{next:true}}
+    assert.deepEqual(requestedSchema.properties.authorize.enum,['Cancel','Confirm'])
+    assert(requestedSchema.properties.note.default)
+    assert(!requestedSchema.required.includes('note'))
+    return {action:'accept',content:{authorize:'Confirm',decision:action,all:true}}
+  }})
+  forms.sync(projectId,await app.command('factory.mobile-preview',{client}))
+  const authorization=forms.authorization(client,projectId)
+  app.workflows.pump=()=>{}
+  const ui={mobile:forms,tr:(_,en)=>en,confirm:(label,packet)=>forms.confirm(label,packet,new AbortController().signal,(_,en)=>en,'factory_decision')}
+  const command=(name,input)=>app.command(name,name==='proposal.decide'?{...input,mobileDecision:authorization}:input)
+  const run=manageHere=>dispatch({client,scope:()=>[projectId],command,ui},'factory_decision',{projectId,id,manageHere,operation:'all'})
+  await assert.rejects(run(false))
+  const original=forms.status
+  forms.status=key=>({...original(key),persistent:false})
+  await assert.rejects(run(true))
+  forms.status=original
+  assert.equal((await run(true)).acted,true)
+  assert.equal(app.store.events(id).filter(e=>e.type==='shared_decision_requested').length,1)
+  assert.equal(app.store.get('tasks',id).subscriptionGrantDigest,undefined)
+  assert(proposals.every(p=>app.store.get('proposals',p.id).status==={approve:'applied',reject:'rejected',defer:'deferred'}[action]))
+  if(action!=='defer')await assert.rejects(run(true))
 })

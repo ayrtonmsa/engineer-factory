@@ -79,6 +79,27 @@ A temporary policy ends at service restart or 24 hours from its preview, whichev
 
 Policy administration starts no activity. To run a goal under an active policy, use `factory_full_auto` with just `projectId` and `goal`. Eligible stage routes use subscriptions, including Codex Fast or default, Gemini and Claude. Full Auto stops at human review and grants no installation, provider fallback, paid credits or Git delivery. See [Full Auto delegation](GUIDED_OPERATIONS.md#full-auto-delegation) for receipts and recovery.
 
+## Plan a phone session
+
+Keep the desktop service running. Reconnect the administrative client after upgrading. In Dot, Orca, OpenBot or another connected client, check the tool list and form capabilities first. The host controls the way choices look.
+
+1. Ask for `factory_forecast` with the project ID and either a profile or activity ID. Look for decisions before start, pending decisions, conditional scope changes, handoff and external prompts. The forecast grants no access.
+2. Ask for `factory_catalog` and read `creation`. Additional profiles create drafts. For `fix-code-review`, inspect the parent with `factory_decision` and operation `inspect`. Supply its ID as `parentTaskId`, selected `findingIds` and the exact local revision. Inspect the resulting workspace before starting work. A correction requires a clean parent checkout matching the reviewed commit. Review a committed revision if the parent has outstanding edits.
+3. Choose **Confirm** or **Cancel** on interactive decisions. Edit the suggested reason if needed. For a host without named choices, explicitly request `legacyForm` on a fresh decision. Use the host's cancel control to leave the work pending. Never send approval as chat text.
+4. After a cancellation or timeout, inspect mobile status and current activities. Reopen only the pending decision with a fresh form and updated digest. If a draft exists, select it instead of repeating creation. Reconcile any uncertain write before proceeding.
+5. To manage a pending workspace plan, proposal, finding or documentation scope from a different trusted client, request `manageHere` on that decision. Keep the original connection authorized. Persistent mobile trust and a new personal confirmation are required. Full Auto, feedback and merge activities retain their own controls.
+6. For Full Auto, list individual existing guides in the approved policy. Pass their exact paths as `guidePaths` on a new goal to reserve them for documentation. A directory alone cannot authorize the reservation. Protected files and new destinations need separate review.
+7. At handoff, request `factory_agent_review` with `verdict` set to `recommend` or `hold` and a short evidence-based `reason`. Check the one-time confirmation. A recommendation requires passing evidence. The service records the agent as author and leaves the human decision pending.
+
+## Administrative decisions in 0.4.4
+
+- `factory_forecast {projectId,profile}` or `{projectId,id}` reports conditional, pending, provider, handoff and external decisions. Activity summaries carry the same advisory forecast.
+- `factory_catalog.creation` lists built-in profile targets. Additional `factory_create` kinds prepare confirmed drafts. Supply a local revision for workspace profiles, an imported source for backlog triage and a parent plus selected current finding IDs for correction. Workspace custom definitions take a customActivityId. Instruction and custom drafts retain local start controls. Other additional profiles require their creating connection and a fresh start preview for administrative execution.
+- Interactive `factory_decision` forms require a named choice with no affirmative default. An omitted note uses the displayed suggestion. Blank reasons are invalid. Use `legacyForm:true` for boolean compatibility. Cancelled and expired decisions have separate short-lived status hints. Inspect before requesting a new form. Hints contain no authorization.
+- `manageHere:true` requests one decision from a persistently trusted mobile connection. A current activity digest, workspace, project and operator confirmation bind the operation. Verify any existing execution grant independently. Never replace its owner. The shared decision request is logged separately from its outcome.
+- `factory_full_auto` accepts optional `guidePaths` with up to sixteen distinct exact policy files. The plan reserves eligible tracked guides before approval. Documentation assessment can select additional targets within those files once, preserving the original plan digest. Standard plan checks and exclusions remain mandatory.
+- `factory_agent_review {projectId,id,verdict,reason}` confirms a single attributed opinion. The local `task.agent-review` command binds client, operatorDigest and baseline. A recommendation requires both approved passing assessments, passing merge checks and current validation evidence. A later result supersedes earlier evidence only for the same validation identity and baseline. A hold preserves unresolved checks. Neither verdict changes human approval, integration, Git or deployment state.
+
 ## Request implementation as a draft
 
 ```text

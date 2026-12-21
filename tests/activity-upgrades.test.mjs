@@ -428,7 +428,7 @@ test('expired forms require a new preview and explicit consent, never a saved ap
     operatorDigest:'state',plan:{digest:digest('plan'),summary:'Review the complete plan'}}}
   const decide=()=>forms.confirm('Approve',packet,new AbortController().signal,x=>x,'factory_decision')
   forms.set('p',true)
-  const yes={action:'accept',content:{authorize:true}}
+  const yes={action:'accept',content:{authorize:'Confirmar'}}
   for(const response of [{action:'decline',content:yes.content},{action:'cancel'}, {action:'accept',content:{}},
       {action:'accept',content:{authorize:'true'}},{action:'accept',content:{digest:'12345678'}}]){
     reply=()=>response
@@ -472,7 +472,8 @@ test('SDK form transport presents the decision without a digest field and preser
     assert.match(message,/15 minute/)
     assert(message.includes(JSON.stringify(plan.paths[0])))
     assert(message.includes(plan.digest))
-    return {action:'accept',content:{authorize:true}}
+    assert.deepEqual(requestedSchema.properties.authorize.enum,['Cancel','Confirm'])
+    return {action:'accept',content:{authorize:'Confirm'}}
   })
   await server.connect(b)
   await client.connect(a)
@@ -497,7 +498,7 @@ test('long forms share one deadline and reading a page cannot approve a plan',as
       return {action:'accept',content:{next:true}}
     }
     assert.equal(options.timeout,formTimeout-15000)
-    return {action:'accept',content:accept?{authorize:true}:{next:true}}
+    return {action:'accept',content:accept?{authorize:'Confirmar'}:{next:true}}
   }},()=>time)
   forms.set('fixture',true)
   const confirm=()=>forms.confirm('Approve',packet,new AbortController().signal,x=>x,'factory_decision')

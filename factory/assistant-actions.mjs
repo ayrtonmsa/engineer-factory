@@ -2,6 +2,8 @@ import {AjvJsonSchemaValidator} from '@modelcontextprotocol/sdk/validation/ajv'
 import {existsSync,realpathSync} from 'node:fs'
 import {isAbsolute,join} from 'node:path'
 import manifest from '../package.json' with {type:'json'}
+import {profiles} from '../src/profiles.mjs'
+import {approvalForecast,scopedProfile} from '../src/approval-forecast.mjs'
 import {modelStages} from '../src/model-policy.mjs'
 import {assert,digest} from '../src/files.mjs'
 import {looksLikePullFix} from '../src/pull-feedback.mjs'
@@ -86,7 +88,7 @@ tool('capabilities','Discover running MCP and service versions, tool support and
         'Use an authorized interactive MCP connection with elicitation.form. Protected activities require the originating connection. Reads and already delegated work remain available.'}}),true)
 
 const running=status=>['queued','running'].includes(status)
-const supported=task=>(task.profile==='feature' && task.target==='workspace') || (task.profile==='code-review' && task.target==='read')
+const supported=task=>scopedProfile(task) || (task.profile==='feature' && task.target==='workspace') || (task.profile==='code-review' && task.target==='read')
 const delegated=task=>task.autoConduct || task.delegateProposals || task.delegateLintFixes
 const openQuestions=task=>(task.questionCheckpoints || []).filter(q=>q.status==='open' && q.baseline===task.baseline && task.questions?.includes(q.text))
 const intakeReady=task=>task.profile==='feature' && task.stage==='intake' && task.status==='draft' &&
@@ -115,6 +117,7 @@ function diagnosis({task,budget,scheduledModel,instructions,recoveryState:state,
   if(state?.active || task.currentResearch)return stop('operation_pending','factory_progress')
   if(task.checkoutUnavailable || !state?.current)return stop('workspace_changed','review_continuation_locally')
   if(instructions?.changed!==false)return stop('instructions_changed','review_continuation_locally')
+  if(task.draftConnection && task.stage==='intake' && task.status==='awaiting_answers')return stop('discovery_decision_required','review_locally')
   if(!supported(task))return stop('unsupported_profile','review_locally')
   const retry=retryPlan(task) && (task.limits.tokens==='unlimited'
     ? state.planRetryUnlimited===true : Number.isSafeInteger(state.planRetryMinimumTokens))
@@ -137,7 +140,7 @@ function diagnosis({task,budget,scheduledModel,instructions,recoveryState:state,
   if(status==='awaiting_artifact_approval')return stop('artifact_approval_required','review_artifact_locally')
   if(status==='unknown' || status==='incomplete')return stop('continuation_required','review_continuation_locally')
   if(state.runtimeCurrent)eligible.push('factory_budget')
-  if(state.runtimeCurrent && !retryPlan(task) && ['draft','failed','blocked','interrupted'].includes(status) &&
+  if(state.runtimeCurrent && !task.draftConnection && !retryPlan(task) && ['draft','failed','blocked','interrupted'].includes(status) &&
     !scheduledModel && !task.customSteps?.length && !task.repeatedReviewId && !state.historyChanged && !state.providerRequiresReview){
     eligible.push('factory_change_model')
   }
@@ -218,6 +221,12 @@ function recoveryTool(name,description,required,optional,run,readOnly=false){
     const support=await compatible()
     const view=await inspectRecovery(command,args)
     const state=diagnosis(view)
+    if(scopedProfile(view.task) && view.task.draftConnection!==digest([context.client,args.projectId])){
+      state.eligible=[]
+      state.blockers=['originating_connection_required']
+      state.next='use_originating_connection_or_review_locally'
+      delete state.suggestion
+    }
     if(readOnly){
       state.eligible=state.eligible.filter(item=>support.includes(item))
       if(!support.includes(state.suggestion))delete state.suggestion
@@ -584,10 +593,27 @@ tool('register','Authorize an existing or new Git repository by absolute path. O
     return {projectId:project.id,name:project.name,...outcome}
   })
 
+tool('agent_review','Record a one-time agent opinion on an exact handoff with personal approval. Never accepts human review, commits or publishes.',
+  {...activity,verdict:one('recommend','hold'),reason:string(2000)}, {},async({command,approve,client},a)=>{
+    const {task,operatorDigest,reviewStatus,mergeValidation}=await command('task.inspect',{id:a.id})
+    requireAction(task.id===a.id && task.projectId===a.projectId && task.status==='ready_for_manual_review' && client,'scope_required')
+    const request={...a,operatorDigest,baseline:task.baseline,client}
+    await approve('Autorizar este parecer do agente sem concluir a revisão humana','Authorize this agent opinion without completing human review',
+      {...request,reviewStatus,mergeValidation})
+    return command('task.agent-review',request)
+  })
+tool('forecast','Preview possible operator decisions before creating work or inspect current decision reasons.',project,
+  {id,profile:one(...profiles.map(p=>p.id))},async({row},{id,profile})=>{
+    requireAction(Boolean(id)!==Boolean(profile))
+    return {forecast:id?row.forecast:approvalForecast(profiles.find(p=>p.id===profile))}
+  },true)
 tool('catalog','List project skills, missing bindings and global workflow revisions.',project,{},async({command},{projectId})=>{
   const catalog=await command('project.operator-catalog',{id:projectId})
   const flows=(await command('factory.templates')).map(({id,value:{name,profile}})=>({id,name,profile}))
-  return {...catalog,flows}
+  return {...catalog,flows,creation:profiles.map(({id,target})=>({id,target,
+    route:['feature','code-review'].includes(id)?'create_and_start':'confirmed_draft',
+    requirements:[...(target==='workspace'?['revision']:[]),...(id==='backlog-triage'?['sourceImportId']:[]),
+      ...(id==='fix-code-review'?['parentTaskId','findingIds']:[])]}))}
 },true)
 tool('subscription','Check availability without calling a model.',{provider},{},async({command},a)=>{
   const {status,reason,resetsAt}=await command('factory.subscription-status',a)
@@ -686,12 +712,65 @@ tool('codex_speed','Set the Codex tier for future activities across projects aft
     await approve('Alterar velocidade do Codex para novas atividades em todos os projetos','Change Codex speed for new activities across all projects',{serviceTier})
     return command('settings.codex-speed',{serviceTier})
   })
-tool('create','Omit provider to inherit saved models unless explicitly overridden. For merge-conflict set revision, mergeRevision and a new workspaceBranch. Use serviceTier for Codex speed and retryIncomplete for one authorized proposal repair per round. Prepare a review (pr), or address feedback (pr-fix, url and optional workspaceBranch). feature/issue need revision. issue needs url. feature needs workspaceBranch. Omit tokens to inherit the local default, or set tokens to unlimited or an integer from 1000 to 10000000. Explicit attempt, provider call and remediation limits override reviewed local defaults. Automatic conduct starts after local plan approval.',
-  {...project,kind:one('pr','pr-fix','issue','feature','code-review','merge-conflict'),goal:string(6000)},
-  {conduct:one('manual','assisted','automatic'),maxRemediationRounds:{type:'integer',minimum:0,maximum:5},
+const reviewFindings=task=>task.results.filter(x=>['quality','review'].includes(x.stage)&&x.baseline===task.baseline)
+  .flatMap(x=>x.result.findings)
+const extraProfiles=profiles.filter(p=>!['feature','code-review'].includes(p.id))
+async function profileDraft({command,approve,client},a,spec){
+  const {projectId,goal,kind:profile}=a
+  requireAction(!looksLikePullFix(a),'pr_fix_required')
+  const workspace=spec.target==='workspace'
+  requireAction((workspace===Boolean(a.revision)) && (!a.workspaceBranch || profile==='hotfix') &&
+    (profile==='backlog-triage')===Boolean(a.sourceImportId) &&
+    (profile==='fix-code-review')===Boolean(a.parentTaskId && a.findingIds) &&
+    (profile==='fix-code-review' || (!a.parentTaskId&&!a.findingIds)) &&
+    Object.keys(a).every(k=>['kind','projectId','goal','revision','workspaceBranch','sourceImportId','parentTaskId','findingIds','tokens','draftOnly','baseOverrideNote','customActivityId'].includes(k)) &&
+    a.draftOnly!==false && (!a.customActivityId || profile==='workspace'))
+  const overrides=a.tokens===undefined?{}:{tokens:a.tokens}
+  const {limits,origins,digest:bound}=await command('task.limits-preview',{projectId,profile:a.customActivityId?'custom':profile,tokenOnly:true,overrides})
+  requireAction(typeof client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(client),'scope_required')
+  const input={projectId,goal,profile,...(spec.target!=='instructions' && !a.customActivityId && {draftConnection:digest([client,projectId])}),limits,limitSelection:{digest:bound,tokenOnly:true,overrides},
+    ...(a.sourceImportId && {sourceImportId:a.sourceImportId}),...(a.customActivityId && {customActivityId:a.customActivityId})}
+  let parent
+  if(a.parentTaskId){
+    const view=await command('task.inspect',{id:a.parentTaskId})
+    const t=view.task
+    requireAction(t.id===a.parentTaskId && t.projectId===projectId && ['completed','incomplete','ready_for_manual_review'].includes(t.status) &&
+      view.operatorDigest && !['closed','archived'].includes(t.organization?.state),'scope_required')
+    const findings=reviewFindings(t)
+    const chosen=a.findingIds.map(id=>findings.find(f=>f.id===id))
+    requireAction(chosen.every(Boolean),'changed')
+    parent={id:t.id,baseline:t.baseline,digest:view.operatorDigest,selected:chosen.map(f=>({id:f.id,title:f.title}))}
+    input.parentTaskId=t.id
+    input.reviewSelection=parent
+    input.goal+='\nOnly address selected review findings: '+JSON.stringify(parent.selected)
+  }
+  let base
+  if(workspace){
+    Object.assign(input,{revision:a.revision,baseOrigin:'local',lintBeforeReview:true,autoConduct:false,...(a.workspaceBranch&&{workspaceBranch:a.workspaceBranch})})
+    base=await command('task.base-preview',input)
+    requireAction(!base.conflicts.length || a.baseOverrideNote?.trim(),'changed')
+    if(parent){
+      const current=await command('task.inspect',{id:parent.id})
+      requireAction(current.operatorDigest===parent.digest && (current.task.reviewProvenance?.headSha || current.task.baseSha)===base.headSha,'changed')
+    }
+    input.baseChoiceDigest=base.digest
+    if(base.conflicts.length)input.baseOverrideNote=a.baseOverrideNote
+  }
+  await approve('Criar somente o rascunho','Create draft only',{...input,origins,base,forecast:approvalForecast(spec)})
+  const saved=await command('task.create',input)
+  return {id:saved.id,status:'draft_created',started:false,next:spec.target==='instructions'||a.customActivityId?'review_draft_locally':'factory_decision'}
+}
+tool('create','Additional catalog profiles create confirmed drafts only. Supply revision for implementation, parentTaskId and findingIds for fix-code-review, sourceImportId for backlog-triage. Omit provider to inherit saved models unless explicitly overridden. For merge-conflict set revision, mergeRevision and a new workspaceBranch. Use serviceTier for Codex speed and retryIncomplete for one authorized proposal repair per round. Prepare a review (pr), or address feedback (pr-fix, url and optional workspaceBranch). feature/issue need revision. issue needs url. feature needs workspaceBranch. Omit tokens to inherit the local default, or set tokens to unlimited or an integer from 1000 to 10000000. Explicit attempt, provider call and remediation limits override reviewed local defaults. Automatic conduct starts after local plan approval.',
+  {...project,kind:one('pr','pr-fix','issue','feature','code-review','merge-conflict',...extraProfiles.map(x=>x.id)),goal:string(6000)},
+  {parentTaskId:id,sourceImportId:id,customActivityId:id,baseOverrideNote:string(2000),
+    findingIds:{type:'array',items:id,minItems:1,maxItems:50,uniqueItems:true},conduct:one('manual','assisted','automatic'),maxRemediationRounds:{type:'integer',minimum:0,maximum:5},
     commentIds:{type:'array',minItems:1,maxItems:100,uniqueItems:true,items:{type:'string',pattern:'^[0-9]{1,20}$'}},
     mergeRevision:string(),serviceTier:one('default','fast'),retryIncomplete:{type:'boolean'},url:string(2048),revision:string(),workspaceBranch:string(),...routing,factoryTemplateId:id,draftOnly:{type:'boolean'},...creationLimits},
-  async({actions},a)=>{
+  async(ctx,a)=>{
+    const {actions}=ctx
+    const spec=extraProfiles.find(x=>x.id===a.kind)
+    if(spec)return profileDraft(ctx,a,spec)
+    requireAction(!a.parentTaskId&&!a.sourceImportId&&!a.findingIds&&!a.customActivityId&&!a.baseOverrideNote)
     requireAction(a.kind!=='feature' || !looksLikePullFix(a),'pr_fix_required')
     requireAction((a.kind==='merge-conflict')===Boolean(a.mergeRevision))
     if(a.kind==='merge-conflict')a={...a,kind:'feature'}
@@ -718,8 +797,8 @@ tool('create','Omit provider to inherit saved models unless explicitly overridde
       return {started:false,status:'cancelled',nextAction:'check_activities'}
     }
   })
-tool('full_auto','Request one goal under the current locally confirmed Full Auto policy. Stops at human review. Inspect activities after an uncertain response and never retry automatically.',
-  {...project,goal:string(12000)},{},async({command,sessionVersion},args)=>{
+tool('full_auto','Request one goal under the current locally confirmed Full Auto policy. Optionally reserve documentation-only guidePaths individually authorized in policy. Stops at human review. Inspect activities after an uncertain response and never retry automatically.',
+  {...project,goal:string(12000)},{guidePaths:{type:'array',items:string(500),uniqueItems:true,minItems:1,maxItems:16}},async({command,sessionVersion},args)=>{
     requireAction((await capabilities(command,sessionVersion)).compatible,'incompatible')
     return command('full-auto.start',args)
   })
@@ -797,8 +876,8 @@ tool('mobile','Check interactive form support and persistent trust for this conn
     const session=operation==='enable' && ui.mobileSession ? await ui.mobileSession() : undefined
     return ui.mobile.set(projectId,operation==='enable',session)
   })
-tool('decision','Request a local decision. Use inspect for pending IDs, all or select for proposals, triage for findings, scope-preview for a documentation hold, then scope-amend with that exact digest to request human confirmation. Never retry a write.',activity,{
-  operation:one('inspect','all','select','triage','scope-preview','scope-amend'),digest:{type:'string',pattern:'^[a-f0-9]{64}$'},
+tool('decision','Request a fresh decision after inspection, including after cancellation or expiry. Use manageHere for one personally confirmed decision on an eligible local or shared workspace with persistent mobile trust. Use legacyForm only for clients without enum support. Use inspect for pending IDs, all or select for proposals, triage for findings, scope-preview for a documentation hold, then scope-amend with that exact digest to request human confirmation. Never retry a write.',activity,{
+  manageHere:{type:'boolean'},legacyForm:{type:'boolean'},operation:one('inspect','all','select','triage','scope-preview','scope-amend'),digest:{type:'string',pattern:'^[a-f0-9]{64}$'},
   ids:{type:'array',items:id,minItems:1,maxItems:100,uniqueItems:true},
   disposition:one('accept','false_positive','out_of_scope','remediate')
 },async({actions,row,command},{projectId,id,operation,ids,disposition,digest:expected})=>{
@@ -822,7 +901,10 @@ tool('decision','Request a local decision. Use inspect for pending IDs, all or s
     requireAction(task.id===id && task.projectId===projectId,'scope_required')
     return {id,status:task.status,stage:task.stage,operatorDigest,
       proposals:proposals.filter(p=>p.taskId===id && ['pending','deferred'].includes(p.status)).map(({id,title,digest,status})=>({id,title,digest,status})),
-      findings:task.status==='awaiting_findings_decision'?pendingRequiredFindings(task).map(({id,title,severity,rootCauseKey})=>({id,title,severity,rootCauseKey})):[]}
+      findings:(task.status==='awaiting_findings_decision'?pendingRequiredFindings(task):
+        ['completed','incomplete','ready_for_manual_review'].includes(task.status)?
+          reviewFindings(task):[])
+        .map(({id,title,severity,rootCauseKey})=>({id,title,severity,rootCauseKey}))}
   }
   if(operation)requireAction(row.status===(triage?'awaiting_findings_decision':'awaiting_changes_approval'),'changed')
   const result=row.status==='draft'?await actions.start(projectId,id):await actions.manage(projectId,id,{operation,ids,disposition})
@@ -862,8 +944,11 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
       params[1]?.taskId===args.id && (operation==='task.scope-preview' ||
         args.operation==='scope-amend' && params[1].digest===args.digest && params[1].confirm===true),'scope_required')
     const continuing=decision && (scopeDecision || ['task.approve-plan','findings.select'].includes(operation) ||
-      (operation==='proposal.decide' && params[1]?.decision==='approve'))
+      (operation==='proposal.decide' && (params[1]?.decision==='approve' || args.manageHere===true)))
     if(decision){
+      if(client && operation==='proposal.decide' && !continuing){
+        requireAction(decisionView?.task?.subscriptionGrantDigest===digest([client,projectId]),'scope_required')
+      }
       // Ordinary answers need factory_answer's recovery preview. Split startup
       // cannot bind each child to this activity's execution consent.
       requireAction(!['task.answer','task.resume-output','task.local-start','split.preview','split.advance-preview',
@@ -871,8 +956,10 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
       if(operation==='task.start')requireAction(client && params[1]?.startDigest && params[1]?.reviewDelegation===true,'scope_required')
       if(continuing){
         const {task,operatorDigest}=decisionView || {}
-        requireAction(task?.id===args.id && task.projectId===projectId && task.subscriptionStartDigest && operatorDigest &&
-          task.subscriptionGrantDigest===(client?digest([client,projectId]):undefined),'scope_required')
+        const managed=args.manageHere===true && client && ui.mobile?.status(projectId)?.persistent
+        requireAction(task?.id===args.id && task.projectId===projectId && operatorDigest &&
+          (managed || task.subscriptionStartDigest && task.subscriptionGrantDigest===(client?digest([client,projectId]):undefined)),'scope_required')
+        if(managed)params[1]={...params[1],manageHere:true}
         if(operation==='findings.select'){
           requireAction(client && params[1]?.taskId===args.id,'unavailable')
           params[1]={...params[1],operatorDigest,operatorTaskId:args.id,projectId}
@@ -967,7 +1054,12 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
   async function confirm(label,packet){
     await new Promise(resolve=>setImmediate(resolve))
     check()
-    const envelope={client,projectId,details:packet}
+    if(decision && args.manageHere){
+      requireAction(ui.mobile?.status(projectId)?.persistent && packet.operatorDigest && decisionView?.task?.id===args.id,'scope_required')
+      packet={...packet,management:{oneDecisionOnly:true,originUnchanged:true,providers:decisionView.modelPreview,
+        limits:decisionView.task.limits,risk:decisionView.task.risk}}
+    }
+    const envelope={client,projectId,details:packet,...(decision && args.legacyForm===true && {legacyForm:true})}
     const binding=defaultsTools.includes(name)?digest(envelope):null
     const choice=await ui.confirm(label,envelope,row && {id:row.id,revision:row.revision})
     if(!choice)throw new Closed()

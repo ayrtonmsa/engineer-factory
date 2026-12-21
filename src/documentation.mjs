@@ -132,7 +132,7 @@ export function proposalPaths(task) {
   if (task.stage === 'openapi') return task.documentation.openApi.paths
   if (task.stage === 'documentation') return task.documentation.other.paths.filter(path => !omittedDocumentationPaths(task).has(path))
   const documentation = task.plan?.documentation
-  const reserved = documentation ? [...documentation.openApi.paths, ...documentation.other.paths] : []
+  const reserved = documentation ? [...documentation.openApi.paths, ...documentation.other.paths, ...(task.plan.reservedGuides || [])] : []
   const pendingArtifacts = (task.plan?.externalArtifacts || []).filter(item => !(task.externalArtifacts || []).some(record => record.path === item.path && record.status === 'applied')).map(item => item.path)
   if (task.stage === 'simplify') {
     const changed = new Set(changedReviewPaths({cwd:task.cwd,baseSha:task.baseSha}))

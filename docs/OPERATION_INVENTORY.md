@@ -1,4 +1,4 @@
-The administrative assistant also calls `factory.capabilities` directly. The authenticated service handles it in an `if` branch in `src/application.mjs`. The static inventory script scans `case` labels in that file, so this operation falls outside the generated table. Calls through shared operator actions appear in the desktop column. Guided setup reaches activity defaults through those actions. Administrative creation and review batches use the shared limits preview indirectly. The static scanner does not enumerate `factory/review-batch.mjs` separately. The same limitation applies to mobile trust and Full Auto commands dispatched outside case labels. Token defaults and policy operations in factory/assistant-defaults.mjs are covered by behavioral tests.
+The service handles `task.agent-review` outside the switch and the administrative client exposes it through `factory_agent_review`. The administrative assistant also calls `factory.capabilities` directly. The authenticated service handles it in an `if` branch in `src/application.mjs`. The static inventory script scans `case` labels in that file, so this operation falls outside the generated table. Calls through shared operator actions appear in the desktop column. Guided setup reaches activity defaults through those actions. Administrative creation and review batches use the shared limits preview indirectly. The static scanner does not enumerate `factory/review-batch.mjs` separately. The same limitation applies to mobile trust and Full Auto commands dispatched outside case labels. Token defaults and policy operations in factory/assistant-defaults.mjs are covered by behavioral tests.
 
 | Operation | Service | Dashboard literal | CLI | Desktop call | Direct assistant call |
 | --- | --- | --- | --- | --- | --- |
@@ -179,13 +179,13 @@ The administrative assistant also calls `factory.capabilities` directly. The aut
 | `split.preview` | yes | yes | listed | — | — |
 | `task.answer` | yes | yes | forwarded | yes | yes |
 | `task.approve-plan` | yes | yes | listed | yes | — |
-| `task.base-preview` | yes | yes | listed | yes | — |
+| `task.base-preview` | yes | yes | listed | yes | yes |
 | `task.budget` | yes | yes | listed | yes | yes |
 | `task.change-model` | yes | — | forwarded | — | yes |
 | `task.change-model-preview` | yes | — | forwarded | — | yes |
 | `task.continuation-model-previews` | yes | yes | forwarded | — | — |
 | `task.continue-plan` | yes | yes | listed | — | — |
-| `task.create` | yes | yes | listed | yes | — |
+| `task.create` | yes | yes | listed | yes | yes |
 | `task.delegation` | yes | yes | listed | — | yes |
 | `task.documentation-omit-preview` | yes | yes | listed | — | — |
 | `task.documentation-retry-preview` | yes | yes | listed | — | — |
@@ -198,7 +198,7 @@ The administrative assistant also calls `factory.capabilities` directly. The aut
 | `task.intake-plan-preview` | yes | — | forwarded | yes | yes |
 | `task.intake-resolve` | yes | — | forwarded | yes | yes |
 | `task.integrate` | yes | yes | listed | — | — |
-| `task.limits-preview` | yes | yes | forwarded | yes | — |
+| `task.limits-preview` | yes | yes | forwarded | yes | yes |
 | `task.lint-report` | yes | yes | listed | — | — |
 | `task.merge-validation-preview` | yes | yes | listed | — | — |
 | `task.merge-validation-run` | yes | yes | listed | — | — |
