@@ -19,7 +19,7 @@ import { openaiCompatibleTarget, readSavedOpenAiCompatible, validateOpenAiCompat
 import { appendTestEvidence, bindPendingTestReport, focusedTestPaths, previewFocusedTests, runFocusedTests, saveTestReport, validateTestRecipes } from './focused-tests.mjs'
 import { activityLintPaths } from './activity-lint.mjs'
 import { changedReviewPaths } from './stage-contract.mjs'
-import { MergeValidation, recordedReviewBaseline } from './merge-validation.mjs'
+import { MergeValidation, recordedReviewBaseline, validationText } from './merge-validation.mjs'
 import { buildAgentContext } from './agent-context.mjs'
 import { DashboardCache, dashboardTask } from './dashboard-cache.mjs'
 import { ScopeDecisions } from './scope-decisions.mjs'
@@ -1475,6 +1475,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         (!mobile || input.client===mobile.client) && mobilePreview({client:input.client}).projects.some(p=>p.id===task.projectId) &&
         typeof input.reason==='string' && input.reason.trim() && input.reason.length<=2000 && !sensitiveText.test(input.reason) &&
         ['hold','recommend'].includes(input.verdict),'Select an authorized agent opinion.')
+      validationText(input.reason,2000)
       const {reviewStatus,mergeValidation}=validationViews(handoffFor(task,false))
       assert(reviewStatus && mergeValidation && input.handoffDigest===digest({reviewStatus,mergeValidation}),
         'Validation changed. Review the current handoff again.')
@@ -2399,6 +2400,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           assert(input.connectorId, 'Select a connector to read the task link.')
           input.source = await connectors.resolve(input.connectorId, input.sourceUrl)
         }
+        if(mobile)verifyMobile(name,input,mobile)
         return workflows.create(input)
       }
       case 'task.change-model-preview':

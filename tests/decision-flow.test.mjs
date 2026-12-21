@@ -676,3 +676,26 @@ for(const action of ['approve','reject','defer'])test('mobile release uses persi
   assert(proposals.every(p=>app.store.get('proposals',p.id).status==={approve:'applied',reject:'rejected',defer:'deferred'}[action]))
   if(action!=='defer')await assert.rejects(run(true))
 })
+
+for(const english of [true,false])test('mobile release plain plan accepts an editable reason '+english,async()=>{
+  const tr=(pt,en)=>english?en:pt
+  const projectId='fixture',plan={digest:digest('plan')}
+  const packet={projectId,details:{id:'fixture',status:'awaiting_plan_approval',stage:'plan',plan,operatorDigest:digest(plan)}}
+  let content,suggested
+  const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async({requestedSchema})=>{
+    suggested=requestedSchema.properties.note.default
+    return {action:'accept',content}
+  }})
+  forms.set(projectId,true)
+  const run=()=>forms.confirm('Review',packet,new AbortController().signal,tr,'factory_decision')
+  content={authorize:tr('Confirmar','Confirm')}
+  const result=await run()
+  assert.ok(suggested)
+  assert.equal(result.note,suggested)
+  content.note='Custom reason'
+  assert.equal((await run()).note,content.note)
+  content.note=' '
+  await assert.rejects(run())
+  content={authorize:tr('Cancelar','Cancel')}
+  await assert.rejects(run())
+})

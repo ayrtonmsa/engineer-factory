@@ -304,3 +304,35 @@ test('triage supports Linear cards on project main branch and promotes ready or 
   assert.equal(chosen.created[0].key, 'LIN-2')
   assert.equal(chosen.created[0].profile, 'question')
 })
+
+for(const temporary of [true,false])test('mobile release checks access again after preparing triage '+temporary,async t=>{
+  const {app,project,source}=await makeSut(t)
+  const {createClient}=await import('../factory/client-setup.mjs')
+  const {writeJson}=await import('../src/files.mjs')
+  const {GitDelivery}=await import('../src/git-delivery.mjs')
+  const client=createClient(app.store.root,'manual'),projectId=project.id
+  writeJson(join(app.store.root,'clients',client,'projects.json'),[projectId])
+  const trust=async selected=>{
+    const {digest}=await app.command('factory.mobile-preview',{client,selected})
+    return app.command('factory.mobile-apply',{client,selected,digest,confirm:true})
+  }
+  const {revision}=await trust(temporary?[]:[projectId])
+  const mobileDecision={client,projectId,revision}
+  let until
+  if(temporary){
+    const session=await app.command('factory.mobile-session',{...mobileDecision,confirm:true})
+    mobileDecision.session=session.session
+    until=session.until
+  }
+  const prepare=GitDelivery.prototype.prepare
+  const probe=t.mock.method(GitDelivery.prototype,'prepare',async function(...args){
+    const snapshot=await prepare.apply(this,args)
+    if(temporary)t.mock.method(Date,'now',()=>until+1)
+    else await trust([])
+    return snapshot
+  })
+  const creation=t.mock.method(app.workflows,'create')
+  await assert.rejects(app.command('task.create',{profile:'backlog-triage',projectId,sourceImportId:source.id,mobileDecision}),/Mobile authorization changed/)
+  assert.equal(probe.mock.callCount(),1)
+  assert.equal(creation.mock.callCount(),0)
+})

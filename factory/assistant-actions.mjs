@@ -595,6 +595,7 @@ tool('register','Authorize an existing or new Git repository by absolute path. O
 
 tool('agent_review','Record a one-time agent opinion on an exact handoff with personal approval. Never accepts human review, commits or publishes.',
   {...activity,verdict:one('recommend','hold'),reason:string(2000)}, {},async({command,approve,client},a)=>{
+    requireAction(Boolean(validationText(a.reason,2000)),'invalid_fields')
     const {task,operatorDigest,reviewStatus,mergeValidation}=await command('task.inspect',{id:a.id})
     requireAction(task.id===a.id && task.projectId===a.projectId && task.status==='ready_for_manual_review' && client,'scope_required')
     const request={...a,operatorDigest,baseline:task.baseline,client,handoffDigest:digest({reviewStatus,mergeValidation})}

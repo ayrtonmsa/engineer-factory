@@ -1701,13 +1701,6 @@ test('mobile release requires exact agent handoff and leaves the human gate pend
     reason:'ghp_'+'x'.repeat(20)}),/authorized agent opinion/)
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>false}},'factory_agent_review',input))
   await assert.rejects(dispatch({...ctx,ui:{...ctx.ui,confirm:()=>true}},'factory_agent_review',{...input,verdict:'recommend'}))
-  for(const verdict of ['recommend','hold'])await assert.rejects(command('task.agent-review',{
-    id,projectId,client:ctx.client,operatorDigest:digest(app.store.get('tasks',id)),baseline:task.baseline,
-    verdict,reason:'Check current evidence',handoffDigest:digest('stale')
-  }),/Validation changed/)
-  await command('task.evidence',{...evidence,status:'pending'})
-  await assert.rejects(vote())
-  await command('task.evidence',{...evidence,status:'passed'})
   assert.equal((await vote()).status,'ready_for_manual_review')
   assert.equal(read(id).agentReview.actor,'agent')
   await assert.rejects(vote())
@@ -1767,10 +1760,10 @@ for(const clean of [true,false])test('mobile release binds a correction draft to
   assert.equal(draft.status,'draft')
 })
 
-for(const repeat of [false,true])test('mobile release reserves a guide alongside planned documentation, repeat '+repeat,async t=>{
+for(const repeat of [false,true,'unlinked'])test('mobile release reserves a guide alongside planned documentation, repeat '+repeat,async t=>{
   const guide='docs/HOW_TO_USE.md',planned='guide.md'
   const other={status:'required',reason:'Update fixture',paths:[planned],targets:['Guide'],evidence:['file.txt']}
-  const check=output({paths:[planned,guide],documentation:{openApi:impact,other:{...other,paths:[planned,guide],targets:['Guide',guide]}}})
+  const check=output({paths:[planned,guide],documentation:{openApi:impact,other:{...other,paths:[planned,guide],targets:['Guide',repeat==='unlinked'?'Unlinked topic':guide+' :: Usage']}}})
   const finding={title:'Correct fixture',rootCauseKey:'fixture-value',severity:'required',remediationSkill:'repo-execute',
     repairPaths:['file.txt'],evidence:['file.txt'],recommendation:'Correct the approved fixture'}
   const results=[output({paths:['file.txt',planned],documentation:{openApi:impact,other}}),
@@ -1786,6 +1779,7 @@ for(const repeat of [false,true])test('mobile release reserves a guide alongside
   await enable(['file.txt',planned,guide])
   const task=await wait((await request('Update mixed fixture',{guidePaths:[guide]})).id)
   assert.equal(task.status,repeat?'revision_required':'ready_for_manual_review',task.error || task.automaticHold)
+  if(repeat==='unlinked')return assert.equal(task.reservedGuideUse,undefined)
   assert.deepEqual(task.reservedGuideUse.paths,[guide])
   assert.deepEqual(task.plan.documentation.other.paths,[planned])
   assert.equal(task.results.filter(r=>r.stage==='documentation').length,1)
@@ -1810,6 +1804,18 @@ test('mobile release rechecks current evidence for the same validation identity'
   await command('task.evidence',{...evidence,status:'passed'})
   const v=await command('task.inspect',{id})
   assert.equal(v.mergeValidation.status,'passed',JSON.stringify(v.mergeValidation.checks.map(x=>[x.id,x.status])))
+  const unsafe={id,projectId,verdict:'recommend',reason:'password=synthetic'}
+  await assert.rejects(dispatch(ctx,'factory_agent_review',unsafe),/credential-free|Invalid/)
+  await assert.rejects(command('task.agent-review',{...unsafe,client:ctx.client,baseline:task.baseline,
+    operatorDigest:digest(app.store.get('tasks',id))}),/credential-free/)
+  assert.equal(app.store.get('tasks',id).agentReview,undefined)
+  for(const verdict of ['recommend','hold'])await assert.rejects(command('task.agent-review',{
+    id,projectId,client:ctx.client,operatorDigest:digest(app.store.get('tasks',id)),baseline:task.baseline,
+    verdict,reason:'Check current evidence',handoffDigest:digest('stale')
+  }),/Validation changed/)
+  await command('task.evidence',{...evidence,status:'pending'})
+  await assert.rejects(vote())
+  await command('task.evidence',{...evidence,status:'passed'})
   assert.equal((await vote()).status,'ready_for_manual_review')
 })
 

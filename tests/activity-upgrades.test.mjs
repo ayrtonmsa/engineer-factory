@@ -467,7 +467,7 @@ test('SDK form transport presents the decision without a digest field and preser
   const plan={summary:'Generic test plan',paths:['lib/sample.js'],digest:digest('sample')}
   client.setRequestHandler(ElicitRequestSchema,request=>{
     const {message,requestedSchema}=request.params
-    assert.deepEqual(Object.keys(requestedSchema.properties),['authorize'])
+    assert.deepEqual(Object.keys(requestedSchema.properties),['authorize','note'])
     assert.match(message,/Project · "Fixture"/)
     assert.match(message,/15 minute/)
     assert(message.includes(JSON.stringify(plan.paths[0])))
@@ -481,7 +481,7 @@ test('SDK form transport presents the decision without a digest field and preser
   forms.set('project',true)
   const packet={projectId:'project',client:'test',projectName:'Fixture',
     details:{id:'task',operatorDigest:digest('task'),status:'awaiting_plan_approval',plan}}
-  assert.equal(await forms.confirm('Review',packet,new AbortController().signal,(pt,en)=>en,'factory_decision'),true)
+  assert.ok((await forms.confirm('Review',packet,new AbortController().signal,(pt,en)=>en,'factory_decision')).note)
 })
 
 test('long forms share one deadline and reading a page cannot approve a plan',async()=>{

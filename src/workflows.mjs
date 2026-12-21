@@ -2081,7 +2081,8 @@ export class Workflows {
         const extension=reserved?.length && !task.reservedGuideUse && impact.other.status==='required' &&
           extra.length && extra.every(path=>reserved.includes(path)) &&
           (extra.length===impact.other.paths.length || impact.other.targets.every(target=>
-            approved.other.targets.includes(target) || extra.includes(target))) &&
+            approved.other.targets.includes(target) || extra.some(path=>target===path ||
+              (target.startsWith(path+' :: ') && target.slice(path.length+4).trim())))) &&
           !documentationWritesExpand({...impact,other:approved.other},approved)
         if (documentationWritesExpand(impact, approved) && !extension) {
           task.status = 'revision_required'; task.error = documentationScopeHold

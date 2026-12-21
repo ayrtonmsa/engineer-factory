@@ -16,7 +16,7 @@ export function approvalForecast(task){
     if(stage!=='documentation-check' || status!=='revision_required')add('documentation_scope')
     add('human_review','handoff')
   }
-  if(target==='instructions')add('instruction_changes')
+  if(target==='instructions' && status!=='completed')add('instruction_changes')
   add('external_client_or_os','external')
   return gates
 }

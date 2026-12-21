@@ -289,7 +289,7 @@ export function mobileDecisions(server,clock=Date.now) {
     const fields=legacy?{authorize:{type:'boolean',title:tr('Autorizar esta ação','Authorize this action')}}:
       {authorize:{type:'string',title:tr('Decisão','Decision'),enum:[tr('Cancelar','Cancel'),approve]}}
     const suggested=tr('Revisei a ação e o escopo exibidos.','I reviewed the displayed action and scope.')
-    if(interactive)fields.note={type:'string',title:tr('Motivo da decisão','Decision reason'),default:suggested,minLength:1,maxLength:2000}
+    if(interactive || planChoice)fields.note={type:'string',title:tr('Motivo da decisão','Decision reason'),default:suggested,minLength:1,maxLength:2000}
     if(guides)guides.forEach((file,index)=>{
       fields['pickGuide'+index]={type:'boolean',default:false,title:tr('Autorizar uma ampliação para ','Allow one extension for ')+file.path}
     })
@@ -338,7 +338,7 @@ export function mobileDecisions(server,clock=Date.now) {
       }
       throw error
     }
-    if(interactive){
+    if(interactive || planChoice){
       const {note=suggested,decision,all}=response.content
       if(typeof note!=='string' || !note.trim() || note.length>2000 || secret.test(note))throw new Closed()
       if(guides)return {note:note.trim(),paths:guides.filter((file,index)=>response.content['pickGuide'+index]===true).map(file=>file.path)}
