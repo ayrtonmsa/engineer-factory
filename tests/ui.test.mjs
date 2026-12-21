@@ -65,6 +65,58 @@ async function makeSut(t, overrides = {}) {
 }
 
 for (const locale of ['pt-BR','en']) {
+  test('prevention discards stale previews and confirms only the current context in '+locale,async t=>{
+    const en=locale==='en'
+    const recommendation={id:'a'.repeat(64),kind:'documentation',action:'document_execution_check',selectable:true}
+    const report={digest:'report-digest',recurrenceCount:1,failedAttempts:0,causes:[{id:'cause',count:2,paths:['file.txt'],
+      classification:'possible_guidance_gap',occurrences:[{stage:'review',resultIndex:2,round:0,disposition:'remediate'}],
+      recommendations:[recommendation]}]}
+    let release
+    let delayed=true
+    const packet=id=>({id,projectId:'project',reportDigest:'report-digest',digest:'draft-digest',
+      base:{revision:'fixture-sha',conflicts:[]},paths:['AGENTS.md']})
+    const sut=await makeSut(t,{state:{settings:{locale}},commands:{
+      'task.prevention-list':()=>({projectId:'project',activities:[{id:'task'},{id:'historical'}],nextOffset:null}),
+      'task.prevention-report':({id})=>({id,projectId:'project',report}),
+      'task.prevention-followup-preview':({id})=>delayed ? new Promise(resolve=>{release=()=>resolve(packet(id))}) : packet(id),
+      'task.prevention-followup-prepare':()=>({id:'draft'}),
+    }})
+    Object.assign(sut.task,{status:'ready_for_manual_review',stage:'done'})
+    sut.state.tasks=[sut.task]
+    await sut.navigate('tasks')
+    await sut.click(en?'Open activity':'Abrir atividade')
+    await sut.click(en?'Browse prevention history':'Consultar histórico de prevenção')
+    const panel=sut.document.querySelector('[data-review-prevention]')
+    const select=panel.querySelector('select')
+    const check=()=>{const box=panel.querySelector('input[type=checkbox]');box.checked=true;box.onchange()}
+    const preview=en?'Preview prevention draft':'Conferir rascunho de prevenção'
+    check()
+    const pending=sut.click(preview)
+    for(let spin=0;!release && spin<40;spin++)await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(typeof release,'function')
+    select.value='historical'
+    await select.onchange()
+    release()
+    await pending
+    assert.equal(panel.querySelector('[name=preventionNote]'),null)
+    assert.equal(sut.calls.some(call=>call.command==='task.prevention-followup-prepare'),false)
+    delayed=false
+    check()
+    await sut.click(preview)
+    const confirmation=panel.querySelector('[data-prevention-confirmation]')
+    assert.match(confirmation.textContent,/historical.*fixture-sha.*AGENTS.md/s)
+    await [...confirmation.querySelectorAll('button')].find(button=>button.textContent===(en?'Cancel':'Cancelar')).onclick()
+    assert.equal(panel.querySelector('[name=preventionNote]'),null)
+    assert.equal(sut.calls.some(call=>call.command==='task.prevention-followup-prepare'),false)
+    await sut.click(preview)
+    panel.querySelector('[name=preventionNote]').value='Confirm fixture'
+    await sut.click(en?'Create linked draft':'Criar rascunho vinculado')
+    const prepared=sut.calls.filter(call=>call.command==='task.prevention-followup-prepare')
+    assert.deepEqual(prepared.map(call=>call.input),[{id:'historical',projectId:'project',recommendationIds:[recommendation.id],
+      digest:'draft-digest',confirm:true,note:'Confirm fixture'}])
+    assert.ok(sut.calls.some(call=>call.command==='task.inspect' && call.input.id==='draft'))
+  })
+
   test('client permissions isolate shared projects, mobile trust and Full Auto reads in '+locale,async t=>{
     const en=locale==='en'
     const first='engineer-factory-0123456789abcdef',second='engineer-factory-fedcba9876543210'

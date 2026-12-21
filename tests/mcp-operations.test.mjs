@@ -3,6 +3,11 @@ import assert from 'node:assert/strict'
 import {existsSync,writeFileSync,mkdirSync} from 'node:fs'
 import {join} from 'node:path'
 import {PassThrough} from 'node:stream'
+import {randomUUID} from 'node:crypto'
+import {createServer} from 'node:http'
+import {fileURLToPath} from 'node:url'
+import {Client} from '@modelcontextprotocol/sdk/client/index.js'
+import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
 import {makeSut,paused} from './parity-fixture.mjs'
 import {snapshot} from '../src/projects.mjs'
 import {createClient} from '../factory/client-setup.mjs'
@@ -31,6 +36,79 @@ function defaultsFixture(t){
   }
   return {...sut,requests,client:sut.ctx.client}
 }
+
+test('operator stdio isolates prevention discovery, report and preview to one eligible activity',async t=>{
+  const {app,project,task,call,repository}=fixture(t)
+  for(const skill of ['repo-simplify','repo-delivery-understanding']) {
+    const directory=join(repository,'.codex','skills',skill)
+    mkdirSync(directory,{recursive:true})
+    writeFileSync(join(directory,'SKILL.md'),'Synthetic '+skill)
+  }
+  git(repository,['add','.'])
+  git(repository,['commit','-m','Add synthetic skills'])
+  app.projects.save({...project,instructionPaths:['AGENTS.md','.codex/skills']})
+  const peer=await app.command('task.create',{projectId:project.id,workspaceId:task.workspaceId,profile:'feature',goal:'Other fixture'})
+  const finding={id:'a'.repeat(64),rootCauseKey:'fixture',repairPaths:['file.txt'],severity:'required',disposition:'must_fix_in_scope'}
+  for(const row of [task,peer]){
+    const baseline=row.baseline
+    const reviewAssessment={reviewedBaseline:baseline,objectiveGate:'pass',remainingChecks:[],verdict:'approved',
+      coverage:[],gates:['scope','architecture','security','reliability','contracts','tests','design'].map(name=>({name,status:'pass'}))}
+    const review=(stage,findings=[],advanced=true)=>({stage,baseline,result:{findings,reviewAssessment},
+      prevention:{round:0,advanced}})
+    const results=[{stage:'execute',baseline,prevention:{round:0,advanced:true},result:{}},
+      review('quality',[finding],false),review('review',[finding],false),review('quality'),review('review')]
+    app.store.put('tasks',{...row,stage:'done',status:'ready_for_manual_review',finalDigest:baseline,results,
+      findingDecisions:[{baseline,ids:[finding.id],decision:'remediate'}]})
+  }
+  const requests=[]
+  const token=randomUUID()
+  const server=createServer(async(request,response)=>{
+    try {
+      assert.equal(request.headers['x-engineer-token'],token)
+      const body=[]
+      for await(const chunk of request)body.push(chunk)
+      const {command,input}=JSON.parse(Buffer.concat(body).toString('utf8'))
+      requests.push({command,input})
+      response.end(JSON.stringify(await app.command(command,input)))
+    } catch {
+      response.writeHead(400)
+      response.end('{}')
+    }
+  })
+  await new Promise((resolve,reject)=>{
+    server.once('error',reject)
+    server.listen(0,'127.0.0.1',resolve)
+  })
+  t.after(()=>new Promise(resolve=>server.close(resolve)))
+  writeJson(join(app.store.root,'session.json'),{origin:'http://127.0.0.1:'+server.address().port,token})
+  const client=new Client({name:'prevention-test',version:'1'})
+  await client.connect(new StdioClientTransport({command:process.execPath,
+    args:[fileURLToPath(new URL('../factory/operator-mcp.mjs',import.meta.url))],
+    env:{ENGINEER_FACTORY_DATA:app.store.root,ENGINEER_FACTORY_PROJECT:project.id,ENGINEER_FACTORY_ACTIVITY:task.id}}))
+  t.after(()=>client.close())
+  const catalog=(await client.listTools()).tools
+  assert.deepEqual(catalog.map(item=>item.name),['factory_activities','factory_progress','factory_report'])
+  assert.ok(catalog.find(item=>item.name==='factory_report').inputSchema.properties.operation)
+  const send=(name,args)=>client.callTool({name,arguments:args})
+  const json=result=>{assert.equal(Boolean(result.isError),false,JSON.stringify(result.content));return JSON.parse(result.content[0].text)}
+  const listed=json(await send('factory_activities',{operation:'prevention'}))
+  assert.deepEqual(listed.activities.map(row=>row.id),[task.id])
+  assert.equal((await call('prevention_list')).activities.length,2)
+  const result=json(await send('factory_report',{id:task.id,operation:'prevention'}))
+  const selection={operation:'prevention-preview',recommendationIds:[
+    result.report.causes[0].recommendations.find(item=>item.kind==='documentation').id,
+  ]}
+  for(const operation of [{operation:'prevention'},selection]){
+    assert.equal((await send('factory_report',{id:peer.id,...operation})).isError,true)
+  }
+  assert.equal((await send('factory_report',{id:task.id,...selection,confirm:true})).isError,true)
+  assert.deepEqual(json(await send('factory_report',{id:task.id,...selection})).paths,['AGENTS.md'])
+  assert.ok(requests.filter(row=>row.command.startsWith('task.prevention-')).every(row=>row.input.id===task.id))
+  assert.equal(requests.some(row=>row.command==='task.prevention-followup-prepare'),false)
+  assert.equal((await call('prevention_report',{id:peer.id})).report.recurrenceCount,1)
+  await assert.rejects(call('prevention_report',{id:peer.id,projectId:'outside'}),{code:'scope_required'})
+  await assert.rejects(call('prevention_preview',{id:task.id,recommendationIds:selection.recommendationIds,confirm:true}),{code:'invalid_fields'})
+})
 
 test('project defaults expose closed tools and reject invalid scopes and operator fields',async t=>{
   const {call,ctx,client,requests}=defaultsFixture(t)

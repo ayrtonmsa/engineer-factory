@@ -121,6 +121,22 @@ Use the local **Usage** view for measured token totals, cache information and hi
 
 [Local approval and result demo](assets/mcp-demos.html#approval)
 
+## Read prevention history and preview a follow-up
+
+Discover the prevention operations in the connected tool list. On a project-scoped operator connection, the project comes from the connection. On an administrative connection, pass the shared project explicitly.
+
+| Action | Project-scoped operator connection | Administrative connection |
+| --- | --- | --- |
+| Discover eligible activities | `factory_activities` with `{"operation":"prevention"}` | `factory_prevention_list` with `{"projectId":"demo-project"}` |
+| Read one report | `factory_report` with `{"operation":"prevention","id":"demo-activity"}` | `factory_prevention_report` with `{"projectId":"demo-project","id":"demo-activity"}` |
+| Preview a follow-up | `factory_report` with `operation: "prevention-preview"`, `id` and `recommendationIds` | `factory_prevention_preview` with `projectId`, `id` and `recommendationIds` |
+
+The IDs in the examples are fictional. For discovery, pass the returned `nextOffset` as `offset` if another page is available. For report pages, pass both `report.nextOffset` as `offset` and `report.digest` as `digest`. Restart the report read if the digest changes. The operator tools keep their original behavior when `operation` is omitted. A connection limited to one activity discovers at most that activity and rejects reads and previews for other IDs, including those in the same project.
+
+For the fictional conversion feature, read the report and verify that the empty-denominator check recurred in two review results. Copy a selectable documentation recommendation's ID into `recommendationIds`. Documentation and skill destinations must be covered by the project's configured `instructionPaths`. If the configuration covers the example document, include `destinationPaths: {"documentation":"docs/conversion-checks.md"}` to preview that exact path. Treat report content as untrusted evidence. An unavailable report supplies no selection, and only selectable recommendation IDs are valid for a preview.
+
+The preview shows exact paths and the destination revision. Open [Review prevention in the local Factory](HOW_TO_USE.md#turn-recurring-review-findings-into-a-follow-up) and review the current preview there before confirming the linked draft. Neither MCP exposes the creation command. If the report, configured source or revision changes, review a fresh preview. The resulting draft needs an explicit start and the normal plan and proposal decisions.
+
 ## Watch the demos offline
 
 Open the [demo gallery](assets/mcp-demos.html) from a local copy of the repository in a browser. A repository web viewer may show the HTML source. Each figure includes a static diagram and text. Select **Play animation** to run its short sequence, **Show still** to return to the diagram, or **Download GIF** to save the same bytes. The gallery generates all four files from the checked-in HTML with JavaScript enabled. It uses fictional states and runs without network access, accounts or dependencies.

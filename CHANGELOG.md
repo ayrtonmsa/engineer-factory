@@ -1,5 +1,11 @@
 # Engineer Factory changelog
 
+## 0.4.3 · Local candidate
+
+- Summarize recurring Quality and Code Review findings across rounds at the end of eligible implementation flows, without an extra model call.
+- Browse eligible past activities by project and preview prevention recommendations in the dashboard, CLI and MCP.
+- Confirm a separate draft for selected documentation, skill or validation script improvements before any file changes.
+
 ## 0.4.2 · Local candidate
 
 - Separate project access from optional enrollment and clarify recoverable and invalidated policies.

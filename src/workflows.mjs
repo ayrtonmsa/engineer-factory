@@ -1,4 +1,5 @@
 import {dailyBudget,exhausted,reserveStage} from './daily-stage-budget.mjs'
+import { assertPreventionPlan, preventionReport, preventionSummary, recordPreventionStage } from './review-prevention.mjs'
 import { fullAutoReceipt, verifyFullAutoProposal } from './full-auto.mjs'
 import { createRequire } from 'node:module'
 import {templateRevision} from '../factory/templates.mjs'
@@ -248,7 +249,7 @@ export class Workflows {
     })
     return policy
   }
-  create(input, taskId = id(), replay = null, fullAuto = null) {
+  create(input, taskId = id(), replay = null, fullAuto = null, prevention = null) {
     const project = replay?.original.project ?? this.store.get('projects', input.projectId)
     project.activityModel = input.activityModel === undefined ? {} : activityModelSettings(input.activityModel)
     const customActivityId = input.customActivityId || (typeof input.profile === 'string' && input.profile.startsWith('custom:') ? input.profile.slice('custom:'.length) : null)
@@ -384,6 +385,14 @@ export class Workflows {
     for (const key of dependencies) assert(this.store.get('tasks', key).projectId === project.id, 'Dependencies must belong to the project.')
     const parent = input.parentTaskId ? this.store.get('tasks', input.parentTaskId) : null
     assert(!parent || parent.projectId === project.id, 'Continuation belongs to another project.')
+    const preventionFollowup = prevention || parent?.preventionFollowup
+    if (preventionFollowup) {
+      assert(spec.id === 'feature' && !fullAuto && !dependencies.length && !gitSnapshot && !flow &&
+        frozen.digest === preventionFollowup.instructionDigest && frozen.revision === preventionFollowup.instructionRevision &&
+        (!parent || workspace?.id === parent.workspaceId), 'Prevention continuations require the original isolated workspace and frozen instructions.')
+      input = { ...input, autoConduct: false, delegateProposals: false, delegateLintFixes: false,
+        lintBeforeReview: false, testBeforeReview: false, splitPolicy: false, requestedConduct: undefined }
+    }
     project.providerPolicy = this.activityProviderPolicy(input, parent)
     for(const [stage,model] of Object.entries(flow?.models||{})){
       const provider=flow.stageProviders?.[stage] || flow.provider
@@ -407,7 +416,7 @@ export class Workflows {
           workspace = {...workspace,provenance:gitSnapshot}
         } else {
           workspace = this.projects.workspace(project.id, implementationBase?.headSha || gitSnapshot?.headSha || input.revision,
-            gitSnapshot?.directory || null, workspaceBranch, triage || isolatedPull)
+            gitSnapshot?.directory || null, workspaceBranch, triage || isolatedPull || Boolean(prevention))
           createdWorkspace = workspace
           if (gitSnapshot) { workspace.provenance = gitSnapshot; this.store.put('workspaces', workspace) }
         }
@@ -436,11 +445,13 @@ export class Workflows {
     const testBeforeReview = spec.target === 'workspace' && hasIsolatedTests && input.testBeforeReview !== false
     if(input.requestedConduct) assert(['manual','assisted','automatic'].includes(input.requestedConduct) && spec.id==='feature','Invalid conduct preference.')
     const task = {
+      ...(spec.target === 'workspace' && {preventionProtocol:1}),
+      ...(preventionFollowup && {preventionFollowup}),
       ...(implementationBase?.merge && {kind:'merge-conflict',merge:implementationBase.merge}),
       ...(fullAuto && {fullAuto,kind:'full-auto'}),
       ...(input.feedbackSelection && {kind:'pr-fix'}),
       ...(input.retryIncomplete===true && spec.target==='workspace' && {retryIncomplete:true}),
-      ...(input.batchId && spec.id==='code-review' && {batchId:input.batchId}), ...(input.requestedConduct && {requestedConduct:input.requestedConduct}), ...(flow && {factoryTemplateId:input.factoryTemplateId}), ...(autoConduct && {autoConduct:true}), ...(spec.target === 'workspace' && {lintBeforeReview:input.lintBeforeReview !== false,formatBeforeLint:true}), ...(testBeforeReview && {testBeforeReview:true}), ...(input.delegateLintFixes === true && spec.target === 'workspace' && {delegateLintFixes:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
+      ...(input.batchId && spec.id==='code-review' && {batchId:input.batchId}), ...(input.requestedConduct && {requestedConduct:input.requestedConduct}), ...(flow && {factoryTemplateId:input.factoryTemplateId}), ...(autoConduct && {autoConduct:true}), ...(spec.target === 'workspace' && {lintBeforeReview:input.lintBeforeReview !== false,formatBeforeLint:!preventionFollowup}), ...(testBeforeReview && {testBeforeReview:true}), ...(input.delegateLintFixes === true && spec.target === 'workspace' && {delegateLintFixes:true}), id: taskId, schemaVersion: 1, contractVersion: 2, ...((spec.id==='code-review'||spec.target==='workspace')?{causalReview:true}:{}), ...((input.delegateProposals===true || autoConduct) && spec.target==='workspace' ? {delegateProposals:true} : {}), priorDelivery: parent ? { taskId: parent.id, inheritedPlanPaths: [...new Set([...(parent.priorDelivery?.inheritedPlanPaths || []), ...(parent.plan?.paths || [])])], baseline: parent.baseline, instructionDigest: this.store.get('snapshots',parent.snapshotId).digest, stages: parent.results.map(item=>({stage:item.stage,baseline:item.baseline,summary:item.result.summary,questions:item.result.questions,findings:item.result.findings,validationGaps:item.result.validationGaps,planDetails:item.result.planDetails,answerDetails:item.result.answerDetails,deliveryDetails:item.result.deliveryDetails})) } : null, priorReview: parent ? reviewReport(parent) : null, inheritedFindingDecisions:parent?.workspaceId===workspace?.id && parent ? [...(parent.inheritedFindingDecisions||[]),...(parent.findingDecisions||[])].filter(item=>item.decision!=='remediate') : [], inheritedResponses: parent ? [...(parent.inheritedResponses || []), ...(parent.answers || []), ...(parent.reviewResponses || [])] : [], runtime: this.runtime, parentTaskId: parent?.id || null, objectiveId: parent?.objectiveId || parent?.id || taskId, projectId: project.id, project, workspaceId: workspace?.id || null, cwd: checkoutRoot,
       splitPolicy:input.splitPolicy!==false, splitParentId:input.splitParentId||null, baseBranch, profile: spec.id, target: spec.target, risk: input.risk || 'yellow', intakeMode: input.intakeMode || 'compact', title: String(input.title || (customActivity ? `${customActivity.label} · ${input.goal.slice(0, 50)}` : input.goal.slice(0, 80))), goal: input.goal,
       ...(customActivity ? { customActivity: { id: customActivity.id, label: customActivity.label, description: customActivity.description, target: customActivity.target }, customSteps: resolvedCustomSteps } : {}),
       stages: customActivity ? [...stages] : spec.id==='review-fix'?['review','plan','execute','simplify','documentation-check','quality','review','understanding']:spec.target === 'workspace' ? [...stages.slice(0, 2), 'simplify', 'documentation-check', ...stages.slice(2), 'understanding'] : [...stages], stage: stages[0], stageIndex: 0, status: 'draft', createdAt: now(), updatedAt: now(), snapshotId: frozen.id,
@@ -495,8 +506,9 @@ export class Workflows {
       assert(task.baseline===replay.original.baseline && task.baseSha===replay.original.baseSha,'The reviewed checkout changed.')
     } else this.store.put('snapshots', frozen)
     if (workspace && spec.target === 'workspace' && task.stages.includes('execute')) {
+      if (prevention) assert(workspace.base === implementationBase.headSha, 'Prevention destination revision changed.')
       this.projects.assertWorkspace(project.id,workspace.id)
-      task.workspaceValidation = {version:1,status:'pending'}
+      if (!preventionFollowup) task.workspaceValidation = {version:1,status:'pending'}
     }
     this.store.put('tasks', task)
     this.store.event(task,'created',{instructionDigest:frozen.digest},true)
@@ -1294,7 +1306,7 @@ export class Workflows {
       const policyForReview = reviewPolicy(frozen.files)
       const reviewStages = ['quality','review']
       const isReviewStage = reviewStages.includes(task.stage)
-      const needsPreparation = task.workspaceValidation && (task.stage === 'execute' || isReviewStage)
+      const needsPreparation = !task.preventionFollowup && task.workspaceValidation && (task.stage === 'execute' || isReviewStage)
       const prepared = needsPreparation ? await this.workspaceDependencies.check(task,{signal:controller.signal}) : null
       // A protected retry cannot enter a new lint proposal or repair workflow.
       const queuedRetry = this.providerConsent?.checkQueuedRetry(task,prepared?.report)
@@ -2003,6 +2015,7 @@ export class Workflows {
         assert(result.proposals.length === 0, 'Planning cannot apply file changes.')
         if(task.splitOwnedPaths)assert(result.paths.every(path=>task.splitOwnedPaths.includes(path)),'Child plan exceeds approved split ownership.')
         result.paths.forEach(path => { safePath(task.cwd, path); assertProposalPath(task.project, 'workspace', path, result.paths) })
+        assertPreventionPlan(task, result.paths, result.externalArtifacts, result.planDetails?.deletionPaths)
         const documentation = documentationImpact(result.documentation, result.paths)
         assert(!Object.values(documentation).some(item => item.status === 'human_decision'), 'Return blocking documentation questions before plan approval.')
         if (documentation.openApi.status === 'required') documentationSkill(task.project, frozen)
@@ -2125,6 +2138,7 @@ export class Workflows {
           text: finding.title + '\n' + finding.recommendation, evidence: JSON.stringify(finding.evidence), correction: '', cause: '',
           instructionDigest: frozen.digest, reviewedDigest: task.baseline, at: now(),
         })
+        recordPreventionStage(task)
         if (task.target !== 'read' && (result.findings.some(item => item.severity === 'required') || result.reviewAssessment?.verdict === 'blocked')) task.status = 'awaiting_findings_decision'
         else if(!this.scheduleSplit(task,result,task.stage))this.next(task)
       }
@@ -2204,6 +2218,7 @@ export class Workflows {
   }
 
   next(task) {
+    recordPreventionStage(task, true)
     if (task.stage === 'remediate' && task.localLintRepair) {
       task.stage = task.localLintRepair.returnStage
       delete task.localLintRepair
@@ -2427,6 +2442,13 @@ export class Workflows {
     }
     task.continuationAnchor = captureContinuation(this.store, task)
     task.parentDocumentation = this.parentDocumentationEvidence(task)
+    if (task.preventionFollowup) {
+      assertPreventionPlan(task, task.plan.paths, task.plan.externalArtifacts, task.plan.details?.deletionPaths)
+      assert(!policyDigest && !conduct && !guideSelection && !stageSelection?.lintBeforeReview && !stageSelection?.testBeforeReview &&
+        !stageSelection?.useRecommended && (!stageSelection?.selectedStages ||
+          ['quality', 'review'].every(stage => stageSelection.selectedStages.includes(stage))),
+        'Prevention drafts require both reviews, manual proposals and disabled automatic checks.')
+    }
     const selectedRoute = applyApprovedStageSelection(task, stageSelection)
     task.plan.approval = { digest: expectedDigest, at: now(), note, ...(task.fullAuto ? fullAutoReceipt(task) : policyDigest?{actor:'jira_policy',policyDigest}:{actor:'local_operator'}), ...(activityModel ? { activityModel: task.project.activityModel } : {}), ...(runnerChange ? { runnerChange } : {}), ...(selectedRoute ? { stageSelection: selectedRoute } : {}) }
     const prior=task.planRevisions?.at(-1)?.plan
@@ -2911,8 +2933,25 @@ export class Workflows {
       if (current.workspaceValidation) task.workspaceValidation = current.workspaceValidation
       if (current.workspaceInstall) task.workspaceInstall = current.workspaceInstall
     }
+    let preventionEvent
+    if (task.preventionProtocol && !task.preventionFollowup && task.status === 'ready_for_manual_review' &&
+        ['stage_finished', 'proposal_decided', 'findings_decided', 'findings_triaged', 'split_assessed', 'split_declined'].includes(event)) {
+      const previousDigest = task.prevention?.digest
+      try {
+        task.prevention = preventionSummary(preventionReport(this.store, task, { live: true }))
+        if (task.prevention && task.prevention.digest !== previousDigest) preventionEvent = 'review_prevention_recorded'
+      } catch {
+        task.prevention = null
+        preventionEvent = 'review_prevention_unavailable'
+      }
+    }
     task.updatedAt = now()
     this.store.put('tasks', task)
+    if (preventionEvent) {
+      // The persisted summary remains readable if the auxiliary journal append fails.
+      try { this.store.event(task, preventionEvent, task.prevention || {}) } catch { /* Preserve handoff. */ }
+    }
+    // Missing-activity recovery expects the handoff checkpoint to be the last event.
     this.store.event(task, event, data, true)
     if (event !== 'failed') this.providerConsent?.observe(task,event)
     if (['completed','ready_for_manual_review','incomplete','failed','interrupted'].includes(task.status))

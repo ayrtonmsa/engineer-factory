@@ -304,6 +304,11 @@ test('only a confirmed individual share of a future registration derives a persi
   const task=await wait(result.id)
   assert.equal(task.status,'ready_for_manual_review',task.error || task.automaticHold)
   assert.equal(task.plan.approval.policyDigest,policy.digest)
+  const {report}=await app.command('task.prevention-report',{projectId:future.id,id:task.id})
+  assert.equal(report.recurrenceCount,0)
+  assert.equal(task.prevention.digest,report.digest)
+  assert.equal(calls.length,success().length)
+  assert.equal(app.store.events(task.id).filter(event=>event.type==='review_prevention_recorded').length,1)
   const another=register('another')
   await select(another)
   await dispatch(ctx,'factory_full_auto_policy',{projectId:future.id,operation:'disable'})
@@ -1518,6 +1523,9 @@ test('outside scope, questions and stale instruction evidence stop before implem
   assert.ok(!outside.plan.approval)
   const question=await wait((await request('Clarify the fixture')).id)
   assert.equal(question.status,'awaiting_answers')
+  for(const id of [outside.id,question.id]) {
+    assert.equal((await command('task.prevention-report',{projectId,id})).report,null)
+  }
   assert.equal(calls.length,2)
   writeFileSync(join(repository,'AGENTS.md'),'Changed fixture instructions')
   assert.equal((await command('full-auto.status',{projectId})).status,'stale')

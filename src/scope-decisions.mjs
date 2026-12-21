@@ -16,6 +16,7 @@ function candidate(task, path) {
   const absolute = safePath(task.cwd, path)
   assertProposalPath(task.project, 'workspace', path, [path])
   assert(!task.splitOwnedPaths || task.splitOwnedPaths.includes(path), 'Path is outside this split.')
+  assert(!task.preventionFollowup || task.preventionFollowup.paths.includes(path), 'Path is outside the confirmed prevention destinations.')
   return absolute
 }
 

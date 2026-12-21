@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { application } from '../src/application.mjs'
 import { git, digest } from '../src/files.mjs'
+import { withContract } from './contract-fixture.mjs'
 
 function makeSut(t, modelRun) {
   const root = mkdtempSync(join(tmpdir(), 'ef-custom-activities-'))
@@ -301,6 +302,47 @@ test('custom workspace activity enforces plan before write skills and routes wri
   assert.deepEqual(finished.results.map(r => r.stage), ['skill:domain-check', 'plan', 'skill:migration-helper', 'skill:security-audit'])
   assert.match(calls[2].prompt, /FROZEN_MIGRATION_HELPER_RULE/)
   assert.match(calls[3].prompt, /FROZEN_CLAUDE_SECURITY_AUDIT_RULE/)
+})
+
+test('custom workspace flow records prevention only when Execute and both reviews finish', async t => {
+  for (const includeReview of [true, false]) {
+    await t.test(includeReview ? 'complete route' : 'Code Review omitted', async t => {
+      const { app, project, calls } = makeSut(t, async input => {
+        const {stage}=JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+        const none={status:'not_applicable',reason:'Fixture has no public API',paths:[],targets:[],evidence:['app.js']}
+        const result=withContract(input,{summary:'Synthetic custom activity',paths:['app.js'],questions:[],findings:[],
+          documentation:{openApi:none,other:none},proposals: stage === 'execute' ? [
+            {title:'Set value',reason:'Update fixture',cause:'Fixture',evidence:['app.js'],changes:[{path:'app.js',content:'export const value = 2\n'}]},
+          ] : []})
+        if(result.planDetails) {
+          result.planDetails.evidence=['app.js']
+          result.planDetails.patternChecks[0].precedentPath='app.js'
+          result.planDetails.patternChecks[0].evidence=['app.js']
+        }
+        return {result,usage:{input_tokens:1,output_tokens:1}}
+      })
+      const stages=['plan','execute','quality',...(includeReview ? ['review'] : [])]
+      await app.command('project.custom-activities',{id:project.id,action:'upsert',
+        activity:{id:'prevention',label:'Prevention fixture',target:'workspace',steps:stages.map(stage=>({stage}))}})
+      const task=await app.command('task.create',{projectId:project.id,profile:'custom:prevention',
+        createWorkspace:true,revision:'main',goal:'Exercise the custom worktree',lintBeforeReview:false})
+      await app.command('task.start',{id:task.id})
+      const plan=await waitForStatus(app,task.id,['awaiting_plan_approval','failed'])
+      assert.equal(plan.status,'awaiting_plan_approval',plan.error)
+      await app.command('task.approve-plan',{id:task.id,digest:plan.plan.digest,note:'Confirm custom plan'})
+      const pending=await waitForStatus(app,task.id,['awaiting_changes_approval','failed'])
+      assert.equal(pending.status,'awaiting_changes_approval',pending.error)
+      const proposal=app.store.get('proposals',pending.proposalIds[0])
+      await app.command('proposal.decide',{id:proposal.id,digest:proposal.digest,decision:'approve',note:'Approve fixture change'})
+      const finished=await waitForStatus(app,task.id,['ready_for_manual_review','failed'])
+      assert.equal(finished.status,'ready_for_manual_review',finished.error)
+      assert.deepEqual(finished.results.map(record=>record.stage),stages)
+      assert.equal(calls.length,stages.length)
+      const {report}=await app.command('task.prevention-report',{projectId:project.id,id:task.id})
+      assert.equal(Boolean(report),includeReview)
+      assert.equal(app.store.events(task.id).filter(event=>event.type==='review_prevention_recorded').length,Number(includeReview))
+    })
+  }
 })
 
 test('read-only custom skill stage rejects any file write proposals', async t => {

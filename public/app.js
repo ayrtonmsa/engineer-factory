@@ -3070,6 +3070,155 @@ function findingQuestions(card,task,report,finding){
   }),history)
   return panel
 }
+function renderReviewPrevention(body,task) {
+  const copy=validationCopy
+  const panel=el('section',undefined,'card section')
+  panel.dataset.reviewPrevention=''
+  const reportArea=el('div'), confirmation=el('div')
+  const generation=modalGeneration, project=selected, language=locale, projectId=task.projectId
+  let version=0
+  const current=ticket=>ticket===version && generation===modalGeneration && project===selected &&
+    language===locale && currentTask===task.id && dialog.open && panel.isConnected
+  const list=el('select'), picker=el('div'), paging=el('div')
+  picker.hidden=true
+  list.setAttribute('aria-label',copy('Atividade de origem','Source activity'))
+  const addOption=id=>{
+    if([...list.options].some(item=>item.value===id))return
+    const row=data.tasks.find(item=>item.id===id && item.projectId===projectId)
+    list.append(Object.assign(el('option',row?.title || id),{value:id}))
+  }
+  addOption(task.id)
+  const labels={
+    documentation:copy('Guia','Guide'),skill:copy('Skill de execução','Execution skill'),validation:copy('Script de validação','Validation script'),
+    documented:copy('Orientação localizada','Guidance located'),possible_guidance_gap:copy('Possível lacuna de orientação','Possible guidance gap'),
+    reference_existing_check:copy('Tornar a verificação existente explícita','Make the existing check explicit'),
+    document_execution_check:copy('Registrar a verificação para o Execute','Document the check for Execute'),
+    add_execute_checkpoint:copy('Adicionar uma verificação à skill de Execute','Add an Execute skill checkpoint'),
+    add_regression_validation:copy('Propor validação da regressão','Propose regression validation'),
+    remediate:copy('Correção selecionada','Selected for correction'),accept:copy('Aceito pelo operador','Accepted by operator'),
+    out_of_scope:copy('Fora do escopo','Out of scope'),false_positive:copy('Falso positivo','False positive'),
+    future_debt:copy('Débito futuro','Future debt'),before_merge:copy('Antes do merge','Before merge'),
+    optional:copy('Opcional','Optional'),conflicting:copy('Decisões divergentes','Conflicting decisions'),untriaged:copy('Sem triagem','Untriaged'),
+  }
+  async function requestCurrent(reading,command,input) {
+    if(!current(reading))return null
+    try {
+      const result=await api(command,input)
+      return current(reading) ? result : null
+    } catch(error) {
+      if(current(reading))throw error
+      return null
+    }
+  }
+  async function readReport(offset=0,digest) {
+    const reading=++version, id=list.value
+    reportArea.replaceChildren()
+    confirmation.replaceChildren()
+    const result=await requestCurrent(reading,'task.prevention-report',{projectId,id,...(offset && {offset,digest})})
+    if(!result)return
+    const report=result.report
+    if(!report){
+      reportArea.append(el('p',copy('Sem conclusão verificável para esta atividade.','Verified completion is unavailable for this activity.')))
+      return
+    }
+    append(reportArea,el('p',copy('Causas recorrentes','Recurring causes')+' · '+report.recurrenceCount),
+      el('p',copy('Tentativas de revisão com falha','Failed review attempts')+' · '+report.failedAttempts))
+    if(!report.recurrenceCount)reportArea.append(el('p',copy('Nenhuma causa recorrente registrada.','No recurring causes recorded.')))
+    if(report.history==='verified_historical_transitions')reportArea.append(el('p',copy(
+      'Histórico verificado. Algumas rodadas podem ter apenas a posição do resultado.',
+      'Verified history. Some rounds may only have a result position.'),'muted'))
+    if(report.orchestration)reportArea.append(el('p',copy(
+      'O histórico registra novas tentativas após respostas de revisão inválidas. Confira a cobertura exigida antes da próxima execução.',
+      'The journal records retries after invalid review responses. Check required coverage before the next run.')))
+    if(report.failures?.length){
+      const attempts=advanced(reportArea,copy('Evidência das tentativas de revisão','Review attempt evidence'))
+      for(const failure of report.failures)attempts.append(el('p',stageLabel(failure.stage,task)+' · '+failure.attempt+
+        ' · '+failure.evidence.map(event=>event.id).join(', '),'path'))
+    }
+    const toggles=[]
+    const invalidate=()=>{version++;confirmation.replaceChildren()}
+    for(const cause of report.causes){
+      const group=el('fieldset')
+      group.append(el('legend',(cause.paths.join(', ') || cause.id.slice(0,12))+' · '+cause.count))
+      const reference=cause.guidance ? ' · '+cause.guidance.path+':'+cause.guidance.line : ''
+      group.append(el('p',labels[cause.classification]+reference))
+      if(!cause.guidance)group.append(el('p',copy('A busca verifica apenas citações exatas nas instruções congeladas.',
+        'The search checks exact citations in frozen instructions only.'),'muted'))
+      if(cause.conflict)group.append(el('p',copy('Evidências divergentes ou insuficientes.','Conflicting or insufficient evidence.')))
+      const events=el('ul')
+      for(const row of cause.occurrences)events.append(el('li',stageLabel(row.stage,task)+' · '+
+        copy('resultado','result')+' '+(row.resultIndex+1)+' · '+labels[row.disposition]+
+        (row.round == null ? '' : ' · '+copy('rodada','round')+' '+(row.round+1))))
+      group.append(events)
+      if(cause.omittedOccurrences)group.append(el('p',copy('Ocorrências adicionais no histórico','Additional occurrences in history')+' · '+cause.omittedOccurrences))
+      for(const item of cause.recommendations){
+        const box=Object.assign(el('input'),{type:'checkbox',value:item.id,disabled:!item.selectable})
+        box.onchange=invalidate
+        if(item.selectable)toggles.push({box,kind:item.kind})
+        group.append(append(el('label'),box,el('span',labels[item.kind]+' · '+labels[item.action])))
+      }
+      reportArea.append(group)
+    }
+    if(toggles.length){
+      const targets=advanced(reportArea,copy('Destinos alternativos','Alternative destinations'))
+      const destinations={}
+      for(const kind of new Set(toggles.map(item=>item.kind))){
+        const target=field(targets,labels[kind],kind,'')
+        target.placeholder=copy('Usar o destino configurado','Use the configured destination')
+        target.oninput=invalidate
+        destinations[kind]=target
+      }
+      reportArea.append(button(copy('Conferir rascunho de prevenção','Preview prevention draft'),async()=>{
+        const checked=toggles.filter(({box})=>box.checked)
+        if(!checked.length)invalid(copy('Selecione recomendações para continuar.','Select recommendations to continue.'))
+        const recommendationIds=checked.map(({box})=>box.value)
+        const destinationPaths=Object.fromEntries(checked.flatMap(({kind})=>destinations[kind].value.trim()
+          ? [[kind,destinations[kind].value.trim()]] : []))
+        const reading=++version, input={projectId,id,recommendationIds,...(Object.keys(destinationPaths).length && {destinationPaths})}
+        confirmation.replaceChildren()
+        const preview=await requestCurrent(reading,'task.prevention-followup-preview',input)
+        if(!preview)return
+        if(preview.reportDigest!==report.digest)invalid(copy('O relatório mudou. Consulte a atividade novamente.','The report changed. Read the activity again.'))
+        confirmation.dataset.preventionConfirmation=''
+        append(confirmation,el('h4',copy('Confirmar destino do rascunho','Confirm draft destination')),
+          el('p',preview.id+' · '+preview.reportDigest,'path'),el('p',preview.base.revision,'path'),
+          el('p',preview.paths.join(', '),'path'),el('p',preview.digest,'path'))
+        if(preview.base.instructionRef)confirmation.append(el('p',preview.base.instructionRef,'path'))
+        if(preview.base.conflicts.length)confirmation.append(el('p',copy(
+          'A revisão escolhida difere da base padrão do projeto. Justifique a exceção.',
+          'The chosen revision differs from the default project base. Explain the exception.')))
+        const note=field(confirmation,copy('Motivo da decisão','Decision reason'),'preventionNote','','textarea')
+        note.maxLength=4000
+        append(confirmation,button(copy('Criar rascunho vinculado','Create linked draft'),async()=>{
+          if(!current(reading))return
+          if(!note.value.trim())invalid(copy('Registre o motivo da decisão.','Record the decision reason.'),note)
+          const draft=await requestCurrent(reading,'task.prevention-followup-prepare',{...input,digest:preview.digest,note:note.value,confirm:true})
+          if(draft)await inspect(draft.id)
+        }),button(copy('Cancelar','Cancel'),invalidate,'quiet'))
+      },'quiet'))
+    }
+    if(offset)reportArea.append(button(copy('Primeira página','First page'),()=>readReport(),'quiet'))
+    if(report.nextOffset!=null)reportArea.append(button(copy('Mais ocorrências','More occurrences'),()=>readReport(report.nextOffset,report.digest),'quiet'))
+  }
+  list.onchange=()=>guard(()=>readReport())
+  const loadHistory=async(offset=0)=>{
+    const result=await requestCurrent(version,'task.prevention-list',{projectId,...(offset && {offset})})
+    if(!result)return
+    for(const row of result.activities)addOption(row.id)
+    paging.replaceChildren()
+    if(result.nextOffset!=null)paging.append(button(copy('Mais atividades','More activities'),()=>loadHistory(result.nextOffset),'quiet'))
+  }
+  append(picker,list,paging,reportArea,confirmation)
+  append(panel,el('h3',copy('Prevenção de recorrências','Review prevention')))
+  if(task.prevention)panel.append(el('p',copy('Causas recorrentes registradas','Recorded recurring causes')+' · '+task.prevention.recurrenceCount))
+  if(task.preventionFollowup)panel.append(button(copy('Abrir atividade de origem','Open source activity'),()=>inspect(task.preventionFollowup.sourceId),'quiet'))
+  panel.append(button(copy('Consultar histórico de prevenção','Browse prevention history'),async()=>{
+    picker.hidden=false
+    await readReport()
+    if(current(version))await loadHistory()
+  },'quiet'),picker)
+  body.append(panel)
+}
 function renderReviewReport(body,task,report){
   const panel=el('section',undefined,'card section');panel.dataset.reviewReport=''
   append(panel,el('h3',report.complete?'Parecer consolidado':'Parecer parcial'),task.handoff?.reviewStatus ? null : el('p',report.verdict),el('p',task.target==='read'?'Quality e Code Review registram dúvidas para o autor sem interromper a análise. Concluir a revisão não aprova o PR.':'Parecer das etapas de revisão. Correções e decisões continuam sujeitas às aprovações da atividade.','muted'))
@@ -3560,6 +3709,7 @@ function renderCodeReference(body,task,currentCheckout){
   body.append(panel)
 }
 async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);if(task.checkoutUnavailable)body.append(el('p',validationCopy('Ambiente indisponível. O histórico da atividade foi preservado.','Workspace unavailable. Activity history was preserved.'),'callout'));const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskOrganization=task.organization?.state??'active';dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage,task);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
+  renderReviewPrevention(history,task)
   if(task.lintEvidence?.reportId)history.append(button('Consultar relatório integral do ESLint',async()=>{
     const report=await api('task.lint-report',{taskId:task.id,baseline:task.lintEvidence.baseline})
     code(history,'Diagnósticos da versão verificada',report)

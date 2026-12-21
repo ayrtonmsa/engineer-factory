@@ -37,6 +37,15 @@ Malformed input, extra fields, invalid identifiers, unregistered projects and in
 
 Each valid search lists the task collection once. It does not inspect individual activities, access Git, read proposals or events, write state or log the query. Goal text is never included in the search response.
 
+## Review prevention
+
+Eligible standard, custom and Full Auto activities record a local summary after Execute and complete Quality and Code Review on the final baseline. This requires no model call. Follow-ups are excluded. See the “Prevention command reference” in the user guide for evidence, eligibility, limits and examples.
+
+- `task.prevention-list` takes `{projectId,id?,offset?}` and returns eligible activities and `nextOffset`.
+- `task.prevention-report` takes `{projectId,id,offset?,digest?}`. Continue with the returned report digest and offset. Unverified completion returns a null report.
+- `task.prevention-followup-preview` takes `{projectId,id,recommendationIds,destinationPaths?}` and binds the evidence, selection, paths and revision to a digest. Select only reviewed, eligible recommendations. Prepare validation scripts separately.
+- `task.prevention-followup-prepare` repeats that input with `{digest,confirm:true,note}`. Local confirmation creates or recovers a linked isolated draft. Start and file changes require separate decisions.
+
 ## Activity and workspace creation
 For a new implementation workspace, the standard `task.create` flow confirms a base preview. `createWorkspace: true` alone is insufficient. Legacy callers can still use `createWorkspace: true` with an explicit `revision`. An existing workspace can be selected by `workspaceId`. Validation precedes clone allocation. The returned draft task references its owned workspace and does not start execution. Synchronous creation failures clean up only a newly allocated workspace without a persisted task reference. Existing selected workspaces are never removed. `workspace.create` remains available for explicit standalone preparation. This is not crash-atomic persistence.
 
