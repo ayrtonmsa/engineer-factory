@@ -65,7 +65,10 @@ function subscriptionRoute(route){
 function policyPacket(value,projectId,client,check,stored=false){
   if(value?.version===2){
     const {id,approvedAt,approval,digest:hash,...body}=value
-    check(keys(body,policyFields) && Object.keys(body).length===policyFields.length &&
+    const derived=Object.hasOwn(body,'enrollmentDigest')
+    const fields=derived?[...policyFields,'enrollmentDigest','repositoryIdentity']:policyFields
+    if(derived)check(stored && body.mode==='persistent' && pinned(body.enrollmentDigest) && pinned(body.repositoryIdentity))
+    check(keys(body,fields) && Object.keys(body).length===fields.length &&
       body.projectId===projectId && body.client===client && hash===digest(body) &&
       typeof body.nonce==='string' && /^[a-f0-9-]{36}$/.test(body.nonce) &&
       ['grantDigest','projectDigest','instructionDigest','runtimeDigest','routingDigest','providerPolicyDigest','limitsDigest'].every(key=>pinned(body[key])) &&
@@ -77,7 +80,8 @@ function policyPacket(value,projectId,client,check,stored=false){
     if(stored){
       check(id===digest([projectId,client]) && typeof approvedAt==='string' && Date.parse(approvedAt)>=issuedAt &&
         Date.parse(approvedAt)<issuedAt+300000 && Date.parse(approvedAt)<=Date.now() &&
-        same(approval,{actor:'local_operator',digest:hash,at:approvedAt}))
+        same(approval,derived?{actor:'full_auto_enrollment',enrollmentDigest:body.enrollmentDigest,digest:hash,at:approvedAt}:
+          {actor:'local_operator',digest:hash,at:approvedAt}))
     }else check(!Object.hasOwn(value,'id') && !Object.hasOwn(value,'approvedAt') && !Object.hasOwn(value,'approval') && issuedAt+300000>Date.now())
     check(validDefaultPaths(paths) && same(paths,[...paths].sort()) && typeof branch==='string' &&
       /^[A-Za-z0-9][A-Za-z0-9_./-]{0,199}$/.test(branch) && !branch.includes('..') &&

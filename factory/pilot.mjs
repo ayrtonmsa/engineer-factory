@@ -223,6 +223,10 @@ export async function checkClaudeAllowance(home, signal, request = fetch, clock 
     headers:{authorization:'Bearer ' + credentials.accessToken, 'anthropic-beta':'oauth-2025-04-20'},
     redirect:'error', signal:signal ? AbortSignal.any([signal,timeout]) : timeout
   })
+  if (response.status === 401) {
+    claudeAllowance.delete(key)
+    throw Object.assign(Error('Subscription login required.'),{allowanceReason:'login_required'})
+  }
   if (response.status === 429) {
     const confirmed = claudeAllowance.get(key)
     if (confirmed !== undefined && clock() - confirmed < claudeAllowanceTtlMs) return 'cached'
@@ -299,6 +303,7 @@ export async function readiness(provider,cwd,signal,home,root,codexConnection){
       await checkCodexAllowance(env,cwd,signal,codexConnection?.fileAuth)
     }else if(provider==='claude'){
       const status=JSON.parse(await invoke(provider,[...claudeSettings(),'auth','status','--json'],env,cwd,signal))
+      if(status.loggedIn===false)throw Object.assign(Error('authentication'),{allowanceReason:'login_required'})
       if(status.loggedIn!==true || status.authMethod!=='claude.ai' || status.apiProvider!=='firstParty')throw Error('authentication')
       await checkClaudeAllowance(env.HOME, signal)
     }else{

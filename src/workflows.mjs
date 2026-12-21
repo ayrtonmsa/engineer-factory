@@ -35,7 +35,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { assert, id, now, digest, workspaceDigest, git, safePath, textFile } from './files.mjs'
 import { profile } from './profiles.mjs'
-import { snapshot, diagnose, checkoutReference, defaultStageSkills, expectedImplementationBranch, instructionPathKey, maxWorkspaceBranchLength, projectBaseBranches, revisionCommit } from './projects.mjs'
+import { snapshot, diagnose, checkoutReference, defaultStageSkills, expectedImplementationBranch, instructionPathKey, maxWorkspaceBranchLength, projectBaseBranches, implementationRevision, revisionCommit } from './projects.mjs'
 import { analysisSkills, validateFeatureAnalysis, splitCandidate } from './feature-analysis.mjs'
 import { triageSchema, triagePrompt, triageResult } from './backlog-triage.mjs'
 import { stagePrompt, qualityFirstPassRules, reviewLifecycleRule, currentValidationFailures, analysisResultSchema, documentationCheckSchema, workspaceProposalSchema, reviewResultSchema, feedbackResultSchema } from './model.mjs'
@@ -199,10 +199,13 @@ export class Workflows {
       startingBranch = snapshot.headBranch
     } else {
       assert(!input.gitSnapshotId && !input.gitSnapshotDigest, 'Clear the remote snapshot to select a local revision.')
-      const sha = revisionCommit(project.repository, input.revision)
-      // Use Git's first matching ref when a local branch and a tracking ref share the same shorthand.
-      const ref = input.revision === 'HEAD' ? '' : git(project.repository,
-        ['-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--symbolic-full-name', '--verify', input.revision])
+      // Guided setup can select an origin tracking branch without a local head.
+      // Resolve that exact branch, never a same-named tag. Preserve explicit SHA/ref choices.
+      const offline = {GIT_NO_LAZY_FETCH:'1'}
+      const revision = implementationRevision(project.repository,input.revision,expectedBranch)
+      const sha = git(project.repository,['rev-parse','--verify',revision+'^{commit}'],offline)
+      const ref = revision === 'HEAD' ? '' : git(project.repository,
+        ['-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--symbolic-full-name', '--verify', revision],offline)
       const localBaseBranch = ref.match(/^refs\/(?:heads|remotes\/origin)\/(.+)$/)?.[1] ?? null
       selected = { baseRef: input.revision, headRef: input.revision, baseSha: sha, headSha: sha, localBaseBranch }
       comparisonBranch = localBaseBranch

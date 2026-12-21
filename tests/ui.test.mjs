@@ -65,6 +65,268 @@ async function makeSut(t, overrides = {}) {
 }
 
 for (const locale of ['pt-BR','en']) {
+  test('client permissions isolate shared projects, mobile trust and Full Auto reads in '+locale,async t=>{
+    const en=locale==='en'
+    const first='engineer-factory-0123456789abcdef',second='engineer-factory-fedcba9876543210'
+    const shared={id:'project',name:'Fixture project'},extra={id:'other',name:'Other project'}
+    let status='disabled',removed=false,recovery='restore_and_recheck'
+    const sut=await makeSut(t,{state:{projects:[shared,extra],settings:{locale,concurrency:2}},commands:{
+      'factory.clients':()=>({clients:[first,second],incomplete:false}),
+      'factory.mobile-preview':({client})=>({client,projects:removed?[]:client===first?[shared,extra]:[shared],
+        trusted:!removed&&client===first?[shared.id]:[],digest:'private-preview'}),
+      'full-auto.status':input=>({status,recovery,policy:status==='disabled'?null:{...input,mode:status==='expired'?'temporary':'persistent',
+        expiresAt:status==='expired'?'2020-01-01T00:00:00.000Z':null,paths:['src/','tests/sample.mjs','/private/location','../private'],
+        digest:'private-policy',routes:[{model:'private-model'}]}}),
+    }})
+    await sut.navigate('projects')
+    const start=sut.calls.length
+    await sut.click(en?'Client permissions':'Permissões dos clientes')
+    const dialog=sut.document.querySelector('dialog[open]')
+    const inspect=en?'Check Full Auto':'Consultar Full Auto'
+    assert.deepEqual(sut.calls.slice(start),[{command:'factory.clients',input:{}}])
+    await sut.click(first)
+    assert.deepEqual(sut.calls.at(-1),{command:'factory.mobile-preview',input:{client:first}})
+    const projectCard=project=>{
+      const heading=[...dialog.querySelectorAll('section.card > h4')].find(node=>node.textContent===project.name+' · '+project.id)
+      assert.ok(heading,'Missing project card: '+project.id)
+      return heading.parentElement
+    }
+    const check=async(client,project)=>{
+      const card=projectCard(project)
+      const button=[...card.querySelectorAll('button')].find(node=>node.textContent===inspect)
+      assert.ok(button,'Missing policy check: '+project.id)
+      const before=sut.calls.length
+      await button.onclick()
+      assert.deepEqual(sut.calls.slice(before),[{command:'full-auto.status',input:{client,projectId:project.id}}])
+      return card.querySelector(':scope > div')
+    }
+    const trusted=en?'Persistent mobile trust':'Confiança móvel persistente'
+    const untrusted=en?'No persistent mobile trust':'Sem confiança móvel persistente'
+    assert.equal(projectCard(shared).querySelector(':scope > p').textContent,trusted)
+    assert.equal(projectCard(extra).querySelector(':scope > p').textContent,untrusted)
+    for(const text of ['factory_capabilities {}','factory_mobile {"projectId":"project","operation":"status"}',
+      'compatible','supported','enabled','persistent','elicitation.form','until','Dot','Orca Relay','factory_select',
+      en?'cellular connectivity are unverified':'conectividade celular não foram verificados',
+      en?'subscriptions only':'somente assinaturas',en?'human review':'revisão humana'])assert.ok(dialog.textContent.includes(text),text)
+    assert.equal(sut.calls.slice(start).length,2)
+    for(const [value,pt,label] of [['disabled','Desativado','Disabled'],['active','Ativo','Active'],['revoked','Revogado','Revoked'],
+      ['expired','Expirado','Expired'],['stale','Autorização desatualizada','Stale authorization']]){
+      status=value
+      const result=await check(first,shared)
+      const paragraphs=[...result.querySelectorAll(':scope > p')].map(node=>node.textContent)
+      assert.equal(paragraphs[0],'Full Auto · '+(en?label:pt))
+      assert.equal(result.textContent.includes('src/'),value!=='disabled')
+      const persistent=en?'Persistent':'Persistente',temporary=en?'Temporary':'Temporário'
+      assert.deepEqual(paragraphs.filter(text=>text===persistent||text===temporary),
+        value==='disabled'?[]:[value==='expired'?temporary:persistent])
+      if(value==='expired'){
+        const expiration=new Date('2020-01-01T00:00:00.000Z').toLocaleString(en?'en-US':'pt-BR')
+        assert.ok(paragraphs.includes((en?'Expiration · ':'Expiração · ')+expiration))
+      }
+      if(value==='stale'){
+        assert.ok(!result.textContent.includes(en?'Full Auto · Active':'Full Auto · Ativo'))
+        assert.ok(result.textContent.includes(en?'Restore the approved conditions':'Restaure as condições aprovadas'))
+        recovery='new_approval'
+        const invalidated=await check(first,shared)
+        assert.ok(invalidated.textContent.includes(en?'A new approval is required':'É necessária uma nova aprovação'))
+        assert.ok(!invalidated.textContent.includes(en?'Restore the approved conditions':'Restaure as condições aprovadas'))
+        assert.ok(dialog.textContent.includes(en?'may become active again if the approved conditions are restored':'pode voltar a valer se as condições aprovadas forem restauradas'))
+        assert.ok(dialog.textContent.includes(en?'Revoke the authorization to prevent reuse':'Revogue a autorização para impedir sua reutilização'))
+      }
+      assert.doesNotMatch(dialog.textContent,/private-|\/private|\.\.\/private/)
+    }
+    status='expired'
+    const extraResult=await check(first,extra)
+    assert.equal(extraResult.querySelector('p').textContent,en?'Full Auto · Expired':'Full Auto · Expirado')
+    assert.equal(extraResult.querySelectorAll(':scope > p')[1].textContent,en?'Temporary':'Temporário')
+    assert.equal(projectCard(shared).querySelector(':scope > div > p').textContent,
+      en?'Full Auto · Stale authorization':'Full Auto · Autorização desatualizada')
+    await sut.click(second)
+    assert.ok(!dialog.textContent.includes(extra.name))
+    assert.ok(!dialog.textContent.includes('src/'))
+    assert.equal(projectCard(shared).querySelector(':scope > p').textContent,untrusted)
+    status='disabled'
+    const secondResult=await check(second,shared)
+    assert.equal(secondResult.textContent,en?'Full Auto · Disabled':'Full Auto · Desativado')
+    removed=true
+    await sut.click(en?'Refresh permissions':'Atualizar permissões')
+    await sut.click(first)
+    assert.ok(dialog.textContent.includes(en?'No shared projects.':'Nenhum projeto compartilhado.'))
+    assert.ok(!dialog.textContent.includes(inspect))
+    removed=false
+    await sut.click(second)
+    await sut.click(en?'Manage Full Auto':'Gerenciar Full Auto')
+    assert.equal(dialog.querySelector('input').value,second)
+    assert.deepEqual(sut.calls.at(-1),{command:'full-auto.status',input:{projectId:shared.id,client:second}})
+    assert.ok(sut.calls.slice(start).every(({command})=>['factory.clients','factory.mobile-preview','full-auto.status'].includes(command)))
+  })
+
+  test('Full Auto management reports initial read failures and recovers in '+locale,async t=>{
+    const en=locale==='en',client='engineer-factory-0123456789abcdef'
+    const shared={id:'project',name:'Fixture project'}
+    let fail=true
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'factory.clients':()=>({clients:[client],incomplete:false}),
+      'factory.mobile-preview':()=>({client,projects:[shared],trusted:[]}),
+      'full-auto.status':()=>{
+        if(fail)throw new Error('/private/policy-details')
+        return {status:'disabled',policy:null}
+      },
+    }})
+    await sut.navigate('projects')
+    await sut.click(en?'Client permissions':'Permissões dos clientes')
+    await sut.click(client)
+    const start=sut.calls.length
+    await sut.click(en?'Manage Full Auto':'Gerenciar Full Auto')
+    const dialog=sut.document.querySelector('dialog[open]')
+    const panel=dialog.querySelector('section')
+    assert.equal(dialog.querySelector('input').value,client)
+    assert.equal(panel.querySelector('.error').textContent,en?'Read unavailable. Try checking the policy again.':
+      'Consulta indisponível. Tente consultar a política novamente.')
+    assert.doesNotMatch(dialog.textContent,/private|policy-details/)
+    const read={command:'full-auto.status',input:{projectId:shared.id,client}}
+    assert.deepEqual(sut.calls.slice(start),[read])
+    fail=false
+    await sut.click(en?'Check policy':'Consultar política')
+    assert.equal(panel.textContent,en?'Disabled':'Desativado')
+    assert.equal(panel.querySelector('.error'),null)
+    assert.deepEqual(sut.calls.slice(start),[read,read])
+  })
+
+  test('Full Auto management discards obsolete initial reads in '+locale,async t=>{
+    const en=locale==='en',first='engineer-factory-0123456789abcdef',second='engineer-factory-fedcba9876543210'
+    const shared={id:'project',name:'Fixture project'}
+    let pending
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'factory.clients':()=>({clients:[first,second],incomplete:false}),
+      'factory.mobile-preview':({client})=>({client,projects:[shared],trusted:[]}),
+      'full-auto.status':({client})=>client===first?pending.promise:{status:'disabled',policy:null},
+    }})
+    await sut.navigate('projects')
+    const start=sut.calls.length
+    for(const scenario of ['client','revision','closed','replaced']){
+      pending=Promise.withResolvers()
+      await sut.click(en?'Client permissions':'Permissões dos clientes')
+      await sut.click(first)
+      const opening=sut.click(en?'Manage Full Auto':'Gerenciar Full Auto')
+      const dialog=sut.document.querySelector('dialog[open]')
+      const panel=dialog.querySelector('section')
+      const client=dialog.querySelector('input')
+      assert.equal(client.value,first)
+      assert.deepEqual(sut.calls.at(-1),{command:'full-auto.status',input:{projectId:shared.id,client:first}})
+      if(scenario==='client'){
+        client.value=second
+        client.dispatchEvent(new sut.dom.window.Event('input'))
+        await sut.click(en?'Check policy':'Consultar política')
+        assert.equal(panel.textContent,en?'Disabled':'Desativado')
+      }else if(scenario==='revision'){
+        const paths=dialog.querySelector('textarea')
+        paths.value='src/'
+        paths.dispatchEvent(new sut.dom.window.Event('input'))
+      }else if(scenario==='closed')dialog.close()
+      else await sut.click(en?'Client permissions':'Permissões dos clientes')
+      const before=dialog.textContent
+      if(scenario==='replaced')pending.resolve({status:'active',policy:{client:first,projectId:shared.id,digest:'private-result'}})
+      else pending.reject(new Error('/private/late-policy'))
+      await opening
+      assert.equal(dialog.textContent,before)
+      assert.equal(panel.textContent,scenario==='client'?(en?'Disabled':'Desativado'):'')
+      assert.doesNotMatch(dialog.textContent,/private-result|late-policy/)
+      if(dialog.open)dialog.close()
+    }
+    assert.ok(sut.calls.slice(start).every(({command})=>['factory.clients','factory.mobile-preview','full-auto.status'].includes(command)))
+  })
+
+  test('client permissions discard delayed reads and sanitize incomplete or failed responses in '+locale,async t=>{
+    const en=locale==='en',first='engineer-factory-0123456789abcdef',second='engineer-factory-fedcba9876543210'
+    const shared={id:'project',name:'Fixture project'}
+    let inventory={clients:[],incomplete:false},release,mode='slow'
+    const delayed=()=>new Promise(resolve=>{release=resolve})
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'factory.clients':()=>inventory,
+      'factory.mobile-preview':({client})=>{
+        if(client===first&&mode==='slow')return delayed()
+        if(mode==='failure')throw new Error('/private/connection')
+        return {client:mode==='mismatch'?first:client,projects:[shared],trusted:[]}
+      },
+      'full-auto.status':({client})=>mode==='slow'?delayed():{status:'active',policy:{client,projectId:'wrong',paths:['private-result']}},
+    }})
+    await sut.navigate('projects')
+    await sut.click(en?'Client permissions':'Permissões dos clientes')
+    const dialog=sut.document.querySelector('dialog[open]')
+    const inspect=en?'Check Full Auto':'Consultar Full Auto'
+    const unavailable=en?'Read unavailable':'Consulta indisponível'
+    assert.ok(dialog.textContent.includes(en?'No active administrative connections.':'Nenhuma conexão administrativa ativa.'))
+    inventory={clients:[first,second],incomplete:true}
+    await sut.click(en?'Refresh permissions':'Atualizar permissões')
+    assert.ok(dialog.textContent.includes(en?'Incomplete inventory':'Inventário incompleto'))
+    const pending=sut.click(first)
+    await sut.click(second)
+    release({client:first,projects:[{id:'late',name:'Late project'}],trusted:[]})
+    await pending
+    assert.ok(!dialog.textContent.includes('Late project'))
+    assert.ok(dialog.textContent.includes(shared.name))
+    const policy=sut.click(inspect)
+    mode='ready'
+    await sut.click(first)
+    release({status:'active',policy:{client:second,projectId:shared.id,paths:['private-result']}})
+    await policy
+    assert.ok(!dialog.textContent.includes('private-result'))
+    await sut.click(inspect)
+    assert.ok(dialog.textContent.includes(unavailable))
+    assert.ok(!dialog.textContent.includes('private-result'))
+    for(mode of ['mismatch','failure']){
+      await sut.click(second)
+      assert.ok(dialog.textContent.includes(unavailable))
+      assert.ok(!dialog.textContent.includes(inspect))
+      assert.ok(!dialog.textContent.includes('/private/connection'))
+    }
+  })
+
+  test('persistent Full Auto batch displays exact scopes and discards edited or delayed previews in '+locale,async t=>{
+    const en=locale==='en',client='engineer-factory-0123456789abcdef'
+    const projects=[{id:'project',name:'Fixture project'},{id:'second',name:'<b>Second</b>'},{id:'future',name:'Unselected'}]
+    const selection=[{projectId:'project',paths:['src/a.mjs']},{projectId:'second',paths:['tests/']}]
+    const items=selection.map(({projectId,paths})=>({projectId,policy:{projectId,client,paths,mode:'persistent',
+      version:2,expiresAt:null,digest:'digest-'+projectId,subscriptionOnly:true}}))
+    const packet={client,items,digest:'aggregate-digest',until:Date.now()+300000}
+    let release,delay=true
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'full-auto.batch-projects':input=>{assert.deepEqual(input,{client});return {client,projects}},
+      'full-auto.batch-preview':input=>{
+        assert.deepEqual(input,{client,projects:selection})
+        return delay?new Promise(resolve=>{release=resolve}):packet
+      },
+      'full-auto.batch-enable':input=>{
+        assert.deepEqual(input,{client,digest:packet.digest,items:items.map(({projectId,policy})=>({projectId,digest:policy.digest}))})
+        return {...input,status:'enabled'}
+      },
+    }})
+    await sut.navigate('projects');await sut.click('Full Auto')
+    const dialog=sut.document.querySelector('dialog[open]')
+    dialog.querySelector('input').value=client
+    await sut.click(en?'Enable for multiple projects':'Ativar em vários projetos')
+    const checks=[...dialog.querySelectorAll('input[type=checkbox]')],paths=[...dialog.querySelectorAll('textarea')]
+    assert.equal(checks.length,3);assert.ok(checks.every(node=>!node.checked));assert.ok(paths.every(node=>node.disabled))
+    assert.ok(dialog.textContent.includes('<b>Second</b>'));assert.equal(dialog.querySelector('fieldset b'),null)
+    for(const [index,item] of selection.entries()){checks[index].click();paths[index].value=item.paths[0]}
+    const review=en?'Preview batch':'Ver lote',authorize=en?'Confirm in desktop dialog':'Confirmar no diálogo do sistema'
+    const pending=sut.click(review)
+    await new Promise(resolve=>setImmediate(resolve))
+    checks[1].click();release(packet);await pending
+    assert.ok(!dialog.textContent.includes(packet.digest))
+    checks[1].click();delay=false;await sut.click(review)
+    assert.ok(dialog.textContent.includes(packet.digest));assert.ok(dialog.textContent.includes('digest-second'))
+    assert.ok(dialog.textContent.includes('src/a.mjs'));assert.ok(dialog.textContent.includes('tests/'))
+    assert.ok(dialog.textContent.includes(new Date(packet.until).toISOString()))
+    paths[0].value='edited';paths[0].dispatchEvent(new sut.dom.window.Event('input'))
+    assert.ok(!dialog.textContent.includes(packet.digest))
+    assert.ok(!sut.calls.some(item=>item.command==='full-auto.batch-enable'))
+    paths[0].value='src/a.mjs';await sut.click(review);await sut.click(authorize)
+    assert.ok(dialog.textContent.includes(en?'Persistent policies enabled.':'Políticas persistentes ativadas.'))
+    assert.equal(sut.calls.filter(item=>item.command==='full-auto.batch-enable').length,1)
+    assert.ok(!sut.calls.some(item=>['full-auto.enable','full-auto.start','task.create','task.start'].includes(item.command)))
+  })
   test('Full Auto requires the displayed policy and invalidates edited previews in '+locale,async t=>{
     const en=locale==='en'
     const policy={version:2,mode:'temporary',expiresAt:new Date(Date.now()+86400000).toISOString(),projectId:'project',client:'engineer-factory-0123456789abcdef',paths:['file.txt'],
@@ -1896,7 +2158,7 @@ test('model preview changes with task risk and never invents an executor model',
 test('guided model settings preserve per-stage values without requiring JSON',async t=>{
   const sut=await makeSut(t,{commands:{
     'project.save':input=>input,
-    'project.setup-preview':input=>({revision:'fixture',instructionsRef:input.instructionsRef,skills:[],missing:[],localMismatch:[],worktree:{},digest:'fixture'}),
+    'project.setup-preview':input=>({revision:'fixture',instructionsRef:input.instructionsRef,baseBranch:input.baseBranch||'develop',skills:[],missing:[],localMismatch:[],worktree:{},digest:'fixture'}),
     'project.setup':input=>input,
   }})
   sut.state.projects[0].stageModels={
@@ -3568,10 +3830,100 @@ test('split parent keeps child navigation and next dependency action prominent',
   sut.task.status='awaiting_parts';sut.state.tasks=[sut.task];await sut.navigate('tasks');await sut.click('Abrir atividade');const action=sut.document.querySelector('[data-next-action]');assert.match(action.textContent,/Foundation/);assert.match(action.textContent,/Abrir parte/);assert.match(action.textContent,/Conferir próximo passo/)
 })
 
+for (const locale of ['pt-BR', 'en']) {
+  test('guided setup requests a local suggestion and confirms the original input in ' + locale, async t => {
+    const en = locale === 'en'
+    const sut = await makeSut(t, { state: { settings: { locale, concurrency: 2 } }, commands: {
+      'project.setup-preview': input => ({ instructionsRef: input.instructionsRef, revision: 'fixture', baseBranch: 'main',
+        effectiveHotfixBaseBranch: 'release/stable', skills: [], missing: [], localMismatch: [], worktree: {}, digest: 'main-digest' }),
+      'project.setup': input => input,
+    } })
+    await sut.navigate('projects')
+    await sut.click(en ? 'Add project' : 'Adicionar projeto')
+    const field = name => sut.document.querySelector(`dialog [name="${name}"]`)
+    field('repository').value = '/fixture/new'
+    field('hotfixBaseBranch').value = 'release/stable'
+    assert.equal(field('baseBranch').value, '')
+    await sut.click(en ? 'Check branch' : 'Conferir branch')
+    const preview = sut.calls.find(call => call.command === 'project.setup-preview').input
+    assert.equal(preview.baseBranch, '')
+    assert.equal(preview.instructionsRef, 'develop')
+    assert.equal(preview.hotfixBaseBranch, 'release/stable')
+    assert.ok(sut.document.querySelector('dialog').textContent.includes(en ? 'Default activity base branch · main' : 'Branch base padrão das atividades · main'))
+    assert.equal(sut.calls.some(call => call.command === 'project.setup'), false)
+    await sut.click(en ? 'Register project' : 'Cadastrar projeto')
+    assert.deepEqual(sut.calls.find(call => call.command === 'project.setup').input, { ...preview, digest: 'main-digest' })
+  })
+
+  test('guided setup focuses unresolved bases and requires a reviewed repair in ' + locale, async t => {
+    const en = locale === 'en'
+    const check = en ? 'Check branch' : 'Conferir branch'
+    const update = en ? 'Update configuration' : 'Atualizar configuração'
+    const sut = await makeSut(t, { state: { settings: { locale, concurrency: 2 } }, commands: {
+      'project.setup-preview': input => {
+        if (!input.baseBranch) throw new Error('Choose a base branch explicitly.')
+        if (input.baseBranch === 'old') throw new Error('The selected base branch is unavailable locally.')
+        return { instructionsRef: input.instructionsRef, revision: 'fixture', baseBranch: input.baseBranch,
+          skills: [], missing: [], localMismatch: [], worktree: {}, digest: 'repair-digest' }
+      },
+      'project.setup': input => input,
+    } })
+    Object.assign(sut.state.projects[0], { instructionsRef: 'develop', baseBranch: 'old' })
+    await sut.navigate('projects')
+    await sut.click(en ? 'Configure' : 'Configurar')
+    const base = sut.document.querySelector('dialog [name=baseBranch]')
+    const edit = value => { base.value = value; base.dispatchEvent(new sut.dom.window.Event('input', { bubbles: true })) }
+    const approval = () => [...sut.document.querySelectorAll('dialog button')].find(node => node.textContent === update)
+    assert.equal(base.value, 'old')
+    await sut.click(check)
+    assert.equal(sut.document.activeElement, base)
+    assert.equal(base.closest('details').open, true)
+    assert.match(sut.document.querySelector('[data-action-error]').textContent, en ? /unavailable locally/ : /não está disponível localmente/)
+    assert.equal(approval(), undefined)
+    edit('')
+    await sut.click(check)
+    assert.match(sut.document.querySelector('[data-action-error]').textContent, en ? /No unique local suggestion/ : /Não há uma sugestão local única/)
+    assert.equal(approval(), undefined)
+    edit('main')
+    await sut.click(check)
+    const stale = approval()
+    assert.ok(stale)
+    edit('release/current')
+    assert.equal(approval(), undefined)
+    await stale.onclick()
+    assert.equal(sut.calls.some(call => call.command === 'project.setup'), false)
+    await sut.click(check)
+    await sut.click(update)
+    const saved = sut.calls.find(call => call.command === 'project.setup').input
+    assert.equal(saved.baseBranch, 'release/current')
+    assert.equal(saved.instructionsRef, 'develop')
+    assert.equal(saved.digest, 'repair-digest')
+  })
+}
+
+test('a delayed guided suggestion cannot restore approval after editing the base', async t => {
+  let resolvePreview
+  const pending = new Promise(resolve => { resolvePreview = resolve })
+  const sut = await makeSut(t, { commands: { 'project.setup-preview': () => pending } })
+  await sut.navigate('projects')
+  await sut.click('Adicionar projeto')
+  sut.document.querySelector('dialog [name=repository]').value = '/fixture/new'
+  const checking = sut.click('Conferir branch')
+  const base = sut.document.querySelector('dialog [name=baseBranch]')
+  base.value = 'release/current'
+  base.dispatchEvent(new sut.dom.window.Event('input', { bubbles: true }))
+  resolvePreview({ instructionsRef: 'develop', revision: 'late-revision', baseBranch: 'main', skills: [],
+    missing: [], localMismatch: [], worktree: {}, digest: 'late-digest' })
+  await checking
+  assert.equal(base.value, 'release/current')
+  assert.doesNotMatch(sut.document.querySelector('dialog').textContent, /late-revision|Cadastrar projeto/)
+  assert.equal(sut.calls.some(call => call.command === 'project.setup'), false)
+})
+
 test('new project setup reviews branch capabilities and binds saving to the displayed digest',async t=>{
   const sut=await makeSut(t,{
     state:{defaultProvider:'codex',factoryRouting:{defaultProvider:'gemini',stages:{review:{provider:'claude'}}}},
-    commands:{'project.setup-preview':input=>({revision:'pinned-develop',instructionsRef:input.instructionsRef,skills:['repo-plan'],missing:[],localMismatch:[],worktree:{createScript:'scripts/worktree.cjs'},digest:'setup-digest'}),'project.setup':input=>input},
+    commands:{'project.setup-preview':input=>({revision:'pinned-develop',instructionsRef:input.instructionsRef,baseBranch:'main',skills:['repo-plan'],missing:[],localMismatch:[],worktree:{createScript:'scripts/worktree.cjs'},digest:'setup-digest'}),'project.setup':input=>input},
   })
   await sut.navigate('projects');await sut.click('Adicionar projeto');sut.document.querySelector('[name=repository]').value='/fixture/new';assert.equal(sut.document.querySelector('[name=instructionsRef]').value,'develop')
   for (const [stage,provider] of [['review','claude'],['execute','gemini']]) {
@@ -3585,7 +3937,7 @@ test('new project setup reviews branch capabilities and binds saving to the disp
 })
 
 test('editing a reviewed project branch clears its old setup approval',async t=>{
-  const sut=await makeSut(t,{commands:{'project.setup-preview':()=>({revision:'old',instructionsRef:'develop',skills:[],missing:[],localMismatch:[],worktree:{},digest:'old'})}})
+  const sut=await makeSut(t,{commands:{'project.setup-preview':()=>({revision:'old',instructionsRef:'develop',baseBranch:'develop',skills:[],missing:[],localMismatch:[],worktree:{},digest:'old'})}})
   await sut.navigate('projects');await sut.click('Adicionar projeto');sut.document.querySelector('[name=repository]').value='/fixture/new';await sut.click('Conferir branch')
   const ref=sut.document.querySelector('[name=instructionsRef]');ref.value='main';ref.dispatchEvent(new sut.dom.window.Event('input',{bubbles:true}));assert.equal([...sut.document.querySelectorAll('dialog button')].some(node=>node.textContent==='Cadastrar projeto'),false)
 })

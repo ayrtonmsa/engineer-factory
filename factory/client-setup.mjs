@@ -153,6 +153,58 @@ export function revokeClient(data,name,bins=discover()){
   return state(bin,record,launcher)==='missing'
 }
 
+async function enrollmentMenu(client,ui,command){
+  const {tr,choose,confirm,info}=ui
+  const current=await command('full-auto.enrollment-status',{client})
+  const configured=['active','stale'].includes(current.status)
+  const states={disabled:tr('Desativada','Disabled'),active:tr('Ativa','Active'),
+    stale:tr('Desatualizada','Stale'),revoked:tr('Revogada','Revoked')}
+  const action=choose(client+' · '+states[current.status],[
+    ['cancel',tr('Cancelar','Cancel')],
+    ['status',tr('Consultar autorização e critérios','Inspect authorization and criteria')],
+    configured?['disable',tr('Revogar inclusão e políticas derivadas','Revoke enrollment and derived policies')]:
+      ['enable',tr('Configurar inclusão futura','Configure future enrollment')],
+  ])
+  if(action==='cancel')return true
+  if(action==='status'){
+    ui.show(current)
+    return true
+  }
+  if(action==='disable'){
+    const {digest}=current.policy
+    if(!await confirm(tr('Revogar esta inclusão e bloquear as políticas derivadas, mantendo os compartilhamentos e as políticas manuais.',
+      'Revoke this enrollment and block its derived policies. Keep shares and manual policies.'),current))return true
+    await command('full-auto.enrollment-disable',{client,digest,confirm:true})
+    info(tr('Inclusão revogada.','Enrollment revoked.'))
+    return true
+  }
+  assert(action==='enable' && !configured,'Review the current enrollment.')
+  info(tr('Escolha a pasta-pai dos repositórios. Apenas filhos diretos com os nomes exatos serão elegíveis.',
+    'Choose the parent folder. Only direct children with the exact repository names will qualify.'))
+  const parent=ui.folder()
+  const list=label=>ui.entry(label).split(',').map(value=>value.trim())
+  const repositories=list(tr('Nomes exatos dos repositórios, separados por vírgula','Exact repository names, comma separated'))
+  const paths=list(tr('Arquivos ou pastas com / no fim, separados por vírgula','Files or folders ending in /, comma separated'))
+  const providers=ui.multi(tr('Provedores de assinatura permitidos','Allowed subscription providers'),
+    ['codex','claude','gemini'].map(name=>[name,name,tr('Somente assinatura','Subscription only')]))
+  if(!providers.length)return true
+  const number=(label,value)=>{
+    const raw=ui.entry(label,String(value)).trim()
+    assert(/^\d+$/.test(raw),tr('Informe um número inteiro.','Enter an integer.'))
+    return Number(raw)
+  }
+  const limits={tokens:number(tr('Teto de tokens (1000–10000000)','Token cap (1000–10000000)'),1000000),
+    maxAttempts:number(tr('Máximo de tentativas (1–50)','Attempt cap (1–50)'),18),
+    maxCallsPerProvider:number(tr('Máximo de chamadas por provedor (1–50)','Call cap per provider (1–50)'),18),
+    maxRemediationRounds:number(tr('Máximo de rodadas de correção (0–5)','Remediation round cap (0–5)'),3)}
+  const preview=await command('full-auto.enrollment-preview',{client,parent,repositories,paths,providers,limits})
+  if(!await confirm(tr('Autorizar Full Auto persistente após o primeiro compartilhamento individual de novos cadastros elegíveis. Sem compartilhar ou iniciar atividades. Revisão humana obrigatória. Revogar bloqueia as derivações.',
+    'Authorize persistent Full Auto after the first individual share of eligible new registrations. No sharing or activity start. Human review required. Revocation blocks derived policies.'),preview))return true
+  await command('full-auto.enrollment-enable',{client,digest:preview.digest,confirm:true})
+  info(tr('Inclusão futura ativada.','Future enrollment enabled.'))
+  return true
+}
+
 export async function clientMenu(data,ui,first=false,command=localCommand){
   const {tr,choose,info,confirm}=ui
   const bins=discover()
@@ -175,7 +227,10 @@ export async function clientMenu(data,ui,first=false,command=localCommand){
   const existing=records.find(item=>item.name===key || ((native.includes(key)||key==='openbot') && item.kind===key))
   const kind=existing?.kind ?? key
   const action=existing?choose(existing.name,[['repair',tr('Testar e reparar','Test and repair')],
-    ['mobile',tr('Gerenciar decisões móveis','Manage mobile decisions')],['remove',tr('Revogar acesso','Revoke access')]]):'add'
+    ['mobile',tr('Gerenciar decisões móveis','Manage mobile decisions')],
+    ['enrollment',tr('Full Auto para projetos futuros','Full Auto for future projects')],
+    ['remove',tr('Revogar acesso','Revoke access')]]):'add'
+  if(action==='enrollment')return enrollmentMenu(existing.name,ui,command)
   if(action==='mobile'){
     const client=existing.name
     const current=await command('factory.mobile-preview',{client})

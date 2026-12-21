@@ -1,5 +1,6 @@
 import {secret} from '../src/workspace-context.mjs'
 import {digest} from '../src/files.mjs'
+import {pendingRequiredFindings} from '../src/task-recovery.mjs'
 import {Closed} from './local-dialog.mjs'
 import {defaultsPrompt,defaultsTools} from './assistant-defaults.mjs'
 
@@ -109,6 +110,27 @@ function pagesOf(message,tr){
   return pages.map((content,index)=>tr('Página','Page')+' '+(index+1)+'/'+pages.length+'\n'+content)
 }
 
+// Only a form for the pending decision can label its inbox row. Keep the full
+// packet binding for re-opening separate from this read-only status hint.
+function decisionKey(tool,details){
+  const {id,status,operatorDigest}=details
+  if(!id || !pinned(operatorDigest))return
+  const key=payload=>digest([tool,id,status,operatorDigest,payload])
+  if(tool==='factory_answer' && status==='awaiting_answers' && details.questions?.length)
+    return key(details.questions)
+  if(tool!=='factory_decision')return
+  if(status==='awaiting_plan_approval' && pinned(details.plan?.digest))
+    return key(details.plan.digest)
+  if(status==='awaiting_changes_approval'){
+    const group=details.proposals || (details.proposal && [details.proposal])
+    if(group?.length)return key(group.map(({id,digest})=>[id,digest]))
+  }
+  if(status==='awaiting_findings_decision'){
+    const findings=details.findings || details.required
+    if(findings?.length)return key(findings.map(item=>item.id))
+  }
+}
+
 // A trusted interactive client is authorized locally, per connection and project.
 // No approval argument is accepted from the model or persisted between sessions.
 export function mobileDecisions(server,clock=Date.now) {
@@ -183,7 +205,23 @@ export function mobileDecisions(server,clock=Date.now) {
     if(!revision || !status(projectId).enabled || !grant.persistent && !grant.session)throw new Closed()
     return {client,projectId,revision,...(grant.session && {session:grant.session})}
   }
-  async function confirm(label,packet,signal,tr,tool,verify){
+  async function expiredFor(projectId,row,inspect){
+    if(row.execution?.humanDecision!=='pending' || !status(projectId).enabled)return false
+    const entry=expired.get(projectId)
+    if(!entry?.decision || entry.id!==row.id || !row.revision || entry.revision!==row.revision)return false
+    // A missing view cannot prove expiry. Keep the inbox readable without replaying the form.
+    const view=await inspect().catch(()=>null)
+    if(!view?.task)return false
+    const {task,operatorDigest,proposals}=view
+    if(task.id!==row.id || task.projectId!==projectId || task.status!==row.status ||
+      !status(projectId).enabled || expired.get(projectId)!==entry)return false
+    const current={id:task.id,status:task.status,operatorDigest,plan:task.plan,questions:task.questions}
+    if(task.status==='awaiting_changes_approval')current.proposals=proposals.filter(p=>
+      p.taskId===task.id && p.target==='workspace' && ['pending','deferred'].includes(p.status))
+    if(task.status==='awaiting_findings_decision')current.findings=pendingRequiredFindings(task)
+    return entry.decision===decisionKey(entry.tool,current)
+  }
+  async function confirm(label,packet,signal,tr,tool,verify,row){
     const {projectId,details}=packet
     const defaults=defaultsTools.includes(tool)
     if(defaults && (!projectId || !packet.client || !defaultsPrompt(tool,details,projectId,packet.client)))throw new Closed()
@@ -238,6 +276,7 @@ export function mobileDecisions(server,clock=Date.now) {
     const grant=grants.get(projectId)
     const binding=()=>digest([tool,label,packet,revisions.get(projectId)])
     const expected=binding()
+    const decisionIdentity=decisionKey(tool,details)
     const reopened=expired.get(projectId)?.digest===expected
     expired.delete(projectId)
     const fields={authorize:{type:'boolean',title:tr('Autorizar esta ação','Authorize this action')}}
@@ -279,7 +318,7 @@ export function mobileDecisions(server,clock=Date.now) {
       if(signal?.aborted || ['TimeoutError','AbortError'].includes(error.name) || error.code===-32001){
         // A fresh tool preview and a fresh human response are always required.
         if(tool && grants.get(projectId)===grant && status(projectId).enabled)
-          expired.set(projectId,{tool,digest:expected,until:Math.min(clock()+formTimeout,grant.until)})
+          expired.set(projectId,{tool,digest:expected,decision:decisionIdentity,id:row?.id,revision:row?.revision,until:Math.min(clock()+formTimeout,grant.until)})
         throw new DOMException('Form expired','TimeoutError')
       }
       throw error
@@ -322,5 +361,5 @@ export function mobileDecisions(server,clock=Date.now) {
       secret.test(result) || value.enum && !value.enum.includes(result))throw new Closed()
     return result.trim()
   }
-  return {status,guard,set,sync,authorization,confirm,input,answer,recover}
+  return {status,guard,set,sync,authorization,confirm,input,answer,recover,expiredFor}
 }

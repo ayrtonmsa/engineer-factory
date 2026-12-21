@@ -3,7 +3,8 @@ import {join} from 'node:path'
 import {Server} from '@modelcontextprotocol/sdk/server/index.js'
 import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js'
 import {CallToolRequestSchema,ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js'
-import {assert,readJson,writeJson} from '../src/files.mjs'
+import {assert,readJson} from '../src/files.mjs'
+import {grantProject} from '../src/full-auto-enrollment.mjs'
 import {secret} from '../src/workspace-context.mjs'
 import {automaticReads} from './operator-actions.mjs'
 import {mobileDecisions,mobilePrompt,formTimeout} from './mobile-decisions.mjs'
@@ -19,8 +20,8 @@ function scope(){
   assert(current.active && current.name===client,'Inactive connection.')
   return readJson(join(folder,'projects.json'))
 }
-function grant(id){
-  writeJson(join(folder,'projects.json'),[...new Set([...scope(),id])])
+function grant(id,pending){
+  return grantProject(data,client,id,pending)
 }
 scope()
 const server=new Server({name:'engineer-factory',version:manifest.version},{
@@ -100,7 +101,7 @@ server.setRequestHandler(CallToolRequestSchema,async({params},{signal})=>{
         choose:(label,choices)=>mobile.input(projectId,label,{choices},decision,ui.tr,verify),
         info:()=>{},show:()=>{},
       }),
-      confirm:async(label,packet)=>{
+      confirm:async(label,packet,row)=>{
       const details=packet.details
       const defaults=defaultsTools.includes(params.name)
       if(defaults && (packet.client!==client || packet.projectId!==params.arguments?.projectId ||
@@ -113,7 +114,7 @@ server.setRequestHandler(CallToolRequestSchema,async({params},{signal})=>{
         if(!project)throw new AssistantError('scope_required')
         const display=defaults || Array.isArray(details)?details:{...details}
         if(!defaults && !Array.isArray(display))delete display.workspace
-        return mobile.confirm(label,{...packet,details:display,projectName:project.name},decision,ui.tr,params.name,verify)
+        return mobile.confirm(label,{...packet,details:display,projectName:project.name},decision,ui.tr,params.name,verify,row)
       }
       return confirmDialog(label,packet,params.name==='factory_answer' && details?.stage==='plan'
         ? AbortSignal.any([decision,AbortSignal.timeout(240000)]) : decision)

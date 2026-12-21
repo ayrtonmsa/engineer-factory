@@ -18,8 +18,8 @@ mkdirSync(root, { recursive: true, mode: 0o700 })
 const lockPath = join(root, 'server.lock')
 acquireProcessLock(lockPath, origin)
 const token = randomBytes(32).toString('hex')
-const {providerDialog} = await import('./local-dialog.mjs')
-const app = factoryApplication({ root, origin, providerDialog })
+const {providerDialog,confirmDialog} = await import('./local-dialog.mjs')
+const app = factoryApplication({ root, origin, providerDialog, confirmDialog })
 if(installed || process.env.ENGINEER_FACTORY_REGISTER_SELF==='1' || (process.env.npm_lifecycle_event==='start' && !process.env.ENGINEER_LOOP_DATA && !process.env.ENGINEER_FACTORY_DATA)){
   try {
     const result=await app.command('factory.self-register')

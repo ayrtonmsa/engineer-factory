@@ -3,6 +3,7 @@ import {budgetView} from './task-recovery.mjs'
 import {activityTiming} from './activity-progress.mjs'
 import {assert,digest} from './files.mjs'
 import {unlimitedTokens} from './usage.mjs'
+import {modelProviderHint} from './model-policy.mjs'
 import {profiles} from './profiles.mjs'
 
 export function activityLimits(profile, cap, rounds) {
@@ -99,9 +100,50 @@ export function resolveActivityLimits(store,input) {
   return {...packet,digest:digest(packet)}
 }
 
-export function activitySummary(store,task,locale='pt-BR') {
+// Never infer successful execution from a configured route, local test or manual review.
+function executionFacts(task,events,projection,client) {
+  const {stage,status,id,projectId,baseline}=task
+  const completed=task.results?.findLast(item=>item.stage===stage && item.baseline===baseline && !item.recoveredFrom)
+  const last=events.findLast(event=>event.type==='stage_started' || event.type==='runtime_selected')
+  const selected=last?.type==='runtime_selected' && last.data?.stage===stage ? last.data : null
+  const unconfirmed=last?.type==='stage_started' && last.data?.stage===stage ||
+    selected && selected.attemptId!==completed?.attemptId
+  const result=unconfirmed ? null : completed
+  const runtime=selected || result?.requestedRuntime
+  const problem=['failed','blocked','interrupted'].includes(status) ? task.error : null
+  const providerError=/^(codex|claude|gemini): (included_usage_exhausted|login_required|authentication_required|session_expired|personal_login_or_quota_unverified)$/i.exec(problem)
+  const limit=/^(Claude subscription|Gemini) usage limit reached\. Retry after it resets\.$/i.exec(problem)
+  const source=providerError?.[1].toLowerCase() || limit?.[1].split(' ')[0].toLowerCase() || runtime?.provider ||
+    projection.rows.find(row=>row.stage===stage)?.provider
+  const provider=['codex','claude','gemini'].includes(source)?source:null
+  const model=value=>provider && typeof value==='string' && /^[a-zA-Z0-9._-]{1,100}$/.test(value) &&
+    modelProviderHint(value)===provider && !/token|password|secret|credential|sk-proj-|ghp_|github_pat_/i.test(value) ? value : null
+  const pending=status.startsWith('awaiting_') || status==='ready_for_manual_review'
+  const unsupported=!(task.profile==='feature' && task.target==='workspace' || task.profile==='code-review' && task.target==='read')
+  const tests=baseline && task.testEvidence?.baseline===baseline ? task.testEvidence.status : null
+  const mismatch=client && task.subscriptionGrantDigest && task.subscriptionGrantDigest!==digest([client,projectId])
+  const providerBlock=limit || providerError?.[2].toLowerCase()==='included_usage_exhausted' ? 'subscription_quota' :
+    providerError?.[2].toLowerCase()==='personal_login_or_quota_unverified' ? 'subscription_unverified' :
+    providerError ? 'provider_login_required' : null
+  const related=task.repeatedReviewId || task.parentTaskId || task.splitParentId
+  return {
+    originalId:task.objectiveId || related || id,
+    ...(related && {parentId:related,relation:task.repeatedReviewId?'repeat_review':task.splitParentId?'split':'continuation'}),
+    provider,requestedModel:model(runtime?.model || result?.requestedModel),effectiveModel:model(result?.reportedModel),
+    localTests:['passed','failed'].includes(tests)?tests:'unverified',
+    stageResult:result?'recorded':'unconfirmed',
+    humanDecision:pending?'pending':'none',
+    ...(providerBlock && {providerBlock}),
+    ...(mismatch && {connectionBlock:'originating_connection_required'}),
+    ...(!pending && ['blocked','failed','interrupted','revision_required'].includes(status) &&
+      (task.fullAuto || unsupported) && {resumeBlock:task.fullAuto?'full_auto_hold':'unsupported_profile'})
+  }
+}
+
+export function activitySummary(store,task,locale='pt-BR',client) {
   const {id,status,stage,projectId,profile,createdAt,updatedAt,limits,attempts}=task
-  const budget=budgetView(task,store.stageUsageEvents(id),store)
+  const events=store.stageUsageEvents(id)
+  const budget=budgetView(task,events,store)
   const {projection}=budget
   const used=projection.used
   const attemptsLeft=Math.max(0,limits.maxAttempts-attempts)
@@ -128,6 +170,7 @@ export function activitySummary(store,task,locale='pt-BR') {
   const next=done?(status==='completed'?'read_report':'human_review'):reason || (status.startsWith('awaiting_')?status.slice(9):status)
   const revision=digest([id,status,stage,attempts,updatedAt])
   return {id,status,stage,projectId,profile,createdAt,updatedAt,
+    execution:executionFacts(task,events,projection,client),
     ...(task.fullAuto && {fullAuto:true,policyDigest:task.fullAuto.policyDigest,authorizationExpiresAt:task.fullAuto.expiresAt}),
     title:pr?'PR #'+pr:task.kind || profile,...(task.kind && {kind:task.kind}),interruptions,timing:activityTiming(task,history),
     ...(task.kind==='pr-fix' && {verification:{

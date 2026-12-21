@@ -229,13 +229,58 @@ export function projectBaseBranches(input, previous) {
   return { baseBranch, hotfixBaseBranch }
 }
 
+function availableBranches(repository,refs) {
+  return new Set(git(repository, ['for-each-ref', '--format=%(refname) %(objecttype) %(symref)', ...refs], {GIT_NO_LAZY_FETCH:'1'})
+    .split('\n').map(row => row.split(' '))
+    .filter(([name, type, symbolic]) => refs.includes(name) && type === 'commit' && !symbolic)
+    .map(([name]) => name))
+}
+
+export function implementationRevision(repository, revision, expected) {
+  assertLocalRevision(revision)
+  if (revision !== expected || revision === 'HEAD') return revision
+  const names = ['refs/heads/'+revision,'refs/remotes/origin/'+revision]
+  const available = availableBranches(repository,names)
+  return names.find(name => available.has(name)) || revision
+}
+
+export function guidedBaseBranch(repository, requested, previous) {
+  const selected = requested || previous?.baseBranch
+  const origin = 'refs/remotes/origin/'
+  const local = 'refs/heads/'
+  const conventional = ['main', 'master', 'develop']
+  const environment = { GIT_NO_LAZY_FETCH: '1' }
+  let target = ''
+  if (!selected) {
+    try {
+      target = git(repository, ['symbolic-ref', '--quiet', '--no-recurse', origin + 'HEAD'], environment)
+    } catch (error) {
+      if (error.status !== 1) throw error
+    }
+  }
+  const candidate = target.startsWith(origin) ? target.slice(origin.length) : ''
+  const valid = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,150}$/.test(value) && !value.includes('..') && value !== 'HEAD'
+  if (selected) assert(valid(selected), 'Invalid default base branch.')
+  const refs = selected ? [local + selected, origin + selected] : conventional.map(name => local + name)
+  if (valid(candidate)) refs.push(target)
+  const commits = availableBranches(repository,refs)
+  if (selected) {
+    assert(commits.has(local + selected) || commits.has(origin + selected), 'The selected base branch is unavailable locally.')
+    return selected
+  }
+  if (valid(candidate) && commits.has(target)) return candidate
+  const matches = conventional.filter(name => commits.has(local + name))
+  assert(matches.length === 1, 'Choose a base branch explicitly.')
+  return matches[0]
+}
+
 function assertLocalRevision(revision) {
   assert(typeof revision === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,150}$/.test(revision), 'Select a local revision.')
 }
 
 export function revisionCommit(repository, revision) {
   assertLocalRevision(revision)
-  return git(repository, ['rev-parse', '--verify', revision + '^{commit}'])
+  return git(repository, ['rev-parse', '--verify', revision + '^{commit}'], {GIT_NO_LAZY_FETCH:'1'})
 }
 
 export function projectInstructionSelection(input, previous, instructionsRoot) {

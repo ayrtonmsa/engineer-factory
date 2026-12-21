@@ -279,6 +279,94 @@ test('reconfiguring a project preserves ordered selections and explicit requirem
   assert.throws(() => snapshot(saved), /Required selected-source instruction is missing: GUIDANCE\.md/)
 })
 
+test('guided setup verifies origin HEAD and rechecks the suggestion before saving', async t => {
+  const { app, repository, input, preview } = makeSut(t)
+  const origin = 'refs/remotes/origin/'
+  git(repository, ['branch', 'main'])
+  git(repository, ['update-ref', origin + 'main', 'HEAD'])
+  git(repository, ['update-ref', origin + 'develop', 'HEAD'])
+  git(repository, ['symbolic-ref', origin + 'HEAD', origin + 'main'])
+  const state = () => [workspaceDigest(repository), git(repository, ['symbolic-ref', 'HEAD']),
+    git(repository, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)'])]
+  const before = state()
+  const selection = { ...input, baseBranch: '', hotfixBaseBranch: 'release/stable' }
+  const packet = await app.command('project.setup-preview', selection)
+  assert.equal(packet.baseBranch, 'main')
+  assert.equal(packet.instructionsRef, 'develop')
+  assert.equal(packet.effectiveHotfixBaseBranch, 'release/stable')
+  assert.equal((await preview()).baseBranch, 'develop')
+  assert.deepEqual(state(), before)
+  assert.equal(app.store.list('projects').length, 0)
+
+  git(repository, ['symbolic-ref', origin + 'HEAD', origin + 'develop'])
+  const changed = state()
+  await assert.rejects(app.command('project.setup', { ...selection, digest: packet.digest }), /configuração mudou/)
+  assert.equal(app.store.list('projects').length, 0)
+  assert.deepEqual(state(), changed)
+  const fresh = await app.command('project.setup-preview', selection)
+  assert.equal(fresh.baseBranch, 'develop')
+  assert.notEqual(fresh.digest, packet.digest)
+  const saved = await app.command('project.setup', { ...selection, digest: fresh.digest })
+  assert.equal(saved.baseBranch, 'develop')
+  assert.equal(saved.hotfixBaseBranch, 'release/stable')
+  assert.deepEqual(state(), changed)
+})
+
+test('guided setup accepts only verified origin targets or a unique conventional local branch', async t => {
+  const { app, repository, input } = makeSut(t)
+  const selection = { ...input, baseBranch: '' }
+  const check = () => app.command('project.setup-preview', selection)
+  assert.equal((await check()).baseBranch, 'develop')
+  git(repository, ['branch', 'main'])
+  await assert.rejects(check(), /Choose a base branch explicitly/)
+  git(repository, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/missing'])
+  await assert.rejects(check(), /Choose a base branch explicitly/)
+  git(repository, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/heads/main'])
+  await assert.rejects(check(), /Choose a base branch explicitly/)
+  git(repository, ['branch', '-m', 'topic'])
+  selection.instructionsRef = 'topic'
+  assert.equal((await check()).baseBranch, 'main')
+  git(repository, ['branch', '-d', 'main'])
+  git(repository, ['tag', 'main'])
+  await assert.rejects(check(), /Choose a base branch explicitly/)
+  await assert.rejects(app.command('project.setup-preview', { ...selection, baseBranch: 'main' }), /unavailable locally/)
+  git(repository, ['branch', 'master'])
+  assert.equal((await check()).baseBranch, 'master')
+  git(repository, ['update-ref', 'refs/remotes/origin/release/current', 'HEAD'])
+  git(repository, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/release/current'])
+  assert.equal((await check()).baseBranch, 'release/current')
+  assert.equal(app.store.list('projects').length, 0)
+})
+
+test('guided setup retains a valid custom base and requires explicit repair of a missing one', async t => {
+  const { app, repository, input } = makeSut(t)
+  git(repository, ['branch', 'release/current'])
+  git(repository, ['update-ref', 'refs/remotes/origin/main', 'HEAD'])
+  git(repository, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'])
+  const choice = { ...input, baseBranch: 'release/current', hotfixBaseBranch: 'release/stable' }
+  const first = await app.command('project.setup-preview', choice)
+  assert.equal(first.baseBranch, 'release/current')
+  const saved = await app.command('project.setup', { ...choice, digest: first.digest })
+  const existing = { ...input, id: saved.id }
+  const blank = { ...existing, baseBranch: '' }
+  assert.equal((await app.command('project.setup-preview', blank)).baseBranch, 'release/current')
+  git(repository, ['branch', '-d', 'release/current'])
+  assert.equal((await app.command('project.setup-preview', existing)).baseBranch, 'release/current')
+  await assert.rejects(app.command('project.setup-preview', blank), /unavailable locally/)
+  await assert.rejects(app.command('project.setup-preview', { ...existing, baseBranch: 'release/current' }), /unavailable locally/)
+  const repair = { ...existing, baseBranch: 'main' }
+  const reviewed = await app.command('project.setup-preview', repair)
+  assert.equal(reviewed.baseBranch, 'main')
+  assert.equal(reviewed.effectiveHotfixBaseBranch, 'release/stable')
+  await assert.rejects(app.command('project.setup', { ...repair, digest: first.digest }), /configuração mudou/)
+  assert.deepEqual(app.store.get('projects', saved.id), saved)
+  const updated = await app.command('project.setup', { ...repair, digest: reviewed.digest })
+  assert.equal(updated.baseBranch, 'main')
+  assert.equal(updated.instructionsRef, 'develop')
+  assert.equal(updated.hotfixBaseBranch, 'release/stable')
+  assert.equal(git(repository, ['symbolic-ref', 'HEAD']), 'refs/heads/develop')
+})
+
 test('guided registration validates the optional hotfix base before confirmation', async t => {
   const { app, input } = makeSut(t)
   await assert.rejects(app.command('project.setup-preview', { ...input, hotfixBaseBranch: 'release.lock' }), /Invalid hotfix base branch/)
@@ -576,4 +664,26 @@ test('guided preparation uses the selected external source and freezes its Facto
   await app.command('factory.provider',{provider:'gemini'})
   assert.equal(app.store.get('tasks',task.id).project.providerPolicy.provider,'claude')
   await assert.rejects(app.command('project.prepare',{repository,instructionsRoot:repository}),/fonte/)
+})
+
+test('guided tracking-only base reaches task.base-preview with its exact SHA and no checkout changes',async t=>{
+  const {app,repository,input}=makeSut(t)
+  const run=(...args)=>git(repository,args)
+  const sha=run('rev-parse','HEAD')
+  run('update-ref','refs/remotes/origin/release/current',sha)
+  run('symbolic-ref','refs/remotes/origin/HEAD','refs/remotes/origin/release/current')
+  run('commit','--allow-empty','-m','Different instruction tip')
+  run('tag','release/current')
+  const state=()=>[run('symbolic-ref','HEAD'),run('rev-parse','HEAD'),run('show-ref'),workspaceDigest(repository)]
+  const before=state()
+  const setup={...input,baseBranch:''}
+  const preview=await app.command('project.setup-preview',setup)
+  const project=await app.command('project.setup',{...setup,digest:preview.digest})
+  assert.equal(project.baseBranch,'release/current')
+  const choice=await app.command('task.base-preview',{projectId:project.id,profile:'feature',baseOrigin:'local',
+    revision:project.baseBranch,workspaceBranch:'feature/TEST-42'})
+  assert.equal(choice.headSha,sha)
+  assert.equal(choice.baseSha,sha)
+  assert.deepEqual(choice.conflicts,[])
+  assert.deepEqual(state(),before)
 })

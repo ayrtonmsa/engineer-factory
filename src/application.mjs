@@ -53,7 +53,7 @@ import { GitDelivery } from './git-delivery.mjs'
 import { Checkpoints, planApprovalStage } from './checkpoints.mjs'
 import { Artifacts } from './artifacts.mjs'
 import { imagePaths, skillCatalog } from './inputs.mjs'
-import { existsSync, mkdirSync, statSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, statSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { loginPresentation } from './login-presentation.mjs'
 import { spawn, execFileSync } from 'node:child_process'
@@ -74,7 +74,7 @@ import { saveFeedback, importHistory, improvementMetrics } from './feedback.mjs'
 import { productImprovements } from './product-improvements.mjs'
 import { assert, id, now, digest, git, safePath, textFile, workspaceDigest, writeJson } from './files.mjs'
 
-export function application({ root, origin, model, providerDialog, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
+export function application({ root, origin, model, providerDialog, confirmDialog, notifyDesktop = sendDesktopAlert, focusedTestRunner = null, focusedSandboxProbe, providerReadiness = null, runtimes = providerRuntimes, workspaceInstallRunner, workspaceManagerResolver, activePreviews = () => [] }) {
   const store = new Store(root)
   const dashboard = new DashboardCache()
   const dashboardBaselines = new Map()
@@ -139,8 +139,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         if(group.length===1)setTimeout(()=>{
           groupedAlerts.delete(task.batchId)
           if(!settings.desktopNotifications)return
-          send(group.length===1?alert:{...alert,title:group.length+(settings.locale==='en'?' reviews completed':' revisões concluídas'),
-            body:group.map(a=>a.body).join(' · '),url:new URL('/#tasks',origin).href})
+          send(group.length===1?alert:{...alert,url:new URL('/#tasks',origin).href})
         },4000).unref()
       } else if((task.autoConduct || task.assistedConduct) && ['awaiting_findings_decision','awaiting_changes_approval'].includes(task.status)){
         setTimeout(()=>{
@@ -168,7 +167,8 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     }
   }
   const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
-  const fullAuto = fullAutoService({store,workflows,command,routingState:fullAutoRoutingState})
+  const fullAuto = fullAutoService({store,workflows,command,routingState:fullAutoRoutingState,
+    sharedProjects:client => administrativeProjects(client).projects,confirmDialog,locale:() => settings.locale})
   // beforeSend is synchronous. Use the SDK-resolved launcher, never a PATH lookup.
   workflows.finalCodexIdentity = () => {
     const file = realpathSync(runtimes.codexCli())
@@ -1275,7 +1275,28 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
   }
   const mobileEpoch = id()
   const mobileSessions = new Map()
-  function mobilePreview({client,selected}) {
+  const administrativeClient = client => typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client)
+  function activeClients() {
+    const clients = []
+    let incomplete = false
+    try {
+      const directory = safePath(root,'clients')
+      const entry = lstatSync(directory,{throwIfNoEntry:false})
+      if (!entry) return {clients,incomplete}
+      if (!entry.isDirectory()) return {clients,incomplete:true}
+      for (const item of readdirSync(directory,{withFileTypes:true})) {
+        if (!administrativeClient(item.name)) continue
+        try {
+          assert(item.isDirectory(), 'Invalid connection directory.')
+          const grant = JSON.parse(textFile(safePath(root,join('clients',item.name,'grant.json'))))
+          assert(grant?.name === item.name && typeof grant.active === 'boolean', 'Invalid connection record.')
+          if (grant.active) clients.push(item.name)
+        } catch { incomplete = true }
+      }
+    } catch { incomplete = true }
+    return {clients:clients.sort(),incomplete}
+  }
+  function administrativeProjects(client) {
     assert(typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client), 'Invalid administrative connection.')
     const file = name => safePath(root,join('clients',client,name))
     const grant = JSON.parse(textFile(file('grant.json')))
@@ -1288,6 +1309,11 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       assert(project.id === value, 'Project registration changed.')
       return {id:value,name:project.name}
     })
+    return {file,grant,shared,projects}
+  }
+
+  function mobilePreview({client,selected}) {
+    const {file,grant,shared,projects} = administrativeProjects(client)
     const raw = textFile(file('mobile.json'))
     const record = raw === null ? {version:1,client,revision:null,projects:[]} : JSON.parse(raw)
     assert(record?.version === 1 && record.client === client &&
@@ -1376,6 +1402,11 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
     return storageRead
   }
   async function command(name, input = {}, policyDigest, requestSignal, authorizeStart, fullAutoVerifier) {
+    if (name === 'factory.clients') {
+      assert(input && typeof input === 'object' && !Array.isArray(input) && !Object.keys(input).length,
+        'Client inventory requires an empty input.')
+      return activeClients()
+    }
     if (name === 'factory.mobile-preview' || name === 'factory.mobile-apply' || name === 'factory.mobile-session') {
       const session = name === 'factory.mobile-session'
       const apply = name === 'factory.mobile-apply'
@@ -1401,14 +1432,22 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       for (const [token,item] of mobileSessions) if (item.client === input.client) mobileSessions.delete(token)
       return mobilePreview({client:input.client})
     }
+    if (name.startsWith('full-auto.enrollment-')) {
+      assert(input && !Object.hasOwn(input,'mobileDecision') && !Object.hasOwn(input,'assistantClient'),
+        'Enrollment requires a local operator decision.')
+      return fullAuto.handle(name,input,requestSignal)
+    }
     const mobile = input?.mobileDecision
+    if (name.startsWith('full-auto.batch-')) {
+      assert(!Object.hasOwn(input ?? {},'mobileDecision'),'Full Auto batches require local desktop confirmation.')
+    }
     if (Object.hasOwn(input ?? {},'mobileDecision')) {
       assert(mobile && typeof mobile === 'object' && !Array.isArray(mobile), 'Invalid mobile authorization.')
       input = {...input}
       delete input.mobileDecision
       verifyMobile(name,input,mobile)
     }
-    if (name.startsWith('full-auto.')) return fullAuto(name,input)
+    if (name.startsWith('full-auto.')) return fullAuto.handle(name,input,requestSignal)
     if (name === 'task.local-revoke' || name === 'task.local-start') {
       const starting = name === 'task.local-start'
       const keys = starting ? ['id','projectId','startDigest'] : ['id','projectId']
@@ -1748,7 +1787,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
         const seen=store.list('activity-receipts')
         const rows=store.taskRows().filter(row=>row.projectId===input.projectId &&
           !['draft','running','queued'].includes(row.status) && !['archived','closed'].includes(row.organization))
-        return rows.map(row=>activitySummary(store,store.get('tasks',row.id),settings.locale)).map(row=>({...row,
+        return rows.map(row=>activitySummary(store,store.get('tasks',row.id),settings.locale,input.statusClient)).map(row=>({...row,
           unread:!seen.some(receipt=>receipt.id===row.id && receipt.revision===row.revision)}))
       }
       case 'factory.acknowledge': {
@@ -1777,7 +1816,7 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
       case 'factory.activities': {
         const project = store.get('projects', input.projectId)
         return store.taskRows().filter(row => row.projectId === project.id)
-          .map(row => input.detail ? activitySummary(store,store.get('tasks',row.id),settings.locale) : {id:row.id,status:row.status,stage:row.stage})
+          .map(row => input.detail ? activitySummary(store,store.get('tasks',row.id),settings.locale,input.statusClient) : {id:row.id,status:row.status,stage:row.stage})
       }
       case 'factory.provider':
         if (Object.hasOwn(input, 'onlyIfUnrouted')) {
@@ -2689,6 +2728,6 @@ export function application({ root, origin, model, providerDialog, notifyDesktop
   }
   for (const item of store.list('conversations')) if (item.status === 'running') { item.status = 'interrupted'; store.put('conversations', item) }
   return { store, projects, workflows, connectors, command, verifyMobile, publisher:repository=>local.publisher(repository),
-    isIdle: () => checkingDocumentation.size === 0 && connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
-    close: () => { for (const controller of checkingDocumentation.values()) controller.abort(); consent?.close(); updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
+    isIdle: () => fullAuto.isIdle() && checkingDocumentation.size === 0 && connectors.connecting.size === 0 && mergeValidation.active.size === 0 && workspaceDependencies.idle && checkpoints.active.size === 0 && workflows.active.size === 0 && deliveryPlanning.planners.size === 0 && conversations.size === 0 && [...logins.values()].every(value => value.status !== 'running'),
+    close: () => { fullAuto.close(); for (const controller of checkingDocumentation.values()) controller.abort(); consent?.close(); updates.close(); connectors.close(); for (const controller of deliveryPlanning.planners.values()) controller.abort(); checkpoints.close(); mergeValidation.close(); workflows.close(); for (const value of logins.values()) { clearTimeout(value.timer); if (value.status === 'running') value.child.kill('SIGTERM') }; for (const controller of conversations.values()) controller.abort() } }
 }

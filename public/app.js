@@ -602,7 +602,8 @@ function projectsPage(){
   const intro=el('div',undefined,'floor-heading')
   const copy=el('div')
   append(copy,el('h2',active?'Linha de produção':'Conecte seu primeiro projeto'),active?el('p',undefined,'muted'):el('p','Cadastre o repositório e a pasta que contém as instruções atualizadas.','muted'))
-  append(intro,copy,active?button('Nova atividade',activityChooser,'primary-action'):button('Adicionar projeto',()=>projectForm(),'primary-action'))
+  append(intro,copy,button(validationCopy('Permissões dos clientes','Client permissions'),clientPermissions,'quiet'),
+    active?button('Nova atividade',activityChooser,'primary-action'):button('Adicionar projeto',()=>projectForm(),'primary-action'))
   const floor=el('section',undefined,'production-floor');floor.id='production-floor';floor.setAttribute('aria-label',tr('Linha de produção'))
   for(const [index,[id,label]] of productionStations.entries()){
     const control=button('',()=>openStation(id),'floor-station');control.dataset.station=id
@@ -696,10 +697,14 @@ function branchProjectForm(item={}){
   const body=modal(item.id?'Configurar projeto pela branch':'Adicionar projeto')
   append(body,el('p','Selecione o repositório local e a branch que contém as instruções. As skills e o procedimento de worktree serão reconhecidos sem copiar dados de outra instalação.'))
   const name=field(body,'Nome do projeto','name',item.name||''),repository=field(body,'Pasta do repositório','repository',item.repository||''),ref=field(body,'Branch das instruções','instructionsRef',item.instructionsRef||item.baseBranch||'develop')
-  const extra=advanced(body,'Opções do projeto'),base=field(extra,'Branch base padrão das atividades','baseBranch',item.baseBranch||'develop')
+  const extra=advanced(body,'Opções do projeto')
+  const baseLabel=validationCopy('Branch base padrão das atividades','Default activity base branch')
+  const base=field(extra,baseLabel,'baseBranch',item.baseBranch||'')
+  base.placeholder=validationCopy('Deixe em branco para conferir a base local','Leave blank to check the local base')
+  if(item.baseBranch)extra.append(literal('p',validationCopy('Base cadastrada: ','Registered base: ')+item.baseBranch,'muted'))
   const hotfixBase = field(extra,'Branch base de hotfix (opcional)','hotfixBaseBranch',item.hotfixBaseBranch||'')
   body.append(button('Usar arquivos de uma pasta local',()=>manualProjectForm({...item,name:name.value,repository:repository.value,instructionsRoot:item.instructionsRoot||repository.value,baseBranch:base.value,hotfixBaseBranch:hotfixBase.value.trim()||null}),'quiet'))
-  extra.append(el('p','A branch da atividade pode ser main ou outra referência. As instruções continuam vindo da branch selecionada acima.'))
+  extra.append(el('p',validationCopy('Sem uma base cadastrada, deixe o campo vazio para conferir origin/HEAD ou uma única branch local entre main, master e develop. A branch das instruções é independente.','With no registered base, leave this blank to check origin/HEAD or a single local branch among main, master and develop. The instruction branch is independent.')))
   const routing=automaticRoutingField(extra,item),autoConduct=autoConductField(extra,item)
   const model=field(extra,'Modelo padrão do projeto','model',item.model||''),riskModel=field(extra,'Modelo mínimo para revisões de risco','riskModel',item.riskModel||''),reasoning=select(extra,'Esforço de raciocínio',[{id:'auto',label:'Automático por etapa e risco'},...['low','medium','high','xhigh'].map(id=>({id,label:id}))],item.reasoning||(item.id?'medium':'auto')),stageModels=modelFields(extra,item)
   const nativeWorktree=el('input')
@@ -707,9 +712,34 @@ function branchProjectForm(item={}){
   nativeWorktree.checked=true
   extra.append(append(el('label'),nativeWorktree,el('span','Usar git worktree add se o projeto não tiver wrapper. A preparação das dependências fica com o operador.')))
   const result=el('section');let generation=0
-  const payload=()=>({id:item.id,name:name.value,repository:repository.value,instructionsRef:ref.value,nativeWorktree:nativeWorktree.checked,baseBranch:base.value,hotfixBaseBranch:hotfixBase.value.trim()||null,autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,riskModel:riskModel.value,reasoning:reasoning.value,stageModels:stageModels()})
-  for(const field of body.querySelectorAll('input,select,textarea'))field.addEventListener('input',()=>{generation++;result.replaceChildren()})
-  body.append(button('Conferir branch',async()=>{const current=++generation,input=payload(),packet=await api('project.setup-preview',input);if(current!==generation)return;result.replaceChildren();append(result,el('p','Instruções: '+packet.instructionsRef+' · '+packet.revision,'path'),el('p',packet.skills.length+' skills reconhecidas. Novos ambientes: worktrees no projeto.'),el('p','Referência local: atualize a branch pelo Git quando necessário. Esta conferência não faz pull.','muted'));if(packet.unavailableSkills?.length)code(result,'Skills opcionais ausentes por etapa',packet.unavailableSkills);if(packet.missing.length||packet.localMismatch.length){for(const value of packet.missing)result.append(el('p','Falta na branch: '+value,'callout'));for(const value of packet.localMismatch)result.append(el('p','Arquivo local diferente da branch: '+value,'callout'));return}if(packet.effectiveHotfixBaseBranch)result.append(el('p',tr('Branch base de hotfix (opcional)')+' · '+packet.effectiveHotfixBaseBranch,'path'));code(result,'Skills reconhecidas',packet.skills);code(result,'Procedimento do projeto para criar worktrees',packet.worktree);append(result,el('p','Salvar habilita este procedimento para futuras criações de ambiente. Instalação de dependências, configuração de ambiente e validações seguem as regras do projeto.'),button(item.id?'Atualizar configuração':'Cadastrar projeto',async()=>{if(current!==generation)return;await api('project.setup',{...input,digest:packet.digest});dialog.close();await refresh()}))}))
+  const payload=()=>({id:item.id,name:name.value,repository:repository.value,instructionsRef:ref.value,nativeWorktree:nativeWorktree.checked,baseBranch:base.value.trim(),hotfixBaseBranch:hotfixBase.value.trim()||null,autoConduct:autoConduct.checked,automaticRouting:routing.checked,model:model.value,riskModel:riskModel.value,reasoning:reasoning.value,stageModels:stageModels()})
+  function invalidate(){generation++;result.replaceChildren();clearNotice()}
+  for(const field of body.querySelectorAll('input,select,textarea'))field.addEventListener('input',invalidate)
+  function setupError(error){
+    if(error.message==='Choose a base branch explicitly.')invalid(validationCopy('Não há uma sugestão local única. Informe a branch base e confira novamente.','No unique local suggestion is available. Enter the base branch and check again.'),base)
+    if(error.message==='The selected base branch is unavailable locally.')invalid(validationCopy('A base selecionada não está disponível localmente. Informe uma branch existente e confira novamente.','The selected base is unavailable locally. Enter an existing branch and check again.'),base)
+    if(error.message==='Invalid default base branch.')invalid(validationCopy('Informe uma branch base válida.','Enter a valid base branch.'),base)
+    if(error.message==='A configuração mudou. Confira a branch novamente.')invalid(validationCopy('A configuração mudou. Confira a branch novamente.','The configuration changed. Check the branch again.'),base)
+    throw error
+  }
+  body.append(button('Conferir branch',async()=>{
+    invalidate()
+    const current=generation,input=payload()
+    let packet
+    try{packet=await api('project.setup-preview',input)}catch(error){if(current!==generation)return;setupError(error)}
+    if(current!==generation)return
+    if(!packet.baseBranch)invalid(validationCopy('Informe a branch base e confira novamente.','Enter the base branch and check again.'),base)
+    result.append(literal('p',baseLabel+' · '+packet.baseBranch,'path'))
+    append(result,el('p','Instruções: '+packet.instructionsRef+' · '+packet.revision,'path'),el('p',packet.skills.length+' skills reconhecidas. Novos ambientes: worktrees no projeto.'),el('p','Referência local: atualize a branch pelo Git quando necessário. Esta conferência não faz pull.','muted'));if(packet.unavailableSkills?.length)code(result,'Skills opcionais ausentes por etapa',packet.unavailableSkills);if(packet.missing.length||packet.localMismatch.length){for(const value of packet.missing)result.append(el('p','Falta na branch: '+value,'callout'));for(const value of packet.localMismatch)result.append(el('p','Arquivo local diferente da branch: '+value,'callout'));return}if(packet.effectiveHotfixBaseBranch)result.append(el('p',tr('Branch base de hotfix (opcional)')+' · '+packet.effectiveHotfixBaseBranch,'path'));code(result,'Skills reconhecidas',packet.skills);code(result,'Procedimento do projeto para criar worktrees',packet.worktree);append(result,el('p','Salvar habilita este procedimento para futuras criações de ambiente. Instalação de dependências, configuração de ambiente e validações seguem as regras do projeto.'),button(item.id?'Atualizar configuração':'Cadastrar projeto',async()=>{
+      if(current!==generation)return
+      try{await api('project.setup',{...input,digest:packet.digest})}catch(error){
+        if(current!==generation)return
+        invalidate()
+        setupError(error)
+      }
+      dialog.close();await refresh()
+    }))
+  }))
   if (!item.id) {
     body.append(el('p','Primeiro uso? Cadastre a pasta local para preparar as instruções. A atividade abre para você conferir o objetivo antes de iniciar.'))
     const preparationRoot=field(body,'Pasta externa das instruções e skills (opcional)','preparationRoot','')
@@ -1273,11 +1303,116 @@ function activityBucket(task){
   if(task.organization?.state==='closed'||task.status==='completed')return 'closed'
   return ['running','queued'].includes(task.status)?'running':'pending'
 }
+function stalePolicyHelp(recovery,policy){
+  return policy.version===1 || recovery==='new_approval'
+    ? validationCopy('Autorização invalidada. Restaurar as condições não a reativa. É necessária uma nova aprovação.',
+      'Authorization invalidated. Restoring conditions cannot reactivate it. A new approval is required.')
+    : validationCopy('Restaure as condições aprovadas e consulte a política novamente. Se continuar bloqueada, revise a autorização.',
+      'Restore the approved conditions and check the policy again. If still blocked, review the authorization.')
+}
+
+function fullAutoLabels(){
+  const copy=validationCopy
+  return {disabled:copy('Desativado','Disabled'),active:copy('Ativo','Active'),revoked:copy('Revogado','Revoked'),
+    expired:copy('Expirado','Expired'),stale:copy('Autorização desatualizada','Stale authorization')}
+}
+
+function mobileSelfCheck(parent,projectId){
+  const copy=validationCopy
+  const details=advanced(parent,copy('Autodiagnóstico móvel','Mobile self-check'))
+  append(details,
+    el('p',copy('Na conexão MCP administrativa de origem, consulte os comandos abaixo. Se compatible for false, conclua o trabalho ativo, reabra a Factory e reconecte o cliente.',
+      'On the originating administrative MCP connection, check the commands below. If compatible is false, finish active work, reopen Factory and reconnect the client.')),
+    literal('pre','factory_capabilities {}\nfactory_mobile '+JSON.stringify({projectId,operation:'status'}),'path'),
+    el('p',copy('supported indica suporte a formulários. Se for false, use uma conexão interativa autorizada com elicitation.form. enabled indica se as decisões móveis estão disponíveis agora. persistent indica confiança persistente. Com enabled ativo e persistent inativo, confira o prazo da sessão temporária em until.',
+      'supported indicates form support. If false, use an authorized interactive connection with elicitation.form. enabled indicates whether mobile decisions are available now. persistent indicates persistent trust. When enabled is true and persistent is false, check the temporary session deadline in until.')),
+    el('p',copy('Se enabled for false, confira o compartilhamento e a confiança no seletor local. Cada formulário exige uma decisão humana. Dot, Orca Relay e conectividade celular não foram verificados.',
+      'If enabled is false, check sharing and trust in the local picker. Each form requires a human decision. Dot, Orca Relay and cellular connectivity are unverified.'),'muted'))
+}
+
+async function clientPermissions(){
+  const copy=validationCopy
+  const body=modal(copy('Permissões dos clientes','Client permissions'))
+  const inventory=el('section'),selection=el('section')
+  const loading=()=>el('p',copy('Consultando…','Loading…'),'muted')
+  const unavailable=()=>el('p',copy('Consulta indisponível. Atualize as permissões e tente novamente.',
+    'Read unavailable. Refresh permissions and try again.'),'error')
+  append(body,button(copy('Atualizar permissões','Refresh permissions'),clientPermissions,'quiet'),
+    el('p',copy('Escolha uma conexão administrativa. Para compartilhar um projeto, solicite factory_select nessa conexão e confirme no seletor local. Em Conectar assistente, escolha a conexão e use Gerenciar decisões móveis para alterar ou revogar a confiança, ou Revogar acesso para remover a conexão.',
+      'Choose an administrative connection. To share a project, request factory_select on that connection and confirm in the local picker. In Connect assistant, choose the connection and use Manage mobile decisions to change or revoke trust, or Revoke access to remove the connection.')),
+    el('p',copy('Full Auto usa somente assinaturas e termina na revisão humana. Uma autorização recuperável pode voltar a valer se as condições aprovadas forem restauradas. Revogue a autorização para impedir sua reutilização.',
+      'Full Auto uses subscriptions only and ends at human review. A recoverable authorization may become active again if the approved conditions are restored. Revoke the authorization to prevent reuse.'),'muted'),inventory,selection)
+  inventory.append(loading())
+  try{
+    const {clients,incomplete}=await api('factory.clients')
+    if(!inventory.isConnected)return
+    if(!Array.isArray(clients)||typeof incomplete!=='boolean'||clients.some(id=>typeof id!=='string'||!/^engineer-factory-[0-9a-f]{16}$/.test(id))){
+      inventory.replaceChildren(unavailable());return
+    }
+    inventory.replaceChildren()
+    if(incomplete)inventory.append(el('p',copy('Inventário incompleto. Confira as conexões no seletor local.',
+      'Incomplete inventory. Check connections in the local picker.'),'error'))
+    if(!clients.length&&!incomplete)inventory.append(el('p',copy('Nenhuma conexão administrativa ativa.','No active administrative connections.')))
+    for(const client of clients)inventory.append(button(client,()=>inspectClient(client),'quiet'))
+  }catch{inventory.replaceChildren(unavailable())}
+
+  async function inspectClient(client){
+    const list=el('section')
+    selection.replaceChildren(literal('h3',client),list)
+    list.append(loading())
+    try{
+      const access=await api('factory.mobile-preview',{client})
+      if(!list.isConnected)return
+      const {projects,trusted}=access
+      if(access.client!==client||!Array.isArray(projects)||!Array.isArray(trusted)||
+        projects.some(item=>typeof item?.id!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(item.id))||
+        trusted.some(id=>!projects.some(item=>item.id===id))){list.replaceChildren(unavailable());return}
+      list.replaceChildren()
+      if(!projects.length)list.append(el('p',copy('Nenhum projeto compartilhado.','No shared projects.')))
+      for(const {id:projectId,name} of projects){
+        const card=el('section',undefined,'card'),result=el('div')
+        const registered=data.projects.find(item=>item.id===projectId)
+        append(card,literal('h4',(registered&&registered.name===name?name+' · ':'')+projectId),
+          el('p',trusted.includes(projectId)?copy('Confiança móvel persistente','Persistent mobile trust'):
+            copy('Sem confiança móvel persistente','No persistent mobile trust')),
+          button(copy('Consultar Full Auto','Check Full Auto'),()=>inspectPolicy(result,client,projectId),'quiet'),
+          registered&&button(copy('Gerenciar Full Auto','Manage Full Auto'),()=>fullAutoForm(projectId,client),'quiet'),result)
+        mobileSelfCheck(card,projectId)
+        list.append(card)
+      }
+    }catch{list.replaceChildren(unavailable())}
+  }
+
+  async function inspectPolicy(result,client,projectId){
+    result.replaceChildren(loading())
+    try{
+      const {status,policy,recovery}=await api('full-auto.status',{client,projectId})
+      if(!result.isConnected)return
+      const labels=fullAutoLabels()
+      if(!Object.hasOwn(labels,status)||(status==='disabled'?policy!==null:policy?.client!==client||policy.projectId!==projectId)){
+        result.replaceChildren(unavailable());return
+      }
+      result.replaceChildren(literal('p','Full Auto · '+labels[status]))
+      if(!policy)return
+      if(status==='stale')result.append(el('p',stalePolicyHelp(recovery,policy)))
+      if(policy.mode==='persistent')result.append(el('p',copy('Persistente','Persistent')))
+      if(policy.mode==='temporary')result.append(el('p',copy('Temporário','Temporary')))
+      if(typeof policy.expiresAt==='string'&&Number.isFinite(Date.parse(policy.expiresAt)))
+        result.append(literal('p',copy('Expiração · ','Expiration · ')+new Date(policy.expiresAt).toLocaleString(fmtLocale())))
+      if(Array.isArray(policy.paths)&&policy.paths.length){
+        const paths=policy.paths.filter(path=>typeof path==='string'&&path.length<=500&&/^[a-zA-Z0-9_@-][a-zA-Z0-9_@./-]*$/.test(path)&&
+          path.replace(/\/$/,'').split('/').every(part=>part&&!part.startsWith('.')))
+        if(paths.length)append(result,el('strong',copy('Caminhos da política','Policy paths')),literal('pre',paths.join('\n'),'path'))
+        if(paths.length!==policy.paths.length)result.append(el('p',copy('Alguns caminhos não estão disponíveis.','Some paths are unavailable.'),'muted'))
+      }
+    }catch{result.replaceChildren(unavailable())}
+  }
+}
+
 async function fullAutoForm(projectId,selectedClient=''){
   const copy=validationCopy
   const body=modal('Full Auto')
-  const labels={disabled:copy('Desativado','Disabled'),active:copy('Ativo','Active'),revoked:copy('Revogado','Revoked'),
-    expired:copy('Expirado','Expired'),stale:copy('Autorização desatualizada','Stale authorization')}
+  const labels=fullAutoLabels()
   append(body,literal('p',project(projectId).name),
     el('p',copy('Escolha um cliente administrativo que já tenha acesso a este projeto. A Factory poderá aprovar o plano, aplicar propostas nos caminhos autorizados e executar as revisões. A execução termina na revisão humana.',
       'Choose an administrative client that already has access to this project. Factory can approve the plan, apply proposals within authorized paths and run reviews. Execution ends at human review.')),
@@ -1311,12 +1446,23 @@ async function fullAutoForm(projectId,selectedClient=''){
   async function inspect(){
     invalidate()
     statusPanel.replaceChildren()
-    const request=revision,owner=client.value.trim()
-    const state=await api('full-auto.status',{projectId,client:owner})
-    if(request!==revision || !statusPanel.isConnected || client.value.trim()!==owner)return
+    const request=revision,owner=client.value.trim(),page=viewGeneration,generation=modalGeneration
+    const current=()=>request===revision && statusPanel.isConnected && client.value.trim()===owner &&
+      page===viewGeneration && generation===modalGeneration
+    let state
+    try{
+      state=await api('full-auto.status',{projectId,client:owner})
+    }catch(error){
+      if(error instanceof ObsoleteResponse || !current())return
+      statusPanel.append(el('p',copy('Consulta indisponível. Tente consultar a política novamente.',
+        'Read unavailable. Try checking the policy again.'),'error'))
+      return
+    }
+    if(!current())return
     if(state.policy && (state.policy.client!==owner || state.policy.projectId!==projectId))return
     statusPanel.append(el('p',labels[state.status]))
     if(!state.policy)return
+    if(state.status==='stale')statusPanel.append(el('p',stalePolicyHelp(state.recovery,state.policy)))
     statusPanel.append(literal('pre',JSON.stringify(state.policy,null,2),'path'))
     if(!state.policy.revokedAt)statusPanel.append(button(copy('Revogar Full Auto','Revoke Full Auto'),async()=>{
       if(!statusPanel.isConnected || client.value.trim()!==owner)return
@@ -1352,7 +1498,78 @@ async function fullAutoForm(projectId,selectedClient=''){
       append(previewPanel,literal('pre',JSON.stringify(policy,null,2),'path'),
         append(el('label'),confirm,el('span',copy('Confirmo esta política e o digest exibido.','I confirm this policy and the displayed digest.'))),authorize)
     },'quiet'),previewPanel)
+  body.append(button(copy('Ativar em vários projetos','Enable for multiple projects'),async()=>{
+    invalidate()
+    const request=revision,owner=client.value.trim()
+    const result=await api('full-auto.batch-projects',{client:owner})
+    if(request!==revision || !client.isConnected || client.value.trim()!==owner || result.client!==owner)return
+    fullAutoBatchForm(projectId,owner,result.projects)
+  },'quiet'))
   if(selectedClient)await inspect()
+}
+function fullAutoBatchForm(projectId,client,projects){
+  const copy=validationCopy
+  const body=modal(copy('Full Auto persistente em lote','Persistent Full Auto batch'))
+  const selection=el('fieldset'),panel=el('section')
+  let revision=0,busy=false
+  const invalidate=()=>{revision++;panel.replaceChildren()}
+  append(body,literal('p',client),el('p',copy(
+    'Selecione de 2 a 10 projetos já compartilhados. Informe de 1 a 50 caminhos por projeto, um por linha. Termine diretórios com /.',
+    'Select 2 to 10 already shared projects. Enter 1 to 50 paths per project, one per line. End directories with /.')),
+    el('p',copy('A autorização permanece após reiniciar, até revogação ou mudança nas condições. Projetos futuros ficam de fora. Somente assinaturas, com revisão humana antes da entrega.',
+      'Authorization survives restart until revoked or conditions change. Future projects are excluded. Subscriptions only, with human review before delivery.')),selection)
+  const rows=projects.map(({id,name})=>{
+    const checked=el('input'),paths=el('textarea')
+    checked.type='checkbox';paths.disabled=true;paths.rows=3;paths.placeholder='src/example.mjs\ntests/'
+    checked.onchange=()=>{paths.disabled=!checked.checked;invalidate()}
+    paths.oninput=invalidate
+    append(selection,append(el('label'),checked,literal('span',name+' · '+id)),
+      append(el('label'),literal('span',copy('Caminhos de ','Paths for ')+name),paths))
+    return {id,checked,paths}
+  })
+  const selected=()=>rows.filter(row=>row.checked.checked).map(row=>({projectId:row.id,
+    paths:row.paths.value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean)}))
+  const back=button(copy('Voltar à política individual','Back to individual policy'),()=>fullAutoForm(projectId,client),'quiet')
+  const review=button(copy('Ver lote','Preview batch'),async()=>{
+    if(busy)return
+    invalidate()
+    const request=revision,projects=selected()
+    if(projects.length<2 || projects.length>10 || projects.some(item=>!item.paths.length || item.paths.length>50))
+      invalid(copy('Selecione de 2 a 10 projetos com 1 a 50 caminhos cada.','Select 2 to 10 projects with 1 to 50 paths each.'))
+    const preview=await api('full-auto.batch-preview',{client,projects})
+    if(request!==revision || !panel.isConnected || preview.client!==client || preview.until<=Date.now() ||
+      JSON.stringify(projects)!==JSON.stringify(selected()) || preview.items.length!==projects.length)return
+    const ordered=[...projects].sort((a,b)=>a.projectId<b.projectId?-1:1)
+    if(preview.items.some(({projectId,policy},index)=>projectId!==ordered[index].projectId || policy.projectId!==projectId ||
+      policy.client!==client || policy.mode!=='persistent' || policy.version!==2 || policy.expiresAt!==null ||
+      JSON.stringify(policy.paths)!==JSON.stringify([...ordered[index].paths].sort())))return
+    const items=preview.items.map(({projectId,policy})=>({projectId,digest:policy.digest}))
+    const authorize=button(copy('Confirmar no diálogo do sistema','Confirm in desktop dialog'),async()=>{
+      if(busy || request!==revision || !panel.isConnected || !authorize.isConnected ||
+        JSON.stringify(projects)!==JSON.stringify(selected()))return
+      if(Date.now()>=preview.until){invalidate();invalid(copy('Prévia expirada. Confira o lote novamente.','Preview expired. Review the batch again.'))}
+      busy=true;selection.disabled=true;review.disabled=true;back.disabled=true
+      invalidate()
+      panel.append(el('p',copy('Confira o lote no diálogo do sistema.','Review the batch in the desktop dialog.')))
+      try{
+        const result=await api('full-auto.batch-enable',{client,digest:preview.digest,items})
+        if(!panel.isConnected)return
+        if(result.status!=='enabled' || result.client!==client || result.digest!==preview.digest ||
+          result.items.length!==items.length || result.items.some((item,index)=>item.projectId!==items[index].projectId || item.digest!==items[index].digest))
+          throw new Error('Unexpected Full Auto batch receipt.')
+        panel.replaceChildren(el('p',copy('Políticas persistentes ativadas.','Persistent policies enabled.')),
+          literal('pre',JSON.stringify(result,null,2),'path'))
+      }catch(error){
+        if(panel.isConnected)panel.replaceChildren(el('p',copy(
+          'Ativação não confirmada. Consulte cada política antes de tentar novamente.',
+          'Activation was not confirmed. Check each policy before trying again.')))
+        throw error
+      }finally{busy=false;selection.disabled=false;review.disabled=false;back.disabled=false}
+    })
+    append(panel,literal('p',copy('Confirme até ','Confirm by ')+new Date(preview.until).toISOString()),
+      literal('pre',JSON.stringify(preview,null,2),'path'),authorize)
+  },'quiet')
+  append(body,review,panel,back)
 }
 function cleanupButton(projectId){
   return button(validationCopy('Limpar worktrees','Clean up worktrees'),()=>cleanupForm(projectId),'quiet')

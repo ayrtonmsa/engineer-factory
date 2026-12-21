@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
 import {join} from 'node:path'
-import {chmodSync,statSync,readFileSync,readdirSync,mkdirSync,writeFileSync} from 'node:fs'
+import {chmodSync,statSync,readFileSync,readdirSync,mkdirSync,symlinkSync,writeFileSync} from 'node:fs'
 import {setTimeout as delay} from 'node:timers/promises'
 import {factoryApplication} from '../factory/application.mjs'
 import {operatorActions} from '../factory/operator-actions.mjs'
@@ -33,6 +33,58 @@ function fixture(t,providerReadiness=async()=>({status:'ready'}),results=[]){
   const ctx={command:(...args)=>sut.app.command(...args),scope:()=>projects,grant:id=>projects.push(id),ui}
   return {...sut,ctx,projects,ui,call:(name,args={})=>dispatch(ctx,'factory_'+name,args)}
 }
+
+test('client inventory lists only active identities without changing access or mobile trust',async t=>{
+  const {app,project,calls}=fixture(t)
+  const inventory=()=>app.command('factory.clients',{})
+  assert.deepEqual(await inventory(),{clients:[],incomplete:false})
+  for(const input of [null,[],false,'client',{client:'other'},{mobileDecision:{}}])
+    await assert.rejects(app.command('factory.clients',input),/empty input/)
+  const first=createClient(app.store.root,'manual'),second=createClient(app.store.root,'manual')
+  const file=name=>join(app.store.root,'clients',first,name)
+  writeJson(file('projects.json'),[project.id])
+  const preview=await app.command('factory.mobile-preview',{client:first,selected:[project.id]})
+  await app.command('factory.mobile-apply',{client:first,selected:preview.selected,digest:preview.digest,confirm:true})
+  const records=()=>['grant.json','projects.json','mobile.json'].map(name=>readFileSync(file(name),'utf8'))
+  const before=records()
+  assert.deepEqual(await inventory(),{clients:[first,second].sort(),incomplete:false})
+  assert.deepEqual((await app.command('factory.mobile-preview',{client:first})).trusted,[project.id])
+  assert.deepEqual((await app.command('factory.mobile-preview',{client:second})).trusted,[])
+  revokeClient(app.store.root,second,{})
+  assert.deepEqual(await inventory(),{clients:[first],incomplete:false})
+  assert.deepEqual(records(),before)
+  assert.deepEqual(calls,[])
+})
+
+test('client inventory isolates invalid records and symbolic links without returning private details',async t=>{
+  const {app}=fixture(t)
+  const root=join(app.store.root,'clients')
+  const good=createClient(app.store.root,'manual')
+  const mismatch=createClient(app.store.root,'manual')
+  const broken=createClient(app.store.root,'manual')
+  writeJson(join(root,mismatch,'grant.json'),{name:good,active:true,host:'private-host'})
+  writeFileSync(join(root,broken,'grant.json'),'private-invalid-json')
+  mkdirSync(join(root,'invalid-name'))
+  writeJson(join(root,'invalid-name','grant.json'),{active:true,name:'invalid-name'})
+  const linked='engineer-factory-1111111111111111',record='engineer-factory-2222222222222222'
+  const target=join(app.store.root,'private-target')
+  mkdirSync(target)
+  writeJson(join(target,'grant.json'),{name:linked,active:true})
+  symlinkSync(target,join(root,linked))
+  mkdirSync(join(root,record))
+  writeJson(join(target,'other.json'),{name:record,active:true})
+  symlinkSync(join(target,'other.json'),join(root,record,'grant.json'))
+  assert.deepEqual(await app.command('factory.clients',{}),{clients:[good],incomplete:true})
+})
+
+test('client inventory refuses a linked inventory root',async t=>{
+  const {app,root}=fixture(t)
+  const client=createClient(root,'manual')
+  symlinkSync(join(root,'clients'),join(app.store.root,'clients'))
+  const result=await app.command('factory.clients',{})
+  assert.deepEqual(result,{clients:[],incomplete:true})
+  assert.ok(!JSON.stringify(result).includes(client))
+})
 
 test('persistent mobile trust is explicit, revocable and scoped to a single existing connection',async t=>{
   const {app,project}=fixture(t)
@@ -5849,4 +5901,93 @@ test('activity routing distinguishes older same-version services and skips budge
   const preview=await call('change_model',{...activity,previewOnly:true})
   assert.equal(preview.changes[0].to.provider,'gemini')
   assert.equal(read().project.activityRoutes,undefined)
+})
+
+test('mobile progress and inbox separate execution, evidence, origin and provider blocks without running work',async t=>{
+  const {activity,call,read,save,ctx,calls}=await recoveryFixture(t)
+  const {projectId,id}=activity
+  const {baseline}=read()
+  const grant=digest([ctx.client,projectId])
+  save({status:'failed',stage:'simplify',parentTaskId:'prior',objectiveId:'original',
+    subscriptionGrantDigest:grant,testEvidence:{baseline,status:'passed'},results:[]})
+  for(const [error,reason,next] of [
+    ['Claude subscription usage limit reached. Retry after it resets.','subscription_quota','wait_for_subscription_reset'],
+    ['gemini: login_required','provider_login_required','reauthenticate_provider_locally'],
+    ['codex: personal_login_or_quota_unverified','subscription_unverified','check_subscription_locally']
+  ]){
+    save({error})
+    const before=read()
+    for(const row of [await call('progress',activity),(await call('inbox',{projectId})).activities.find(item=>item.id===id)]){
+      assert.equal(row.id,id)
+      assert.equal(row.stage,'simplify')
+      assert.equal(row.reason,reason)
+      assert.equal(row.next,next)
+      assert.equal(row.execution.originalId,'original')
+      assert.equal(row.execution.parentId,'prior')
+      assert.equal(row.execution.stageResult,'unconfirmed')
+      assert.equal(row.execution.localTests,'passed')
+      assert.equal(row.execution.effectiveModel,null)
+      assert.equal(row.execution.humanDecision,'none')
+      assert.ok(!JSON.stringify(row).includes(grant))
+    }
+    assert.deepEqual(read(),before)
+  }
+  save({status:'awaiting_plan_approval',stage:'plan',error:null,testEvidence:{baseline:'old',status:'passed'},
+    results:[{stage:'plan',baseline,requestedRuntime:{provider:'claude',model:'claude-sonnet-4'},
+      reportedModel:'claude-sonnet-4-5',result:{summary:'private text'}}]})
+  const row=await call('progress',activity)
+  assert.equal(row.reason,'approval_pending')
+  assert.equal(row.execution.localTests,'unverified')
+  assert.equal(row.execution.stageResult,'recorded')
+  assert.equal(row.execution.humanDecision,'pending')
+  assert.equal(row.execution.provider,'claude')
+  assert.equal(row.execution.effectiveModel,'claude-sonnet-4-5')
+  assert.equal(row.execution.requestedModel,'claude-sonnet-4')
+  assert.ok(!JSON.stringify(row).includes('private text'))
+  save({subscriptionGrantDigest:digest(['other',projectId]),status:'failed',error:'sensitive failure text',results:[]})
+  const other=await call('progress',activity)
+  assert.equal(other.reason,'originating_connection_required')
+  assert.equal(other.next,'use_originating_connection_or_review_locally')
+  assert.ok(!JSON.stringify(other).includes('sensitive failure text'))
+  const diagnosis=await call('diagnose',activity)
+  assert.deepEqual(diagnosis.eligible,[])
+  assert.ok(diagnosis.blockers.includes('originating_connection_required'))
+  assert.equal(diagnosis.next,other.next)
+  assert.equal(calls.length,0)
+})
+
+test('mobile inbox binds expiry to the displayed activity revision and never accepts an expired answer',async t=>{
+  const {activity,read,save,ui,call,calls}=await recoveryFixture(t)
+  const {projectId,id}=activity
+  const {mobileDecisions}=await import('../factory/mobile-decisions.mjs')
+  let clock=100
+  const plan={digest:digest('plan'),summary:'Review fixture',paths:['file.txt']}
+  save({status:'awaiting_plan_approval',stage:'plan',plan})
+  const row=await call('progress',activity)
+  const mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),
+    elicitInput:async()=>{clock+=15*60*1000;return {action:'accept',content:{authorize:true}}}},()=>clock)
+  ui.mobile=mobile
+  mobile.set(projectId,true)
+  const expire=async(name,args)=>{
+    ui.confirm=(label,packet,context)=>mobile.confirm(label,packet,new AbortController().signal,
+      ui.tr,'factory_'+name,undefined,context)
+    await assert.rejects(call(name,args),error=>error.name==='TimeoutError' || error.code==='uncertain')
+    assert.equal(mobile.status(projectId).reopen.tool,'factory_'+name)
+  }
+  const inbox=async()=>(await call('inbox',{projectId})).activities.find(item=>item.id===id)
+  await expire('acknowledge',{...activity,revision:row.revision})
+  assert.equal((await inbox()).execution.humanDecision,'pending','read receipt must not expire the plan')
+  assert.equal((await call('progress',activity)).reason,'approval_pending')
+  await expire('decision',activity)
+  assert.equal((await inbox()).revision,row.revision)
+  assert.equal((await inbox()).execution.humanDecision,'expired')
+  assert.equal((await call('progress',activity)).next,'request_fresh_form')
+  assert.equal(read().status,'awaiting_plan_approval')
+  assert.equal(read().plan.approval,undefined)
+  save({plan:{...plan,digest:digest('replacement')}})
+  assert.equal((await inbox()).revision,row.revision)
+  assert.equal((await inbox()).execution.humanDecision,'pending','a different plan at the same revision is independent')
+  save({plan,attempts:read().attempts+1})
+  assert.equal((await inbox()).execution.humanDecision,'pending')
+  assert.equal(calls.length,0)
 })

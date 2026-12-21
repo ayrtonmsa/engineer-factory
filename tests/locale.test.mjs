@@ -81,7 +81,8 @@ test('factory.locale and settings.save persist PT-BR/EN and drive model prompts,
 
   // Desktop notifications respect locale
   const alertEn = activityAlert({ status: 'running', stage: 'plan', attempts: 1 }, { id: 't1', status: 'awaiting_plan_approval', stage: 'plan', attempts: 1, title: 'Feature A', project: { name: 'Demo' } }, 'http://127.0.0.1:4328', 'en')
-  assert.equal(alertEn.title, 'Approve the plan')
+  assert.equal(alertEn.title, 'Engineer Factory')
+  assert.equal(alertEn.body,'Open the app to check updates.')
   const captured = []
   await sendDesktopAlert(alertEn, async (cmd, args) => { captured.push({ cmd, args }) })
   assert.match(captured[0].args.at(-1), /Open activity/)

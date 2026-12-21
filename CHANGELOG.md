@@ -1,5 +1,16 @@
 # Engineer Factory changelog
 
+## 0.4.2 · Local candidate
+
+- Separate project access from optional enrollment and clarify recoverable and invalidated policies.
+- Resolve tracking-only activity bases locally and report execution, decisions and subscription blocks separately.
+- Keep desktop notification text generic.
+
+- Detect local base branches during setup and require a choice when the result is ambiguous.
+- Inspect client permissions and mobile readiness from the project dashboard.
+- Preview and authorize persistent Full Auto policies for selected projects in one local decision.
+- Enroll eligible future projects under a revocable policy after explicit sharing.
+
 ## 0.4.1 · Local candidate
 
 - Allow independent temporary or persistent Full Auto policies per client and project.

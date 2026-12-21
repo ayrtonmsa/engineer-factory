@@ -49,7 +49,8 @@ const errors={
   unavailable:'Action unavailable. Check factory_diagnose and use the indicated local decision.',
   budget:'Review the activity budget with factory_budget before requesting another stage.',
   daily:'Daily stage limit reached. Wait for the UTC reset or review the service limit locally.',
-  quota:'Included quota exhausted. Use factory_change_model to preview a fallback, then diagnose before resuming.',
+  quota:'Included quota exhausted. Wait for the subscription reset and diagnose before requesting a fresh preview.',
+  login_required:'Sign in to the provider locally. Check factory_subscription and request a fresh preview.',
   subscription:'Subscription unavailable or paid usage cannot be excluded. Check factory_subscription. Do not switch providers or use credits.',
   defaults_changed:'Project defaults changed or could not be verified. Inspect the same project and scope before requesting a fresh decision.',
   defaults_uncertain:'Project defaults outcome unknown. Inspect the same project and scope. Never retry automatically.',
@@ -220,6 +221,16 @@ function recoveryTool(name,description,required,optional,run,readOnly=false){
     if(readOnly){
       state.eligible=state.eligible.filter(item=>support.includes(item))
       if(!support.includes(state.suggestion))delete state.suggestion
+      const {row}=context
+      if(row?.execution){
+        state.execution=row.execution
+        const {connectionBlock,providerBlock,humanDecision}=row.execution
+        if(connectionBlock || providerBlock || humanDecision==='expired'){
+          if(!state.blockers.includes(row.reason))state.blockers.push(row.reason)
+          state.next=row.next
+          if(connectionBlock){state.eligible=[];delete state.suggestion}
+        }
+      }
       return state
     }
     if(name==='resume' && running(state.status))return {id:args.id,started:false,status:state.status,next:'factory_progress'}
@@ -257,6 +268,7 @@ async function executionPreview(command,task,guard,action){
     preview.selection.baseline===task.baseline && preview.selection.status===task.status && Array.isArray(preview.blocked),'changed')
   if(preview.blocked.length){
     const reasons=preview.blocked.map(item=>item.reason)
+    if(reasons.every(reason=>reason==='login_required'))throw new AssistantError('login_required')
     if(reasons.every(reason=>reason==='included_usage_exhausted'))throw new AssistantError('quota')
     throw new AssistantError(reasons.includes('daily_stage_calls')?'daily':reasons.some(reason=>['attempts','tokens','provider_calls'].includes(reason))?'budget':'subscription')
   }
@@ -414,15 +426,39 @@ tool('acknowledge','Mark one displayed inbox revision as read.',{...activity,rev
     await approve('Marcar como lida','Mark as read',row)
     return command('factory.acknowledge',args)
   })
-tool('select','Ask the operator to share an existing project from the local picker. No path required.',{},{},async({command,approve,grant,ui})=>{
+async function shareIndividual({command,grant,scope,client},project){
+  const {id:projectId,repository}=project
+  let pending
+  if(client && repository && !scope().includes(projectId)){
+    try {
+      pending=await command('full-auto.enrollment-prepare',{client,projectId,repository})
+    } catch { /* Enrollment cannot authorize or prevent the operator's independent share. */ }
+  }
+  const before=scope()
+  const individual=pending && !before.includes(projectId) && digest(before)===pending.scopeDigest
+  const proved=grant(projectId,individual ? pending : undefined)
+  if(!pending)return
+  const incomplete={access:'granted',fullAutoEnrollment:'not_confirmed',
+    next:'Access granted. Do not share again. Inspect the individual Full Auto policy locally.'}
+  if(!individual || proved!==true)return incomplete
+  try {
+    if(digest(scope())!==digest([...before,projectId]))return incomplete
+    const result=await command('full-auto.enrollment-complete',{client,projectId,digest:pending.digest})
+    if(result?.status==='derived')return {access:'granted',fullAutoEnrollment:'derived'}
+  } catch { /* A lost acknowledgement cannot justify replaying the share. */ }
+  return incomplete
+}
+
+tool('select','Ask the operator to share an existing project from the local picker. No path required.',{},{},async context=>{
+  const {command,approve,ui}=context
   const projects=await command('factory.projects')
   if(!projects.length)return {next:'factory_register'}
   const selected=ui.choose(ui.tr('Qual projeto compartilhar?','Which project should be shared?'),projects.map(p=>[p.id,p.name+' · '+p.repository]))
   const project=projects.find(p=>p.id===selected)
   assert(project,'Select a project.')
   await approve('Compartilhar atividades e relatórios deste projeto','Share activities and reports for this project',project)
-  grant(project.id)
-  return {projectId:project.id,name:project.name}
+  const outcome=await shareIndividual(context,project)
+  return {projectId:project.id,name:project.name,...outcome}
 })
 const receipt={...string(64),pattern:'^[a-f0-9]{64}$'}
 async function reviewedActivity(command,{projectId,id}) {
@@ -515,7 +551,8 @@ tool('policies','Inspect unattended Jira policy status without changing the queu
 },true)
 
 tool('register','Authorize an existing or new Git repository by absolute path. Omit both paths for a private example.',{},
-  {repository:string(4096),instructionsRoot:string(4096)},async({command,approve,grant,ui},a)=>{
+  {repository:string(4096),instructionsRoot:string(4096)},async(context,a)=>{
+    const {command,approve,ui}=context
     let project
     if(a.repository){
       assert(isAbsolute(a.repository) && (!a.instructionsRoot || isAbsolute(a.instructionsRoot)),'Absolute paths required.')
@@ -543,8 +580,8 @@ tool('register','Authorize an existing or new Git repository by absolute path. O
       await approve('Criar e compartilhar exemplo Git privado','Create and share private Git example',packet)
       project=await command('project.example-create',{digest:packet.digest,confirm:true})
     }
-    grant(project.id)
-    return {projectId:project.id,name:project.name}
+    const outcome=await shareIndividual(context,project)
+    return {projectId:project.id,name:project.name,...outcome}
   })
 
 tool('catalog','List project skills, missing bindings and global workflow revisions.',project,{},async({command},{projectId})=>{
@@ -847,6 +884,7 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
       // The transport supplies the connection identity. Tool arguments cannot select another client.
       params[1]={...params[1],assistantClient:client}
     }
+    if(client && ['factory.activities','factory.inbox'].includes(operation))params[1]={...params[1],statusClient:client}
     let value
     if(defaultsTools.includes(name) && ['settings.activity-apply','full-auto.enable','full-auto.disable'].includes(operation)){
       const beforeSend=params.pop()
@@ -898,7 +936,21 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
         value.startDigest===digest(value.selection),'incompatible')
     }
     if(['factory.activities','factory.inbox'].includes(operation) && Array.isArray(value)){
-      return value.map(({policyDigest,authorizationExpiresAt,...summary})=>summary)
+      return Promise.all(value.map(async({policyDigest,authorizationExpiresAt,...summary})=>{
+        if(!summary.execution)return summary
+        const execution={...summary.execution}
+        if(await ui.mobile?.expiredFor?.(projectId,summary,()=>command('task.inspect',{id:summary.id})))
+          execution.humanDecision='expired'
+        const {connectionBlock,providerBlock,humanDecision,resumeBlock}=execution
+        const blocked=connectionBlock || providerBlock || (humanDecision==='expired'?'approval_expired':resumeBlock)
+        const next=connectionBlock?'use_originating_connection_or_review_locally':
+          providerBlock==='subscription_quota'?'wait_for_subscription_reset':
+          providerBlock==='provider_login_required'?'reauthenticate_provider_locally':
+          providerBlock?'check_subscription_locally':humanDecision==='expired'?'request_fresh_form':
+          resumeBlock?'review_locally':summary.next
+        const reason=blocked || summary.reason || (humanDecision==='pending'?'approval_pending':null)
+        return {...summary,execution,reason,next}
+      }))
     }
     return value
   }
@@ -907,7 +959,7 @@ export async function dispatch({command:send,ui,scope,grant,client,sessionVersio
     check()
     const envelope={client,projectId,details:packet}
     const binding=defaultsTools.includes(name)?digest(envelope):null
-    const choice=await ui.confirm(label,envelope)
+    const choice=await ui.confirm(label,envelope,row && {id:row.id,revision:row.revision})
     if(!choice)throw new Closed()
     if(binding)requireAction(choice===true && digest(envelope)===binding,'defaults_changed')
     check()
