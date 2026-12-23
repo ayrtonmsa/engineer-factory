@@ -628,7 +628,7 @@ New activities freeze the optional project-owned `.codex/review-policy.json` fro
 
 Both capabilities are optional. An absent policy enables neither. A verifier reads `/review/input.json` with `version`, `base`, `baselinePaths` and matching `changes` (path and current content, null for deletion). It prints JSON with a `findings` array of `{path,rule}` pairs referring to supplied changes and declared messages. The sandbox exposes only the runtime and frozen inputs. A script digest mismatch produces `unverified_script`; an execution or result error produces `tool_failed`. ESLint assessment still runs when enabled independently of repair policy.
 
-`task.report` and `task.inspect` expose `flowMetrics.firstPassHandoff` (null until human review), observed rework event counts and individual timed check operations. Timings are milliseconds for ESLint assessment including preview verification, batch pre-commit, and each complete Git commit including its hooks. Older journals have no operation timings. First-pass status concerns observed rework in this activity before its first human handoff. Post-handoff delivery failures still appear in the cause counts.
+`task.report` and `task.inspect` expose `flowMetrics.firstPassHandoff` (null until human review), rework event counts and check timings in milliseconds for ESLint with preview verification, batch pre-commit and each Git commit with hooks. Older journals lack timings. First-pass status covers observed rework before the first human handoff. Cause counts include later delivery failures. `flowMetrics.readActivity` counts `attempts`, `calls`, `batchCalls`, `batchItems` and `rejectedItems` per recorded stage.
 
 ### Project agent hooks
 

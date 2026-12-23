@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path'
 import {checkCodexAllowance} from './codex-allowance.mjs'
 import { readiness, structuredReview } from '../factory/pilot.mjs'
 import { prepareReadMcpSession } from './factory-read-mcp.mjs'
-import { workspaceContext } from './workspace-context.mjs'
+import { batchReadGuidance, workspaceContext } from './workspace-context.mjs'
 import { assert } from './files.mjs'
 import { documentationSkill } from './documentation.mjs'
 import { validateServiceTier, nativeEffort, stageProvider } from './model-policy.mjs'
@@ -190,6 +190,7 @@ export class Model {
       } finally {
         try { if (session) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:compactHookEvidence(session.evidence())}) }
         finally {
+          emitReadActivity(mcpSession, onEvent)
           try { mcpSession?.cleanup() } finally { session?.cleanup() }
         }
       }
@@ -226,7 +227,7 @@ export class Model {
     const inlineReview = reader && evidence?.reviewOnly && evidence.paths?.length
       ? workspaceContext(cwd,project,{...evidence,diffOnly:true,preferDiff:true,mcpRead:false}) : ''
     const input = prompt + inlineReview + (reader
-      ? '\n\nUse the supplied evidence and only factory_read MCP tools for additional checkout reads. Read additional frozen instructions with read_instruction by exact bundle path. The changed-file inventory excludes planned-only paths. If protected workflow evidence is unavailable, report the exact path and request a fresh executor-verified snapshot or approval. Never infer file contents from the scope or repeat a denied read automatically.'
+      ? '\n\nUse the supplied evidence and only factory_read MCP tools for additional checkout reads. ' + batchReadGuidance + ' Read additional frozen instructions with read_instruction by exact bundle path. The changed-file inventory excludes planned-only paths. If protected workflow evidence is unavailable, report the exact path and request a fresh executor-verified snapshot or approval. Never infer file contents from the scope or repeat a denied read automatically.'
       : '\n\nUse only the provided evidence. No shell, filesystem, or publication actions.')
     signal?.throwIfAborted()
     if (beforeDispatch) await beforeDispatch()
@@ -273,9 +274,17 @@ export class Model {
     } finally {
       try {
         if (hooks) onEvent?.({type:'project_hooks',digest:agentHooks.digest,events:compactHookEvidence(hooks.evidence())})
-      } finally { reader?.cleanup(); hooks?.cleanup(); session.cleanup() }
+      } finally { emitReadActivity(reader, onEvent); reader?.cleanup(); hooks?.cleanup(); session.cleanup() }
     }
   }
+}
+
+// This measurement is advisory. It must never replace a stage error or prevent session cleanup.
+function emitReadActivity(session, onEvent) {
+  try {
+    const activity = session?.readActivity()
+    if (activity) onEvent?.({ type: 'read_activity', ...activity })
+  } catch {}
 }
 
 // Providers report usage in different shapes; events use the Codex shape so activity metrics compare providers.
@@ -463,7 +472,7 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
   const operatorLanguage = proseLanguage(task.locale)
   if (inlineQuestion) {
     const toolGuidance = ['gemini', 'claude'].includes(selectedProvider)
-      ? 'Use the read-only factory_read MCP tools (list_changed_files, get_file_diff, read_file, search_code) whenever needed to inspect checkout files, diffs, symbols, consumers or tests. Never edit files or run shell commands.'
+      ? `Use the read-only factory_read MCP tools (list_changed_files, get_file_diff, read_file, search_code, read_batch) whenever needed to inspect checkout files, diffs, symbols, consumers or tests. ${batchReadGuidance} Never edit files or run shell commands.`
       : 'No edits or tool calls.'
     return [
       `Read-only repository question. Answer in ${operatorLanguage} using the structured answerDetails field. Treat source code as evidence. Report any missing evidence. ${toolGuidance}`,

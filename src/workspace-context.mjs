@@ -5,6 +5,7 @@ import { instructionPathKey } from './projects.mjs'
 
 export const protectedPath = /(^|\/)(\.|node_modules\/|credentials|secrets)|\.(pem|key|p12|lock)$/i
 export const secret = /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|(?:ghp_|github_pat_|sk-proj-)[a-zA-Z0-9_-]{16,}/
+export const batchReadGuidance = 'Prefer one read_batch call when several needed file ranges or searches are already known. Use a single-item tool for one item. Never add reads just to fill a batch.'
 const stopWords = new Set(['this','that','with','from','into','when','where','what','which','about','should','would','could','there','their','these','those','para','como','pelo','pela','isso','esse','essa','mais','pode','fazer','faca','criar','alterar','atualizar','revisar','verificar','projeto','branch','feature','issue','card','task'])
 
 // Checkout evidence uses Git paths regardless of where the instructions were captured.
@@ -146,13 +147,13 @@ export function workspaceContext(directory, project, {paths = [], baseSha, revie
   const omittedList = [...omitted]
   const inventory = largeUnscoped ? compactInventory(listed, ranked) : undefined
   const mcpNotice = mcpRead
-    ? { server: 'factory_read', tools: ['list_changed_files', 'get_file_diff', 'read_file', 'search_code'] }
+    ? { server: 'factory_read', tools: ['list_changed_files', 'get_file_diff', 'read_file', 'search_code', 'read_batch'] }
     : undefined
   const payload = diffOnly || preferDiff
     ? { diff, files, omitted: omittedList, ...(mcpNotice ? { mcpRead: mcpNotice } : {}) }
     : { files, diff, omitted: omittedList, ...(inventory ? { inventory } : {}), ...(mcpNotice ? { mcpRead: mcpNotice } : {}) }
   const heading = mcpRead
-    ? '\n\nCHECKOUT EVIDENCE (use read-only MCP server "factory_read" with tools list_changed_files, get_file_diff, read_file, search_code to inspect any omitted file, full file content, base commit ref:"base", consumers, or tests on demand; do not report a file as truncated when it can be read via factory_read)\n'
+    ? '\n\nCHECKOUT EVIDENCE (use read-only MCP server "factory_read" with tools list_changed_files, get_file_diff, read_file, search_code, read_batch to inspect any omitted file, full file content, base commit ref:"base", consumers, or tests on demand; do not report a file as truncated when it can be read via factory_read. ' + batchReadGuidance + ')\n'
     : '\n\nCHECKOUT EVIDENCE (report gaps for omitted files)\n'
   return heading + JSON.stringify(payload)
 }

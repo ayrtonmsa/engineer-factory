@@ -638,6 +638,42 @@ for (const provider of ['gemini','claude']) test(provider+' wires ephemeral fact
   }
 })
 
+for (const provider of ['gemini','claude']) for (const outcome of ['success','failure']) test(provider+' records batch read activity before cleanup on '+outcome,async t=>{
+  const {root,model}=makeSut(t,provider)
+  t.mock.method(globalThis,'fetch',async()=>Response.json({extra_usage:{is_enabled:false}}))
+  const cwd=join(root,'repo')
+  mkdirSync(cwd)
+  git(cwd,['init','-b','develop'])
+  git(cwd,['config','user.name','Fixture'])
+  git(cwd,['config','user.email','fixture@example.invalid'])
+  writeFileSync(join(cwd,'app.ts'),'export const a = 1\n')
+  git(cwd,['add','.'])
+  git(cwd,['commit','-m','base'])
+  const baseSha=git(cwd,['rev-parse','HEAD'])
+  writeFileSync(join(root,'reply.json'),JSON.stringify({summary:'Inspected via MCP',paths:['app.ts'],questions:[],proposals:[],findings:[],validationGaps:[]}))
+  writeFileSync(join(root,'mcp-calls.json'),JSON.stringify([
+    {name:'read_file',arguments:{path:'app.ts'}},
+    {name:'read_batch',arguments:{files:[{path:'app.ts'},{path:'.env'}],searches:[{query:'export'}]}},
+  ]))
+  if(outcome==='failure') {
+    if(provider==='gemini')writeFileSync(join(root,'gemini-stream.json'),JSON.stringify({events:[],code:1}))
+    else writeFileSync(join(root,'claude-envelope.json'),JSON.stringify({code:1}))
+  }
+  const events=[]
+  const run=()=>model.run({project:{provider,instructionPaths:['AGENTS.md']},
+    evidence:{snapshotValidation:true,reviewOnly:true,preferDiff:true,paths:['app.ts'],baseSha},
+    cwd,prompt:'Review app.ts',onEvent:event=>events.push(event)})
+  if(outcome==='failure')await assert.rejects(run())
+  else assert.equal((await run()).result.summary,'Inspected via MCP')
+
+  const replies=readFileSync(join(root,'mcp-replies.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  const batch=JSON.parse(replies.find(reply=>reply.id===2).result.content[0].text)
+  assert.deepEqual(batch.results.map(item=>item.status),['ok','error','ok'])
+  assert.deepEqual(events.filter(event=>event.type==='read_activity'),
+    [{type:'read_activity',calls:2,batchCalls:1,batchItems:3,rejectedItems:1}])
+  assert.equal(existsSync(readFileSync(join(root,'fixture-workspace'),'utf8')),false)
+})
+
 test('inline question prompts allow factory_read MCP for Gemini and Claude and forbid tools for openai-compatible',async()=>{
   const {stagePrompt}=await import('../src/model.mjs')
   const frozen={digest:'fixture',files:[
@@ -649,6 +685,8 @@ test('inline question prompts allow factory_read MCP for Gemini and Claude and f
     const direct=stagePrompt(task,{skills:{answer:'repo-qna'},providerPolicy:{provider}},frozen,'answer',{},[])
     assert.match(direct,/factory_read/)
     assert.match(direct,/search_code/)
+    assert.match(direct,/Prefer one read_batch call/)
+    assert.match(direct,/Never add reads just to fill a batch/)
     assert.doesNotMatch(direct,/No edits or tool calls\./)
 
     const viaStageDefaults=stagePrompt(task,{skills:{answer:'repo-qna'},providerPolicy:{stageDefaults:{answer:{provider}}}},frozen,'answer',{},[])
@@ -657,7 +695,7 @@ test('inline question prompts allow factory_read MCP for Gemini and Claude and f
   }
   const openaiCompatible=stagePrompt(task,{skills:{answer:'repo-qna'},providerPolicy:{provider:'openai-compatible'}},frozen,'answer',{},[])
   assert.match(openaiCompatible,/No edits or tool calls\./)
-  assert.doesNotMatch(openaiCompatible,/factory_read/)
+  assert.doesNotMatch(openaiCompatible,/factory_read|read_batch/)
 })
 
 test('propose stagePrompt embeds frozen target skill files referenced by goal for inline providers without unrelated skills',async()=>{

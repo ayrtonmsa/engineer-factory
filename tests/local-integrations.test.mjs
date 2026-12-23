@@ -321,7 +321,7 @@ test('Codex receives a filtered inline review diff even if the MCP client denies
   assert.doesNotMatch(JSON.stringify(events),/private-value/)
 })
 
-test('Codex forwards the trusted review grant to a functional read-only MCP session',async t=>{
+for(const outcome of ['completes','fails'])test('Codex forwards the trusted review grant to a functional read-only MCP session when the turn '+outcome,async t=>{
   const {makeSut:makeCheckout}=await import('./parity-fixture.mjs')
   const {repository}=makeCheckout(t)
   const {digest,git,workspaceDigest}=await import('../src/files.mjs')
@@ -333,7 +333,8 @@ test('Codex forwards the trusted review grant to a functional read-only MCP sess
   const sut=makeSut(t)
   const preview=await sut.local.inspect()
   await sut.local.select({service:'codex',mode:'local',digest:preview.digest})
-  let received=false
+  let received=false,auditPath
+  const events=[]
   const model=new Model(sut.store.root,sut.local,options=>{
     const entry=options.config.mcp_servers.factory_read
     const session=JSON.parse(readFileSync(entry.args.at(-1),'utf8'))
@@ -341,14 +342,23 @@ test('Codex forwards the trusted review grant to a functional read-only MCP sess
     const reader=createReadOnlyTools(session)
     assert.match(reader.call('read_file',{path}).content,/Applied fixture/)
     assert.throws(()=>reader.call('read_file',{path,ref:'base'}))
+    const batch=reader.call('read_batch',{files:[{path},{path,ref:'base'}]})
+    assert.deepEqual(batch.results.map(item=>item.status),['ok','error'])
+    auditPath=session.auditPath
     received=true
-    return {startThread(){return {id:'fixture',async runStreamed(){return {events:(async function*(){
+    return {startThread(){return {id:'fixture',async runStreamed(input){assert.match(input,/Prefer one read_batch call/);return {events:(async function*(){
+      if(outcome==='fails')yield {type:'turn.failed',error:{message:'Fixture failure'}}
       yield {type:'item.completed',item:{type:'agent_message',text:'{"summary":"Fixture"}'}}
     })()}}}}}
   })
-  await model.run({project:{instructionPaths:['AGENTS.md']},cwd:repository,prompt:'Review',workflowRead,
+  const run=()=>model.run({project:{instructionPaths:['AGENTS.md']},cwd:repository,prompt:'Review',workflowRead,onEvent:event=>events.push(event),
     evidence:{baseSha:git(repository,['rev-parse','HEAD']),paths:[path],workflowRead:{...workflowRead,sha256:digest('untrusted')}}})
+  if(outcome==='fails')await assert.rejects(run(),/Fixture failure/)
+  else await run()
   assert.equal(received,true)
+  assert.deepEqual(events.filter(event=>event.type==='read_activity'),
+    [{type:'read_activity',calls:3,batchCalls:1,batchItems:2,rejectedItems:1}])
+  assert.equal(lstatSync(auditPath,{throwIfNoEntry:false}),undefined)
 })
 
 test('native model subprocesses cannot use Git transport or inherited publication settings',async t=>{

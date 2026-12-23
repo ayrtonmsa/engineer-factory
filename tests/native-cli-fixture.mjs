@@ -41,6 +41,18 @@ export function installFixtureCli(t,provider,root) {
         return
       }
       fs.writeFileSync(${JSON.stringify(join(root,'fixture-workspace'))},process.cwd())
+      const mcpCallsPath=${JSON.stringify(join(root,'mcp-calls.json'))}
+      if(fs.existsSync(mcpCallsPath)) {
+        const configPath=gemini?'.agents/plugins/factory/mcp_config.json':args[args.indexOf('--mcp-config')+1]
+        const server=Object.values(JSON.parse(fs.readFileSync(configPath,'utf8')).mcpServers)[0]
+        const requests=[
+          {jsonrpc:'2.0',id:0,method:'initialize',params:{protocolVersion:'2025-06-18',capabilities:{},clientInfo:{name:'fixture',version:'1'}}},
+          {jsonrpc:'2.0',method:'notifications/initialized'},
+          ...JSON.parse(fs.readFileSync(mcpCallsPath,'utf8')).map((params,index)=>({jsonrpc:'2.0',id:index+1,method:'tools/call',params}))
+        ]
+        const replies=require('node:child_process').execFileSync(server.command,server.args,{input:requests.map(request=>JSON.stringify(request)+'\\n').join(''),encoding:'utf8'})
+        fs.writeFileSync(${JSON.stringify(join(root,'mcp-replies.jsonl'))},replies)
+      }
       const hooks=gemini && fs.existsSync('.agents/hooks.json')?JSON.parse(fs.readFileSync('.agents/hooks.json'))['factory-project']:settings.hooks
       if(hooks && !fs.existsSync(${JSON.stringify(join(root,'omit-callbacks'))})) {
         const run=require('node:child_process').execSync

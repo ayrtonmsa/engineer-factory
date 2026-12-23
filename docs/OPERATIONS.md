@@ -504,6 +504,37 @@ Review context follows the configured quality/review bindings and follows local 
 
 In eligible Gemini and Claude sessions, the `factory_read` MCP tool `read_file` can read the current worktree copy of an instruction file, including uncommitted edits, when its exact relative file path is declared in the session's review paths. Use `ref: "head"` or omit `ref`. A directory declaration grants no access to its children, and appearing in a diff grants no access. Other instruction paths remain blocked, and protected paths and secret checks still apply. The exception applies only to this worktree read. The activity's frozen instruction bundle remains authoritative, and the worktree copy serves as review evidence.
 
+### Batch reads and read activity
+
+Use the `factory_read` tool `read_batch` when several needed file ranges or literal searches are already known. Use `read_file` or `search_code` for a single item, and avoid adding reads just to fill a batch. Diffs, the changed-file list and frozen instructions keep their own tools.
+
+```json
+{"files":[{"path":"src/example.mjs","startLine":1,"endLine":80}],"searches":[{"query":"exampleSymbol","pathPrefix":"src"}]}
+```
+
+- A batch accepts 1 to 8 items in total across `files` and `searches`. Items take the same arguments as `read_file` and `search_code`. An empty batch, too many items or an invalid top-level structure rejects the whole call.
+- Every item passes the same path, link, protected-path, workflow authorization, instruction and secret checks as the corresponding single read. A batch grants no additional access.
+- Each entry in `results` has a `type` (`file` or `search`), its zero-based `index` in that input array and a `status`. A rejected or malformed item has `status: "error"` and its own `error`. The other items are still returned. `rejected` counts the failed items.
+- All items share one serialized result of at most 48,000 bytes. `batchTruncated` marks an item cut by this shared limit. The separate `truncated` field can also mean that a file continues past the requested range or that a search reached its match limit.
+- For a cut file, continue from `batchTruncated.nextStartLine`. If `partialLine` is true, that line was itself cut. Read it with `read_file` from the same line to obtain it whole. For a cut search, narrow the query or `pathPrefix`, or run it separately.
+- Git reads in a batch share a 40-second limit. Items that cannot finish in time return an error asking for a separate retry. This limit does not guarantee compatibility with the tool timeout of every MCP client.
+
+To compare calls per stage, read `flowMetrics.readActivity` in `task.inspect {id}` or `task.report {id}`. Each recorded stage has these totals.
+
+| Field | Meaning |
+| --- | --- |
+| `attempts` | Provider runs with recorded `factory_read` calls, including failed runs. |
+| `calls` | All `factory_read` calls, including rejected calls. A batch counts once. |
+| `batchCalls` | Calls to `read_batch`, already included in `calls`. |
+| `batchItems` | Items requested in accepted batches. |
+| `rejectedItems` | Batch items that returned an error. Rejected single calls are not included. |
+
+1. Choose runs with the same stage, provider, model, effort and a comparable goal and change size.
+2. Compare `calls` divided by `attempts`. Within one run, `calls - batchCalls + batchItems` estimates the calls needed if every batch item had been read separately.
+3. Compare the token usage of the same attempts in `usage.stages`. Fewer calls alone do not establish lower token usage, because a batch can return more content per call.
+
+A missing stage means that no read activity was recorded. Do not treat it as a measured zero. Activities that ran before this measurement was added have no values to compare. Question research and delivery preparation are not included.
+
 ### Protected workflow evidence
 
 `factory_read` treats `.github/workflows/validate.yml` as a separate, narrowly authorized worktree read. The executor must verify a workspace plan approved by the local operator with a note, the plan digest, frozen instruction digest, current workspace baseline, exact planned and requested path and an eligible stage. Eligible stages are `execute`, `remediate`, `simplify`, `quality`, `review`, `understanding` and `documentation-check`.
