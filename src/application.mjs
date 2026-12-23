@@ -5,6 +5,7 @@ import { changeRequest, proposeRoutes, changePreview } from './activity-routing.
 import { currentPreventionSummary, preventionCommands } from './review-prevention.mjs'
 import { fullAutoService } from './full-auto.mjs'
 import {storageSummary} from '../factory/state-backup.mjs'
+import {remoteCommand,remoteRequest} from '../factory/assistant-remote.mjs'
 import manifest from '../package.json' with {type:'json'}
 import {configureDaily,dailyBudget,exhausted} from './daily-stage-budget.mjs'
 import {activityReplay,restoreActivity} from './activity-replay.mjs'
@@ -97,6 +98,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
   }
   const activityRoutePreviews = new Map()
   const opinionPreviews=new Map()
+  const remoteReceipts=new Map()
   function opinionCurrent(task,handoff){
     if(!currentOpinion(task,handoff))return false
     try{return !workflows.instructionStatus(task).changed && workspaceDigest(task.cwd)===task.baseline}
@@ -412,9 +414,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
   }
   const modelPreviewsByRisk = (project, decisionStatus, explicitPolicy) => Object.fromEntries(['green','yellow','red'].map(risk =>
     [risk, modelPreview(project, risk, decisionStatus, undefined, explicitPolicy)]))
-  function hasActiveRecoveryOperation(task) {
+  function hasActiveRecoveryOperation(task,ownReservation=false) {
     return [workflows.active,checkpoints.active,workspaceDependencies.approvals,workspaceDependencies.checks,mergeValidation.active]
-      .some(map=>map.has(task.id)) || workflows.reserved.has(task.cwd)
+      .some(map=>map.has(task.id)) || (!ownReservation && workflows.reserved.has(task.cwd))
   }
   function dependenciesReady(task) {
     if (!task.dependencies?.length) return true
@@ -1365,6 +1367,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       (!name.startsWith('full-auto.') || (name === 'full-auto.start' ? input.assistantClient : input.client) === client),
       'Mobile connection or project changed.')
     const taskId = name === 'proposal.decide' ? store.get('proposals',input.id).taskId :
+      name === 'git.commit' ? store.get('deliveries',input.id).taskId :
       name === 'task.create' || name === 'source.import' || name === 'git.prepare-imported-pr' ? null :
       input.operatorTaskId || input.taskId || input.id
     if (taskId) {
@@ -1383,7 +1386,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     const start = ['task.start-preview','task.start'].includes(name) && input.reviewDelegation === true &&
       !Object.hasOwn(input,'reviewDigest') && (name === 'task.start-preview' || Boolean(input.startDigest))
     const recovery = ['task.answer','task.resume-output'].includes(name) && Boolean(input.recoveryDigest)
-    assert((start || recovery || planning || ['task.change-model-preview','task.change-model'].includes(name) || (continuing && input.operatorDigest)) &&
+    assert((start || recovery || planning || remoteCommand(name,input) || ['task.change-model-preview','task.change-model'].includes(name) || (continuing && input.operatorDigest)) &&
       typeof client === 'string' && /^engineer-factory-[0-9a-f]{16}$/.test(client) &&
       typeof projectId === 'string' && projectId && typeof taskId === 'string' && taskId, 'Invalid administrative execution request.')
     const verify = task => {
@@ -1548,7 +1551,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     if (name === 'factory.runtimes') assert(input && typeof input === 'object' && !Array.isArray(input) && Object.keys(input).length === 0, 'factory.runtimes accepts only an empty object.')
     if (name === 'factory.capabilities') {
       assert(input && typeof input === 'object' && !Array.isArray(input) && !Object.keys(input).length, 'Capabilities require an empty input.')
-      return {version:manifest.version,administrativeRevision:1,activityRouting:true}
+      return {version:manifest.version,administrativeRevision:1,activityRouting:true,remoteOperations:1}
     }
     const access = assistantAccess(name,input,mobile)
     if (fullAutoVerifier) {
@@ -1609,7 +1612,21 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       }
     }
     if (mobile) verifyMobile(name,input,mobile)
-    if (Object.hasOwn(input,'operatorDigest')) {
+    let remote
+    if (remoteCommand(name,input) && (access || mobile || Object.hasOwn(input,'remoteAction') ||
+        Object.hasOwn(input,'confirmation') || Object.hasOwn(input,'decisionDigest'))) {
+      assert(access && !policyDigest,'remote_origin')
+      remote=remoteRequest({name,input,access,mobile,receipts:remoteReceipts,store,workflows,
+        dependencies:workspaceDependencies,busy:hasActiveRecoveryOperation,unavailable:unavailableCheckout,signal:requestSignal,
+        verify:()=>{
+          verifyMobile(name,input,mobile)
+          const preview=mobilePreview({client:access.client})
+          assert(preview.projects.some(project=>project.id===input.projectId),'remote_origin')
+          return preview.revision
+        }})
+      if(remote.reply)return remote.reply
+    }
+    if (!remote && Object.hasOwn(input,'operatorDigest')) {
       if(name==='git.suggest')assert(input.taskId && input.taskId===input.operatorTaskId && !input.id,'Confirm the reviewed activity.')
       const scopeDecision = ['task.scope-preview','task.scope-amend'].includes(name)
       const recoveryDecision = scopeDecision || ['task.revise-plan','task.evidence','task.budget','task.resume-output'].includes(name) ||
@@ -1793,7 +1810,15 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       case 'task.budget': return recovery.budget(input)
       case 'task.recovery-preview': return recovery.preview(input.taskId, input.restoredFile)
       case 'task.recover-delivery': return recovery.recover(input)
-      case 'task.review-response': return recordReviewResponse(store, workflows, input)
+      case 'task.review-response': {
+        if(!remote)return recordReviewResponse(store, workflows, input)
+        const release=workflows.resourceLock(store.get('tasks',input.id).cwd)
+        try {
+          remote.recheck()
+          return recordReviewResponse(store,workflows,{id:input.id,digest:input.digest,subject:input.subject,
+            text:remote.details.text,source:remote.details.source})
+        } finally {release()}
+      }
       case 'task.organize': return organizeTask(store, workflows, input)
       case 'activity.wait': {
         assert(typeof input.revision === 'string' && input.revision.length === 36, 'Provide an activity revision.')
@@ -2035,16 +2060,23 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           let prepared = task.workspaceValidation ? workspaceDependencies.context(task) : null
           assert(input.digest === previewFocusedTests(observedTask,mode,prepared).digest,
             'Focused test preview expired. Generate a new preview before running tests.')
+          remote?.recheck()
           let readinessIdentity
           if (task.workspaceValidation && mode === 'isolated') {
-            const {report, context} = await workspaceDependencies.check(task,{useCurrentRecipes:true})
+            const {report, context} = await workspaceDependencies.check(task,{useCurrentRecipes:true,
+              ...(remote && {signal:requestSignal})})
             assert(report.baseline === observedBaseline && context.identity === prepared.identity,
               'Workspace validation inputs changed. Generate a new preview.')
-            assert(report.checks.isolated.status === 'ready','Isolated tests are unavailable. Inspect workspace validation for details.')
+            if(remote)assert(report.checks.isolated.reason!=='sandbox_unavailable','remote_sandbox')
+            assert(report.checks.isolated.status === 'ready',remote?'remote_preparation':
+              'Isolated tests are unavailable. Inspect workspace validation for details.')
+            remote?.recheck(report)
             prepared = context
             readinessIdentity = report.identity
           }
-          const outcome = await runFocusedTests(observedTask, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model, runner: workflows.focusedTestRunner, includeFullReport: true, prepared })
+          const outcome = await runFocusedTests(observedTask, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model:remote?null:model, runner: workflows.focusedTestRunner, includeFullReport: true, prepared,
+            ...(remote && {signal:requestSignal}) })
+          remote?.recheck(undefined,true)
           const latest = store.get('tasks',task.id)
           assert(latest.cwd === task.cwd && latest.baseline === task.baseline && workspaceDigest(cwd) === observedBaseline &&
             (!prepared || workspaceDependencies.context(workspaceDependencies.withCurrentTestRecipes(latest)).identity === prepared.identity),
@@ -2052,7 +2084,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           const canReuseForReview = mode === 'isolated' && observedBaseline === activityBaseline
           const replacing = canReuseForReview && Boolean(workflows.pendingExecution(latest)?.attemptReportId)
           const compact = saveTestReport(store,observedTask,outcome,(canReuseForReview && readinessIdentity) || outcome.digest,
-            {includeExcerpt:!replacing})
+            {includeExcerpt:!replacing && !remote})
           const history = appendTestEvidence(latest.focusedTests, compact, task, completedReceiptFor(latest))
           if (canReuseForReview) latest.testEvidence = compact
           if (replacing) {
@@ -2139,7 +2171,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           const skill = bindings[stage] || defaultStageSkills[stage]
           return frozen.files.some(file=>file.path===resolveSkillPath(frozen.files,skill) && file.content.trim()) ? [] : [{stage,skill}]
         })
-        return {skills,bindings,missing,profiles:projectReadiness(project).activities.map(({id,available})=>({id,available})),digest:digest([project.id,frozen.digest,bindings])}
+        const readiness=projectReadiness(project)
+        return {skills,bindings,missing,profiles:readiness.activities.map(({id,available})=>({id,available})),
+          customActivities:readiness.customActivities.map(({id,target,available})=>({id,target,available})),digest:digest([project.id,frozen.digest,bindings])}
       }
       case 'project.skills': return skillCatalog(snapshot(store.get('projects', input.id)))
       case 'project.custom-activities': {
@@ -2444,7 +2478,10 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           access?.verify(task)
           assert(!task.pendingRouteChange?.grant || task.pendingRouteChange.grant===access?.grantDigest,
             'Use the connection that approved the pending model change.')
-          assert(task.projectId === input.projectId && ['draft','failed','blocked','interrupted'].includes(task.status) &&
+          // Pending planning questions keep their evidence. Answers still require a fresh execution preview.
+          const planningQuestions = task.status === 'awaiting_answers' && task.profile === 'feature' && task.target === 'workspace' &&
+            task.stage === 'plan' && !task.plan && task.questions?.length > 0
+          assert(task.projectId === input.projectId && (['draft','failed','blocked','interrupted'].includes(task.status) || planningQuestions) &&
             !['closed','archived'].includes(task.organization?.state) && !task.currentResearch && !hasActiveRecoveryOperation(task) &&
             !task.customSteps?.length && !task.repeatedReviewId && !workflows.scheduledModel(task.id) &&
             ((task.profile==='feature' && task.target==='workspace') || (task.profile==='code-review' && task.target==='read')),
@@ -2715,7 +2752,19 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           : undefined,policyDigest,input.conduct,input.contractDecision,input.guideSelection,access ? 'mcp_operator' : 'local_operator')
       case 'task.answer': return workflows.answer(input.id, input.text, recoveryStart)
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
-      case 'task.integrate': return workflows.integrate(input.id, input.note)
+      case 'task.integrate': {
+        if(!remote)return workflows.integrate(input.id, input.note)
+        const task=store.get('tasks',input.id)
+        const roots=[...new Set([task.cwd,...task.dependencies.map(key=>store.get('tasks',key).cwd)])].sort()
+        const releases=[]
+        try {
+          for(const cwd of roots)releases.push(workflows.resourceLock(cwd))
+          remote.recheck()
+          return workflows.integrate(input.id,remote.details.note,remote.verifyIntegration)
+        } finally {
+          for(const release of releases.reverse())release()
+        }
+      }
       case 'task.evidence': return workflows.evidence(input.id, input)
       case 'task.reconcile-instructions': return workflows.reconcileInstructions(input.id)
       case 'proposal.decide': {

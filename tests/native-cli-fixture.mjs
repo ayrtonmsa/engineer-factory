@@ -54,6 +54,16 @@ export function installFixtureCli(t,provider,root) {
         }
       }
       if(!gemini && args.includes('--input-format')) {
+        const imagesScriptPath=${JSON.stringify(join(root,'claude-images.json'))}
+        if(fs.existsSync(imagesScriptPath)) {
+          const {events=[],code=0,delayMs=0,ignoreTerm=false}=JSON.parse(fs.readFileSync(imagesScriptPath,'utf8'))
+          if(ignoreTerm)process.on('SIGTERM',()=>fs.writeFileSync(imagesScriptPath+'.term','received'))
+          for(const event of events)console.log(typeof event==='string'?event:JSON.stringify(event))
+          if(ignoreTerm)fs.writeFileSync(imagesScriptPath+'.ready','ready')
+          process.exitCode=code
+          if(delayMs)setTimeout(()=>{},delayMs)
+          return
+        }
         const [text,...images]=JSON.parse(input).message.content
         if(text.text!=='Synthetic prompt'||images.length!==3||images.some(image=>image.type!=='image'||image.source.type!=='base64'))process.exit(5)
         fs.writeFileSync(${JSON.stringify(join(root,'fixture-images'))},JSON.stringify(images.map(({source})=>source)))
@@ -62,8 +72,9 @@ export function installFixtureCli(t,provider,root) {
         if(scripted?!JSON.parse(input).message.content.includes('CHECKOUT EVIDENCE'):JSON.parse(input).message.content!==(fs.existsSync(${JSON.stringify(join(root,'expected-prompt'))})?fs.readFileSync(${JSON.stringify(join(root,'expected-prompt'))},'utf8'):'Synthetic prompt'))process.exit(3)
         const streamPath=${JSON.stringify(join(root,'gemini-stream.json'))}
         if(gemini && fs.existsSync(streamPath)) {
-          const {result,code=0,delayMs=0,activity=false}=JSON.parse(fs.readFileSync(streamPath,'utf8'))
-          console.log(JSON.stringify({event:'result',result}))
+          const {result,events,code=0,delayMs=0,activity=false,ignoreTerm=false}=JSON.parse(fs.readFileSync(streamPath,'utf8'))
+          if(ignoreTerm)process.on('SIGTERM',()=>fs.writeFileSync(streamPath+'.term','received'))
+          for(const event of events ?? [{event:'result',result}])console.log(typeof event==='string'?event:JSON.stringify(event))
           if(activity)console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',state:'DONE',tool_info:{name:'call_mcp_tool'}}}))
           process.exitCode=code
           if(delayMs)setTimeout(()=>{},delayMs)
@@ -73,6 +84,14 @@ export function installFixtureCli(t,provider,root) {
         const usage=fs.existsSync(usagePath)?JSON.parse(fs.readFileSync(usagePath,'utf8')):undefined
         console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:'Intermediate progress\\nFinal answer',structured_output:answer,usage}}))
       } else {
+        const envelopePath=${JSON.stringify(join(root,'claude-envelope.json'))}
+        if(fs.existsSync(envelopePath)) {
+          const {stdout='',code=0,delayMs=0}=JSON.parse(fs.readFileSync(envelopePath,'utf8'))
+          process.stdout.write(stdout)
+          process.exitCode=code
+          if(delayMs)setTimeout(()=>{},delayMs)
+          return
+        }
         if(scripted?!input.includes('CHECKOUT EVIDENCE'):input!=='Synthetic prompt')process.exit(3)
         console.log(JSON.stringify({structured_output:answer,modelUsage:{'claude-haiku-fixture':{outputTokens:3},'claude-main-fixture':{outputTokens:40}}}))
       }

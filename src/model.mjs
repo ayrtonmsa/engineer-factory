@@ -3,7 +3,7 @@ import { providerRuntimes } from './provider-runtimes.mjs'
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { currentCustomStep, isCustomWriteStage, isSkillStage, resolveCatalogSkill, skillStageName } from './custom-activities.mjs'
 import {verifyHookEvidence} from './agent-hooks.mjs'
-import {parseFinalAnswer} from './review-output.mjs'
+import {IncompleteReviewCoverage, InvalidReviewJson, parseFinalAnswer} from './review-output.mjs'
 import { selectedPrTemplate } from './pr-template.mjs'
 import { prepareAgentHooks, subscriptionHooks } from './agent-hooks.mjs'
 import { reviewPolicyPath } from './project-pattern-review.mjs'
@@ -131,7 +131,7 @@ export class Model {
     mkdirSync(this.home, { recursive: true, mode: 0o700 })
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
   }
-  async run({ project, evidence, workflowRead = null, agentHooks, cwd, prompt, schema = resultSchema, signal, onEvent, images = [], localAttempt, beforeDispatch, qualityDeadline }) {
+  async run({ project, evidence, workflowRead = null, agentHooks, cwd, prompt, schema = resultSchema, signal, onEvent, images = [], localAttempt, beforeDispatch, qualityDeadline, stageDeadline }) {
     if (project.provider && project.provider !== 'codex') {
       const omittedImages = ['gemini', 'openai-compatible'].includes(project.provider) ? images.length : 0
       const snapshotStage = Boolean(evidence?.packedReview || evidence?.snapshotQuestion || evidence?.snapshotProposal || evidence?.snapshotValidation || evidence?.snapshotStage)
@@ -169,8 +169,13 @@ export class Model {
           signal?.throwIfAborted()
           localAttempt?.beforeSend({input:packet,schema,images:omittedImages ? [] : images,project,evidence,agentHooks,readAccess:!!mcpSession})
           result = await structuredReview(project.provider, packet, schema, workspace, receipt, signal, {images: omittedImages ? [] : images,hooks:session?.hooks,home:session?.home,root:this.root,mcpRead:mcpSession,onEvent,model:project.model || undefined,reasoning:project.reasoning,
-            ...(project.provider==='gemini' && qualityDeadline!==undefined && {qualityDeadline})})
+            ...(project.provider==='gemini' && qualityDeadline!==undefined && {qualityDeadline}),
+            ...(['gemini','claude'].includes(project.provider) && Number.isFinite(stageDeadline) && {stageDeadline})})
           session?.verify()
+        } catch (error) {
+          // Verify native hooks before the host can reuse a rejected reply for repair.
+          if (error instanceof IncompleteReviewCoverage || error instanceof InvalidReviewJson) session?.verify()
+          throw error
         } finally {
           usage = normalizeUsage(receipt.usage, project.provider)
           if (usage) onEvent?.({ type: 'usage', usage: { ...usage } })
@@ -527,6 +532,7 @@ export function stagePrompt(task, project, frozen, stage, diagnosis, feedback, s
     (stage === 'execute' || stage === 'remediate') && 'For execute/remediate: paths lists files you claim to change in this turn. Each must occur in proposals[].changes or deliveryDetails.missingOutputPaths. Record files consulted in deliveryDetails.inspectedPaths. Those paths do not claim edits. Propose changes only within approved paths.',
     reviewStage && 'For quality: check plan and project-policy adherence. For review: check behavior, regressions and consumer impact. Reviews must not propose file changes.',
     task.target === 'read' && !isReadOnlyReview(task) ? 'For this read-only investigation, explanation, draft or feature analysis, include unanswered questions and uncertainty in the deliverable. Do not pretend they are resolved and do not pause solely for clarification; provide the bounded source-backed result and its limits. No file proposals or automatic follow-up actions.' : isReadOnlyReview(task) ? 'This is a complementary read-only PR review. Quality is the objective audit; Code Review uses its evidence as an index, checks behavior and consumer risks, and confirms or challenges findings using current source. Reuse a rootCauseKey only for the same demonstrated causal defect; do not duplicate comments or treat prior findings as approved corrections. Complete all assessable checks despite unanswered requirements. Return unresolved questions for the PR author in questions, with conditional findings and explicit validation gaps. Questions and required findings are report content, not a request to pause the review pipeline or to modify code. Give your stage verdict in summary; the host collects Quality and Code Review before the final handoff. Never invent answers or claim the PR is approved merely because analysis completed.' : 'Return blocking product or architecture questions in questions. Do not invent an answer. The operator must answer before the stage can proceed. Use an empty questions array when no decision is missing.',
+    stage === 'plan' && task.target !== 'read' && 'For plan: resolve routine technical questions yourself from TASK.goal, prior TASK.answers, permitted repository evidence and frozen instructions before escalating. Distinguish product or scope decisions and ask only those in questions. When a verifiable source fact is missing, record it in uncertainties naming the precise source needed and recommend supported question.research without inventing permissions or adding network access. Deduplicate remaining questions, and write each question with a readable recommendation and its consequence.',
     stage === 'propose' && 'For propose: produce independent, small documentation/skill proposals with source evidence and a root cause. Distinguish absent/ambiguous rules from unloaded or disobeyed rules. Do not add rules for dismissed findings or speculative risks. A valid result can contain zero proposals.',
     stage === 'propose' && task.target === 'instructions' ? 'For propose: the host accepts only .md, .txt, .json, .yaml or .yml files under these instruction paths: ' + JSON.stringify(project.instructionPaths || []) +
       (project.prepareAgentHooks ? '. Agent hooks are limited to .codex/hooks.json and .codex/hooks/<name>.mjs without extra dots.' : '. Project hook scripts (.mjs/.js) are not proposable; describe the hook change in a documentation proposal instead.') +

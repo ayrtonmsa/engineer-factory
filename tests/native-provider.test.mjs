@@ -97,7 +97,7 @@ test('Gemini Quality rejects late completion, watchdog termination and cancellat
     return schedule(callback,delay,...args)
   })
   const result={status:'SUCCESS',structured_output:{message:'Synthetic answer',tasks:[]}}
-  for(const mode of ['late','watchdog','cancel']) {
+  for(const mode of ['late','watchdog','cancel','watchdog-cancel']) {
     const controller=new AbortController()
     const qualityDeadline=now+12345
     expire=undefined
@@ -106,11 +106,14 @@ test('Gemini Quality rejects late completion, watchdog termination and cancellat
     const run=model.run({project:{provider:'gemini'},schema:intentSchema,prompt:'Synthetic prompt',qualityDeadline,signal:controller.signal,onEvent:event=>{
       if(event.type!=='activity')return
       observed=true
-      if(mode==='cancel')controller.abort()
-      else if(mode==='watchdog')expire()
-      else now=qualityDeadline+1
+      if(mode==='late')now=qualityDeadline+1
+      if(mode.startsWith('watchdog')) {
+        now=qualityDeadline
+        expire()
+      }
+      if(mode.endsWith('cancel'))controller.abort()
     }})
-    await assert.rejects(run,mode==='cancel'?{name:'AbortError'}:mode==='late'?/Gemini Quality deadline exceeded/:/gemini CLI failed/)
+    await assert.rejects(run,mode.endsWith('cancel')?{name:'AbortError'}:mode==='late'?/Gemini Quality deadline exceeded/:{code:'PROVIDER_TIMEOUT',message:'gemini CLI timed out.'})
     assert.equal(observed,true)
     assert.equal(typeof expire,'function')
   }

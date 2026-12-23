@@ -49,7 +49,7 @@ The service handles `task.agent-review-preview` and `task.agent-review` outside 
 | `factory.cancel` | yes | yes | forwarded | — | — |
 | `factory.cases` | — | — | special | — | — |
 | `factory.disk-preview` | — | — | special | — | — |
-| `factory.inbox` | yes | yes | forwarded | yes | yes |
+| `factory.inbox` | yes | yes | forwarded | yes | — |
 | `factory.inspect` | yes | yes | forwarded | — | — |
 | `factory.jira-accounts` | yes | — | forwarded | yes | — |
 | `factory.locale` | yes | yes | forwarded | — | — |
@@ -225,7 +225,7 @@ The service handles `task.agent-review-preview` and `task.agent-review` outside 
 | `task.revise-plan` | yes | yes | listed | — | yes |
 | `task.scope-amend` | yes | yes | listed | yes | — |
 | `task.scope-preview` | yes | yes | listed | yes | — |
-| `task.search-goals` | yes | yes | listed | — | — |
+| `task.search-goals` | yes | yes | listed | — | yes |
 | `task.start` | yes | yes | listed | yes | — |
 | `task.start-preview` | yes | — | listed | yes | yes |
 | `task.stop` | yes | yes | listed | yes | — |

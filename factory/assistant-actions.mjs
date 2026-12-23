@@ -15,8 +15,12 @@ import {isDocumentationScopeHold} from '../src/documentation.mjs'
 import {operatorActions} from './operator-actions.mjs'
 import {reviewBatch} from './review-batch.mjs'
 import {administrativeDefaults,defaultsTools,validDefaultPaths} from './assistant-defaults.mjs'
+import {plannerResearchTool} from './planner-research.mjs'
+import {boundCatalog,profileCreation,registerRemote,remoteCoverage,remoteErrors,remoteTools,remoteWrites,remoteWriteCommands,scopeDecisionCommands} from './assistant-remote.mjs'
 import {setup,registerFolders} from './guided-setup.mjs'
 import {Closed,withDialogContext} from './local-dialog.mjs'
+import {compactRow,pageRows} from './assistant-pages.mjs'
+import {remoteDecisions} from './mobile-decisions.mjs'
 
 const string=(maxLength=256)=>({type:'string',minLength:1,maxLength,pattern:'\\S'})
 const one=(...values)=>({type:'string',enum:values})
@@ -39,6 +43,7 @@ function tool(name,description,required,optional,run,readOnlyHint=false) {
 
 const recoveryNames=['capabilities','diagnose','revise_plan','answer','evidence','budget','change_model','resume'].map(name=>'factory_'+name)
 const errors={
+  ...remoteErrors,
   service_unavailable:'Local service unavailable. Restore the desktop session, then inspect the activity. Do not replay writes.',
   reason_required:'A reason is required. Review the pending decision and provide a reason.',
   unsupported:'Unsupported action. Refresh tools/list and call factory_capabilities.',
@@ -56,7 +61,13 @@ const errors={
   subscription:'Subscription unavailable or paid usage cannot be excluded. Check factory_subscription. Do not switch providers or use credits.',
   defaults_changed:'Project defaults changed or could not be verified. Inspect the same project and scope before requesting a fresh decision.',
   defaults_uncertain:'Project defaults outcome unknown. Inspect the same project and scope. Never retry automatically.',
-  uncertain:'Request outcome unknown. Inspect factory_activities and factory_diagnose. Never retry automatically.'
+  catalog_changed:'Catalog changed between pages. Call factory_catalog again without offset and digest and read every page.',
+  catalog_oversized:'A catalog entry cannot fit within the 96,000-byte transport limit. Inspect the project catalog locally.',
+  remote_unavailable:'Remote form authorization is unavailable for this connection and project. Enable mobile trust locally with an interactive elicitation.form client, or retry without remoteOnly on the desktop.',
+  uncertain:'Request outcome unknown. Inspect factory_activities and factory_diagnose. Never retry automatically.',
+  cursor_invalid:'Invalid cursor for this tool, project or filters. Restart without cursor.',
+  cursor_stale:'Results changed since this cursor was issued. Restart without cursor.',
+  row_too_large:'One activity exceeds the response limit. Retry with compact=true.'
 }
 export class AssistantError extends Error {
   constructor(code){super(errors[code]);this.code=code}
@@ -75,17 +86,21 @@ async function capabilities(command,sessionVersion){
   const administrativeRevision=Number.isSafeInteger(service?.administrativeRevision)?service.administrativeRevision:null
   const compatible=administrativeRevision===1 && version(service?.version)===manifest.version &&
     (sessionVersion===undefined || version(sessionVersion)===manifest.version)
-  return {mcpVersion:manifest.version,serviceVersion,administrativeRevision,compatible,
+  const remoteSupported=compatible && service?.remoteOperations===1
+  return {mcpVersion:manifest.version,serviceVersion,administrativeRevision,compatible,remoteSupported,
     status:compatible?'ready':!service?'service_support_unavailable':administrativeRevision!==1?'unsupported_revision':'version_mismatch',
     tools:tools.map(tool=>tool.name),recovery:compatible?recoveryNames.filter(name=>name!=='factory_change_model' || service.activityRouting===true):[],
     next:compatible?'factory_onboard':'Finish active work and reopen Factory. Reconnect the existing MCP entry.',
     refresh:'Restart the MCP client, refresh tools/list and call factory_capabilities. If tools are missing, use Test and repair on the existing connection. Never retry an uncertain request.'}
 }
 tool('capabilities','Discover running MCP and service versions, tool support and refresh instructions. No project required.',{},{},
-  async({command,sessionVersion,ui})=>({...await capabilities(command,sessionVersion),
-    mobile:{supported:Boolean(ui.mobile?.status().supported),capability:'elicitation.form',
-      next:ui.mobile?.status().supported?'Check factory_mobile for the shared project. Manage persistent trust locally for this connection.':
-        'Use an authorized interactive MCP connection with elicitation.form. Protected activities require the originating connection. Reads and already delegated work remain available.'}}),true)
+  async({command,sessionVersion,ui})=>{
+    const report=await capabilities(command,sessionVersion)
+    return {...report,remoteCoverage:remoteCoverage(report),
+      mobile:{supported:Boolean(ui.mobile?.status().supported),capability:'elicitation.form',
+        next:ui.mobile?.status().supported?'Check factory_mobile for the shared project. Manage persistent trust locally for this connection.':
+          'Use an authorized interactive MCP connection with elicitation.form. Protected activities require the originating connection. Reads and already delegated work remain available.'}}
+  },true)
 
 const running=status=>['queued','running'].includes(status)
 const supported=task=>scopedProfile(task) || (task.profile==='feature' && task.target==='workspace') || (task.profile==='code-review' && task.target==='read')
@@ -94,6 +109,8 @@ const openQuestions=task=>(task.questionCheckpoints || []).filter(q=>q.status===
 const intakeReady=task=>task.profile==='feature' && task.stage==='intake' && task.status==='draft' &&
   task.results?.at(-1)?.result?.questions?.length && !task.questions?.length
 const retryPlan=task=>task.profile==='feature' && task.stage==='plan' && task.status==='failed' && !task.plan
+const planningQuestions=task=>task.profile==='feature' && task.target==='workspace' && task.stage==='plan' &&
+  task.status==='awaiting_answers' && !task.plan && task.questions?.length>0
 const transmission=task=>task.stage==='execute' && task.status==='revision_required' &&
   task.error==='Restam arquivos da proposta para transmitir.' && task.pendingOutput?.baseline===task.baseline &&
   task.pendingOutput?.planDigest && task.pendingOutput.planDigest===task.plan?.digest && task.plan.approval?.digest===task.plan.digest
@@ -140,7 +157,7 @@ function diagnosis({task,budget,scheduledModel,instructions,recoveryState:state,
   if(status==='awaiting_artifact_approval')return stop('artifact_approval_required','review_artifact_locally')
   if(status==='unknown' || status==='incomplete')return stop('continuation_required','review_continuation_locally')
   if(state.runtimeCurrent)eligible.push('factory_budget')
-  if(state.runtimeCurrent && !task.draftConnection && !retryPlan(task) && ['draft','failed','blocked','interrupted'].includes(status) &&
+  if(state.runtimeCurrent && !task.draftConnection && !retryPlan(task) && (['draft','failed','blocked','interrupted'].includes(status) || planningQuestions(task)) &&
     !scheduledModel && !task.customSteps?.length && !task.repeatedReviewId && !state.historyChanged && !state.providerRequiresReview){
     eligible.push('factory_change_model')
   }
@@ -428,7 +445,23 @@ tool('setup','Only on request, open the optional local setup checklist. No activ
   async({command,ui,actions,grant},{projectId})=>setup(command,ui,actions,grant,projectId))
 tool('register_batch','Choose a parent folder locally, review instruction sources, then register and share selected projects.',{}, {},
   async({command,ui,grant})=>({projects:await registerFolders(command,ui,grant) || []}))
-tool('inbox','Read pending decisions and completed activities for this project.',project,{},async({command},a)=>({activities:await command('factory.inbox',a)}),true)
+const pageOptions={cursor:{type:'string',minLength:2,maxLength:512,pattern:'^[a-f0-9]+$'},count:{type:'boolean'},compact:{type:'boolean'},
+  status:{type:'array',items:one(...statusNames),uniqueItems:true,minItems:1,maxItems:statusNames.length},goal:string(200)}
+const pageErrors=['cursor_invalid','cursor_stale','row_too_large']
+const paged=' Large results are paged: follow nextCursor until null and restart without cursor after a cursor error. Optional compact, status, goal and count.'
+async function listPage(command,tool,operation,input,{projectId,cursor,count,compact,status,goal}){
+  const ids=goal===undefined?null:new Set((await command('task.search-goals',{projectId,query:goal})).ids)
+  const rows=(await command(operation,input)).filter(row=>(!status || status.includes(row.status)) && (!ids || ids.has(row.id)))
+  try {
+    return pageRows({tool,projectId,rows:compact?rows.map(compactRow):rows,cursor,count:count===true,
+      legacy:[cursor,count,compact,status,goal].every(value=>value===undefined),
+      filters:{compact:compact===true,status:status?[...status].sort():null,goal:goal===undefined?null:digest(goal.trim())}})
+  } catch(error) {
+    throw pageErrors.includes(error?.code)?new AssistantError(error.code):error
+  }
+}
+tool('inbox','Read pending decisions and completed activities for this project.'+paged,project,pageOptions,
+  ({command},a)=>listPage(command,'inbox','factory.inbox',{projectId:a.projectId},a),true)
 tool('acknowledge','Mark one displayed inbox revision as read.',{...activity,revision:string(128)},{},
   async({command,approve,row},args)=>{
     assert(row.revision===args.revision,'Refresh the inbox.')
@@ -469,20 +502,25 @@ tool('select','Ask the operator to share an existing project from the local pick
   const outcome=await shareIndividual(context,project)
   return {projectId:project.id,name:project.name,...outcome}
 })
+export const deliveryWrites=Object.freeze(['git.suggest','git.commit','workspace.cleanup-apply'])
 const receipt={...string(64),pattern:'^[a-f0-9]{64}$'}
+registerRemote({tool,activity,string,receipt,capabilities,check:requireAction,AssistantError,Closed})
 async function reviewedActivity(command,{projectId,id}) {
   const view=await command('task.inspect',{id})
   requireAction(view.task.id===id && view.task.projectId===projectId,'scope_required')
   requireAction(view.task.status==='ready_for_manual_review' && view.task.target==='workspace','unavailable')
   return view
 }
-function pendingDelivery(view,deliveryId) {
+function deliveryForActivity(view,deliveryId) {
   const plan=view.deliveries.find(item=>item.id===deliveryId && item.taskId===view.task.id)
-  requireAction(plan?.status==='pending' && plan.baseline===view.task.finalDigest,'changed')
+  requireAction(plan,'changed')
   return plan
 }
-tool('commit_preview','Prepare a commit plan for a reviewed implementation. May send context to the saved subscription worker after local approval. No commit or push. Supply deliveryId to inspect an existing pending plan.',
-  activity,{deliveryId:id,notes:string(4000)},async({command,approve},args)=>{
+function requirePendingDelivery(view,plan) {
+  requireAction(plan.status==='pending' && plan.baseline===view.task.finalDigest,'changed')
+}
+tool('commit_preview','Prepare a commit plan for a reviewed implementation. May send context to the saved subscription worker after local or trusted remote approval. No commit or push. Supply deliveryId to inspect an existing pending, completed or failed delivery.',
+  activity,{deliveryId:id,notes:string(4000),remoteOnly:{type:'boolean'}},async({command,approve},args)=>{
     const {projectId,id,notes}=args
     requireAction(!(args.deliveryId && notes))
     let view=await reviewedActivity(command,args)
@@ -499,16 +537,20 @@ tool('commit_preview','Prepare a commit plan for a reviewed implementation. May 
       if(!deliveryId)return {id,status:'review_scope_locally'}
       view=await reviewedActivity(command,args)
     }
-    const plan=pendingDelivery(view,deliveryId)
+    const plan=deliveryForActivity(view,deliveryId)
+    if(args.deliveryId && ['completed','failed'].includes(plan.status))
+      return {id,deliveryId,digest:plan.digest,status:plan.status,commits:(plan.completed||[]).map(item=>item.sha)}
+    requirePendingDelivery(view,plan)
     return {id,deliveryId,digest:plan.digest,status:plan.status,groups:plan.groups,excluded:plan.excluded}
   })
-tool('commit','Request local approval for the exact pending plan and hooks. Never pushes. Use factory_commit_preview first.',
-  {...activity,deliveryId:id,digest:receipt,note:string(2000)},{},async({command,approve},args)=>{
+tool('commit','Request local or trusted remote approval for the exact pending plan and hooks. Never pushes. Use factory_commit_preview first.',
+  {...activity,deliveryId:id,digest:receipt,note:string(2000)},{remoteOnly:{type:'boolean'}},async({command,approve},args)=>{
     const view=await reviewedActivity(command,args)
-    const plan=pendingDelivery(view,args.deliveryId)
+    const plan=deliveryForActivity(view,args.deliveryId)
+    requirePendingDelivery(view,plan)
     requireAction(plan.digest===args.digest,'changed')
     await approve('Criar os commits locais exibidos e executar os hooks. Sem push.',
-      'Create the displayed local commits and run hooks. No push.',{note:args.note,plan})
+      'Create the displayed local commits and run hooks. No push.',{id:args.id,operatorDigest:view.operatorDigest,note:args.note,plan})
     const result=await command('git.commit',{id:plan.id,digest:args.digest,note:args.note,hooksAuthorized:true})
     return {deliveryId:plan.id,status:result.status,commits:result.completed.map(item=>item.sha)}
   })
@@ -518,8 +560,8 @@ tool('cleanup_preview','Inspect worktrees and preservation counts. No removal.',
   return {projectId,digest:preview.digest,candidates:preview.candidates.map(({id,branch,head,status,blockers,preserve})=>
     ({id,branch,head,status,blockers:blockers.length,preserve:preserve.length}))}
 },true)
-tool('cleanup','Request local approval to remove eligible worktrees from factory_cleanup_preview. Preserve branches and recovery files.',
-  {...project,digest:receipt,candidateIds:{type:'array',items:id,minItems:1,maxItems:20,uniqueItems:true}},{},
+tool('cleanup','Request local or trusted remote approval to remove eligible worktrees from factory_cleanup_preview. Preserve branches and recovery files.',
+  {...project,digest:receipt,candidateIds:{type:'array',items:id,minItems:1,maxItems:20,uniqueItems:true}},{remoteOnly:{type:'boolean'}},
   async({command,approve},{projectId,digest,candidateIds})=>{
     const preview=await command('workspace.cleanup-preview',{projectId})
     requireAction(preview.projectId===projectId && preview.digest===digest,'changed')
@@ -614,13 +656,13 @@ tool('forecast','Preview possible operator decisions before creating work or ins
     requireAction(Boolean(id)!==Boolean(profile))
     return {forecast:id?row.forecast:approvalForecast(profiles.find(p=>p.id===profile))}
   },true)
-tool('catalog','List project skills, missing bindings and global workflow revisions.',project,{},async({command},{projectId})=>{
+tool('catalog','List project skills, creation routes, remote coverage and global workflow revisions. A response above 96,000 UTF-8 bytes includes continuation. Pass continuation.nextOffset as offset and continuation.digest as digest until nextOffset is null. After catalog_changed, restart without both fields.',
+  project,{offset:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},digest:hash},async({command,sessionVersion},{projectId,offset,digest:expected})=>{
   const catalog=await command('project.operator-catalog',{id:projectId})
   const flows=(await command('factory.templates')).map(({id,value:{name,profile}})=>({id,name,profile}))
-  return {...catalog,flows,creation:profiles.map(({id,target})=>({id,target,
-    route:['feature','code-review'].includes(id)?'create_and_start':'confirmed_draft',
-    requirements:[...(target==='workspace'?['revision']:[]),...(id==='feature'?['workspaceBranch']:[]),...(id==='backlog-triage'?['sourceImportId']:[]),
-      ...(id==='fix-code-review'?['parentTaskId','findingIds']:[])]}))}
+  const report=await capabilities(command,sessionVersion)
+  const full={...catalog,flows,remoteCoverage:remoteCoverage(report,catalog),creation:profiles.map(profileCreation)}
+  return boundCatalog(full,{offset,digest:expected,check:requireAction})
 },true)
 tool('subscription','Check availability without calling a model.',{provider},{},async({command},a)=>{
   const {status,reason,resetsAt}=await command('factory.subscription-status',a)
@@ -807,7 +849,8 @@ tool('full_auto','Request one goal under the current locally confirmed Full Auto
     requireAction((await capabilities(command,sessionVersion)).compatible,'incompatible')
     return command('full-auto.start',args)
   })
-tool('activities','List project activities.',project,{},async({command},a)=>({activities:await command('factory.activities',{...a,detail:true})}),true)
+tool('activities','List project activities.'+paged,project,pageOptions,
+  ({command},a)=>listPage(command,'activities','factory.activities',{projectId:a.projectId,detail:true},a),true)
 tool('progress','Check activity state.',activity,{},async({row})=>row,true)
 const preventionOffset = {type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER}
 const preventionDigest = {type:'string',pattern:'^[a-f0-9]{64}$'}
@@ -875,11 +918,11 @@ tool('mobile','Check interactive form support and persistent trust for this conn
   {...project,operation:one('status','enable','disable')},{},async({ui,approve},{projectId,operation})=>{
     requireAction(ui.mobile,'unavailable')
     const current=ui.mobile.status(projectId)
-    if(operation==='status' || !current.supported)return current
-    if(current.persistent)return {...current,next:'Manage or revoke persistent trust in the local assistant picker for this connection.'}
-    await approve('Confiar neste cliente para exibir padrões de tokens, políticas Full Auto, orçamentos, evidências, ambiente, alterações de modelo, início e retomada com envio aos provedores, perguntas, respostas, planos, pedidos de revisão e alterações e obter decisões por formulário por 8 horas','Trust this client to display token defaults, Full Auto policies, budgets, evidence, workspace, model changes, start and resume with provider sharing, questions, answers, plans, revision requests and changes and collect decisions by form for 8 hours',{projectId,operation})
+    if(operation==='status' || !current.supported)return {...current,remoteDecisions}
+    if(current.persistent)return {...current,remoteDecisions,next:'Manage or revoke persistent trust in the local assistant picker for this connection.'}
+    await approve('Confiar neste cliente para exibir padrões de tokens, políticas Full Auto, orçamentos, evidências, ambiente, alterações de modelo, início e retomada com envio aos provedores, perguntas, respostas, planos, pedidos de revisão, alterações, commits e limpeza de worktrees e obter decisões por formulário por 8 horas','Trust this client to display token defaults, Full Auto policies, budgets, evidence, workspace, model changes, start and resume with provider sharing, questions, answers, plans, revision requests, changes, commits and worktree cleanup and collect decisions by form for 8 hours',{projectId,operation})
     const session=operation==='enable' && ui.mobileSession ? await ui.mobileSession() : undefined
-    return ui.mobile.set(projectId,operation==='enable',session)
+    return {...ui.mobile.set(projectId,operation==='enable',session),remoteDecisions}
   })
 tool('decision','Request a fresh decision after inspection, including after cancellation or expiry. Use manageHere for one personally confirmed decision on an eligible local or shared workspace with persistent mobile trust. legacyForm changes final authorization only. Proposal actions still need enum support. Otherwise use the local dashboard. Use inspect for pending IDs, all or select for proposals, triage for findings, scope-preview for a documentation hold, then scope-amend with that exact digest to request human confirmation. Never retry a write.',activity,{
   manageHere:{type:'boolean'},legacyForm:{type:'boolean'},operation:one('inspect','all','select','triage','scope-preview','scope-amend'),digest:{type:'string',pattern:'^[a-f0-9]{64}$'},
@@ -915,23 +958,49 @@ tool('decision','Request a fresh decision after inspection, including after canc
   const result=row.status==='draft'?await actions.start(projectId,id):await actions.manage(projectId,id,{operation,ids,disposition})
   return {id,acted:Boolean(result)}
 })
+tool('research','Preview, run bounded source research or reuse verified evidence, or apply one verified source_fact for a scoped planner question without queueing execution.',
+  {...activity,questionId:id,operation:one('preview','research','apply')},
+  {reference:object({url:string(2000),version:string(120)},['url','version']),note:string(4000)},
+  (context,args)=>plannerResearchTool(context,args))
 
-export async function dispatch({command:send,administrativeRoot,ui,scope,grant,client,sessionVersion,verifyDefaults},name,args) {
+export async function dispatch({command:send,administrativeRoot,ui,scope,grant,client,sessionVersion,verifyDefaults,verifyWrite,verifyRemote},name,args) {
   const handler=handlers.get(name)
   requireAction(handler,'unsupported')
   requireAction(handler.validate(args).valid && !secret.test(JSON.stringify(args)))
   const projectId=args.projectId
+  const remoteOnly=args.remoteOnly===true && remoteDecisions.remoteOnly.includes(name)
+  const remoteGrant=remoteOnly && ui.mobile?.guard?.(projectId)
+  let deliverySubmitted=false
+  async function verifyDelivery(){
+    try {await verifyRemote()} catch(error){
+      // A revoked revision after submission requires inspection without replay.
+      if(deliverySubmitted && error?.code==='changed')throw new AssistantError('remote_unavailable')
+      throw error
+    }
+  }
   function check(){
     const ids=scope()
     requireAction(!projectId || ids.includes(projectId),'scope_required')
+    if(remoteOnly)requireAction(client && typeof verifyRemote==='function' && remoteGrant?.(),'remote_unavailable')
   }
   check()
   const decision=name==='factory_decision'
+  const remote=remoteTools.includes(name)
   let decisionView,reconciled=false
   const command=async(...params)=>{
     await new Promise(resolve=>setImmediate(resolve))
     check()
     const operation=params[0]
+    if(remote && (['task.inspect','task.replay','task.tests.preview'].includes(operation) || remoteWriteCommands.includes(operation))){
+      requireAction(typeof client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(client) &&
+        params[1]?.id===args.id && params[1].projectId===projectId,'scope_required')
+      if(operation==='task.inspect' || remoteWriteCommands.includes(operation)){
+        const expected=remoteWriteCommands[remoteWrites.indexOf(name)]
+        requireAction(expected && (operation==='task.inspect'?params[1].remoteAction===expected:
+          operation===expected && params[1].operatorTaskId===args.id && params[1].confirm===true),'scope_required')
+      }
+      params[1]={...params[1],assistantClient:client}
+    }
     if(operation==='full-auto.start'){
       requireAction(name==='factory_full_auto' && typeof client==='string' && /^engineer-factory-[0-9a-f]{16}$/.test(client) &&
         params[1].projectId===projectId,'scope_required')
@@ -944,7 +1013,7 @@ export async function dispatch({command:send,administrativeRoot,ui,scope,grant,c
     const recovery=['factory_resume','factory_answer','factory_change_model'].includes(name)
     const creation=['factory_create','factory_review_batch'].includes(name) && Boolean(client)
     const starting=decision && ['task.start-preview','task.start'].includes(operation)
-    const scopeDecision=decision && ['task.scope-preview','task.scope-amend'].includes(operation)
+    const scopeDecision=decision && scopeDecisionCommands.includes(operation)
     if(scopeDecision)requireAction(client && ['scope-preview','scope-amend'].includes(args.operation) &&
       params[1]?.taskId===args.id && (operation==='task.scope-preview' ||
         args.operation==='scope-amend' && params[1].digest===args.digest && params[1].confirm===true),'scope_required')
@@ -995,11 +1064,22 @@ export async function dispatch({command:send,administrativeRoot,ui,scope,grant,c
       if(verifyDefaults){await verifyDefaults();check()}
       beforeSend()
     }
+    // A failed trust refresh precedes submission and cannot lose a commit receipt.
+    const verification=verifyWrite?.(operation) || (remoteOnly && verifyDelivery())
+    if(verification){await verification;check()}
     try {
       value=await send(...params)
     } catch(error) {
-      if(operation==='task.inspect' && error.code==='service_unavailable'){
+      if(operation==='git.commit' && !(error instanceof AssistantError) && !(error instanceof Closed)){
+        // Explicit HTTP rejections carry the commandError code as their message.
+        if(['changed','scope_required','incompatible','unsupported'].includes(error?.code) ||
+            (error?.code==='service_unavailable' && error.message===error.code))throw new AssistantError(error.code)
+        if(['service_unavailable','ETIMEDOUT','ECONNRESET'].includes(error?.code) ||
+            ['AbortError','TimeoutError','TypeError','SyntaxError'].includes(error?.name))throw new AssistantError('uncertain')
+      }
+      if(!remote && operation==='task.inspect' && error.code==='service_unavailable'){
         check()
+        if(remoteOnly){await verifyDelivery();check()}
         const refreshed=await send(...params)
         check()
         if(decision)decisionView=refreshed
@@ -1030,6 +1110,7 @@ export async function dispatch({command:send,administrativeRoot,ui,scope,grant,c
       }
       throw error
     }
+    if(remoteOnly && deliveryWrites.includes(operation))deliverySubmitted=true
     check()
     if(decision && operation==='task.inspect')decisionView=value
     if(execution && operation==='task.start-preview'){
@@ -1066,10 +1147,10 @@ export async function dispatch({command:send,administrativeRoot,ui,scope,grant,c
         limits:decisionView.task.limits,risk:decisionView.task.risk}}
     }
     const envelope={client,projectId,details:packet,...(decision && args.legacyForm===true && {legacyForm:true})}
-    const binding=defaultsTools.includes(name)?digest(envelope):null
+    const binding=defaultsTools.includes(name) || remoteWrites.includes(name)?digest(envelope):null
     const choice=await ui.confirm(label,envelope,row && {id:row.id,revision:row.revision})
     if(!choice)throw new Closed()
-    if(binding)requireAction(choice===true && digest(envelope)===binding,'defaults_changed')
+    if(binding)requireAction(choice===true && digest(envelope)===binding,remote?'remote_changed':'defaults_changed')
     check()
     return name==='factory_answer' || decision && (packet.interactive || packet.status==='awaiting_plan_approval' && packet.plan) ? choice : true
   }
@@ -1088,9 +1169,21 @@ export async function dispatch({command:send,administrativeRoot,ui,scope,grant,c
     const source=pull?'PR #'+pull:args.urls?.map(url=>'#'+url.split('/').filter(Boolean).at(-1)).join(', ')
     const parts=[projectName || projectId || 'Factory',row?.title || args.kind,source,row?.id?.slice(0,8),row?.stage,name]
     const result=await withDialogContext(parts,()=>handler.run({command,administrativeRoot,actions,scope,grant,approve,row,ui:localUi,sessionVersion,client},args))
+    // Recheck the service revision before releasing any protected result.
+    if(remoteOnly)await verifyDelivery()
     check()
     return reconciled?{...result,reconciled:true}:result
   } catch(error){
+    if(deliverySubmitted && (error instanceof Closed || error?.code==='remote_unavailable')){
+      const inspection=name==='factory_cleanup'
+        ? ui.tr('Confira o inventário com factory_cleanup_preview.','Inspect the inventory with factory_cleanup_preview.')
+        : ui.tr('Confira o plano ou recibo salvo na atividade. Se tiver o deliveryId original, use-o com factory_commit_preview.',
+          'Inspect the saved plan or receipt in the activity. If you have the original deliveryId, use it with factory_commit_preview.')
+      const failure=new AssistantError('remote_unavailable')
+      failure.message=ui.tr('A autorização remota terminou após o envio. Não reenvie a operação. Restaure o acesso localmente. ',
+        'Remote authorization ended after submission. Do not resubmit the operation. Restore access locally. ')+inspection
+      throw failure
+    }
     if(decision && error.code==='scope_required')throw new AssistantError('scope_required')
     if(decision && error.code==='service_unavailable')throw new AssistantError('service_unavailable')
     if(decision && error.code==='reason_required')throw new AssistantError('reason_required')

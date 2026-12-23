@@ -8,13 +8,16 @@ import {createServer} from 'node:http'
 import {fileURLToPath} from 'node:url'
 import {Client} from '@modelcontextprotocol/sdk/client/index.js'
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
+import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js'
+import {ElicitRequestSchema,ErrorCode,McpError} from '@modelcontextprotocol/sdk/types.js'
+import {assistantServer} from '../factory/assistant-mcp.mjs'
 import {makeSut,paused} from './parity-fixture.mjs'
 import {snapshot} from '../src/projects.mjs'
 import {createClient} from '../factory/client-setup.mjs'
 import {digest,git,writeJson} from '../src/files.mjs'
 import {dispatch} from '../factory/assistant-actions.mjs'
 import {Closed,commandError,confirmDialog,withDialogContext} from '../factory/local-dialog.mjs'
-import {formTimeout,mobileDecisions,mobilePrompt} from '../factory/mobile-decisions.mjs'
+import {formTimeout,mobileDecisions,mobilePrompt,remoteDecisions} from '../factory/mobile-decisions.mjs'
 
 function fixture(t,results=[]){
   const sut=makeSut(t,results,async()=>({status:'ready'}))
@@ -713,4 +716,563 @@ test('parallel local prompts share a lock and keep separate activity titles',asy
     })
   })))
   assert.deepEqual(titles.sort(),['--title=Engineer Factory · alpha · review','--title=Engineer Factory · beta · review'])
+})
+
+function remoteDeliveryFixture(t){
+  const sut=fixture(t,[{summary:'Fixture',questions:[],groups:[{message:'fix: remote fixture',paths:['file.txt'],reason:'Behavior'}],excluded:[]}])
+  const {app,ctx,projectId,repository,workspace}=sut
+  ctx.client=createClient(app.store.root,'manual')
+  writeJson(join(app.store.root,'clients',ctx.client,'projects.json'),[projectId])
+  writeJson(join(app.store.root,'session.json'),{origin:'http://127.0.0.1:4338',token:randomUUID()})
+  const skill='.codex/skills/repo-commit'
+  mkdirSync(join(repository,skill),{recursive:true})
+  writeFileSync(join(repository,skill,'SKILL.md'),'Fixture commit')
+  sut.task.project.instructionPaths.push(skill)
+  const frozen=snapshot(sut.task.project)
+  app.store.put('snapshots',frozen)
+  sut.task.snapshotId=frozen.id
+  sut.task.subscriptionGrantDigest=digest([ctx.client,projectId])
+  app.store.put('tasks',sut.task)
+  writeFileSync(join(workspace.path,'file.txt'),'after')
+  const {id,cwd}=paused(sut)
+  return {...sut,id,cwd,head:()=>git(cwd,['rev-parse','HEAD'])}
+}
+
+test('mobilePrompt validates remote commit and cleanup packets and factory_mobile status advertises capabilities',async t=>{
+  const hash=digest('fixture')
+  assert.ok(mobilePrompt('factory_commit_preview',{id:'t1',operatorDigest:hash,baseline:hash,route:{provider:'claude'}}))
+  assert.ok(!mobilePrompt('factory_commit_preview',{id:'t1',baseline:hash,route:{provider:'claude'}}))
+  assert.ok(!mobilePrompt('factory_commit_preview',{id:'t1',operatorDigest:hash,baseline:'stale',route:{provider:'claude'}}))
+  assert.ok(!mobilePrompt('factory_commit_preview',{id:'t1',operatorDigest:hash,baseline:hash,route:{provider:'openai-compatible'}}))
+  const validCommit={id:'t1',operatorDigest:hash,note:'Approve',plan:{id:'d1',digest:hash,status:'pending',hooks:{files:[]}}}
+  assert.ok(mobilePrompt('factory_commit',validCommit))
+  assert.ok(!mobilePrompt('factory_commit',{...validCommit,operatorDigest:'bad'}))
+  assert.ok(!mobilePrompt('factory_commit',{...validCommit,plan:{...validCommit.plan,status:'completed'}}))
+  assert.ok(!mobilePrompt('factory_commit',{...validCommit,plan:{...validCommit.plan,digest:'bad'}}))
+  assert.ok(!mobilePrompt('factory_commit',{...validCommit,plan:{...validCommit.plan,hooks:null}}))
+  assert.ok(mobilePrompt('factory_cleanup',{digest:hash,candidates:[{id:'c1',status:'eligible'}]}))
+  assert.ok(!mobilePrompt('factory_cleanup',{digest:'bad',candidates:[{id:'c1',status:'eligible'}]}))
+  assert.ok(!mobilePrompt('factory_cleanup',{digest:hash,candidates:[]}))
+  assert.ok(!mobilePrompt('factory_cleanup',{digest:hash,candidates:[{id:'c1',status:'blocked'}]}))
+  assert.ok(!mobilePrompt('factory_cleanup',{digest:hash,candidates:Array.from({length:21},(_,i)=>({id:'c'+i,status:'eligible'}))}))
+
+  const {call,ui}=fixture(t)
+  ui.mobile=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}})})
+  const status=await call('mobile',{operation:'status'})
+  assert.equal(status.supported,true)
+  assert.deepEqual(status.remoteDecisions,remoteDecisions)
+  assert.equal(status.remoteDecisions.supported.includes('factory_acknowledge'),false)
+  assert.ok(mobilePrompt('factory_acknowledge',{id:'t1',revision:hash}))
+  for(const tool of ['factory_commit_preview','factory_commit','factory_cleanup']){
+    assert.ok(status.remoteDecisions.supported.includes(tool))
+    assert.ok(status.remoteDecisions.remoteOnly.includes(tool))
+  }
+  for(const local of ['enrollment','os_login','persistent_mobile_trust','project_registration','project_sharing','project_hooks','full_auto_batches'])
+    assert.ok(status.remoteDecisions.desktopOnly.includes(local))
+})
+
+function isDeliveryWrite({name}){
+  return ['git.suggest','git.commit','workspace.cleanup-apply'].includes(name)
+}
+
+async function remoteClient(t,sut,onElicit,clock,forms=true){
+  const {ctx,app,projectId}=sut
+  const requests=[],messages=[],desktop=[]
+  const [a,b]=InMemoryTransport.createLinkedPair()
+  const client=new Client({name:'delivery-fixture',version:'1'},{capabilities:forms?{elicitation:{form:{}}}:{}})
+  if(forms)client.setRequestHandler(ElicitRequestSchema,async({params})=>{
+    messages.push(params.message)
+    const response=await onElicit?.(sut,params)
+    return response ?? {action:'accept',content:params.requestedSchema.properties.next?{next:true}:{authorize:true}}
+  })
+  const server=assistantServer({client:ctx.client,data:app.store.root,clock,
+    confirmDialog:async(label,packet)=>{
+      desktop.push(packet)
+      return packet.details.operation==='enable'
+    },
+    command:async(name,input)=>{
+      const request={name,input:structuredClone(input)}
+      requests.push(request)
+      if(name==='factory.setup-status')return {locale:'en'}
+      const result=await ctx.command(name,input)
+      if(name==='factory.mobile-session')request.session=result.session
+      return result
+    }})
+  t.after(async()=>{await client.close();await server.close()})
+  await server.connect(b)
+  await client.connect(a)
+  const run=async(tool,args={})=>{
+    const result=await client.callTool({name:'factory_'+tool,arguments:{projectId,...args}})
+    if(result.isError)throw new Error(result.content[0].text)
+    return JSON.parse(result.content[0].text)
+  }
+  return {run,requests,messages,desktop,client}
+}
+
+test('remoteOnly fails closed without trust and trusted forms forward mobileDecision for commit and cleanup',async t=>{
+  const sut=remoteDeliveryFixture(t)
+  const {app,ctx,projectId,root,repository,id,head}=sut
+  const remote=await remoteClient(t,sut)
+  for(const connection of [remote,await remoteClient(t,sut,undefined,undefined,false)]){
+    const {run,requests,messages,desktop}=connection
+    await assert.rejects(run('commit_preview',{id,remoteOnly:true}),/remote_unavailable/)
+    await assert.rejects(run('commit',{id,deliveryId:'d1',digest:'0'.repeat(64),note:'No trust',remoteOnly:true}),/remote_unavailable/)
+    await assert.rejects(run('cleanup',{digest:'0'.repeat(64),candidateIds:['c1'],remoteOnly:true}),/remote_unavailable/)
+    assert.deepEqual(requests.filter(row=>!['factory.setup-status','factory.mobile-preview'].includes(row.name)),[])
+    assert.equal(desktop.length,0)
+    assert.equal(messages.length,0)
+    assert.equal(sut.calls.length,0)
+  }
+  const {run,requests,messages,desktop}=remote
+  const preview=await app.command('factory.mobile-preview',{client:ctx.client,selected:[projectId]})
+  assert.equal((await run('mobile',{operation:'enable'})).enabled,true)
+  assert.equal(desktop.length,1)
+  const session=requests.find(row=>row.name==='factory.mobile-session').session
+  assert.ok(session)
+
+  const before=head()
+  const plan=await run('commit_preview',{id,remoteOnly:true})
+  assert.equal(plan.status,'pending')
+  assert.ok(messages[0].includes(id))
+  const committed=await run('commit',{id,deliveryId:plan.deliveryId,digest:plan.digest,note:'Remote commit',remoteOnly:true})
+  assert.equal(committed.status,'completed')
+  assert.deepEqual(committed.commits,[head()])
+  assert.notEqual(head(),before)
+  assert.ok(messages[1].includes(plan.digest))
+  assert.ok(messages[1].includes('"hooks"'))
+
+  const linked=join(root,'linked-remote')
+  git(repository,['worktree','add','-b','fixture-remote-linked','--',linked,'HEAD'])
+  const cleanupPreview=await run('cleanup_preview')
+  const candidate=cleanupPreview.candidates.find(item=>item.branch==='fixture-remote-linked')
+  assert.equal(candidate?.status,'eligible')
+  const cleanup={projectId,digest:cleanupPreview.digest,candidateIds:[candidate.id],confirm:true}
+  await assert.rejects(app.command('workspace.cleanup-apply',{...cleanup,
+    mobileDecision:{client:ctx.client,projectId,revision:digest('stale'),session}}),/Mobile authorization changed/)
+  assert.ok(existsSync(linked))
+  assert.equal((await run('cleanup_preview')).digest,cleanupPreview.digest)
+  const cleaned=await run('cleanup',{digest:cleanupPreview.digest,candidateIds:[candidate.id],remoteOnly:true})
+  assert.equal(cleaned.results[0].status,'removed')
+  assert.ok(!existsSync(linked))
+  assert.ok(messages[2].includes(cleanupPreview.digest))
+  assert.ok(messages[2].includes(candidate.id))
+  assert.ok(!messages[2].includes(linked))
+  assert.equal(messages.length,3)
+  assert.equal(desktop.length,1)
+  const writes=requests.filter(isDeliveryWrite)
+  assert.deepEqual(writes.map(item=>item.name),['git.suggest','git.commit','workspace.cleanup-apply'])
+  const authorization={client:ctx.client,projectId,revision:preview.revision,session}
+  for(const {input} of writes)assert.deepEqual(input.mobileDecision,authorization)
+  assert.equal(writes[0].input.taskId,id)
+  assert.equal(writes[0].input.assistantClient,ctx.client)
+  assert.deepEqual(writes[1].input,{id:plan.deliveryId,digest:plan.digest,note:'Remote commit',hooksAuthorized:true,mobileDecision:authorization})
+  assert.deepEqual(writes[2].input,{...cleanup,mobileDecision:authorization})
+  await assert.rejects(app.command('factory.mobile-apply',{client:ctx.client,selected:[projectId],digest:preview.digest,confirm:true,mobileDecision:authorization}),/Invalid mobile trust selection/)
+  await assert.rejects(app.command('full-auto.enrollment-preview',{mobileDecision:authorization}),/local operator decision/)
+})
+
+async function setMobileTrust(app,client,selected){
+  const preview=await app.command('factory.mobile-preview',{client,selected})
+  return app.command('factory.mobile-apply',{client,selected,digest:preview.digest,confirm:true})
+}
+
+async function persistentRemote(t,onElicit,clock){
+  const sut=remoteDeliveryFixture(t)
+  const {app,ctx,projectId}=sut
+  const trusted=await setMobileTrust(app,ctx.client,[projectId])
+  return {...sut,trusted,...await remoteClient(t,sut,onElicit,clock)}
+}
+
+for(const [mode,operation,retry=false] of [
+  ['revoke','factory.activities'],['expire','factory.projects'],
+  ['revoke','task.inspect'],['expire','task.inspect'],['revoke','task.inspect',true],
+])test(`remote delivery inspection stops on ${mode} during ${operation}${retry?' before a retry':''}`,async t=>{
+  let now=Date.now()
+  const temporary=mode==='expire'
+  const sut=temporary?remoteDeliveryFixture(t):await persistentRemote(t)
+  const {app,ctx,id,projectId,head}=sut
+  const {run,requests,messages,desktop}=temporary?await remoteClient(t,sut,undefined,()=>now):sut
+  const session=temporary?await run('mobile',{operation:'enable'}):null
+  if(temporary)assert.ok(session.until>now)
+  const plan=await app.command('git.plan',{taskId:id,groups:[{message:'Inspect fixture',paths:['file.txt']}]})
+  const before=head(),start=requests.length,dialogs=desktop.length
+  const send=ctx.command
+  let interrupted=false
+  ctx.command=async(name,input)=>{
+    const result=await send(name,input)
+    if(name===operation && !interrupted){
+      interrupted=true
+      if(temporary)now=session.until
+      else {
+        const revoked=await setMobileTrust(app,ctx.client,[])
+        assert.ok(revoked.projects.some(project=>project.id===projectId))
+        assert.ok(!revoked.trusted.includes(projectId))
+      }
+      if(retry)throw Object.assign(new Error('Read interrupted'),{code:'service_unavailable'})
+    }
+    return result
+  }
+  await assert.rejects(run('commit_preview',{id,deliveryId:plan.id,remoteOnly:true}),temporary?/remote_unavailable/:/changed/)
+  assert.equal(interrupted,true)
+  const reads=['factory.activities','factory.projects','task.inspect']
+  const business=requests.slice(start).map(row=>row.name).filter(name=>!['factory.setup-status','factory.mobile-preview'].includes(name))
+  assert.deepEqual(business,reads.slice(0,reads.indexOf(operation)+1))
+  assert.equal(messages.length,0)
+  assert.equal(desktop.length,dialogs)
+  assert.equal(sut.calls.length,0)
+  assert.equal(app.store.get('deliveries',plan.id).status,'pending')
+  assert.equal(head(),before)
+})
+
+for(const mode of ['session expiry','trust revocation'])test(`remote ${mode} after submission withholds results and directs inspection without replay`,async t=>{
+  const revoke=mode==='trust revocation'
+  const sut=remoteDeliveryFixture(t)
+  const {app,ctx,id,projectId,root,repository,head}=sut
+  const send=ctx.command
+  const before=head()
+  async function loseAccessAfter(operation,tool,args,inspection){
+    let now=Date.now()
+    if(revoke)await setMobileTrust(app,ctx.client,[projectId])
+    const {run,requests,messages,desktop}=await remoteClient(t,sut,undefined,()=>now)
+    const session=await run('mobile',{operation:revoke?'status':'enable'})
+    if(revoke)assert.equal(session.persistent,true)
+    else assert.ok(session.until>now)
+    ctx.command=async(name,input)=>{
+      const result=await send(name,input)
+      if(name===operation){
+        if(revoke)await setMobileTrust(app,ctx.client,[])
+        else now=session.until
+      }
+      return result
+    }
+    await assert.rejects(run(tool,{...args,remoteOnly:true}),error=>{
+      assert.match(error.message,/^remote_unavailable · .*after submission.*Do not resubmit.*Restore access locally/)
+      assert.match(error.message,inspection)
+      assert.doesNotMatch(error.message,/retry without remoteOnly|cancelled|Form expired/)
+      return true
+    })
+    ctx.command=send
+    const writes=requests.filter(isDeliveryWrite)
+    assert.deepEqual(writes.map(row=>row.name),[operation])
+    assert.equal(messages.length,1)
+    assert.equal(desktop.length,revoke?0:1)
+    assert.equal((await run('mobile',{operation:'status'})).enabled,false)
+  }
+
+  await loseAccessAfter('git.suggest','commit_preview',{id},/saved plan or receipt/)
+  const deliveryId=app.store.get('tasks',id).commitPlanning.deliveryId
+  const plan=app.store.get('deliveries',deliveryId)
+  assert.equal(plan.status,'pending')
+  assert.equal(plan.taskId,id)
+  assert.equal(head(),before)
+  assert.equal(sut.calls.length,1)
+
+  await loseAccessAfter('git.commit','commit',{id,deliveryId,digest:plan.digest,note:'Approve fixture'},/deliveryId.*factory_commit_preview/)
+  const committed=app.store.get('deliveries',deliveryId)
+  assert.equal(committed.status,'completed')
+  assert.notEqual(head(),before)
+  assert.deepEqual(committed.completed.map(item=>item.sha),[head()])
+
+  const linked=join(root,'linked-expiry')
+  git(repository,['worktree','add','-b','fixture-expiry','--',linked,'HEAD'])
+  const preview=await app.command('workspace.cleanup-preview',{projectId})
+  const candidate=preview.candidates.find(item=>item.branch==='fixture-expiry')
+  assert.equal(candidate?.status,'eligible')
+  await loseAccessAfter('workspace.cleanup-apply','cleanup',{digest:preview.digest,candidateIds:[candidate.id]},/inventory.*factory_cleanup_preview/)
+  assert.equal(existsSync(linked),false)
+  const inventory=await app.command('workspace.cleanup-preview',{projectId})
+  assert.equal(inventory.candidates.some(item=>item.id===candidate.id),false)
+
+  const fresh=await remoteClient(t,sut)
+  await fresh.run('mobile',{operation:'enable'})
+  const receipt=await fresh.run('commit_preview',{id,deliveryId,remoteOnly:true})
+  assert.deepEqual(receipt,{id,deliveryId,digest:plan.digest,status:'completed',commits:[head()]})
+  assert.equal(fresh.messages.length,0)
+  assert.equal(fresh.requests.some(isDeliveryWrite),false)
+  assert.equal(sut.calls.length,1)
+})
+
+test('remote commit timeout reopens fresh form and stale grant or wrong client fails closed',async t=>{
+  let now=Date.now(),timedOut=false
+  const {app,ctx,projectId,id,head,trusted,requests,messages,run}=await persistentRemote(t,()=>{
+    if(timedOut)now+=formTimeout
+  },()=>now)
+  const before=head()
+  const plan=await run('commit_preview',{id,remoteOnly:true})
+  const args={id,deliveryId:plan.deliveryId,digest:plan.digest,note:'Remote timeout',remoteOnly:true}
+  timedOut=true
+  await assert.rejects(run('commit',args),/Form expired/)
+  assert.equal(head(),before)
+  assert.equal((await run('mobile',{operation:'status'})).reopen?.tool,'factory_commit')
+  assert.equal(requests.some(row=>row.name==='git.commit'),false)
+
+  const otherClient=createClient(app.store.root,'manual')
+  writeJson(join(app.store.root,'clients',otherClient,'projects.json'),[projectId])
+  const otherTrusted=await setMobileTrust(app,otherClient,[projectId])
+  await assert.rejects(app.command('git.commit',{id:plan.deliveryId,digest:plan.digest,note:'Stale rev',hooksAuthorized:true,
+    mobileDecision:{client:ctx.client,projectId,revision:'stale-revision'}}),/Mobile authorization changed/)
+  await assert.rejects(app.command('git.commit',{id:plan.deliveryId,digest:plan.digest,note:'Expired session',hooksAuthorized:true,
+    mobileDecision:{client:ctx.client,projectId,revision:trusted.revision,session:'expired-session'}}),/Mobile authorization changed/)
+  await assert.rejects(app.command('git.commit',{id:plan.deliveryId,digest:plan.digest,note:'Wrong client',hooksAuthorized:true,
+    mobileDecision:{client:otherClient,projectId,revision:otherTrusted.revision}}),/Use the originating administrative connection/)
+  assert.equal(head(),before)
+
+  timedOut=false
+  const committed=await run('commit',args)
+  assert.equal(committed.status,'completed')
+  assert.ok(messages.at(-1).includes('Fresh confirmation after expiry'))
+  for(const name of ['git.suggest','git.commit']){
+    const sent=requests.filter(row=>row.name===name)
+    assert.equal(sent.length,1)
+    assert.deepEqual(sent[0].input.mobileDecision,{client:ctx.client,projectId,revision:trusted.revision})
+  }
+  assert.deepEqual(committed.commits,[head()])
+  assert.notEqual(head(),before)
+
+  let revokeMidForm=false
+  const stale=await persistentRemote(t,async staleSut=>{
+    if(!revokeMidForm)return
+    await setMobileTrust(staleSut.app,staleSut.ctx.client,[])
+  })
+  const staleBefore=stale.head()
+  const stalePlan=await stale.run('commit_preview',{id:stale.id,remoteOnly:true})
+  revokeMidForm=true
+  await assert.rejects(stale.run('commit',{id:stale.id,deliveryId:stalePlan.deliveryId,digest:stalePlan.digest,note:'Revoked mid-form',remoteOnly:true}),/changed/)
+  assert.equal(stale.requests.some(row=>row.name==='git.commit'),false)
+  assert.equal(stale.head(),staleBefore)
+  assert.ok(existsSync(join(stale.cwd,'file.txt')))
+})
+
+test('remote inspection recovers the failed delivery digest and completed groups without replay',async t=>{
+  const sut=await persistentRemote(t)
+  const {app,id,cwd,repository,head,run,requests}=sut
+  writeFileSync(join(cwd,'second.txt'),'Second fixture change')
+  writeFileSync(join(repository,'.git/hooks/commit-msg'),'#!/bin/sh\nread -r subject < "$1"\n[ "$subject" != "Second group" ]\n',{mode:0o755})
+  paused(sut)
+  const plan=await app.command('git.plan',{taskId:id,groups:[
+    {message:'First group',paths:['file.txt']},
+    {message:'Second group',paths:['second.txt']},
+  ]})
+  const result=await run('commit',{id,deliveryId:plan.id,digest:plan.digest,note:'Approve fixture groups',remoteOnly:true})
+  const failed=app.store.get('deliveries',plan.id)
+  assert.equal(result.status,'failed')
+  assert.equal(failed.status,'failed')
+  assert.notEqual(failed.digest,plan.digest)
+  assert.equal(failed.completed.length,1)
+  const sha=failed.completed[0].sha
+  assert.equal(failed.completed[0].index,0)
+  assert.equal(head(),sha)
+  assert.notEqual(sha,plan.head)
+  assert.deepEqual(result.commits,[sha])
+  assert.equal(requests.filter(row=>row.name==='git.commit').length,1)
+  const fresh=await remoteClient(t,sut)
+  const receipt=await fresh.run('commit_preview',{id,deliveryId:plan.id,remoteOnly:true})
+  assert.deepEqual(receipt,{id,deliveryId:plan.id,digest:failed.digest,status:'failed',commits:[sha]})
+  assert.equal(fresh.messages.length,0)
+  assert.equal(fresh.desktop.length,0)
+  assert.equal(fresh.requests.some(row=>['git.commit','git.suggest','git.plan'].includes(row.name)),false)
+  assert.equal(sut.calls.length,0)
+  assert.equal(head(),sha)
+  assert.deepEqual(app.store.get('deliveries',plan.id),failed)
+})
+
+test('lost git.commit acknowledgement returns uncertain and commit_preview inspects completed receipt without replay',async t=>{
+  const sut=remoteDeliveryFixture(t)
+  const {call,ctx,id,head}=sut
+  const before=head()
+  const plan=await call('commit_preview',{id})
+  const send=ctx.command
+  let commitCalls=0
+  ctx.command=async(name,input)=>{
+    if(name==='git.commit'){
+      commitCalls++
+      await send(name,input)
+      throw Object.assign(new Error('socket reset'),{code:'ECONNRESET'})
+    }
+    return send(name,input)
+  }
+  await assert.rejects(call('commit',{id,deliveryId:plan.deliveryId,digest:plan.digest,note:'Lost ack'}),{code:'uncertain'})
+  assert.equal(commitCalls,1)
+  const after=head()
+  assert.notEqual(after,before)
+  const receipt=await call('commit_preview',{id,deliveryId:plan.deliveryId})
+  assert.deepEqual(receipt,{id,deliveryId:plan.deliveryId,digest:plan.digest,status:'completed',commits:[after]})
+  assert.equal(commitCalls,1)
+})
+
+test('an advertised but unavailable elicitation method blocks remote delivery without desktop fallback',async t=>{
+  const sut=await persistentRemote(t,()=>{
+    throw new McpError(ErrorCode.MethodNotFound,'Private client diagnostic')
+  })
+  const {app,ctx,id,head,run,requests,messages,desktop,projectId}=sut
+  const before=head()
+  const plan=await app.command('git.plan',{taskId:id,groups:[{message:'Review fixture',paths:['file.txt']}]})
+  const cleanup={projectId,digest:digest('cleanup fixture'),candidates:[{id:'candidate',status:'eligible',path:sut.cwd}]}
+  const send=ctx.command
+  ctx.command=async(name,input)=>name==='workspace.cleanup-preview'?cleanup:send(name,input)
+  for(const [tool,args] of [
+    ['commit_preview',{id}],
+    ['commit',{id,deliveryId:plan.id,digest:plan.digest,note:'Review fixture'}],
+    ['cleanup',{digest:cleanup.digest,candidateIds:['candidate']}],
+  ]){
+    const previous=messages.length
+    await assert.rejects(run(tool,{...args,remoteOnly:true}),error=>{
+      assert.match(error.message,/remote_unavailable.*elicitation\.form.*desktop/)
+      assert.doesNotMatch(error.message,/Private client diagnostic|cancelled|expired|uncertain/)
+      return true
+    })
+    assert.equal(messages.length,previous+1)
+    assert.equal(desktop.length,0)
+    const status=await run('mobile',{operation:'status'})
+    assert.equal(status.cancelled,undefined)
+    assert.equal(status.reopen,undefined)
+  }
+  assert.equal(requests.some(isDeliveryWrite),false)
+  assert.equal(sut.calls.length,0)
+  assert.equal(app.store.get('deliveries',plan.id).status,'pending')
+  assert.equal(head(),before)
+})
+
+test('declining an intermediate delivery page cancels without authorizing the pending commit',async t=>{
+  const fields=[]
+  const sut=await persistentRemote(t,(_,params)=>{
+    const properties=params.requestedSchema.properties
+    fields.push(Object.keys(properties))
+    if(properties.next)return {action:'accept',content:{next:fields.length>1}}
+    return {action:'accept',content:{authorize:false}}
+  })
+  const {app,id,head,run,requests,messages,desktop}=sut
+  const before=head()
+  const plan=await app.command('git.plan',{taskId:id,summary:'Review details. '.repeat(2400),
+    groups:[{message:'Review paginated fixture',paths:['file.txt']}]})
+  const args={id,deliveryId:plan.id,digest:plan.digest,note:'Review fixture',remoteOnly:true}
+  await assert.rejects(run('commit',args),/Remote form cancelled/)
+  assert.deepEqual(fields,[['next']])
+  const status=await run('mobile',{operation:'status'})
+  assert.equal(status.enabled,true)
+  assert.equal(status.cancelled?.tool,'factory_commit')
+  assert.equal(status.cancelled.next,'inspect_then_request_fresh_form')
+  assert.equal(status.reopen,undefined)
+  assert.equal(requests.some(row=>row.name==='git.commit'),false)
+  assert.equal(head(),before)
+
+  const pending=await run('commit_preview',{id,deliveryId:plan.id,remoteOnly:true})
+  assert.equal(pending.status,'pending')
+  assert.equal(pending.digest,plan.digest)
+  assert.equal(messages.length,1)
+  await assert.rejects(run('commit',args),/Remote form cancelled/)
+  assert.deepEqual(fields,[['next'],['next'],['authorize']])
+  assert.doesNotMatch(messages[1],/Fresh confirmation after expiry/)
+  assert.equal(desktop.length,0)
+  assert.equal(requests.some(row=>row.name==='git.commit'),false)
+  assert.equal(app.store.get('deliveries',plan.id).status,'pending')
+  assert.equal(sut.calls.length,0)
+  assert.equal(head(),before)
+})
+
+test('unsafe remote packets are withheld and a personal decline remains distinguishable',async t=>{
+  let decline=false
+  const sut=await persistentRemote(t,()=>decline?{action:'decline'}:undefined)
+  const {ctx,id,run,head,messages,requests,desktop}=sut
+  const before=head()
+  const plan=await run('commit_preview',{id,remoteOnly:true})
+  const args={id,deliveryId:plan.deliveryId,digest:plan.digest,note:'Review fixture',remoteOnly:true}
+  const send=ctx.command
+  const sentinel='ghp_'+'x'.repeat(20)
+  for(const tree of ['x'.repeat(96001),sentinel]){
+    ctx.command=async(name,input)=>{
+      const view=await send(name,input)
+      if(name!=='task.inspect')return view
+      return {...view,deliveries:view.deliveries.map(item=>item.id===plan.deliveryId?{...item,tree}:item)}
+    }
+    await assert.rejects(run('commit',args),error=>{
+      assert.match(error.message,/remote_unavailable.*desktop/)
+      assert.doesNotMatch(error.message,/cancelled/)
+      assert.ok(!error.message.includes(sentinel))
+      return true
+    })
+    assert.equal(messages.length,1)
+    assert.equal(desktop.length,0)
+    assert.equal(requests.some(row=>row.name==='git.commit'),false)
+    assert.equal(head(),before)
+  }
+  ctx.command=send
+  decline=true
+  await assert.rejects(run('commit',args),/Remote form cancelled/)
+  const status=await run('mobile',{operation:'status'})
+  assert.equal(status.cancelled.tool,'factory_commit')
+  assert.equal(status.reopen,undefined)
+  assert.equal(messages.length,2)
+  assert.equal(desktop.length,0)
+  assert.equal(requests.some(row=>row.name==='git.commit'),false)
+  assert.equal(head(),before)
+  const fresh=await remoteClient(t,sut)
+  const reconnected=await fresh.run('mobile',{operation:'status'})
+  assert.equal(reconnected.enabled,true)
+  assert.equal(reconnected.cancelled,undefined)
+  assert.equal(reconnected.reopen,undefined)
+  assert.deepEqual(await fresh.run('commit_preview',{id,deliveryId:plan.deliveryId,remoteOnly:true}),plan)
+  assert.equal(fresh.messages.length,0)
+  assert.equal(sut.calls.length,1)
+})
+
+test('a failed final trust refresh and explicit HTTP refusals do not report a lost commit receipt',async t=>{
+  let afterForm=false
+  const sut=await persistentRemote(t,(_,input)=>{if(input.message.includes('"hooks"'))afterForm=true})
+  const {ctx,id,head,run,requests}=sut
+  const plan=await run('commit_preview',{id,remoteOnly:true})
+  const args={id,deliveryId:plan.deliveryId,digest:plan.digest,note:'Check authorization',remoteOnly:true}
+  const before=head(),send=ctx.command
+  let refreshes=0
+  ctx.command=async(name,input)=>{
+    if(afterForm && name==='factory.mobile-preview' && ++refreshes===2)
+      throw Object.assign(new TypeError('Trust response interrupted'),{code:'service_unavailable'})
+    return send(name,input)
+  }
+  await assert.rejects(run('commit',args),/service_unavailable/)
+  assert.equal(requests.some(row=>row.name==='git.commit'),false)
+  for(const status of [400,403,503]){
+    const code=await commandError(new Response('{}',{status}),'git.commit',{})
+    ctx.command=async(name,input)=>{
+      if(name==='git.commit')throw Object.assign(new Error(code),{code})
+      return send(name,input)
+    }
+    await assert.rejects(run('commit',args),error=>error.message.startsWith(code+' · '))
+  }
+  assert.equal(requests.filter(row=>row.name==='git.commit').length,3)
+  assert.equal(head(),before)
+  assert.equal(sut.calls.length,1)
+})
+
+for(const failure of ['interrupted','truncated'])test('remote commit reconciles a '+failure+' response body without replay',async t=>{
+  const sut=await persistentRemote(t)
+  const {ctx,id,head,run,requests,messages}=sut
+  const before=head()
+  const plan=await run('commit_preview',{id,remoteOnly:true})
+  const send=ctx.command
+  ctx.command=async(name,input)=>{
+    const result=await send(name,input)
+    if(name!=='git.commit')return result
+    const body=failure==='truncated'?'{' : new ReadableStream({start(controller){
+      controller.error(new TypeError('terminated',{cause:Object.assign(new Error('socket closed'),{code:'UND_ERR_SOCKET'})}))
+    }})
+    const response=new Response(body,{status:200})
+    return response.json()
+  }
+  await assert.rejects(run('commit',{id,deliveryId:plan.deliveryId,digest:plan.digest,note:'Lost body',remoteOnly:true}),/uncertain/)
+  const after=head()
+  assert.notEqual(after,before)
+  assert.equal(requests.filter(row=>row.name==='git.commit').length,1)
+  assert.equal(messages.length,2)
+  const fresh=await remoteClient(t,sut)
+  const status=await fresh.run('mobile',{operation:'status'})
+  assert.equal(status.persistent,true)
+  assert.equal(status.reopen,undefined)
+  const receipt=await fresh.run('commit_preview',{id,deliveryId:plan.deliveryId,remoteOnly:true})
+  assert.deepEqual(receipt,{id,deliveryId:plan.deliveryId,digest:plan.digest,status:'completed',commits:[after]})
+  assert.equal(fresh.messages.length,0)
+  assert.equal(fresh.desktop.length,0)
+  assert.equal(fresh.requests.some(row=>['git.commit','git.suggest'].includes(row.name)),false)
+  assert.equal(sut.calls.length,1)
+  assert.equal(head(),after)
 })

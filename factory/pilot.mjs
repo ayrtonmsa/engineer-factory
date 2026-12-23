@@ -1,6 +1,6 @@
 import {executorEnvironment} from '../src/executor-environment.mjs'
 import {checkCodexAllowance} from '../src/codex-allowance.mjs'
-import {parseFinalAnswer} from '../src/review-output.mjs'
+import {parseFinalAnswer,nativeReviewAnswer,scanJsonKeys,hasJsonResultPrefix} from '../src/review-output.mjs'
 import {createInterface} from 'node:readline'
 import {execFile,spawn} from 'node:child_process'
 import {promisify} from 'node:util'
@@ -102,109 +102,221 @@ export async function desktopLogin(provider,run=runCli) {
 }
 // Claude Code exits non-zero with a JSON result carrying the API status when the plan limit is hit.
 export function claudeLimitReached(stdout) {
-  try { const out = JSON.parse(String(stdout || '').trim().split('\n').at(-1)); return out?.is_error === true && out.api_error_status === 429 }
-  catch { return false }
+  const out = parseLastClaudeLine(stdout)
+  return out?.is_error === true && out.api_error_status === 429
 }
+const claudeLoginReported=/\b(?:not logged in|please run \/login|authentication_error|oauth token (?:has )?expired)\b/i
+function parseLastClaudeLine(stdout) {
+  return parseCliJson(String(stdout || '').trim().split('\n').at(-1))
+}
+const ambiguousCliResult = Symbol('Ambiguous CLI result')
+function parseCliJson(stdout, resultKey) {
+  let value
+  try { value = JSON.parse(stdout) }
+  catch { return null }
+  const {duplicateKeys,resultEvent}=scanJsonKeys(stdout,resultKey)
+  if (duplicateKeys && !resultKey) return null
+  // A result can be hidden by a later occurrence of the stream discriminator.
+  if (duplicateKeys && resultEvent) return ambiguousCliResult
+  return value
+}
+function incompleteClaudeResult() {
+  return Object.assign(Error('Incomplete Claude result.'),{code:'INVALID_OUTPUT'})
+}
+// Map a Claude error envelope to a fixed diagnostic without echoing its text.
+function claudeEnvelopeError(out, fallback = 'Provider failure') {
+  if (out?.api_error_status === 429) return new Error('Claude subscription usage limit reached. Retry after it resets.')
+  if (out?.api_error_status === 401 || (typeof out?.result === 'string' && claudeLoginReported.test(out.result))) return new Error('claude: login_required')
+  return new Error(fallback)
+}
+function providerTimeout(provider) {
+  return Object.assign(new Error(provider + ' CLI timed out.'), {code:'PROVIDER_TIMEOUT'})
+}
+function checkCompletion(provider,signal,deadline,qualityDeadline,timedOut=false) {
+  signal?.throwIfAborted()
+  if(timedOut)throw providerTimeout(provider)
+  if(deadline===undefined || performance.now()<deadline)return
+  if(provider==='gemini' && deadline===qualityDeadline)throw Error('Gemini Quality deadline exceeded.')
+  throw providerTimeout(provider)
+}
+const maxStageMs=180*60_000
+const readinessTimeoutMs=30_000
 async function invoke(provider,args,env,cwd,signal,input,timeoutMs){
-  const opts={env,cwd,signal,timeout:timeoutMs ?? (provider==='gemini'?510000:120000),maxBuffer:8_000_000,killSignal:'SIGKILL'}
+  const timeout=timeoutMs ?? (provider==='gemini'?510000:120000)
+  const opts={env,cwd,signal,maxBuffer:8_000_000,killSignal:'SIGKILL'}
   const proc=runCli(provider,args,opts)
+  let timedOut=false
+  const timer=setTimeout(()=>{timedOut=true;proc.child.kill('SIGKILL')},timeout)
   proc.child.stdin.on('error', () => {})
   proc.child.stdin.end(input)
-  try { return (await proc).stdout.trim() }
+  try {
+    const {stdout}=await proc
+    signal?.throwIfAborted()
+    if(timedOut)throw providerTimeout(provider)
+    return stdout.trim()
+  }
   catch (cause) {
-    // execFile errors include the command, prompt and stderr. Only a reported limit is surfaced.
-    const error = new Error(provider === 'claude' && claudeLimitReached(cause.stdout) ? 'Claude subscription usage limit reached. Retry after it resets.' : provider + ' CLI failed.')
+    // execFile errors include the command, prompt and stderr. Only fixed diagnostics are surfaced.
+    signal?.throwIfAborted()
+    if (timedOut) throw providerTimeout(provider)
+    if (cause?.code === 'ENOENT') throw Object.assign(new Error(provider + ' CLI is not installed.'), {code:'ENOENT'})
+    if (cause?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw Object.assign(new Error(provider + ' CLI output exceeded the limit.'), {code:cause.code})
+    const reported = provider === 'claude' ? parseLastClaudeLine(cause.stdout) : null
+    const error = reported?.is_error === true ? claudeEnvelopeError(reported, provider + ' CLI failed.') : new Error(provider + ' CLI failed.')
     error.code = cause.code
     throw error
+  } finally {
+    clearTimeout(timer)
   }
 }
 const geminiStderrTailBytes=8192
 const geminiLimitReached=/\b(?:(?<!\bdisk\s+)quota(?: limit)?|usage limit)\s*:?\s*(?:(?:is|has been)\s+)?(?:exhausted|exceeded|reached|depleted)\b|\b(?:hit|reached|exceeded|exhausted)\s+(?:(?:your|the)\s+)?(?:(?:weekly|daily|monthly)\s+)?(?:quota|usage limit)\b|\bhit your limit\b|\bout of quota\b/i
 
-// Stream NDJSON events line by line so multi-turn MCP tool reads never hit execFile maxBuffer.
-async function invokeGeminiStream(args,env,cwd,signal,input,onEvent,qualityDeadline){
-  if (qualityDeadline!==undefined) {
-    signal?.throwIfAborted()
-    if (!Number.isFinite(qualityDeadline)) throw Error('Invalid Gemini Quality deadline.')
-    const remaining=qualityDeadline-performance.now()
-    if (remaining<2000) throw Error('Insufficient time remaining for Gemini Quality.')
-    const reserve=Math.min(30000,Math.max(1000,remaining*0.1))
-    args[args.lastIndexOf('--print-timeout')+1]=Math.floor((remaining-reserve)/1000)+'s'
-  }
-  const child=spawn(nativeExecutable('gemini'),args,{env,cwd,signal,stdio:['pipe','pipe','pipe']})
-  let stderrTail=Buffer.alloc(0)
-  child.stderr.on('data',chunk=>{
-    const tail=chunk.subarray(-geminiStderrTailBytes)
-    const overflow=Math.max(0,stderrTail.length+tail.length-geminiStderrTailBytes)
-    stderrTail=Buffer.concat([stderrTail.subarray(overflow),tail])
-  })
-  const watchdog=qualityDeadline===undefined ? 510000 : Math.max(0,qualityDeadline-performance.now())
-  const timer=setTimeout(()=>child.kill('SIGKILL'),watchdog)
+const geminiLoginRequired=/\b(?:not (?:logged|signed) in|login required|please (?:log ?in|sign in)|unauthenticated)\b/i
+const geminiPrintTimeout=/\bprint[- ]timeout\b/i
+
+function sendInputAndTrackExit(child,input) {
   const closed=new Promise(resolve=>{
     child.once('error',err=>resolve({ok:false,code:err?.code}))
     child.once('close',code=>resolve({ok:code===0,code}))
   })
   child.stdin.on('error',()=>{})
   child.stdin.end(input)
-  let result=null
+  return closed
+}
+
+// Only Model.run consumes this private measurement and normalizes it before emitting usage.
+function recordPrivateUsage(record,usage) {
+  Object.defineProperty(record,'usage',{value:usage,enumerable:false,configurable:true,writable:true})
+}
+
+// Stream NDJSON events line by line so multi-turn MCP tool reads never hit execFile maxBuffer.
+async function invokeGeminiStream(args,env,cwd,signal,input,onEvent,qualityDeadline,deadline,record){
+  if (deadline!==undefined) {
+    const remaining=deadline-performance.now()
+    if (remaining<2000) throw Error(qualityDeadline!==undefined ? 'Insufficient time remaining for Gemini Quality.' : 'Insufficient time remaining for the stage.')
+    const reserve=Math.min(30000,Math.max(1000,remaining*0.1))
+    args[args.lastIndexOf('--print-timeout')+1]=Math.floor((remaining-reserve)/1000)+'s'
+  }
+  const child=spawn(nativeExecutable('gemini'),args,{env,cwd,signal,killSignal:'SIGKILL',stdio:['pipe','pipe','pipe']})
+  let stderrTail=Buffer.alloc(0)
+  child.stderr.on('data',chunk=>{
+    const tail=chunk.subarray(-geminiStderrTailBytes)
+    const overflow=Math.max(0,stderrTail.length+tail.length-geminiStderrTailBytes)
+    stderrTail=Buffer.concat([stderrTail.subarray(overflow),tail])
+  })
+  const watchdog=deadline===undefined ? 510000 : Math.max(0,deadline-performance.now())
+  let timedOut=false
+  const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL')},watchdog)
+  const closed=sendInputAndTrackExit(child,input)
+  let result
+  let invalidStream=false
   let status
   try {
     for await (const line of createInterface({input:child.stdout})) {
       if (!line.trim()) continue
-      let event
-      try { event=JSON.parse(line) } catch { continue }
+      const event=parseCliJson(line,'event')
+      if (event===ambiguousCliResult || (event===null && hasJsonResultPrefix(line,'event'))) {
+        result=null
+        continue
+      }
+      if (typeof event?.event!=='string' || !event.event.trim()) {
+        invalidStream=true
+        continue
+      }
       if (event.event==='step_update' && event.step_update?.step_type==='tool') {
         const info=event.step_update.tool_info
         const file=typeof info?.parameters?.Arguments?.path==='string' ? info.parameters.Arguments.path : undefined
         const phase=event.step_update.state==='DONE' ? 'completed' : event.step_update.state==='ERROR' ? 'failed' : undefined
         if (info?.name==='call_mcp_tool') onEvent?.({type:'activity',itemType:'mcp_tool_call',...(phase?{phase}:{}),...(file?{file}:{})})
       }
-      if (event.event==='result') result=event.result
+      if (event.event==='result') {
+        // Keep null terminal so competing or invalid result events cannot supply usage.
+        if (result!==undefined || !event.result || typeof event.result!=='object' || Array.isArray(event.result)) result=null
+        else result=event.result
+      }
     }
     status=await closed
   } catch (cause) {
     child.kill('SIGKILL')
+    signal?.throwIfAborted()
+    if (timedOut) throw providerTimeout('gemini')
     const error=new Error('gemini CLI failed.')
     error.code=cause?.code
     throw error
   } finally {
     clearTimeout(timer)
   }
-  if (qualityDeadline!==undefined) {
-    signal?.throwIfAborted()
-    if (performance.now()>=qualityDeadline) throw Error('Gemini Quality deadline exceeded.')
+  // A complete, unambiguous result rejected only by the absolute deadline still consumed the subscription.
+  // Model.run normalizes this private measurement. The late result itself is never returned.
+  const lateUsage=!signal?.aborted && !timedOut && status.ok && !invalidStream &&
+    result?.status==='SUCCESS' && result.usage ? result.usage : undefined
+  try {
+    checkCompletion('gemini',signal,deadline,qualityDeadline,timedOut)
+  } catch (error) {
+    if (lateUsage!==undefined && record) recordPrivateUsage(record,lateUsage)
+    throw error
   }
   if (!status.ok) {
-    const limited=Number.isInteger(status.code) && geminiLimitReached.test(stderrTail.toString('utf8'))
-    const error=new Error(limited ? 'Gemini usage limit reached. Retry after it resets.' : 'gemini CLI failed.')
+    const tail=stderrTail.toString('utf8')
+    if (status.code==='ENOENT') throw Object.assign(new Error('gemini CLI is not installed.'),{code:'ENOENT'})
+    const exited=Number.isInteger(status.code)
+    const limited=exited && geminiLimitReached.test(tail)
+    const login=!limited && exited && geminiLoginRequired.test(tail)
+    if (!limited && !login && exited && geminiPrintTimeout.test(tail)) throw providerTimeout('gemini')
+    const error=new Error(limited ? 'Gemini usage limit reached. Retry after it resets.' : login ? 'gemini: login_required' : 'gemini CLI failed.')
     error.code=status.code
     throw error
   }
-  return result
+  return {result,invalidStream}
 }
 // Verbose streaming can echo image blocks far larger than the result limit.
 // Consume each event as it arrives and retain only the final structured result.
-async function invokeClaudeImages(args,env,cwd,signal,input,timeoutMs=120000) {
-  const child=spawn(nativeExecutable('claude'),args,{env,cwd,signal,timeout:timeoutMs,killSignal:'SIGKILL',stdio:['pipe','pipe','ignore']})
-  const closed=new Promise(resolve=>{
-    child.once('error',()=>resolve(false))
-    child.once('close',code=>resolve(code===0))
-  })
-  child.stdin.on('error',()=>{})
-  child.stdin.end(input)
+async function invokeClaudeImages(args,env,cwd,signal,input,timeoutMs,deadline,record) {
+  const child=spawn(nativeExecutable('claude'),args,{env,cwd,signal,killSignal:'SIGKILL',stdio:['pipe','pipe','ignore']})
+  let timedOut=false
+  const timer=setTimeout(()=>{timedOut=true;child.kill('SIGKILL')},timeoutMs)
+  const closed=sendInputAndTrackExit(child,input)
   let result
+  let invalidStream=false
+  let status
   try {
     for await (const line of createInterface({input:child.stdout})) {
       if (!line.trim()) continue
-      const event=JSON.parse(line)
-      if(event.type==='result')result=event
+      const event=parseCliJson(line,'type')
+      if(event===ambiguousCliResult) {
+        result=null
+        continue
+      }
+      if(typeof event?.type!=='string' || !event.type)invalidStream=true
+      if(event?.type==='result') result=result===undefined ? event : null
     }
-    if(!await closed || !result)throw Error()
-    return result
-  } catch {
+    status=await closed
+  } catch (cause) {
     child.kill('SIGKILL')
-    throw Error('Claude image request failed.')
+    status={ok:false,code:cause?.code}
+  } finally {
+    clearTimeout(timer)
   }
+  // Record usage from one complete result rejected only by the absolute deadline.
+  const lateUsage=status.ok && !timedOut && !signal?.aborted && !invalidStream && result &&
+    (!Object.hasOwn(result,'is_error') || result.is_error===false) ? result.usage : undefined
+  try {
+    checkCompletion('claude',signal,status.ok ? deadline : undefined,undefined,timedOut)
+  } catch (error) {
+    if (lateUsage!==undefined && record) record.usage=lateUsage
+    throw error
+  }
+  if(status.code==='ENOENT')throw Object.assign(Error('claude CLI is not installed.'),{code:'ENOENT'})
+  if(status.ok && invalidStream)throw incompleteClaudeResult()
+  if(result?.is_error===true) {
+    const error=claudeEnvelopeError(result,status.ok?'Provider failure':'Claude image request failed.')
+    if(status.code!==undefined)error.code=status.code
+    throw error
+  }
+  if(!status.ok)throw Object.assign(Error('Claude image request failed.'),{code:status.code})
+  if(!result)throw incompleteClaudeResult()
+  return result
 }
 
 // Check the subscription that the Linux CLI reads. Unknown billing state blocks dispatch.
@@ -295,19 +407,19 @@ export async function readiness(provider,cwd,signal,home,root,codexConnection){
   const env=provider==='codex'&&codexConnection?{...codexConnection.env}:personalEnv()
   if(home)env.HOME=home
   try{
-    const version=await invoke(provider,['--version'],env,cwd,signal)
+    const version=await invoke(provider,['--version'],env,cwd,signal,undefined,provider==='codex'?undefined:readinessTimeoutMs)
     if(provider==='codex'){
       const settings=codexConnection?.fileAuth?['-c','cli_auth_credentials_store="file"']:[]
       const {stdout,stderr}=await runCli(provider,[...settings,'login','status'],{env,cwd,signal,timeout:10000})
       if(!/logged in using chatgpt/i.test(stdout+stderr))throw Object.assign(Error('authentication'),{allowanceReason:'login_required'})
       await checkCodexAllowance(env,cwd,signal,codexConnection?.fileAuth)
     }else if(provider==='claude'){
-      const status=JSON.parse(await invoke(provider,[...claudeSettings(),'auth','status','--json'],env,cwd,signal))
+      const status=JSON.parse(await invoke(provider,[...claudeSettings(),'auth','status','--json'],env,cwd,signal,undefined,readinessTimeoutMs))
       if(status.loggedIn===false)throw Object.assign(Error('authentication'),{allowanceReason:'login_required'})
       if(status.loggedIn!==true || status.authMethod!=='claude.ai' || status.apiProvider!=='firstParty')throw Error('authentication')
       await checkClaudeAllowance(env.HOME, signal)
     }else{
-      const quota=JSON.parse(await invoke(provider,['usage','--json'],env,cwd,signal))
+      const quota=JSON.parse(await invoke(provider,['usage','--json'],env,cwd,signal,undefined,readinessTimeoutMs))
       const allowance=geminiAllowance(quota)
       if(allowance.reason)return {provider,status:'blocked',...allowance}
     }
@@ -317,11 +429,20 @@ export async function readiness(provider,cwd,signal,home,root,codexConnection){
     return {provider,status:'blocked',reason:error.allowanceReason || (error.code==='ENOENT'?'cli_missing':'personal_login_or_quota_unverified')}
   }
 }
-export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,serviceTier,endpointIdentity,mcpRead=null,onEvent=null,qualityDeadline}={}){
+export async function structuredReview(provider,prompt,schema,cwd,record,signal,{images=[],hooks,home,root,model,reasoning,serviceTier,endpointIdentity,mcpRead=null,onEvent=null,qualityDeadline,stageDeadline}={}){
   if(!providers.includes(provider))throw Error('Unknown provider.')
   const env=personalEnv()
   if(home)env.HOME=home
   const effort=nativeEffort(provider,reasoning)
+  let deadline
+  if(provider==='claude' || provider==='gemini') {
+    signal?.throwIfAborted()
+    if(Number.isFinite(stageDeadline))deadline=Math.min(stageDeadline,performance.now()+maxStageMs)
+    if(provider==='gemini' && qualityDeadline!==undefined) {
+      if(!Number.isFinite(qualityDeadline))throw Error('Invalid Gemini Quality deadline.')
+      deadline=Math.min(qualityDeadline,deadline ?? Infinity)
+    }
+  }
   let answer
       if(provider==='codex'){
         const {Codex}=await providerRuntimes.loadSdk()
@@ -350,8 +471,12 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         const permissions=mcpRead
           ? {allow:['mcp(factory_read/*)'],deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)']}
           : {deny:['command(*)','read_file(*)','write_file(*)','read_url(*)','execute_url(*)','mcp(*)']}
-        const out=await invokeGeminiStream(['--settings',JSON.stringify({useG1Credits:false,permissions}),...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),'--mode','plan','--sandbox','--disable-slash-commands','--print-timeout','8m','--input-format','stream-json','--output-format','stream-json','--json-schema',JSON.stringify(schema)],env,cwd,signal,JSON.stringify({event:'user',message:{content:prompt}})+'\n',onEvent,qualityDeadline)
-        if(out?.status!=='SUCCESS')throw Error('Incomplete provider result')
+        const {result:out,invalidStream}=await invokeGeminiStream(['--settings',JSON.stringify({useG1Credits:false,permissions}),...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),'--mode','plan','--sandbox','--disable-slash-commands','--print-timeout','8m','--input-format','stream-json','--output-format','stream-json','--json-schema',JSON.stringify(schema)],env,cwd,signal,JSON.stringify({event:'user',message:{content:prompt}})+'\n',onEvent,qualityDeadline,deadline,record)
+        if(invalidStream || !out) {
+          if(out?.status==='SUCCESS' && out.usage)recordPrivateUsage(record,out.usage)
+          throw Object.assign(Error('Incomplete provider result'),{code:'INVALID_OUTPUT'})
+        }
+        if(out.status!=='SUCCESS')throw Error('Incomplete provider result')
         record.model=out.model||'unknown'
         record.usage=out.usage
         if(qualityDeadline!==undefined && out.structured_output==null &&
@@ -360,7 +485,8 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
           error.code='GEMINI_NO_OUTPUT'
           throw error
         }
-        answer=out.structured_output ?? (typeof out.response==='string'?parseFinalAnswer(out.response):out.response)
+        if(out.structured_output==null && out.response==null)throw Error('Incomplete provider result')
+        answer=nativeReviewAnswer(out.structured_output,out.response,schema)
       }else if(provider==='openai-compatible'){
         const cfg=reviewEndpoint(root,endpointIdentity)
         record.requestedModel=model || cfg.model
@@ -399,21 +525,45 @@ export async function structuredReview(provider,prompt,schema,cwd,record,signal,
         if(model)record.requestedModel=model
         const mcpConfigArg=mcpRead?.claudeMcpConfigPath || '{"mcpServers":{}}'
         const mcpArgs=mcpRead?.claudeMcpConfigPath ? ['--allowedTools','mcp__factory_read__*'] : []
-        const claudeTimeout=mcpRead?.claudeMcpConfigPath ? 510000 : 120000
+        const stageRemaining=deadline===undefined ? undefined : Math.floor(deadline-performance.now())
+        if(stageRemaining!==undefined && stageRemaining<2000)throw Error('Insufficient time remaining for the stage.')
+        const claudeTimeout=stageRemaining ?? (mcpRead?.claudeMcpConfigPath ? 510000 : 120000)
         const args=[...claudeSettings(hooks),'-p','--tools','','--no-session-persistence',
           ...(model?['--model',model]:[]),...(effort?['--effort',effort]:[]),
           '--strict-mcp-config','--mcp-config',mcpConfigArg,...mcpArgs,
           ...(images.length?['--input-format','stream-json','--output-format','stream-json','--verbose']:['--output-format','json']),
           '--json-schema',JSON.stringify(schema)]
-        const out=images.length ? await invokeClaudeImages(args,env,cwd,signal,input,claudeTimeout)
-          : JSON.parse(await invoke(provider,args,env,cwd,signal,input,claudeTimeout))
-        if(!out?.structured_output)throw Error('Incomplete Claude result.')
-        if(out.is_error)throw Error('Provider failure')
+        const out=images.length ? await invokeClaudeImages(args,env,cwd,signal,input,claudeTimeout,deadline,record)
+          : parseCliJson(await invoke(provider,args,env,cwd,signal,input,claudeTimeout))
+        try {
+          checkCompletion('claude',signal,deadline)
+        } catch (error) {
+          // Record usage from one complete envelope rejected only by the absolute deadline.
+          if(!signal?.aborted && out && typeof out==='object' && !Array.isArray(out) &&
+            (!Object.hasOwn(out,'is_error') || out.is_error===false) && out.usage!==undefined)record.usage=out.usage
+          throw error
+        }
+        if(!out || typeof out!=='object' || Array.isArray(out))throw incompleteClaudeResult()
+        if(Object.hasOwn(out,'is_error') && typeof out.is_error!=='boolean')throw incompleteClaudeResult()
+        if(out.is_error===true)throw claudeEnvelopeError(out)
         record.usage=out.usage
         record.model=claudeReportedModel(out)
-        answer=out.structured_output
+        if(out.structured_output==null && (typeof out.result!=='string' || !out.result.trim()))throw incompleteClaudeResult()
+        answer=nativeReviewAnswer(out.structured_output,typeof out.result==='string'?out.result:undefined,schema)
       }
+  if(provider==='claude' || provider==='gemini')checkCompletion(provider,signal,deadline,qualityDeadline)
   return answer
+}
+// Failure receipts keep only one normalized, unambiguous measurement and never raw provider fields.
+// The dynamic import avoids a static cycle because src/model.mjs imports this module.
+async function normalizeReceiptUsage(record){
+  let usage=null
+  try{
+    const {normalizeUsage}=await import('../src/model.mjs')
+    usage=normalizeUsage(record.usage,'gemini')
+  }catch{usage=null}
+  delete record.usage
+  if(usage)record.usage=usage
 }
 export async function reviewCase(provider,id,root,signal){
   const item=cases.find(c=>c.id===id)
@@ -434,6 +584,7 @@ export async function reviewCase(provider,id,root,signal){
     const limited = !signal?.aborted && provider==='gemini' && geminiLimitReached.test(error.message)
     record.status=signal?.aborted?'interrupted':limited?'blocked':'failed'
     record.reason=limited?'included_usage_exhausted':'provider_or_contract_failure'
+    if(provider==='gemini')await normalizeReceiptUsage(record)
   }
   finally{rmSync(cwd,{recursive:true,force:true})}
   record.elapsedMs=Date.now()-start

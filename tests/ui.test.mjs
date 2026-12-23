@@ -6447,3 +6447,28 @@ for(const locale of ['pt-BR','en'])test('dashboard batch decision shares one rea
   assert.equal(writes[0].input.operatorDigest,'view')
   assert.deepEqual(writes[0].input.batch,[{id:'proposal',digest:'reviewed-digest'},{id:'other',digest:'second'}])
 })
+
+for(const locale of ['pt-BR','en'])test('planner answer form numbers questions individually and blocks generic acknowledgements in '+locale,async t=>{
+  const sut=await makeSut(t,{state:{settings:{locale}},commands:{'task.answer':()=>{sut.task.status='queued';return sut.task}}})
+  Object.assign(sut.task,{stage:'plan',status:'awaiting_answers',questions:['Qual ambiente?','Manter legado?']})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.click(locale==='en'?'Open activity':'Abrir atividade')
+  const panel=sut.document.querySelector('[data-next-action]')
+  assert.match(panel.textContent,locale==='en'?/Question 1: Qual ambiente\?/:/Pergunta 1: Qual ambiente\?/)
+  assert.match(panel.textContent,locale==='en'?/Question 2: Manter legado\?/:/Pergunta 2: Manter legado\?/)
+  const submit=locale==='en'?'Answer and continue':'Responder e continuar'
+  panel.querySelector('[name=answer-0]').value='ok'
+  panel.querySelector('[name=answer-1]').value='Não'
+  await sut.click(submit)
+  assert.equal(sut.calls.some(call=>call.command==='task.answer'),false)
+  assert.match(sut.document.querySelector('[data-action-error]').textContent,
+    locale==='en'?/Generic acknowledgements such as ok or continue do not resolve planner questions/:/Respostas genéricas como ok ou continuar não resolvem perguntas do planejador/)
+  panel.querySelector('[name=answer-0]').value='Continuar!'
+  await sut.click(submit)
+  assert.equal(sut.calls.some(call=>call.command==='task.answer'),false)
+  panel.querySelector('[name=answer-0]').value='Produção'
+  panel.querySelector('[name=answer-1]').value='Não'
+  await sut.click(submit)
+  assert.deepEqual(sut.calls.find(call=>call.command==='task.answer').input,{id:sut.task.id,text:'Qual ambiente?\nProdução\n\nManter legado?\nNão'})
+})

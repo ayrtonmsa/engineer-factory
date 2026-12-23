@@ -17,6 +17,36 @@ export function sourceEvidence(root, paths) {
 export function evidenceCurrent(root, evidence) {
   try { return evidence.length > 0 && evidence.every(item => digest(readFileSync(safePath(root, item.path))) === item.digest) } catch { return false }
 }
+const genericAcknowledgement = /^(continue|continuar|ok|okay)[\s.!?,…]*$/i
+export function normalizeQuestion(text) {
+  return typeof text === 'string' ? text.trim().replace(/\s+/g, ' ').toLowerCase() : ''
+}
+export function uniqueQuestions(questions) {
+  const seen = new Set(), unique = []
+  for (const question of questions || []) {
+    if (typeof question !== 'string') continue
+    const key = normalizeQuestion(question)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    unique.push(question.trim())
+  }
+  return unique
+}
+export function genericAnswer(text, questions = []) {
+  if (typeof text !== 'string') return false
+  const questionLines = new Set((questions || []).flatMap(question =>
+    typeof question === 'string' ? question.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : []))
+  const remaining = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !questionLines.has(line))
+  return remaining.length > 0 && remaining.every(line => genericAcknowledgement.test(line))
+}
+export function repeatedPlannerQuestions(task, questions) {
+  const resolved = new Set((task?.questionCheckpoints || [])
+    .filter(item => item.stage === 'plan' && item.status === 'resolved' && item.baseline === task.baseline)
+    .map(item => normalizeQuestion(item.text))
+    .filter(Boolean))
+  if (!resolved.size) return []
+  return uniqueQuestions(questions).filter(question => resolved.has(normalizeQuestion(question)))
+}
 export function checkpointQuestions(task, questions) {
   task.questionCheckpoints ||= []
   for (const text of questions) {
@@ -47,6 +77,24 @@ export function planApprovalStage(task) {
     analysis.instructionDigest === task.plan?.instructionDigest && analysis.openQuestions?.length === 0 &&
     (analysis.decision === 'keep_together' || (analysis.decision === 'split' &&
       kept?.decision === 'keep_together' && kept.digest === digest(analysis)))
+}
+
+// Only the in-process planner can select cache-only admission through question.reuse.
+export const plannerReuse = Symbol('plannerReuse')
+export const plannerAuthorization = Symbol('plannerAuthorization')
+const reuseCriteria = {
+  supported: 'The supplied answer directly resolves the factual question.',
+  insufficient_evidence: 'Evidence is ambiguous or insufficient.',
+}
+function reuseState(task, question, research) {
+  return { question: question.text, answer: research.summary, evidence: research.evidence, baseline: task.baseline }
+}
+export function cachedQuestionReuse(decisions, task, question, previous, source) {
+  const research = source.research.at(-1)
+  const hit = decisions.cachedReuse(task, reuseState(task, question, research), reuseCriteria)
+  if (!hit) return null
+  // Bind the stored assessment, not the fresh receipt ID and timestamp generated on each read.
+  return { assessment: hit.assessment, digest: digest([task, question.id, previous, source.id, hit.digest]) }
 }
 
 export class Checkpoints {
@@ -164,23 +212,41 @@ export class Checkpoints {
     } finally { clearTimeout(timer);this.active.delete(task.id);release() }
   }
   async research(input) {
-    const task = this.task(input.taskId), question = task.questionCheckpoints?.find(item => item.id === input.questionId)
-    assert(task.status === 'awaiting_answers' && question?.status === 'open' && question.research.length < 5, 'Question research is unavailable or exhausted.')
+    const authorization = input[plannerAuthorization]
+    let task = this.task(input.taskId), question = task.questionCheckpoints?.find(item => item.id === input.questionId)
+    let attemptId, startedDigest
+    assert(task.status === 'awaiting_answers' && question?.status === 'open' && question.research.length + (question.researchFailures || []).filter(item => item.plannerRejected).length < 5, 'Question research is unavailable or exhausted.')
     const release = this.workflows.resourceLock(task.cwd), controller = new AbortController(); this.active.set(task.id, controller)
     const timer = setTimeout(() => controller.abort(), task.limits.minutes * 60_000)
     try {
       assert(task.attempts < task.limits.maxAttempts, 'Task stage limit exhausted.')
       const {project:executorProject,...requestedRuntime} = stagePolicy(task.project,'answer',task.risk,{},task)
-      task.currentResearch = { requestedRuntime, questionId: question.id, startedAt: now() }
-      task.attempts++; this.workflows.save(task, 'question_research_started', { requestedRuntime, questionId: question.id })
+      if (authorization) {
+        const revision = await authorization.scope()
+        controller.signal.throwIfAborted()
+        authorization.verify(revision, digest(task), executorProject)
+        attemptId = id()
+      }
+      const reservation = attemptId ? { attemptId } : {}
+      task.currentResearch = { requestedRuntime, questionId: question.id, startedAt: now(), ...reservation }
+      task.attempts++; this.workflows.save(task, 'question_research_started', { requestedRuntime, questionId: question.id, ...reservation })
+      if (authorization) {
+        startedDigest = digest(task)
+        this.store.event(task, 'runtime_selected', { ...requestedRuntime, attemptId })
+      }
       const frozen = this.store.get('snapshots', task.snapshotId)
-      const query = { ...task, locale: factoryLocale(this.store), profile: 'question', stage: 'answer', goal: `${question.text}\nFollow-up: ${input.followup || ''}\nPrevious evidence: ${JSON.stringify(question.research)}. Answer only source-verifiable facts; identify human/product decisions separately. Return concrete source paths in paths. Never propose changes.` }
+      const query = { ...task, locale: factoryLocale(this.store), profile: 'question', stage: 'answer', goal: `${question.text}\nFollow-up: ${input.followup || ''}\nPrevious evidence: ${JSON.stringify(authorization ? authorization.previous : question.research)}. Answer only source-verifiable facts; identify human/product decisions separately. Return concrete source paths in paths. Never propose changes.` }
       const evidence = { snapshotQuestion: true, questionGoal: query.goal, paths: task.plan?.paths || [], baseSha: task.reviewProvenance?.mergeBase || task.reviewProvenance?.baseSha || task.baseSha }
-      const receipt = { requestedRuntime, id: id(), usage: null, baseline: task.baseline, instructionDigest: frozen.digest }
-      let research
+      const receipt = { requestedRuntime, id: attemptId || id(), ...reservation, usage: null, baseline: task.baseline, instructionDigest: frozen.digest }
+      let research, rejected = false
       try {
         const outcome = await this.model.run({ evidence, agentHooks: frozen.agentHooks,
           project: executorProject, cwd: task.cwd, images: imagePaths(task), signal: controller.signal,
+          ...(authorization && { beforeDispatch: async () => {
+            const revision = await authorization.scope()
+            controller.signal.throwIfAborted()
+            authorization.verify(revision, startedDigest, executorProject, attemptId)
+          } }),
           prompt: stagePrompt(query, task.project, frozen, 'answer', diagnose({ ...task.project, repository: task.cwd }), [], this.store.path('snapshots', frozen.id)),
           onEvent: event => {
             if (event.type === 'project_hooks') this.store.event(task, 'model', event)
@@ -188,23 +254,42 @@ export class Checkpoints {
           } })
         if (usageBreakdown(outcome.usage)) receipt.usage = outcome.usage
         assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Question evidence changed or research interrupted.')
+        if (authorization) assert(digest(this.store.get('tasks', task.id)) === startedDigest, 'Activity changed during planner research.')
         assert(outcome.result.proposals.length === 0, 'Question research cannot propose writes.')
-        research = { ...receipt, summary: outcome.result.summary, questions: outcome.result.questions || [],
+        const result = { ...receipt, summary: outcome.result.summary, questions: outcome.result.questions || [],
           evidence: sourceEvidence(task.cwd, outcome.result.paths), at: now() }
+        // Rejected planner output keeps only a content-free accounting receipt.
+        if (authorization && !authorization.acceptsResult(result)) rejected = true
+        else research = result
       } finally {
+        if (authorization && !research && !rejected) {
+          // Preserve concurrent records while retaining this attempt's reported usage.
+          task = this.store.get('tasks', input.taskId)
+          question = task.questionCheckpoints?.find(item => item.id === input.questionId)
+          assert(question && task.currentResearch?.attemptId === attemptId, 'Planner research ownership changed.')
+        }
         task.tokens += usageBreakdown(receipt.usage)?.total ?? 0
         if (research) question.research.push(research)
-        else if (receipt.usage) {
+        else if (receipt.usage || rejected) {
           question.researchFailures ||= []
-          question.researchFailures.push({ ...receipt, at: now(), reason: 'question_research_rejected' })
+          question.researchFailures.push({ ...receipt, at: now(), reason: 'question_research_rejected', ...(rejected && { plannerRejected: true }) })
         }
       }
       this.workflows.save(task, 'question_researched', { questionId: question.id }); return question
-    } finally { clearTimeout(timer); task.currentResearch = null; this.workflows.save(task, 'question_research_stopped'); this.active.delete(task.id); release() }
+    } finally {
+      clearTimeout(timer)
+      try {
+        if (!authorization || (attemptId && task.currentResearch?.attemptId === attemptId)) {
+          task.currentResearch = null
+          this.workflows.save(task, 'question_research_stopped')
+        }
+      } finally { this.active.delete(input.taskId); release() }
+    }
   }
   resolve(input) {
     const task = this.task(input.taskId), question = task.questionCheckpoints?.find(item => item.id === input.questionId)
     assert(task.status === 'awaiting_answers' && question?.status === 'open' && input.note?.trim() && ['operator_decision','source_fact'].includes(input.kind), 'Select an open question and resolution kind.')
+    assert(!(question.stage === 'plan' && input.kind === 'operator_decision' && genericAnswer(input.note, [question.text])), 'Generic acknowledgements do not resolve planner questions. Provide a concrete answer or decision for the pending question.')
     if (input.kind === 'source_fact') {
       const evidence = question.research.at(-1)
       assert(evidence && evidence.baseline === task.baseline && evidenceCurrent(task.cwd, evidence.evidence) && !evidence.questions.length, 'Source evidence is missing, stale or still ambiguous.')
@@ -233,7 +318,7 @@ export class Checkpoints {
     if (linkedDecision) question.resolution.findingDecision = linkedDecision
     task.answers.push({ questions: [question.text], text: input.note })
     task.questions = task.questions.filter(text => text !== question.text)
-    if (!task.questions.length) task.status = 'draft'
+    if (!task.questions.length) { task.status = 'draft'; task.error = null }
     this.workflows.save(task, 'question_resolved', { questionId: question.id }); return input.continue===true&&!task.questions.length?this.workflows.enqueue(task.id):task
   }
   findings(input) {
@@ -256,19 +341,30 @@ export class Checkpoints {
     this.workflows.save(task, 'findings_triaged'); this.workflows.pump(); return task
   }
   async reuse(input, decisions) {
-    const task = this.task(input.taskId), question = task.questionCheckpoints?.find(item => item.id === input.questionId)
-    const previous = this.store.get('tasks', input.sourceTaskId)
-    const source = previous.questionCheckpoints?.find(item => item.id === input.sourceQuestionId)
-    const research = source?.research.at(-1)
-    assert(task.status === 'awaiting_answers' && question?.status === 'open' && source?.text === question.text && previous.projectId === task.projectId && research && !research.questions.length && research.baseline === task.baseline && evidenceCurrent(task.cwd, research.evidence) && research.instructionDigest === this.store.get('snapshots', task.snapshotId).digest, 'QnA reuse requires identical question, workspace evidence and instructions.')
-    const release = this.workflows.resourceLock(task.cwd), controller = new AbortController(); this.active.set(task.id,controller)
+    const initial = this.task(input.taskId)
+    const release = this.workflows.resourceLock(initial.cwd), controller = new AbortController(); this.active.set(initial.id,controller)
     try {
-    const assessment = await decisions.assess(task, 'qna_reuse', { question: question.text, answer: research.summary, evidence: research.evidence, baseline: task.baseline }, { supported: 'The supplied answer directly resolves the factual question.', insufficient_evidence: 'Evidence is ambiguous or insufficient.' }, controller.signal)
-    task.decisionAssessments ||= []; if (assessment) task.decisionAssessments.push(assessment)
-    assert(workspaceDigest(task.cwd) === task.baseline, 'Evidence changed during reuse assessment.')
-    if (assessment?.status === 'accepted') question.research.push({ ...research, id: id(), reusedFrom: { taskId: previous.id, questionId: source.id }, at: now() })
-    this.workflows.save(task, 'question_reuse_assessed'); return question
-    } finally { this.active.delete(task.id); release() }
+      const local = Object.hasOwn(input, plannerReuse)
+      const task = local ? this.store.get('tasks', initial.id) : initial
+      const question = task.questionCheckpoints?.find(item => item.id === input.questionId)
+      const previous = this.store.get('tasks', input.sourceTaskId)
+      const source = previous.questionCheckpoints?.find(item => item.id === input.sourceQuestionId)
+      const research = source?.research.at(-1)
+      assert(task.cwd === initial.cwd && task.status === 'awaiting_answers' && question?.status === 'open' && source?.text === question.text && previous.projectId === task.projectId && research && !research.questions.length && research.baseline === task.baseline && evidenceCurrent(task.cwd, research.evidence) && research.instructionDigest === this.store.get('snapshots', task.snapshotId).digest, 'QnA reuse requires identical question, workspace evidence and instructions.')
+      let assessment
+      if (local) {
+        assert(workspaceDigest(task.cwd) === task.baseline, 'Evidence changed during reuse assessment.')
+        const hit = cachedQuestionReuse(decisions, task, question, previous, source)
+        assert(hit && hit.digest === input[plannerReuse], 'Cached reuse assessment changed. Review a fresh planner preview.')
+        assessment = hit.assessment
+      } else {
+        assessment = await decisions.assess(task, 'qna_reuse', reuseState(task, question, research), reuseCriteria, controller.signal)
+        assert(workspaceDigest(task.cwd) === task.baseline, 'Evidence changed during reuse assessment.')
+      }
+      task.decisionAssessments ||= []; if (assessment) task.decisionAssessments.push(assessment)
+      if (assessment?.status === 'accepted') question.research.push({ ...research, id: id(), reusedFrom: { taskId: previous.id, questionId: source.id }, at: now() })
+      this.workflows.save(task, 'question_reuse_assessed'); return question
+    } finally { this.active.delete(initial.id); release() }
   }
   promote(input) {
     const task = this.task(input.taskId)

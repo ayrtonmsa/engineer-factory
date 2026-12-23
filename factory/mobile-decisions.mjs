@@ -3,8 +3,18 @@ import {digest} from '../src/files.mjs'
 import {pendingRequiredFindings} from '../src/task-recovery.mjs'
 import {Closed} from './local-dialog.mjs'
 import {defaultsPrompt,defaultsTools} from './assistant-defaults.mjs'
+import {plannerResearchPrompt} from './planner-research.mjs'
+import {remotePrompt,remoteWrites} from './assistant-remote.mjs'
 
 export const formTimeout=15*60*1000
+const deliveryTools=['factory_commit_preview','factory_commit','factory_cleanup']
+export const remoteDecisions={
+  supported:[...defaultsTools,...remoteWrites,'factory_agent_review','factory_create','factory_review_batch','factory_decision','factory_answer','factory_research','factory_resume',
+    'factory_change_model','factory_revise_plan','factory_budget','factory_evidence','factory_delegation','factory_verify',
+    ...deliveryTools],
+  remoteOnly:deliveryTools,
+  desktopOnly:['enrollment','os_login','persistent_mobile_trust','project_registration','project_sharing','project_hooks','full_auto_batches'],
+}
 const startTools=['factory_create','factory_resume','factory_decision']
 
 const pinned=value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)
@@ -17,10 +27,17 @@ function activityPrompt(tool,d){
   if(tool==='factory_evidence')return bound && d.input?.id===d.id && pinned(d.baseline) && d.input.digest===d.baseline && d.input.reference
   if(tool==='factory_answer')return bound && d.status==='awaiting_answers' &&
     (d.stage==='intake' ? d.questionId && d.question && d.text : d.questions?.length && d.text && pinned(d.preview?.startDigest))
+  if(tool==='factory_research')return plannerResearchPrompt(d)
   if(tool==='factory_resume')return bound && (pinned(d.preview?.digest) || d.planDigest && pinned(d.preview?.startDigest))
   if(tool==='factory_delegation')return d.request?.id && pinned(d.plan?.digest) && d.request.planDigest===d.plan.digest
   if(tool==='factory_verify')return d.id && pinned(d.digest) && d.network===false && d.checks?.length
   if(tool==='factory_acknowledge')return d.id && d.revision
+  if(tool==='factory_commit_preview')return bound && pinned(d.baseline) && ['codex','claude','gemini'].includes(d.route?.provider)
+  if(tool==='factory_commit')return bound && typeof d.note==='string' && Boolean(d.note.trim()) &&
+    Boolean(d.plan?.id) && pinned(d.plan.digest) && d.plan.status==='pending' && Boolean(d.plan.hooks && typeof d.plan.hooks==='object')
+  if(tool==='factory_cleanup')return pinned(d.digest) && Array.isArray(d.candidates) &&
+    d.candidates.length>=1 && d.candidates.length<=20 &&
+    d.candidates.every(item=>item?.id && item.status==='eligible')
   if(tool==='factory_review_batch')return Array.isArray(d)?d.length && d.every(item=>item.row?.id &&
     item.preview?.selection?.id===item.row.id && item.preview.startDigest===digest(item.preview.selection) && !item.preview.blocked?.length):
     d.projectId && (d.sources?.length || d.batchId && d.prepared?.length && d.limits)
@@ -32,6 +49,7 @@ function activityPrompt(tool,d){
   return false
 }
 export function mobilePrompt(tool,details){
+  if(remoteWrites.includes(tool))return remotePrompt(tool,details)
   if(defaultsTools.includes(tool))return defaultsPrompt(tool,details)
   return Boolean(details && (
     activityPrompt(tool,details) ||
@@ -76,7 +94,7 @@ function decisionMessage(label,packet,tr,reopened){
     selected.goal && tr('Objetivo','Goal')+' · '+JSON.stringify(selected.goal),
     details.proposal?.changes?.length && tr('Arquivos','Files')+' · '+
       JSON.stringify(details.proposal.changes.map(item=>({path:item.path,delete:item.after===null}))),
-    details.questions?.length && tr('Perguntas','Questions')+' · '+JSON.stringify(details.questions),
+    details.questions?.length && [tr('Perguntas','Questions')+':',...details.questions.map((question,index)=>`${index+1}. ${question}`)].join('\n'),
     providers.length && tr('Provedores','Providers')+' · '+providers.join(', '),
     selected.conduct && tr('Condução','Conduct')+' · '+selected.conduct,
     limits?.maxCallsPerProvider && tr('Chamadas por provedor','Calls per provider')+' · '+limits.maxCallsPerProvider,
@@ -228,6 +246,9 @@ export function mobileDecisions(server,clock=Date.now) {
   async function confirm(label,packet,signal,tr,tool,verify,row){
     const {projectId,details}=packet
     const defaults=defaultsTools.includes(tool)
+    const delivery=remoteDecisions.remoteOnly.includes(tool)
+    const remote=remoteWrites.includes(tool)
+    if(remote && (!packet.client || !projectId || !remotePrompt(tool,details,projectId,packet.client)))throw new Closed()
     if(defaults && (!projectId || !packet.client || !defaultsPrompt(tool,details,projectId,packet.client)))throw new Closed()
     const answering=tool==='factory_answer' && details.status==='awaiting_answers' && details.stage!=='intake' &&
       Array.isArray(details.questions) && details.questions.length && details.preview?.startDigest && details.text
@@ -266,7 +287,7 @@ export function mobileDecisions(server,clock=Date.now) {
     if(details.startDigest && !start)throw new Closed()
     if(details.preview?.startDigest && (details.preview.selection?.projectId!==projectId || details.preview.selection.id!==details.id ||
       details.preview.startDigest!==digest(details.preview.selection) || details.preview.blocked?.length))throw new Closed()
-    const selection=defaults || modelChange || answering || workspace || start || interactive || generic ? {digest:digest(packet)} : details.plan || details.proposal
+    const selection=defaults || remote || modelChange || answering || workspace || start || interactive || generic ? {digest:digest(packet)} : details.plan || details.proposal
     const text=JSON.stringify(packet,null,2)
     // File proposals include both complete versions. Keep the per-page limit unchanged.
     const proposal=tool==='factory_decision' && details.status==='awaiting_changes_approval' &&
@@ -274,8 +295,11 @@ export function mobileDecisions(server,clock=Date.now) {
     const display=proposals?{...packet,details:{...details,proposals:proposals.map(({id,title,digest,reason,changes})=>
       ({id,title,digest,reason,changes:changes.map(displayChange)}))}}:packet
     const maxBytes=proposals?4194304:proposal?256000:96000
-    if(!status(projectId).enabled || !selection?.digest || (!defaults && !generic && !workspace && !start && !details.operatorDigest) ||
-        secret.test(text) || Buffer.byteLength(JSON.stringify(display,null,2))>maxBytes)throw new Closed()
+    if(!status(projectId).enabled || !selection?.digest || (!defaults && !generic && !workspace && !start && !details.operatorDigest))throw new Closed()
+    if(secret.test(text) || Buffer.byteLength(JSON.stringify(display,null,2))>maxBytes){
+      if(delivery)throw Object.assign(new Closed(),{code:'remote_unavailable'})
+      throw new Closed()
+    }
     signal.throwIfAborted()
     const grant=grants.get(projectId)
     const binding=()=>digest([tool,label,packet,revisions.get(projectId)])
@@ -300,7 +324,12 @@ export function mobileDecisions(server,clock=Date.now) {
         proposals.forEach((p,i)=>{fields['pick'+i]={type:'boolean',title:(i+1)+' · '+p.title.slice(0,120)}})
       }
     }
-    if(answering)fields.answer={type:'string',title:tr('Resposta ao planejador','Planner answer'),default:details.text,minLength:1,maxLength:4000}
+    const acceptDraft=tr('Aceitar o rascunho fornecido','Accept the supplied draft')
+    const useEdited=tr('Usar a resposta editada','Use the edited answer')
+    if(answering){
+      fields.answerSource={type:'string',title:tr('Origem da resposta','Answer source'),enum:[acceptDraft,useEdited]}
+      fields.answer={type:'string',title:tr('Resposta ao planejador','Planner answer'),default:details.text,minLength:1,maxLength:4000}
+    }
     const started=clock()
     let response,cancelled=false
     try {
@@ -313,27 +342,39 @@ export function mobileDecisions(server,clock=Date.now) {
         const properties=final?fields:{next:{type:'boolean',title:tr('Continuar leitura sem autorizar','Continue reading without authorizing')}}
         const timeout=formTimeout-(clock()-started)
         if(timeout<=0)throw new DOMException('Form expired','TimeoutError')
-        response=await server.elicitInput({mode:'form',message,
-          requestedSchema:{type:'object',properties,required:Object.keys(properties).filter(key=>!key.startsWith("pick") && key!=="note")}},{signal,timeout})
+        try {
+          response=await server.elicitInput({mode:'form',message,
+            requestedSchema:{type:'object',properties,required:Object.keys(properties).filter(key=>!key.startsWith("pick") && key!=="note")}},{signal,timeout})
+        }catch(error){
+          // A client can advertise forms but reject the elicitation method at runtime.
+          if(error?.code===-32601 && delivery)
+            throw Object.assign(new Closed(),{code:'remote_method_unavailable'})
+          throw error
+        }
         signal.throwIfAborted()
         await verify?.()
         signal.throwIfAborted()
         if(clock()-started>=formTimeout)throw new DOMException('Form expired','TimeoutError')
+        if(remote && !remotePrompt(tool,details,projectId,packet.client))throw new Closed()
         if(defaults && !defaultsPrompt(tool,details,projectId,packet.client))throw new Closed()
         if(grants.get(projectId)!==grant || !status(projectId).enabled || binding()!==expected)throw new Closed()
-        cancelled=['cancel','decline'].includes(response.action) || response.action==='accept' && final &&
-          response.content?.authorize===(legacy?false:tr('Cancelar','Cancel'))
+        cancelled=['cancel','decline'].includes(response.action) || response.action==='accept' &&
+          (final ? response.content?.authorize===(legacy?false:tr('Cancelar','Cancel')) :
+            delivery && response.content?.next===false)
         if(response.action!=='accept' || response.content?.[final?'authorize':'next']!==(final&&!legacy?approve:true))throw new Closed()
       }
     }catch(error){
       if(cancelled && error instanceof Closed && tool && grants.get(projectId)===grant && status(projectId).enabled){
         expired.set(projectId,{tool,digest:expected,decision:decisionIdentity,id:row?.id,revision:row?.revision,
           cancelled:true,until:Math.min(clock()+formTimeout,grant.until)})
+        if(delivery)error.code='remote_cancelled'
       }
       if(signal?.aborted || ['TimeoutError','AbortError'].includes(error.name) || error.code===-32001){
         // A fresh tool preview and a fresh human response are always required.
         if(tool && grants.get(projectId)===grant && status(projectId).enabled)
           expired.set(projectId,{tool,digest:expected,decision:decisionIdentity,id:row?.id,revision:row?.revision,until:Math.min(clock()+formTimeout,grant.until)})
+        if(delivery && (signal?.aborted || error.name==='AbortError'))
+          throw new DOMException('Form interrupted','AbortError')
         throw new DOMException('Form expired','TimeoutError')
       }
       throw error
@@ -348,8 +389,13 @@ export function mobileDecisions(server,clock=Date.now) {
       return {ids,decision,note:note.trim()}
     }
     if(answering){
-      const answer=response.content.answer
+      const {answer,answerSource}=response.content
       if(typeof answer!=='string' || !answer.trim() || answer.length>4000 || secret.test(answer))throw new Closed()
+      if(answerSource===acceptDraft){
+        if(answer!==details.text)throw new Closed()
+      }else if(answerSource===useEdited){
+        if(answer.trim()===details.text.trim())throw new Closed()
+      }else throw new Closed()
       return {answer}
     }
     return true

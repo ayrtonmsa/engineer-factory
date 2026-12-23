@@ -258,16 +258,39 @@ test('selected instruction references use the pinned source and never follow arb
   assert.notEqual(snapshot({...source,instructionsRef:null}).digest,frozen.digest)
 })
 
-test('planner form accepts edited answers and caches only timed out drafts bound to the same preview',async()=>{
-  let time=0
+test('planner form lists numbered questions, separates accepting draft from editing and caches only timed out drafts bound to the same preview',async()=>{
+  let time=0,reply,seen=[]
   const forms=mobileDecisions({getClientCapabilities:()=>({elicitation:{form:{}}}),elicitInput:async input=>{
+    seen.push(input)
     assert.equal(input.requestedSchema.properties.answer.default,'draft')
-    return {action:'accept',content:{authorize:true,answer:'edited'}}
+    assert.ok(input.requestedSchema.required.includes('answerSource'))
+    assert.ok(input.requestedSchema.required.includes('answer'))
+    return {action:'accept',content:reply}
   }},()=>time)
   forms.set('p',true)
   const selection={id:'task',projectId:'p'}
-  const packet={projectId:'p',details:{id:'task',stage:'plan',status:'awaiting_answers',operatorDigest:digest('bound'),questions:['why?'],text:'draft',preview:{selection,startDigest:digest(selection),blocked:[]}}}
+  const packet={projectId:'p',details:{id:'task',stage:'plan',status:'awaiting_answers',operatorDigest:digest('bound'),questions:['Qual ambiente?','Manter legado?'],text:'draft',preview:{selection,startDigest:digest(selection),blocked:[]}}}
+  reply={authorize:true,answerSource:'Aceitar o rascunho fornecido',answer:'draft'}
+  assert.deepEqual(await forms.confirm('Answer',packet,new AbortController().signal,x=>x,'factory_answer'),{answer:'draft'})
+  assert.match(seen.at(-1).message,/Perguntas:\n1\. Qual ambiente\?\n2\. Manter legado\?/)
+  assert.deepEqual(seen.at(-1).requestedSchema.properties.answerSource.enum,['Aceitar o rascunho fornecido','Usar a resposta editada'])
+  reply={authorize:true,answerSource:'Usar a resposta editada',answer:'edited'}
   assert.deepEqual(await forms.confirm('Answer',packet,new AbortController().signal,x=>x,'factory_answer'),{answer:'edited'})
+  reply={authorize:true,answerSource:'Accept the supplied draft',answer:'draft'}
+  assert.deepEqual(await forms.confirm('Answer',packet,new AbortController().signal,(_,en)=>en,'factory_answer'),{answer:'draft'})
+  assert.match(seen.at(-1).message,/Questions:\n1\. Qual ambiente\?\n2\. Manter legado\?/)
+  assert.deepEqual(seen.at(-1).requestedSchema.properties.answerSource.enum,['Accept the supplied draft','Use the edited answer'])
+  reply={authorize:true,answerSource:'Use the edited answer',answer:'edited'}
+  assert.deepEqual(await forms.confirm('Answer',packet,new AbortController().signal,(_,en)=>en,'factory_answer'),{answer:'edited'})
+  for(const bad of [
+    {authorize:true,answerSource:'Aceitar o rascunho fornecido',answer:'edited'},
+    {authorize:true,answerSource:'Usar a resposta editada',answer:'draft'},
+    {authorize:true,answerSource:'Usar a resposta editada',answer:' draft '},
+    {authorize:true,answer:'edited'},
+  ]){
+    reply=bad
+    await assert.rejects(forms.confirm('Answer',packet,new AbortController().signal,x=>x,'factory_answer'))
+  }
   await assert.rejects(forms.answer('p','a','draft',async()=>{throw new DOMException('expired','TimeoutError')}))
   assert.throws(()=>forms.recover('q','a'))
   assert.throws(()=>forms.recover('p','b'))
