@@ -27,12 +27,39 @@ Coverage includes:
 
 Keep regression coverage beside the behavior it verifies. Use `makeSut` fixtures and test observable outcomes rather than mirroring implementation details. Test results belong in CI or the change description; do not maintain a dated execution journal in this document.
 
+### Split assistant suite
+
+The assistant tests are divided into `tests/assistant-*.test.mjs` so that `node --test` can run them in parallel. Each file also runs alone from the repository root:
+
+```sh
+node --test tests/assistant-triage.test.mjs
+```
+
+Shared setup lives in `tests/assistant-fixture.mjs`. `tests/assistant-cases.mjs` holds the visibility and ordinary creation cases. The `visibility-resume`, `visibility-answer`, `missing-creation` and `retained-creation` files each register the part of those cases given in their name. Neither shared module is matched as a test file.
+
+To verify the split, install the dependencies and use a checkout whose Git history contains the source commit pinned in the script.
+
+```sh
+node scripts/split-test-suite.mjs check
+```
+
+`check` rebuilds the files from that commit, compares them byte for byte with the checkout and reports remaining references to the original file. It verifies the original split. Later intentional edits to these files are reported as differences, so do not use it as a permanent CI check.
+
+To compare test names, counts and skipped tests before and after the split, create a report from each checkout with the command below. Use the same host and user, and write the reports outside the checkouts.
+
+```sh
+node --test --test-reporter=junit --test-reporter-destination=/path/to/report.xml tests/*.test.mjs
+node scripts/split-test-suite.mjs compare /path/to/before.xml /path/to/after.xml
+```
+
+`compare` exits with an error if a test is missing, added or changes state, or if either report contains failed or cancelled tests.
+
 ### Reliability regression checks
 
 Use a disposable standalone checkout matching the candidate bytes. Record the revision, workspace baseline, Node.js version, platform, exit codes and test counts. Run focused checks first, then the complete `npm test` suite above. The `Validate` workflow runs `pnpm test` with its locked dependencies. Keep project CI and registered projects outside these fixtures.
 
 ```sh
-node --test tests/ui.test.mjs tests/connectors.test.mjs tests/release-guards.test.mjs tests/assistant.test.mjs
+node --test tests/ui.test.mjs tests/connectors.test.mjs tests/release-guards.test.mjs tests/assistant-*.test.mjs
 node --test tests/distribution-privacy.test.mjs tests/verify-release.test.mjs tests/ubuntu-installation.test.mjs
 node --test tests/factory-read-mcp.test.mjs tests/local-integrations.test.mjs tests/workflow.test.mjs
 ```
@@ -66,7 +93,7 @@ Check `tools/list` for `factory_capabilities`, `factory_diagnose`, `factory_revi
 
 For a complete catalog, call `factory_capabilities` with `{}`. Require a successful response, `compatible: true`, `administrativeRevision: 1`, matching installed, session, MCP and reported service versions, and all required names in `recovery` for that phase. Apply these rules even when the previous and candidate packages have the same version. Discovery requires no model call or activity start. Preserve the original grant and launcher throughout the comparison.
 
-The synthetic launcher check in `tests/release-guards.test.mjs` expects the service requests `factory.projects`, `factory.setup-status`, `factory.selection` and `factory.capabilities` in that order. `tests/assistant.test.mjs` compares the SDK catalog with the reported tools. `tests/ubuntu-installation.test.mjs` covers upgrades from a legacy catalog with unchanged or different versions, partial catalogs, missing tools, refused discovery, unsupported revision, incompatible service and stale version reports. Record synthetic results separately from an installed-package run. Neither establishes provider account readiness.
+The synthetic launcher check in `tests/release-guards.test.mjs` expects the service requests `factory.projects`, `factory.setup-status`, `factory.selection` and `factory.capabilities` in that order. `tests/assistant-access.test.mjs` compares the SDK catalog with the reported tools. `tests/ubuntu-installation.test.mjs` covers upgrades from a legacy catalog with unchanged or different versions, partial catalogs, missing tools, refused discovery, unsupported revision, incompatible service and stale version reports. Record synthetic results separately from an installed-package run. Neither establishes provider account readiness.
 
 Report clean installation, synthetic upgrade and real two-version upgrade separately. A successful container run leaves graphical installation, real provider sign-in and interactive account access for manual acceptance.
 
