@@ -5,6 +5,7 @@
 - Added `read_batch` to the read-only checkout tools so an agent can request up to eight known file ranges or literal searches in one bounded call. Each item passes the same access checks as a single read.
 - Added read activity totals per recorded stage to `task.inspect` and `task.report`.
 - Split the assistant test suite into files that run in parallel, with the same tests.
+- Accept contributors' own email addresses as commit author and committer in the distribution privacy check. Files, messages and tags keep the stricter rule.
 
 ## 0.4.5 · Local candidate
 

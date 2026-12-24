@@ -409,7 +409,34 @@ test('merge ancestry and commit metadata are checked even with a clean final tre
   s.check(['source',before],false)
 })
 
-test('Git identities require public addresses even with single-label hostnames',t=>{
+test('commits keep contributor addresses while files, messages, names and tags stay checked',t=>{
+  const s=makeSut(t)
+  const address=['contributor','mail.fixture.dev'].join('@')
+  const refusal='Distribution privacy check refused: private-identifier'
+  const refuse=env=>{
+    const output=s.check(['source','HEAD~1'],false,env)
+    assert.ok(!output.includes(address))
+    return output
+  }
+  s.commit('Contributor change',{GIT_AUTHOR_EMAIL:address,GIT_COMMITTER_EMAIL:address})
+  s.check(['source','HEAD~1'])
+  const deny=join(s.parent,'deny.txt');writeFileSync(deny,address+'\n',{mode:0o600})
+  assert.equal(refuse({FACTORY_PRIVACY_DENY_FILE:deny}),'Distribution privacy check refused: local-deny-term')
+  s.git('tag','-a','fixture-release','-m','Public annotation')
+  s.check(['source','HEAD~1','refs/tags/fixture-release'])
+  s.commit(`Contact ${address}`)
+  assert.equal(refuse(),refusal)
+  s.commit('Address as a name',{GIT_AUTHOR_NAME:address})
+  assert.equal(refuse(),refusal)
+  for(const domain of ['machine.local','build.internal','host.lan','localhost.localdomain']){
+    s.commit('Local identity',{GIT_AUTHOR_EMAIL:['fixture-user',domain].join('@')})
+    assert.equal(refuse(),refusal)
+  }
+  s.write('notes.txt',address);s.commit()
+  assert.equal(refuse(),refusal)
+})
+
+test('Git identities refuse single-label hostnames',t=>{
   const s=makeSut(t)
   const local=['fixture-user','fixture-machine'].join('@')
   const refusal='Distribution privacy check refused: private-identifier'
