@@ -134,6 +134,11 @@ test('read-only review workspaceContext preserves 480KB budget with preferDiff, 
   // When mcpRead is enabled, payload stays compact, avoids duplicating omitted paths, and advertises factory_read
   const mcpPacket=JSON.parse(workspaceContext(repo,project,{snapshotValidation:true,reviewOnly:true,preferDiff:true,paths,baseSha,mcpRead:true}).split('\n').at(-1))
   assert.equal(mcpPacket.mcpRead?.server,'factory_read')
+  assert.ok(mcpPacket.mcpRead.tools.includes('read_batch'))
+  const notice=mcpRead=>workspaceContext(repo,project,{snapshotValidation:true,reviewOnly:true,preferDiff:true,paths,baseSha,mcpRead}).split('\n').at(-2)
+  assert.match(notice(true),/Prefer one read_batch call when several needed/)
+  assert.match(notice(true),/Never add reads just to fill a batch/)
+  assert.doesNotMatch(notice(false),/read_batch|factory_read/)
   assert.ok(mcpPacket.diff.some(d=>d.path==='prisma/migrations/001/migration.sql'))
   assert.ok(mcpPacket.diff.some(d=>d.path==='docs/openapi/paths/items.yaml'))
   assert.equal(new Set(mcpPacket.omitted).size,mcpPacket.omitted.length)

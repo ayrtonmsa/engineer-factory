@@ -1,4 +1,5 @@
 import {jiraAutomation} from './jira-automation.mjs'
+import {plannerResearch} from './planner-research.mjs'
 import {selfProject} from './self-project.mjs'
 import {editSkill} from './skill-editor.mjs'
 import {probeFocusedSandbox} from '../src/focused-tests.mjs'
@@ -21,6 +22,7 @@ export function factoryApplication(options){
   const collectHooks=createHookCache()
   const jobs=new Map()
   const automation=jiraAutomation(app)
+  const planner=plannerResearch(app)
   let registering
   for(const item of app.store.list('factory-reviews')){
     if(item.status==='running')app.store.put('factory-reviews',{...item,status:'interrupted',finishedAt:now()})
@@ -35,6 +37,7 @@ export function factoryApplication(options){
         delete input.mobileDecision
       }
       if(['automation.sites','automation.reconcile','automation.preview','automation.enable','automation.disable','automation.status','automation.tick'].includes(name))return automation.command(name,input)
+      if(['planner.research-preview','planner.research','planner.resolve-preview','planner.resolve'].includes(name))return planner.command(name,input)
       if(name==='factory.upgrade-status')return {idle:!automation.busy() && !jobs.size && app.isIdle() &&
         !app.store.list('jira-policies').some(row=>row.enabled)}
       if(name==='factory.jira-accounts')return app.store.list('connectors')

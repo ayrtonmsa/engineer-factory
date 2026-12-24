@@ -11,6 +11,7 @@ import { execFileSync } from 'node:child_process'
 import { Store } from '../src/store.mjs'
 import { Projects } from '../src/projects.mjs'
 import { Workflows, approvedWorkflowRead } from '../src/workflows.mjs'
+import { Checkpoints, genericAnswer, normalizeQuestion, repeatedPlannerQuestions, uniqueQuestions } from '../src/checkpoints.mjs'
 import { localProviderConsent } from '../src/local-provider-consent.mjs'
 import { prepareProposal, decideProposal, proposalDigest } from '../src/proposals.mjs'
 import { createReadOnlyTools } from '../src/factory-read-mcp.mjs'
@@ -2068,4 +2069,120 @@ test('failed plan retry binds the runner and budget and stays a draft until expl
   assert.equal(ready.limits.maxCallsPerProvider,2)
   assert.equal(ready.plan.approval,undefined)
   assert.equal(ready.invalidOutputs.length,1)
+})
+
+test('planner prompt requires routine self-resolution, product-decision separation, research guidance and recommendation with consequence', async t => {
+  const sut = makeSut(t, [
+    result({ paths: ['file.txt'] }),
+    result({ questions: ['Confirm execution detail?'] }),
+    result({ questions: ['Second execution detail?'] }),
+  ])
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Bounded feature' })
+  sut.workflows.enqueue(task.id)
+  const planned = await settled(sut, task.id, 'awaiting_plan_approval')
+  sut.workflows.approvePlan(planned.id, planned.plan.digest, 'Approve scope')
+  await settled(sut, task.id, 'awaiting_answers')
+  const planPrompt = sut.prompts[0]
+  assert.match(planPrompt, /resolve routine technical questions yourself from TASK\.goal, prior TASK\.answers, permitted repository evidence and frozen instructions before escalating/)
+  assert.match(planPrompt, /Distinguish product or scope decisions and ask only those in questions/)
+  assert.match(planPrompt, /question\.research without inventing permissions or adding network access/)
+  assert.match(planPrompt, /Deduplicate remaining questions, and write each question with a readable recommendation and its consequence/)
+  assert.doesNotMatch(sut.prompts[1], /resolve routine technical questions yourself/)
+  sut.workflows.answer(task.id, 'ok')
+  await settled(sut, task.id, 'awaiting_answers')
+  assert.equal(sut.prompts.length, 3)
+})
+
+test('planner questions deduplicate, block generic acknowledgements without mutation, accept short factual answers and hold repeated questions', async t => {
+  const sut = makeSut(t, [
+    result({ questions: ['Qual ambiente?', '  qual   ambiente?  ', 'Manter legado?'] }),
+    result({ questions: ['  QUAL ambiente?  ', 'Confirmar retenção?'] }),
+    result({ paths: ['file.txt'] }),
+  ])
+  const checkpoints = new Checkpoints(sut.store, sut.workflows, sut.workflows.model)
+  const task = sut.workflows.create({ projectId: sut.project.id, workspaceId: sut.workspace.id, profile: 'feature', goal: 'Clarify planner choices' })
+  sut.workflows.enqueue(task.id)
+  const pending = await settled(sut, task.id, 'awaiting_answers')
+  assert.deepEqual(pending.questions, ['Qual ambiente?', 'Manter legado?'])
+  assert.deepEqual(pending.results.at(-1).result.questions, pending.questions)
+  assert.equal(pending.questionCheckpoints.length, 2)
+  assert.equal(normalizeQuestion('  Qual   ambiente? '), 'qual ambiente?')
+  assert.deepEqual(uniqueQuestions(['A', '  a  ', 'B']), ['A', 'B'])
+  assert.equal(genericAnswer('Qual ambiente?\nok\n\nManter legado?\nContinuar!', pending.questions), true)
+  assert.equal(genericAnswer('Line 1\nLine 2\nok', ['Line 1\nLine 2']), true)
+  for (const factual of ['Produção', 'Não', '42', 'yes']) assert.equal(genericAnswer(factual, pending.questions), false)
+  assert.deepEqual(repeatedPlannerQuestions({ baseline: pending.baseline }, pending.questions), [])
+
+  const snapshotBefore = structuredClone(pending)
+  const eventsBefore = sut.store.events(task.id).length
+  for (const generic of ['ok', 'OK!', 'Okay.', 'continue', 'Continuar...', 'Qual ambiente?\nok\n\nManter legado?\nContinuar!']) {
+    assert.throws(() => sut.workflows.answer(task.id, generic), /Generic acknowledgements do not resolve planner questions/)
+    assert.deepEqual(sut.store.get('tasks', task.id), snapshotBefore)
+    assert.equal(sut.store.events(task.id).length, eventsBefore)
+    assert.equal(sut.calls.length, 1)
+  }
+  assert.throws(() => checkpoints.resolve({ taskId: task.id, questionId: pending.questionCheckpoints[0].id, kind: 'operator_decision', note: 'Continuar!', continue: true }), /Generic acknowledgements do not resolve planner questions/)
+  assert.deepEqual(sut.store.get('tasks', task.id), snapshotBefore)
+  assert.equal(sut.store.events(task.id).length, eventsBefore)
+
+  sut.workflows.answer(task.id, 'Qual ambiente?\nProdução\n\nManter legado?\nNão')
+  const repeated = await settled(sut, task.id, 'awaiting_answers')
+  assert.deepEqual(repeated.questions, ['QUAL ambiente?', 'Confirmar retenção?'])
+  assert.deepEqual(repeated.results.at(-1).result.questions, repeated.questions)
+  assert.match(repeated.error, /Planner repeated already resolved questions on this baseline/)
+  assert.match(repeated.error, /QUAL ambiente\?/)
+  const holdEvent = sut.store.events(task.id).filter(event => event.type === 'planner_questions_repeated').at(-1)
+  assert.deepEqual(holdEvent?.data, { questions: ['QUAL ambiente?', 'Confirmar retenção?'], repeated: ['QUAL ambiente?'] })
+
+  const stored = sut.store.get('tasks', task.id)
+  const firstOpen = stored.questionCheckpoints.find(item => item.status === 'open' && item.text === 'QUAL ambiente?')
+  firstOpen.research.push({ baseline: stored.baseline, evidence: [{ path: 'file.txt', digest: digest(readFileSync(join(stored.cwd, 'file.txt'))) }], questions: [] })
+  sut.store.put('tasks', stored)
+  const afterFact = checkpoints.resolve({ taskId: task.id, questionId: firstOpen.id, kind: 'source_fact', note: 'ok' })
+  assert.deepEqual(afterFact.questions, ['Confirmar retenção?'])
+
+  sut.workflows.answer(task.id, '42')
+  const ready = await settled(sut, task.id, 'awaiting_plan_approval')
+  assert.equal(ready.error, null)
+  assert.deepEqual(ready.plan.paths, ['file.txt'])
+})
+
+test('deduplicated and trimmed questions stay synchronized with stage results for intake transitions and review finding decisions', async t => {
+  const { factoryApplication } = await import('../factory/application.mjs')
+  const intakeSut = makeSut(t, [result({ questions: [' Which scope? ', 'which   scope?'] })])
+  mkdirSync(join(intakeSut.repository, '.codex/skills/repo-feature-brainstorm'), { recursive: true })
+  writeFileSync(join(intakeSut.repository, '.codex/skills/repo-feature-brainstorm/SKILL.md'), 'Discover bounded scope')
+  const app = factoryApplication({ root: join(intakeSut.root, 'data'), origin: 'http://localhost', model: intakeSut.workflows.model })
+  t.after(() => app.close())
+  const intakeTask = app.workflows.create({ projectId: intakeSut.project.id, workspaceId: intakeSut.workspace.id, profile: 'feature', goal: 'Discovery dedupe sync' })
+  assert.equal(intakeTask.stage, 'intake')
+  await app.command('task.start', { id: intakeTask.id })
+  const intakeHeld = await settled(app, intakeTask.id, 'awaiting_answers')
+  assert.deepEqual(intakeHeld.questions, ['Which scope?'])
+  assert.deepEqual(intakeHeld.results.at(-1).result.questions, ['Which scope?'])
+  const resolvedIntake = await app.command('task.intake-resolve', {
+    id: intakeTask.id, projectId: intakeSut.project.id, operatorDigest: digest(intakeHeld),
+    questionId: intakeHeld.questionCheckpoints[0].id, note: 'Only this scope', confirm: true,
+  })
+  assert.equal(resolvedIntake.status, 'draft')
+  const preview = await app.command('task.intake-plan-preview', { id: intakeTask.id, projectId: intakeSut.project.id })
+  assert.deepEqual(preview.questions, ['Which scope?'])
+  assert.equal(preview.stage, 'plan')
+
+  const finding = { title: 'Mismatch', severity: 'required', rootCauseKey: 'fixture', evidence: ['file.txt'], recommendation: 'Correct fixture' }
+  const reviewSut = makeSut(t, [result({ findings: [finding], questions: [' Confirm scope? ', 'confirm   scope?'] })])
+  const checkpoints = new Checkpoints(reviewSut.store, reviewSut.workflows, reviewSut.workflows.model)
+  const reviewTask = reviewSut.workflows.create({ projectId: reviewSut.project.id, workspaceId: reviewSut.workspace.id, profile: 'review-fix', goal: 'Review finding decision sync' })
+  reviewSut.workflows.enqueue(reviewTask.id)
+  const reviewHeld = await settled(reviewSut, reviewTask.id, 'awaiting_answers')
+  assert.equal(reviewHeld.stage, 'review')
+  assert.deepEqual(reviewHeld.questions, ['Confirm scope?'])
+  assert.deepEqual(reviewHeld.results.at(-1).result.questions, ['Confirm scope?'])
+  const resolvedReview = checkpoints.resolve({
+    taskId: reviewTask.id, questionId: reviewHeld.questionCheckpoints[0].id, kind: 'operator_decision',
+    note: 'Defer outside this change', findingDecision: { findingId: reviewHeld.results.at(-1).result.findings[0].id, effect: 'future_debt' },
+  })
+  assert.equal(resolvedReview.status, 'draft')
+  assert.deepEqual(resolvedReview.findingDecisions.at(-1).rootCauses, ['fixture'])
+  assert.equal(resolvedReview.findingDecisions.at(-1).effect, 'future_debt')
 })

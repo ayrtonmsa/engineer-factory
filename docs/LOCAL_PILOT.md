@@ -171,9 +171,11 @@ For a tag push, the `Validate` workflow checks out the commit with full history 
 
 The checker verifies the outer tag name, annotation chain, tagger metadata, peeled commit, full reachable history and final tree. Replacing a lightweight tag with an annotation at the same commit still changes the event identity. Missing objects, inconsistent refs, unsafe metadata or secret findings stop verification. Investigate the original event and preserved ref before retrying. Substituting the peeled commit for missing annotation evidence loses the original identity. Branch pushes and pull requests retain their own event and history checks.
 
-The checker validates email addresses in Git author, committer and tagger headers. It accepts `git@github.com`, `noreply@github.com` and addresses under `users.noreply.github.com`, `example.invalid`, `example.com`, `example.org` or `example.test`. Address comparisons are case-insensitive. Personal addresses and machine-local addresses with a single-label hostname cause a `private-identifier` refusal.
+The checker validates email addresses in Git author, committer and tagger headers. Commit authors and committers can use their own email address, so contributors keep their attribution. Contributors who prefer not to publish it can use their GitHub `noreply` address. Machine-local addresses are refused, such as a single-label hostname or a domain ending in `.local`, `.internal` or `.lan`.
 
-A new ref can fail even when its final tree is clean. Earlier commits may contain personal email addresses in their metadata or older media versions whose hashes no longer match the current policy. For an existing ref, use its verified previous remote tip as the base.
+Tagger headers, commit messages, names and file contents are stricter. They accept only `git@github.com`, `noreply@github.com` and addresses under `users.noreply.github.com`, `example.invalid`, `example.com`, `example.org` or `example.test`. Address comparisons are case-insensitive. Any other address causes a `private-identifier` refusal.
+
+A new ref can fail even when its final tree is clean. Earlier commits may contain personal email addresses in their messages or tags, or older media versions whose hashes no longer match the current policy. For an existing ref, use its verified previous remote tip as the base.
 
 Shallow or grafted history, unavailable objects, unsupported entries and exceeded limits cause refusal. A range can contain at most 10,000 commits. Individual source blobs are limited to 64 MiB. Do not shorten the range to bypass a refusal. Resolve the missing evidence or review the affected history before pushing.
 

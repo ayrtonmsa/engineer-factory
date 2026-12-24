@@ -46,6 +46,7 @@ QUOTED_VALUE = (
 SECRET = re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-|glpat-|npm_|AIza)[A-Za-z0-9_-]{16,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[\w-]{12,}\.eyJ[\w-]{10,}\.[\w-]{10,}|(?i:\bX-Engineer-Token[ \t]*:[ \t]*[0-9a-f]{64}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|\b(?:PASSWORD|API_KEY|ACCESS_TOKEN|CLIENT_SECRET)=[A-Za-z0-9._~+/=-]{12,})')
 PRIVATE = re.compile(r'(?i)(?:/(?:home|Users)/[\w.-]+|[a-z]:[\\/]+Users[\\/]+[\w.-]+|/mnt/[a-z]/Users/[\w.-]+|/(?:root|private/var/folders)/[\w.-]+|(?:https?|ssh|git|(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*)://(?:[^\s/?#\x22\x27<>]+@|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|\[(?:fc|fd|fe80)|[\w.-]+\.(?:internal|corp|lan|local)(?![\w-]|\.[\w-]))|\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b)')
 EMAIL = re.compile(r'(?i)(?<![\w.+-])[\w.+-]+@(?:[\w-]+\.)+[a-z]{2,}\b')
+LOCAL_DOMAIN = re.compile(r'(?:^|\.)(?:local|localhost|localdomain|internal|intranet|private|lan|home|corp|invalid|arpa)$')
 # Keep field, option and parameter names aligned with the focused-test redactor.
 CREDENTIAL_NAME = (
     r'(?:(?:access|refresh|auth|bearer|session|identity|id|api|private|personalAccess|security)[_-]?)?token|'
@@ -157,6 +158,13 @@ def public_address(address):
              domain in ('users.noreply.github.com', 'example.invalid',
                         'example.com', 'example.org', 'example.test')),
             'private-identifier')
+
+
+def contributor_address(address):
+    """Accept ordinary commit attribution, but no machine-local or reserved host."""
+    domain = address.rpartition('@')[2].lower()
+    if not EMAIL.fullmatch(address) or LOCAL_DOMAIN.search(domain):
+        public_address(address)
 
 
 def inspect_text(text, name=''):
@@ -448,14 +456,22 @@ def tree(head, checkout=False):
 
 
 def inspect_git_metadata(text):
-    inspect_text(text)
+    # Local deny terms still apply to complete identities.
+    folded = text.casefold()
+    require(not any(term in folded for term in DENY), 'local-deny-term')
+    headers, separator, message = text.partition('\n\n')
     # Git permits machine-local addresses that ordinary prose matching misses.
-    # Restrict structured identity validation to the object headers.
-    for line in text.partition('\n\n')[0].split('\n'):
+    # Restrict structured identity validation to the object headers. Contributors
+    # keep their own address in commits. Release taggers use a public address.
+    lines = []
+    for line in headers.split('\n'):
         if line.startswith(('author ', 'committer ', 'tagger ')):
-            identity = re.fullmatch(r'[^<>]*<([^<>]+)>[^<>]*', line)
+            identity = re.fullmatch(r'([^<>]*)<([^<>]+)>([^<>]*)', line)
             require(identity, 'private-identifier')
-            public_address(identity.group(1))
+            (public_address if line.startswith('tagger ') else contributor_address)(identity.group(2))
+            line = identity.group(1) + identity.group(3)
+        lines.append(line)
+    inspect_text('\n'.join(lines) + separator + message)
 
 
 def outgoing_commit(ref, expected_name=None):

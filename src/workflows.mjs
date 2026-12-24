@@ -8,7 +8,7 @@ import { applyApprovedStageSelection, checkAppliedDiffEscalation, recommendStage
 import { skillPath as resolveSkillPath } from './skill-paths.mjs'
 import { factoryLocale } from './locale.mjs'
 import { currentCustomStep, isCustomReadStage, isCustomWriteStage, isSkillStage, validateCustomActivity } from './custom-activities.mjs'
-import {InvalidReviewJson} from './review-output.mjs'
+import {IncompleteReviewCoverage,InvalidReviewJson} from './review-output.mjs'
 import {replayPrompt} from './replay-prompt.mjs'
 import { providerPolicy } from './provider-policy.mjs'
 import { NativeHookEvidenceError, hookPaths, projectChangeHook } from './agent-hooks.mjs'
@@ -31,7 +31,7 @@ import { pullWorkspaceChoice, openPullWorkspace } from './project-worktrees.mjs'
 import { stagePolicy, activityModelSettings } from './model-policy.mjs'
 import { acquireProcessLock } from './process-lock.mjs'
 import { skillCatalog, validateSkillInput, attachImages, imagePaths } from './inputs.mjs'
-import { checkpointQuestions, identifyFindings, sourceEvidence, evidenceCurrent, disposedFindingIds } from './checkpoints.mjs'
+import { checkpointQuestions, genericAnswer, identifyFindings, repeatedPlannerQuestions, sourceEvidence, evidenceCurrent, disposedFindingIds, uniqueQuestions } from './checkpoints.mjs'
 import { mkdirSync, openSync, closeSync, unlinkSync, writeFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -547,7 +547,7 @@ export class Workflows {
     }
     if (task.dependencies.length) assert(task.integration.workspaceDigest === workspaceDigest(task.cwd), 'Integrated workspace changed. Update integration evidence.')
   }
-  integrate(key, note) {
+  integrate(key, note, verifyIntegration = undefined) {
     const task = this.store.get('tasks', key)
     assert(['draft', 'blocked', 'interrupted'].includes(task.status), 'Integration evidence is accepted before execution.')
     assert(typeof note === 'string' && note.trim(), 'Describe how predecessor changes were integrated.')
@@ -556,8 +556,10 @@ export class Workflows {
       assert(value.finalDigest && value.finalDigest === workspaceDigest(value.cwd), 'Dependency has no fresh reviewed result.')
       return [key, value.finalDigest]
     }))
-    task.integration = { note, predecessors, workspaceDigest: workspaceDigest(task.cwd), head: git(task.cwd, ['rev-parse', 'HEAD']), at: now() }
-    task.baseline = task.integration.workspaceDigest
+    const integration = { note, predecessors, workspaceDigest: workspaceDigest(task.cwd), head: git(task.cwd, ['rev-parse', 'HEAD']), at: now() }
+    verifyIntegration?.(integration)
+    task.integration = integration
+    task.baseline = integration.workspaceDigest
     this.store.put('tasks', task); this.store.event(task, 'integration_recorded', task.integration); return task
   }
   pauseDaily(task) {
@@ -675,6 +677,13 @@ export class Workflows {
     return task.subscriptionRecipients?.find(item => item.stage === task.stage &&
       item.attemptReportId && item.baseline === task.baseline)
   }
+  // A changed activity route needs a fresh start preview from the connection that approved it.
+  assertRouteChangeConsent(task, subscriptionStart) {
+    if (!task.pendingRouteChange) return
+    assert(subscriptionStart?.startDigest && (!task.pendingRouteChange.grant ||
+      subscriptionStart.grantDigest===task.pendingRouteChange.grant),
+      'Confirm the changed recipients in a fresh execution preview on the originating connection.')
+  }
   pendingExecution(task) {
     // A replacement supersedes the queued confirmation. Until review consumes
     // it, a completed report survives interruptions and settings holds.
@@ -752,11 +761,7 @@ export class Workflows {
     if (this.pendingExecution(task)) {
       assert(subscriptionStart,'Review the pending work and confirm its execution preview.')
     }
-    if (task.pendingRouteChange) {
-      assert(subscriptionStart?.startDigest && (!task.pendingRouteChange.grant ||
-        subscriptionStart.grantDigest===task.pendingRouteChange.grant),
-        'Confirm the changed recipients in a fresh execution preview on the originating connection.')
-    }
+    this.assertRouteChangeConsent(task,subscriptionStart)
     beforeQueue?.(task)
     this.bindSubscriptionStart(task,subscriptionStart)
     delete task.pendingRouteChange
@@ -1051,7 +1056,8 @@ export class Workflows {
       this.active.set(task.id, controller); this.reserved.add(resource)
       void this.perform(task, controller).catch(error => {
         const latest = this.store.get('tasks', task.id)
-        latest.status = controller.signal.aborted ? 'interrupted' : 'failed'; latest.error = error.message
+        const stageTimedOut = controller.signal.reason?.code === 'STAGE_TIMEOUT'
+        latest.status = controller.signal.aborted && !stageTimedOut ? 'interrupted' : 'failed'; latest.error = stageTimedOut ? 'Stage time limit exceeded.' : error.message
         if (error instanceof NativeHookEvidenceError) {
           const applied = latest.proposalIds.map(id => this.store.get('proposals', id)).filter(item => item.status === 'applied')
           latest.nativeHookCheckpoint = {stage:latest.stage,baseline:latest.baseline,applied:applied.map(({id,digest}) => ({id,digest}))}
@@ -1267,7 +1273,8 @@ export class Workflows {
     const release = this.resourceLock(task.target === 'instructions' ? task.project.instructionsRoot : task.cwd)
     const stageTimeout = task.limits.minutes * 60_000
     const stageDeadline = performance.now() + stageTimeout
-    const timer = setTimeout(() => controller.abort(), stageTimeout)
+    const expireStage = () => controller.abort(Object.assign(new Error('Stage time limit exceeded.'), { name: 'TimeoutError', code: 'STAGE_TIMEOUT' }))
+    const timer = setTimeout(expireStage, stageTimeout)
     let reservedAttempts = task.attempts
     try {
       assert(task.attempts < task.limits.maxAttempts, 'Task stage limit exhausted.')
@@ -1473,6 +1480,16 @@ export class Workflows {
       if (routing.assessment) { task.decisionAssessments.push(routing.assessment); this.save(task, 'decision_assessed', routing.assessment) }
       assert(!controller.signal.aborted, 'Stage interrupted.')
       const requestedRuntime = { ...selectedRuntime, model: routing.project.model || null, reasoning: routing.project.reasoning || 'medium', source: routing.assessment?.applied ? 'decisions' : selectedRuntime.source }
+      const supportsStageDeadline = ['claude','gemini'].includes(routing.project.provider)
+      const forwardStageDeadline = supportsStageDeadline && (
+        ['plan','execute','remediate','simplify','quality','review','documentation','openapi','propose','understanding'].includes(task.stage) ||
+        String(task.stage).startsWith('skill:')
+      )
+      const checkNativeDeadline = () => {
+        if (!supportsStageDeadline) return
+        if (!controller.signal.aborted && performance.now() >= stageDeadline) expireStage()
+        controller.signal.throwIfAborted()
+      }
       let reviewScopeDigest
       let promptTask = task
       let merge
@@ -1622,6 +1639,8 @@ export class Workflows {
       for (let repair = 0; repair < 2; repair++) {
         const reusedOutcome = repair === 0 ? recovered : null
         const attemptPrompt = prompt + correction
+        const coverageCheck = task.contractVersion >= 2 && reviewing
+        let coverageError
         let countedUsage = 0
         try {
         const goalText = triage
@@ -1657,6 +1676,7 @@ export class Workflows {
           startStage()
         }
         // Routing and version probes can yield. Recheck before reserving any attempt.
+        checkNativeDeadline()
         if (attemptId && (this.pauseForModelChange(task,{started:true}) ||
             this.pauseForDecisions(task,requestedRuntime,true) ||
             this.pauseForRecipient(task,task.stage,routing.project.provider,true) ||
@@ -1689,13 +1709,14 @@ export class Workflows {
             consentAttempt?.beforeSend(input)
           },
         } : consentAttempt
-        outcome = reusedOutcome ?? await this.model.run({ localAttempt,
+        const runModel = () => this.model.run({ localAttempt,
           beforeDispatch:task.fullAuto ? async () => {
             controller.signal.throwIfAborted()
             this.verifyProtectedExecution(task)
             assert(!this.pauseForDecisions(task,requestedRuntime),'Full Auto routing changed.')
           } : beforeDispatch, project: routing.project,
           ...(task.stage === 'quality' && routing.project.provider === 'gemini' && { qualityDeadline: stageDeadline }),
+          ...(forwardStageDeadline && { stageDeadline }),
           workflowRead: approvedWorkflowRead(this.store, task, frozen, reviewPaths, promptTask.proposalBaseHashes), evidence:{planning,...(snapshotPath && {frozenFiles:frozen.files}),packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.mergeBase || task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
           prompt: attemptPrompt, onEvent: event => {
             this.store.event(task, 'model', event)
@@ -1708,10 +1729,18 @@ export class Workflows {
             reconcileDeliveryUsage(task, persisted)
             this.store.put('tasks', { ...persisted, tokens: task.tokens })
           } })
+        try {
+          outcome = reusedOutcome ?? await runModel()
+        } catch (error) {
+          if (!coverageCheck || !(error instanceof IncompleteReviewCoverage)) throw error
+          coverageError = error
+          outcome = { result: error.result }
+        }
         if (attemptId) outcome = { ...outcome, attemptId, requestedRuntime }
         } catch (error) {
           if (task.status === 'blocked') return
           if (!(error instanceof InvalidReviewJson) || !['quality','review'].includes(task.stage)) throw error
+          checkNativeDeadline()
           assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Review baseline changed.')
           const artifactId = id()
           this.store.put('invalid-review-answers', {id:artifactId, taskId:task.id, baseline:task.baseline, stage:task.stage, raw:error.raw})
@@ -1725,6 +1754,7 @@ export class Workflows {
           continue
         }
         outcome.contextMetrics = { promptCharacters: attemptPrompt.length }
+        checkNativeDeadline()
         assert(!controller.signal.aborted, 'Operation interrupted.')
         assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during the read-only stage.')
         if (!reusedOutcome && !countedUsage) task.tokens += (outcome.usage?.input_tokens || 0) + (outcome.usage?.output_tokens || 0)
@@ -1741,13 +1771,14 @@ export class Workflows {
             priorClaims.every(path=>outcome.result.proposals.some(item=>item.changes.some(change=>change.path===path))),
             'The authorized correction is still incomplete. Review the proposal before continuing.')
         }
-        const coverageCheck = task.contractVersion >= 2 && ['quality','review'].includes(task.stage)
         if (!documentationCheck && !checkExecution && !planning && !coverageCheck) break
         try {
           if (coverageCheck) {
             const covered = new Set(outcome.result.reviewAssessment?.coverage?.map(entry => entry.path))
             const missing = promptTask.requiredReviewPaths.filter(path => !covered.has(path))
             if (missing.length) throw new Error('Missing review coverage: ' + missing.join(', '))
+            // A schema-rejected assessment must never complete a stage.
+            if (coverageError) throw coverageError
             if (!(task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline)) validateStageContract(task, separateQualityCorroboration(task,outcome.result))
             break
           }
@@ -1900,6 +1931,7 @@ export class Workflows {
       if(task.source?.feedback && (task.stage==='understanding' || feedbackStage)){
         if(!await this.verifyFeedback(task,controller.signal))return
       }
+      checkNativeDeadline()
       identifyFindings(task, result)
       assert(typeof result.summary === 'string' && Array.isArray(result.paths) && Array.isArray(result.proposals) && Array.isArray(result.findings), 'Invalid stage output.')
       if(reviewing){
@@ -2010,8 +2042,17 @@ export class Workflows {
       if (result.reviewAssessment?.objectiveGate === 'partial' && task.target !== 'read') { task.status = 'revision_required'; task.error = 'Inspeção estática incompleta. Confira as verificações pendentes antes de continuar.'; this.save(task, 'review_incomplete'); return }
       if (result.questions?.length && task.target !== 'read') {
         assert(result.questions.every(question => typeof question === 'string'), 'Invalid blocking questions.')
-        checkpointQuestions(task, result.questions)
-        task.questions = result.questions; task.status = 'awaiting_answers'
+        const questions = uniqueQuestions(result.questions)
+        assert(questions.length, 'Invalid blocking questions.')
+        result.questions = questions
+        const repeated = task.stage === 'plan' ? repeatedPlannerQuestions(task, questions) : []
+        checkpointQuestions(task, questions)
+        task.questions = questions; task.status = 'awaiting_answers'
+        if (repeated.length) {
+          task.error = 'Planner repeated already resolved questions on this baseline: ' + repeated.join('; ') + '. Clarify the prior answer, run question.research for missing facts or revise the plan.'
+          this.save(task, 'planner_questions_repeated', { questions: task.questions, repeated }); return
+        }
+        task.error = null
         this.save(task, 'questions_requested', { questions: task.questions }); return
       }
       if (task.stage === 'plan') {
@@ -2561,12 +2602,15 @@ export class Workflows {
     const task = this.store.get('tasks', key)
     this.assertRuntime(task)
     assert(task.status === 'awaiting_answers' && typeof text === 'string' && text.trim(), 'Provide answers for the pending questions.')
+    assert(!(task.stage === 'plan' && genericAnswer(text, task.questions)), 'Generic acknowledgements do not resolve planner questions. Provide a concrete answer or decision for each pending question.')
     assert(task.baseline === workspaceDigest(task.cwd), 'Workspace changed. Create a continuation.')
     this.assertReservationHistory(key)
     subscriptionStart?.verifyGrant?.(task)
+    this.assertRouteChangeConsent(task,subscriptionStart)
     for(const question of task.questionCheckpoints||[])if(question.status==='open'&&task.questions.includes(question.text)){question.status='resolved';question.resolution={kind:'operator_decision',note:text,at:now(),actor:'local_operator',baseline:task.baseline}}
-    task.answers.push({ questions: task.questions, text, at: now() }); task.questions = []; task.status = 'queued'
+    task.answers.push({ questions: task.questions, text, at: now() }); task.questions = []; task.status = 'queued'; task.error = null
     this.bindSubscriptionStart(task,subscriptionStart)
+    delete task.pendingRouteChange
     this.save(task, 'questions_answered'); this.pump(); return task
   }
   // Deterministic ESLint fixes on changed lines of approved paths, pre-authorized by the operator for this activity.

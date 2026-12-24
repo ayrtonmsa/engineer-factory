@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -259,7 +259,12 @@ test('factory-read MCP server speaks stdio protocol end-to-end and cleans sessio
   })
   await client.connect(transport)
   const { tools } = await client.listTools()
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['get_file_diff', 'list_changed_files', 'read_file', 'search_code'])
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['get_file_diff', 'list_changed_files', 'read_batch', 'read_file', 'search_code'])
+
+  const batch = await client.callTool({ name: 'read_batch', arguments: { files: [{ path: 'src/service.ts' }, { path: 'AGENTS.md' }], searches: [{ query: 'greet' }] } })
+  assert.equal(batch.isError, undefined)
+  assert.deepEqual(JSON.parse(batch.content[0].text).results.map(item => [item.type, item.index, item.status]),
+    [['file', 0, 'ok'], ['file', 1, 'error'], ['search', 0, 'ok']])
 
   const ok = await client.callTool({ name: 'read_file', arguments: { path: 'src/service.ts', ref: 'base' } })
   assert.equal(ok.isError, undefined)
@@ -293,7 +298,7 @@ test('Codex only receives scoped checkout reads and exact frozen instructions ov
   const listed=(await client.listTools()).tools
   for(const tool of listed)assert.deepEqual(tool.annotations,{readOnlyHint:true,destructiveHint:false,openWorldHint:false})
   const tools=listed.map(entry=>entry.name).sort()
-  assert.deepEqual(tools,['get_file_diff','list_changed_files','read_file','read_instruction','search_code'])
+  assert.deepEqual(tools,['get_file_diff','list_changed_files','read_batch','read_file','read_instruction','search_code'])
   const read=(name,path)=>client.callTool({name,arguments:{path}})
   assert.match((await read('read_instruction','AGENTS.md')).content[0].text,/Frozen synthetic/)
   assert.match((await read('read_file','src\/service.ts')).content[0].text,/trim/)
@@ -302,6 +307,178 @@ test('Codex only receives scoped checkout reads and exact frozen instructions ov
   }
   assert.ok((await read('read_instruction','../outside.txt')).isError)
   assert.ok((await read('read_instruction','src/service.ts')).isError)
+})
+
+test('batch items match single reads and rejections without hiding their neighbors', t => {
+  const { tools, auditPath, write } = makeSut(t)
+  write('src/large.ts', 'x'.repeat(2 * 1024 * 1024 + 1))
+  const file = { path: 'src/service.ts', startLine: 1, endLine: 2 }
+  const base = { path: 'src/service.ts', ref: 'base' }
+  const query = { query: 'greet', maxMatches: 2 }
+  const mixed = tools.call('read_batch', { files: [file, base], searches: [query] })
+  assert.deepEqual(mixed, { items: 3, rejected: 0, results: [
+    { type: 'file', index: 0, status: 'ok', ...tools.call('read_file', file) },
+    { type: 'file', index: 1, status: 'ok', ...tools.call('read_file', base) },
+    { type: 'search', index: 0, status: 'ok', ...tools.call('search_code', query) },
+  ] })
+
+  const single = (name, args) => {
+    try { tools.call(name, args) } catch (error) { return error.message }
+    assert.fail('Expected a rejection')
+  }
+  const paths = ['../outside.txt', '/etc/passwd', 'src/escape-link.ts', 'src/env-link.ts', '.env', '.git/config', 'AGENTS.md',
+    '.codex/skills/repo-code-review/SKILL.md', '.github/workflows/validate.yml', 'src/leaked.ts', 'src/binary.bin', 'src/large.ts', 'src/missing.ts']
+  for (const bad of [...paths.map(path => ({ path })), { path: 'AGENTS.md', ref: 'base' }, {}]) {
+    const { rejected, results } = tools.call('read_batch', { files: [file, bad, base] })
+    assert.equal(rejected, 1)
+    assert.deepEqual(results.map(item => item.status), ['ok', 'error', 'ok'])
+    assert.deepEqual(results[1], { type: 'file', index: 1, status: 'error', error: single('read_file', bad) })
+  }
+  for (const bad of [{ query: '' }, { query: 'greet', pathPrefix: '.env' }, { query: 'greet', pathPrefix: '../' }]) {
+    const { results } = tools.call('read_batch', { files: [file], searches: [bad, query] })
+    assert.deepEqual(results.map(item => item.status), ['ok', 'error', 'ok'])
+    assert.equal(results[1].error, single('search_code', bad))
+  }
+  for (const bad of [null, 'src/service.ts', []]) {
+    const { results } = tools.call('read_batch', { files: [bad, file] })
+    assert.deepEqual(results.map(item => item.status), ['error', 'ok'])
+  }
+
+  rmSync(auditPath)
+  tools.call('read_batch', { files: [file, { path: '../outside.txt' }, { path: 'src/leaked.ts' }], searches: [query] })
+  const audit = readFileSync(auditPath, 'utf8')
+  const rows = audit.trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(rows.map(row => [row.tool, row.batch, row.index, row.status]), [
+    ['read_batch', undefined, undefined, undefined], ['read_file', true, 0, 'ok'],
+    ['read_file', true, 1, 'rejected'], ['read_file', true, 2, 'rejected'], ['search_code', true, 0, 'ok'],
+  ])
+  assert.equal(rows[1].path, 'src/service.ts')
+  assert.doesNotMatch(audit, /outside\.txt|leaked|PRIVATE|clean|export function/)
+})
+
+test('batch rejects invalid top-level input as a whole', t => {
+  const { tools, auditPath } = makeSut(t)
+  const file = { path: 'src/service.ts' }
+  for (const args of [{}, { files: [] }, { files: Array(9).fill(file) }, { files: Array(5).fill(file), searches: Array(4).fill({ query: 'greet' }) },
+    { files: file }, { files: null }, { files: [file], extra: true }, []]) {
+    assert.throws(() => tools.call('read_batch', args), /batch/i)
+  }
+  const rows = readFileSync(auditPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.equal(rows.length, 8)
+  assert.ok(rows.every(row => row.tool === 'read_batch' && row.status === 'rejected'))
+  assert.equal(tools.call('read_batch', { files: Array(8).fill(file) }).results.length, 8)
+})
+
+test('batch keeps the serialized response bounded and marks every cut item', t => {
+  const { tools, write } = makeSut(t)
+  write('src/lines.ts', Array.from({ length: 300 }, () => 'é"\\'.repeat(20)).join('\n'))
+  write('src/giant.ts', '"😀\\'.repeat(100000))
+  write('src/matches.ts', Array.from({ length: 200 }, () => '"needle' + 'é'.repeat(280)).join('\n'))
+  const lines = { path: 'src/lines.ts' }
+  const giant = { path: 'src/giant.ts' }
+  const search = { query: 'needle', maxMatches: 150 }
+  const result = tools.call('read_batch', { files: [lines, giant, lines, giant, lines], searches: [search, search, search] })
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 48000)
+  assert.equal(result.results.length, 8)
+  for (const item of result.results) {
+    assert.equal(item.status, 'ok')
+    assert.equal(item.batchTruncated?.reason, 'shared_response_limit')
+  }
+  const [first, long] = result.results
+  assert.equal(first.batchTruncated.nextStartLine, first.endLine + 1)
+  const next = first.batchTruncated.nextStartLine
+  assert.ok(tools.call('read_file', { ...lines, startLine: next }).content.startsWith(next + ': '))
+  assert.equal(long.batchTruncated.partialLine, true)
+  assert.equal(long.batchTruncated.nextStartLine, 1)
+  assert.equal(long.truncated, true)
+  assert.ok(long.content.isWellFormed())
+  assert.ok(result.results.at(-1).count > 0)
+
+  const alone = Buffer.byteLength(JSON.stringify(tools.call('read_batch', { files: [giant] })))
+  assert.ok(alone > 40000 && alone <= 48000)
+  const small = tools.call('read_batch', { files: [{ path: 'src/service.ts', endLine: 1 }] }).results[0]
+  assert.equal(small.truncated, true)
+  assert.equal(small.batchTruncated, undefined)
+})
+
+test('batch honors the same workflow, declared instruction and planning permissions', t => {
+  const { repo, baseSha, instructionPaths, write } = makeSut(t)
+  const path = '.github/workflows/validate.yml'
+  const content = 'name: Fixture\n'
+  write(path, content)
+  const workflowRead = { path, stage: 'execute', sha256: digest(content), baseline: digest('baseline'), planDigest: digest('plan') }
+  const config = { cwd: repo, baseSha, instructionPaths, paths: [path, 'AGENTS.md'] }
+  const read = (grant, files) => createReadOnlyTools({ ...config, workflowRead: grant }).call('read_batch', { files }).results
+  const allowed = read(workflowRead, [{ path }, { path, ref: 'base' }, { path: 'AGENTS.md' }])
+  assert.deepEqual(allowed.map(item => item.status), ['ok', 'error', 'ok'])
+  assert.match(allowed[0].content, /Fixture/)
+  for (const grant of [null, { ...workflowRead, sha256: digest('stale') }]) {
+    const results = read(grant, [{ path }, { path: 'src/service.ts' }])
+    assert.match(results[0].error, /workflow evidence/i)
+    assert.equal(results[1].status, 'ok')
+  }
+
+  write('src/.swcrc', '{"jsc":{}}')
+  git(repo, ['add', 'src/.swcrc'])
+  git(repo, ['commit', '-m', 'Fixture configuration'])
+  const plan = planning => createReadOnlyTools({ cwd: repo, planning }).call('read_batch', { files: [{ path: 'src/.swcrc' }] }).results[0].status
+  assert.equal(plan(true), 'ok')
+  assert.equal(plan(false), 'error')
+})
+
+test('batch stops starting items at its shared time limit and keeps completed results', t => {
+  const { repo } = makeSut(t)
+  let now = 0
+  const tools = createReadOnlyTools({ cwd: repo }, { clock: () => { const value = now; now += 15000; return value } })
+  const { rejected, results } = tools.call('read_batch', { files: Array(4).fill({ path: 'src/service.ts' }) })
+  assert.deepEqual(results.map(item => item.status), ['ok', 'ok', 'error', 'error'])
+  assert.equal(rejected, 2)
+  assert.match(results[2].error, /time limit/)
+})
+
+test('batch gives space left by small items to items cut in the first pass', t => {
+  const { repo, write } = makeSut(t)
+  write('src/wide.ts', Array.from({ length: 400 }, (_, index) => `export const wide${index} = '${'x'.repeat(70)}'`).join('\n'))
+  const tools = createReadOnlyTools({ cwd: repo })
+  const wide = { path: 'src/wide.ts', endLine: 250 }
+  const small = { path: 'src/service.ts', endLine: 1 }
+  const single = tools.call('read_file', wide)
+  for (const files of [[wide, small, small, small], [small, small, small, wide]]) {
+    const batch = tools.call('read_batch', { files })
+    const result = batch.results.find(item => item.path === 'src/wide.ts')
+    assert.equal(result.content, single.content)
+    assert.equal(result.batchTruncated, undefined)
+    assert.deepEqual(batch.results.map(item => item.index), [0, 1, 2, 3])
+    assert.ok(Buffer.byteLength(JSON.stringify(batch)) <= 48000)
+  }
+})
+
+test('batch keeps the first bounded result when time runs out before redistribution', t => {
+  const { repo, write } = makeSut(t)
+  write('src/wide.ts', Array.from({ length: 400 }, () => 'x'.repeat(90)).join('\n'))
+  let calls = 0
+  const tools = createReadOnlyTools({ cwd: repo }, { clock: () => ++calls > 3 ? 60000 : 0 })
+  const { rejected, results } = tools.call('read_batch', { files: [{ path: 'src/wide.ts', endLine: 250 }, { path: 'src/service.ts', endLine: 1 }] })
+  assert.equal(rejected, 0)
+  assert.deepEqual(results.map(item => item.status), ['ok', 'ok'])
+  assert.equal(results[0].batchTruncated?.reason, 'shared_response_limit')
+})
+
+test('session read activity tolerates missing and partial audits', t => {
+  const { repo, baseSha, instructionPaths } = makeSut(t)
+  const session = prepareReadMcpSession('codex', { cwd: repo, baseSha, instructionPaths })
+  t.after(session.cleanup)
+  assert.equal(session.readActivity(), null)
+  const tools = createReadOnlyTools(JSON.parse(readFileSync(session.configPath, 'utf8')))
+  tools.call('read_file', { path: 'src/service.ts' })
+  assert.throws(() => tools.call('read_file', { path: '.env' }))
+  assert.throws(() => tools.call('private-tool-name', {}))
+  tools.call('read_batch', { files: [{ path: 'src/service.ts' }, { path: '.env' }] })
+  appendFileSync(session.auditPath, '{"tool":"read_fi')
+  assert.deepEqual(session.readActivity(), { calls: 4, batchCalls: 1, batchItems: 2, rejectedItems: 1 })
+  assert.doesNotMatch(readFileSync(session.auditPath, 'utf8'), /private-tool-name|\.env/)
+  rmSync(session.auditPath)
+  assert.equal(session.readActivity(), null)
 })
 
 test('planner reads only clean tracked development configuration without opening hidden directories',t=>{

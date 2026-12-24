@@ -262,6 +262,11 @@ const EN_MAP = {
   'Após aprovar o plano, a condução automática pode aplicar propostas verificadas e encaminhar correções obrigatórias dentro do escopo aprovado.':'After plan approval, automatic execution can apply verified proposals and route required fixes within the approved scope.',
   'O ESLint pode aplicar correções determinísticas nas linhas alteradas dos caminhos aprovados.':'ESLint may apply deterministic fixes to changed lines in approved paths.',
   'Cada decisão usa o digest aplicável. A execução para em ready_for_manual_review para revisão humana. A entrega requer autorização própria.':'Each decision uses the applicable digest. Execution stops at ready_for_manual_review for human review. Delivery requires separate authorization.',
+  'Pergunta':'Question',
+  'Responder e continuar':'Answer and continue',
+  'Responder e revisar plano':'Answer and revise plan',
+  'Responda esta pergunta para continuar.':'Answer this question to continue.',
+  'Respostas genéricas como ok ou continuar não resolvem perguntas do planejador. Informe uma decisão ou resposta concreta.':'Generic acknowledgements such as ok or continue do not resolve planner questions. Provide a concrete answer or decision.',
 }
 function tr(value) {
   if (locale !== 'en' || typeof value !== 'string' || !value) return value
@@ -3403,9 +3408,14 @@ function nextActionText(task){
   if(task.status==='revision_required'&&task.stage==='documentation')return 'Decida sobre a documentação para continuar'
   return {awaiting_split_decision:'Confira a divisão sugerida e decida',awaiting_parts:'Continue pelas partes abaixo',draft:'Tudo pronto para começar',running:'Trabalho em andamento · nenhuma ação necessária',queued:'Na fila · a execução continuará automaticamente',awaiting_answers:'Responda para continuar',awaiting_plan_approval:'Confira o plano e autorize a execução',awaiting_changes_approval:'Confira as alterações e decida',awaiting_findings_decision:'Decida como tratar os apontamentos',awaiting_artifacts:'Importe o arquivo gerado para continuar',awaiting_artifact_approval:'Confira e aprove a importação',revision_required:'Resolva a pendência para continuar',failed:'A execução falhou · confira o motivo e tente novamente',blocked:'Resolva o bloqueio para retomar',interrupted:'Retome de onde a atividade parou',recovery_required:'Confira os arquivos e recupere a aplicação',ready_for_manual_review:'Entrega pronta para sua revisão',completed:'Atividade concluída',incomplete:'Confira o que faltou na inspeção'}[task.status]||labels[task.status]||task.status
 }
+const genericPlannerAnswerPattern = /^(continue|continuar|ok|okay)[\s.!?,…]*$/i
+function isGenericPlannerAnswer(text) {
+  const lines = String(text || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  return lines.length > 0 && lines.every(line => genericPlannerAnswerPattern.test(line))
+}
 function renderAnswerForm(parent,task){
   const fields=(task.questions||[]).map((question,index) => {
-    const input = field(parent, question, 'answer-' + index, '', 'textarea')
+    const input = field(parent, tr('Pergunta') + ' ' + (index + 1) + ': ' + question, 'answer-' + index, '', 'textarea')
     const checkpoint = task.questionCheckpoints?.find(entry => entry.text === question && entry.baseline === task.baseline && entry.status === 'open')
     if (task.target === 'workspace' && checkpoint) parent.append(button('Responder e revisar plano', async () => {
       if (!input.value.trim()) invalid('Descreva a decisão de escopo.', input)
@@ -3425,7 +3435,10 @@ function renderAnswerForm(parent,task){
     return {question,input,checkpoint}
   })
   parent.append(button('Responder e continuar',async()=>{
-    for(const item of fields)if(!item.input.value.trim())invalid('Responda esta pergunta para continuar.',item.input)
+    for(const item of fields){
+      if(!item.input.value.trim())invalid('Responda esta pergunta para continuar.',item.input)
+      if(task.stage==='plan'&&isGenericPlannerAnswer(item.input.value))invalid('Respostas genéricas como ok ou continuar não resolvem perguntas do planejador. Informe uma decisão ou resposta concreta.',item.input)
+    }
     if(!fields.length)invalid('Atualize a atividade para conferir as perguntas pendentes.')
     if (fields.some(item=>item.finding?.value || item.effect?.value)) {
       for (const item of fields) {

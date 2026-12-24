@@ -486,11 +486,11 @@ The [command contract](API_CONTRACT.md#factory-routing) describes the supported 
 
 ## Review pilot
 
-Run `npm run cli -- factory.providers` for personal-account readiness. Run `npm run cli -- factory.review gemini limit-coverage` or replace the provider with `codex` or `claude`. Use `all` in place of the case name for the seven synthetic cases. Results, including blocked and incomplete attempts, are saved privately under the data directory in factory-pilot. The pilot sends bundled fictional diffs only. Activity stages and project preparation use their selected worker, including a configured compatible endpoint. The bundled pilot exercises the named subscription CLI separately from activity routing. Codex, Gemini (`agy`) and Claude Code are validated in real usage. Claude reuses a billing confirmation from the last 15 minutes only while the usage endpoint answers HTTP 429, and reports a reached plan limit explicitly. Gemini uses Google's Antigravity CLI, cached personal authentication and plan mode. The adapter passes `--model` only when a model is selected. Otherwise `agy` chooses its native default. If `agy` fails while running a pilot case, `factory.review` prints a record with `status: failed` and `reason: provider_or_contract_failure` and exits with code 1. Claude requires a Claude.ai login on Linux with extra usage disabled. No provider fallback is performed.
+Run `npm run cli -- factory.providers` for personal-account readiness. Run `npm run cli -- factory.review gemini limit-coverage` or replace the provider with `codex` or `claude`. Use `all` in place of the case name for the seven synthetic cases. Results, including blocked and incomplete attempts, are saved privately under the data directory in factory-pilot. The pilot sends bundled fictional diffs only. Activity stages and project preparation use their selected worker, including a configured compatible endpoint. The bundled pilot exercises the named subscription CLI separately from activity routing. Codex, Gemini (`agy`) and Claude Code are validated in real usage. Claude reuses a billing confirmation from the last 15 minutes only while the usage endpoint answers HTTP 429, and reports a reached plan limit explicitly. Gemini uses Google's Antigravity CLI, cached personal authentication and plan mode. The adapter passes `--model` only when a model is selected. Otherwise `agy` chooses its native default. If `agy` fails while running a pilot case, `factory.review` prints a record with `status: failed` and `reason: provider_or_contract_failure` and exits with code 1. A failed, blocked or interrupted Gemini record saved under factory-pilot includes `usage` only when the call reported one valid, unambiguous measurement, normalized to `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens` and `reasoning_output_tokens`. Invalid, absent or ambiguous usage omits the field. The record never stores raw provider usage fields or the rejected answer. Claude requires a Claude.ai login on Linux with extra usage disabled. No provider fallback is performed.
 
 ## Workflow templates and operations
 
-When the Gemini adapter recognizes a usage limit after `agy` exits unsuccessfully, the activity stage error shows `Gemini usage limit reached. Retry after it resets.` For other `agy` CLI failures, the stage error shows `gemini CLI failed.` The adapter preserves the original exit code on its error when available and keeps raw stderr out of the diagnostic.
+When the Gemini adapter recognizes a usage limit after `agy` exits unsuccessfully, the activity stage error shows `Gemini usage limit reached. Retry after it resets.` A missing login shows `gemini: login_required`, a local watchdog or expired `--print-timeout` shows `gemini CLI timed out.` and a missing `agy` binary shows `gemini CLI is not installed.` For other `agy` CLI failures, the stage error shows `gemini CLI failed.` For usage limits, missing login and generic CLI failures, the adapter preserves the numeric exit code when available. A provider timeout sets `error.code` to `PROVIDER_TIMEOUT`, even when `agy` exits with a numeric code and reports `print-timeout`. Raw stderr stays out of the diagnostic. See [Provider deadlines and diagnostics](PROVIDER_DEADLINES.md) for stage time limits, Claude Code diagnostics and final JSON handling.
 
 Use `factory.template-save file.json` with a name, profile and optional stages. Saving an edited template yields a distinct content digest. `factory.template-create DIGEST input.json` creates a draft through the application command boundary. All normal plan and proposal decisions still apply. `factory.worktrees` lists Git worktrees and their registered activity associations; it does not delete files.
 
@@ -503,6 +503,37 @@ For frontend test data, send `factory.preview-start` with `workspaceId`, `direct
 Review context follows the configured quality/review bindings and follows local Markdown references from the frozen instruction entry, required documents and selected optional Markdown files present in the snapshot. The initial selection skips absent optional files. A local reference to an absent file from an included document still appears as missing in the preview. Missing references remain visible in the preview and prevent a complete report. The Factory sends the context shown for that run to the explicitly selected providers only.
 
 In eligible Gemini and Claude sessions, the `factory_read` MCP tool `read_file` can read the current worktree copy of an instruction file, including uncommitted edits, when its exact relative file path is declared in the session's review paths. Use `ref: "head"` or omit `ref`. A directory declaration grants no access to its children, and appearing in a diff grants no access. Other instruction paths remain blocked, and protected paths and secret checks still apply. The exception applies only to this worktree read. The activity's frozen instruction bundle remains authoritative, and the worktree copy serves as review evidence.
+
+### Batch reads and read activity
+
+Use the `factory_read` tool `read_batch` when several needed file ranges or literal searches are already known. Use `read_file` or `search_code` for a single item, and avoid adding reads just to fill a batch. Diffs, the changed-file list and frozen instructions keep their own tools.
+
+```json
+{"files":[{"path":"src/example.mjs","startLine":1,"endLine":80}],"searches":[{"query":"exampleSymbol","pathPrefix":"src"}]}
+```
+
+- A batch accepts 1 to 8 items in total across `files` and `searches`. Items take the same arguments as `read_file` and `search_code`. An empty batch, too many items or an invalid top-level structure rejects the whole call.
+- Every item passes the same path, link, protected-path, workflow authorization, instruction and secret checks as the corresponding single read. A batch grants no additional access.
+- Each entry in `results` has a `type` (`file` or `search`), its zero-based `index` in that input array and a `status`. A rejected or malformed item has `status: "error"` and its own `error`. The other items are still returned. `rejected` counts the failed items.
+- All items share one serialized result of at most 48,000 bytes. `batchTruncated` marks an item cut by this shared limit. The separate `truncated` field can also mean that a file continues past the requested range or that a search reached its match limit.
+- For a cut file, continue from `batchTruncated.nextStartLine`. If `partialLine` is true, that line was itself cut. Read it with `read_file` from the same line to obtain it whole. For a cut search, narrow the query or `pathPrefix`, or run it separately.
+- Git reads in a batch share a 40-second limit. Items that cannot finish in time return an error asking for a separate retry. This limit does not guarantee compatibility with the tool timeout of every MCP client.
+
+To compare calls per stage, read `flowMetrics.readActivity` in `task.inspect {id}` or `task.report {id}`. Each recorded stage has these totals.
+
+| Field | Meaning |
+| --- | --- |
+| `attempts` | Provider runs with recorded `factory_read` calls, including failed runs. |
+| `calls` | All `factory_read` calls, including rejected calls. A batch counts once. |
+| `batchCalls` | Calls to `read_batch`, already included in `calls`. |
+| `batchItems` | Items requested in accepted batches. |
+| `rejectedItems` | Batch items that returned an error. Rejected single calls are not included. |
+
+1. Choose runs with the same stage, provider, model, effort and a comparable goal and change size.
+2. Compare `calls` divided by `attempts`. Within one run, `calls - batchCalls + batchItems` estimates the calls needed if every batch item had been read separately.
+3. Compare the token usage of the same attempts in `usage.stages`. Fewer calls alone do not establish lower token usage, because a batch can return more content per call.
+
+A missing stage means that no read activity was recorded. Do not treat it as a measured zero. Activities that ran before this measurement was added have no values to compare. Question research and delivery preparation are not included.
 
 ### Protected workflow evidence
 

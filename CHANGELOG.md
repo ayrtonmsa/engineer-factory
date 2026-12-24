@@ -1,5 +1,21 @@
 # Engineer Factory changelog
 
+## 0.4.6
+
+- Added `read_batch` to the read-only checkout tools so an agent can request up to eight known file ranges or literal searches in one bounded call. Each item passes the same access checks as a single read.
+- Added read activity totals per recorded stage to `task.inspect` and `task.report`.
+- Split the assistant test suite into files that run in parallel, with the same tests.
+- Accept contributors' own email addresses as commit author and committer in the distribution privacy check. Files, messages and tags keep the stricter rule.
+
+## 0.4.5 · Local candidate
+
+- Investigate, reuse or record evidence for one open planning question through MCP, with a separate confirmation for each action.
+- Change the planner route while questions are pending, and prepare a safe retry for a plan rejected only for its documentation impact classification.
+- Extend remote decisions for trusted MCP forms, with capability discovery and a `remoteOnly` option for commit and cleanup confirmations.
+- Apply the approved activity time limit to Claude Code and Gemini stages instead of a fixed adapter limit.
+- Report clearer Gemini failures for usage limits, missing login and timeouts.
+- Page large MCP activity and inbox responses.
+
 ## 0.4.4
 
 - Added mobile confirmation choices with editable reasons and guidance for fresh decisions after cancellation.

@@ -125,6 +125,30 @@ test('stage timing ends at the first recorded outcome and excludes waits between
   assert.equal(metrics().proposalRevisions,1)
 })
 
+test('read activity sums recorded attempts by stage and leaves unrecorded stages absent',()=>{
+  const {record,metrics}=makeSut()
+  const reads=(calls,batchCalls,batchItems,rejectedItems)=>record('model',{type:'read_activity',calls,batchCalls,batchItems,rejectedItems})
+  record('stage_started',{stage:'plan'})
+  record('stage_output_recorded',{})
+  assert.deepEqual(metrics().readActivity,{})
+  record('stage_started',{stage:'execute'})
+  reads(5,2,7,1)
+  record('failed',{})
+  record('stage_started',{stage:'execute'})
+  record('interrupted',{})
+  // Cancellation can be journaled before the provider run finishes its cleanup.
+  reads(3,0,0,0)
+  record('stage_started',{stage:'quality'})
+  record('model',{type:'usage'})
+  reads(1,1,2,0)
+  record('stage_output_recorded',{})
+  assert.deepEqual(metrics().readActivity,{
+    execute:{attempts:2,calls:8,batchCalls:2,batchItems:7,rejectedItems:1},
+    quality:{attempts:1,calls:1,batchCalls:1,batchItems:2,rejectedItems:0},
+  })
+  assert.deepEqual(metrics().repeatedStages,{execute:1})
+})
+
 test('time to usable output measures creation of the version eventually applied',()=>{
   const task = {...makeSut().task,id:'current',createdAt:'2026-01-01T00:00:00Z'}
   const proposal = (taskId,status,seconds) => ({taskId,status,createdAt:new Date(Date.parse(task.createdAt)+seconds*1000).toISOString()})

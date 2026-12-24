@@ -410,6 +410,20 @@ export function canReuseDocumentationAssessment(task) {
   const topics = [result.documentation?.openApi, result.documentation?.other]
   return topics.some(item => item?.status === 'current') && topics.every(item => ['current','not_applicable'].includes(item?.status))
 }
+// A plan rejected only for its documentation impact keeps its recorded output as history.
+// Retry stays limited to read-only plan rows that reproduce the recorded error.
+function rejectedDocumentationPlan(task) {
+  if (!/^Invalid documentation impact: (?:openApi|other)$/.test(task.error || '') || task.results.at(-1)?.stage !== 'plan' ||
+    !task.results.every(row => row.baseline === task.baseline)) return false
+  const rows = task.results.filter(row => row.stage !== 'intake')
+  return rows.every((row, index) => {
+    const result = row.result || {}
+    if (row.stage !== 'plan' || [result.proposals, result.questions, result.uncertainties].some(items => items?.length)) return false
+    try { documentationImpact(result.documentation, Array.isArray(result.paths) ? result.paths : []) }
+    catch (error) { return index === rows.length - 1 ? error.message === task.error : error.message.startsWith('Invalid documentation impact: ') }
+    return false
+  })
+}
 export class TaskRecovery {
   constructor(store, workflows) { this.store=store; this.workflows=workflows }
   paused(key) {
@@ -433,7 +447,8 @@ export class TaskRecovery {
       task.contractVersion===2 && task.status===(preserve?'awaiting_answers':'failed') && task.stage==='plan' && task.stages[task.stageIndex]==='plan' &&
       !task.plan && !task.pendingOutput && !task.proposalIds.length && !task.autoConduct && !task.delegateLintFixes &&
       !task.delegateProposals && !task.currentResearch && !task.splitId && !task.splitParentId &&
-      task.results.every(row=>(row.stage==='intake' || (preserve && row.stage==='plan')) && row.baseline===task.baseline) &&
+      (task.results.every(row=>(row.stage==='intake' || (preserve && row.stage==='plan')) && row.baseline===task.baseline) ||
+        (!preserve && rejectedDocumentationPlan(task))) &&
       (preserve || (!task.questions?.length && !open.length)),'Select a failed feature plan without unresolved decisions or writes.')
     const workspace=this.workflows.projects.assertWorkspace(task.projectId,task.workspaceId)
     const frozen=this.store.get('snapshots',task.snapshotId)

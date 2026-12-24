@@ -140,6 +140,9 @@ export function flowMetrics(task, events, proposals) {
   let discardedMs = 0
   let attemptStart = null
   let proposalRevisions = 0
+  // An interruption can be recorded before the provider run emits its final read summary.
+  let readStage = null
+  const readActivity = new Map()
   for (const event of events) {
     if (start && ['execution_response_retry','documentation_response_retry','review_response_retry','plan_response_retry'].includes(event.type))
       counts.set(start.stage, (counts.get(start.stage) || 0) + 1)
@@ -151,8 +154,15 @@ export function flowMetrics(task, events, proposals) {
     }
     if (['stage_output_recorded','stage_finished'].includes(event.type)) attemptStart = null
     if (event.type === 'proposal_revised') proposalRevisions++
+    if (readStage && event.type === 'model' && event.data?.type === 'read_activity') {
+      const totals = readActivity.get(readStage) || {attempts:0,calls:0,batchCalls:0,batchItems:0,rejectedItems:0}
+      totals.attempts++
+      for (const key of ['calls','batchCalls','batchItems','rejectedItems']) totals[key] += event.data[key] || 0
+      readActivity.set(readStage, totals)
+    }
     if (event.type === 'stage_started') {
-      start = {stage:event.data.stage,at:Date.parse(event.at)}
+      readStage = event.data.stage
+      start = {stage:readStage,at:Date.parse(event.at)}
       counts.set(start.stage, (counts.get(start.stage) || 0) + 1)
     } else if (start && ['stage_output_recorded','stage_finished','failed','interrupted'].includes(event.type)) {
       const elapsed = Date.parse(event.at) - start.at
@@ -195,6 +205,7 @@ export function flowMetrics(task, events, proposals) {
     lastApplicationToHumanReviewSeconds: handoff && lastAppliedAt ? Math.round((Date.parse(handoff.at) - Date.parse(lastAppliedAt))/1000) : null,
     reviewPasses, discardedAttemptSeconds:Math.round(discardedMs / 1000),
     proposalRevisions, measuredStageSeconds:Object.fromEntries([...recordedTime].map(([stage,ms]) => [stage,Math.round(ms/1000)])),
+    readActivity: Object.fromEntries(readActivity),
     replans: Math.max(0, (counts.get('plan') || 0) - 1),
     repeatedStages: Object.fromEntries([...counts].filter(([,count]) => count > 1).map(([stage,count]) => [stage,count - 1])) }
 }

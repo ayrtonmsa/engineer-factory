@@ -1,8 +1,11 @@
 import {AsyncLocalStorage} from 'node:async_hooks'
+import http from 'node:http'
+import {json} from 'node:stream/consumers'
 import {desktopLogin} from './pilot.mjs'
 import {execFileSync,spawn} from 'node:child_process'
 import {readFileSync} from 'node:fs'
 import {join,resolve} from 'node:path'
+import {remoteCommand,remoteErrors,remoteWriteCommands} from './assistant-remote.mjs'
 
 export class Closed extends Error {}
 const data = process.env.ENGINEER_FACTORY_DATA || process.env.ENGINEER_LOOP_DATA || resolve(import.meta.dirname,'../.data')
@@ -38,6 +41,15 @@ function choose(text, items) {
   return dialog(['--list','--width=620','--height=350','--text='+text,'--column=ID','--column=','--hide-column=1','--print-column=1','--',...items.flat()])
 }
 export async function commandError(response,command,input){
+  if(response.status===400 && input?.assistantClient && remoteCommand(command,input)){
+    const body=await response.json().catch(()=>null)
+    if(typeof body?.error==='string' && Object.hasOwn(remoteErrors,body.error))return body.error
+    if(body?.error==='Unknown application command.')return 'remote_support'
+    if(['Mobile authorization changed. Review a fresh form.','Mobile connection or project changed.',
+      'Use the originating administrative connection.','Administrative connection or project access changed.'].includes(body?.error))return 'remote_origin'
+    // The service also returns HTTP 400 when journal persistence fails after a write.
+    return remoteWriteCommands.includes(command)?'remote_uncertain':'remote_changed'
+  }
   const defaults=['settings.activity-preview','settings.activity-apply','full-auto.status','full-auto.preview','full-auto.enable','full-auto.disable']
   if(response.status===400 && defaults.includes(command)){
     const body=await response.json().catch(()=>null)
@@ -47,14 +59,35 @@ export async function commandError(response,command,input){
   }
   return response.status>=500?'service_unavailable':response.status===401 || response.status===403?'scope_required':'changed'
 }
-async function command(command,input={}) {
+// Allow the maximum 180-minute investigation plus time to return its receipt.
+export const plannerResearchTimeout=181*60_000
+
+function researchRequest(url,{headers,body,signal}){
+  // Use a single loopback request without fetch's shorter response-header deadline.
+  return new Promise((resolve,reject)=>{
+    const request=http.request(url,{method:'POST',headers,signal,agent:false},response=>{
+      const status=response.statusCode
+      if(status!==200)response.resume()
+      resolve({ok:status===200,status,json:()=>json(response)})
+    })
+    request.once('error',reject)
+    request.end(body)
+  })
+}
+
+async function command(command,input={},requestSignal) {
   if(command.startsWith('factory.archive-')){
     const {archiveCommand}=await import('./recovery-archive.mjs')
     return archiveCommand(data,command,input)
   }
   const {origin,token} = JSON.parse(readFileSync(join(data,'session.json')))
   if(!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin)) throw Error()
-  const response = await fetch(origin+'/api/command',{method:'POST',redirect:'error',signal:AbortSignal.timeout(['verification.run','git.suggest','git.commit','workspace.cleanup-apply'].includes(command)?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000),
+  const research=command==='planner.research'
+  const send=research?researchRequest:fetch
+  const remoteTests=command==='task.tests.run' && input.assistantClient && input.mode==='isolated' && input.runTriage===false
+  const timeout=AbortSignal.timeout(research?plannerResearchTimeout:remoteTests?900000:['verification.run','git.suggest','git.commit','workspace.cleanup-apply'].includes(command)?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000)
+  const signal=remoteTests && requestSignal?AbortSignal.any([requestSignal,timeout]):timeout
+  const response = await send(origin+'/api/command',{method:'POST',redirect:'error',signal,
     // A blocking native dialog can outlive the local server's idle connection.
     headers:{'Content-Type':'application/json','X-Engineer-Token':token,Connection:'close'},body:JSON.stringify({command,input})}).catch(error=>{
     if(!['TimeoutError','AbortError'].includes(error.name))error.code='service_unavailable'

@@ -15,6 +15,14 @@ const MAX_RESPONSE_BYTES = 48_000
 const DEFAULT_LINE_WINDOW = 250
 const MAX_LINE_WINDOW = 500
 const MAX_SEARCH_MATCHES = 150
+const MAX_BATCH_ITEMS = 8
+const GIT_TIMEOUT_MS = 30_000
+// MCP clients commonly abandon a tool call after 60 seconds. All items share this limit.
+const BATCH_TIME_LIMIT_MS = 40_000
+const MAX_BATCH_ERROR_CHARS = 300
+const MIN_BATCH_EXTRA_BYTES = 512
+
+const jsonBytes = value => Buffer.byteLength(JSON.stringify(value))
 
 // Reject credential-bearing fields before slicing protected workflow evidence.
 // Keep these names aligned with the distribution privacy check. A protected read
@@ -41,13 +49,13 @@ const readEnv = {PATH:'/usr/bin:/bin',HOME:'/nonexistent',GIT_CONFIG_GLOBAL:'/de
   GIT_CONFIG_NOSYSTEM:'1',GIT_OPTIONAL_LOCKS:'0',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'none'}
 const readConfig = ['-c','core.quotePath=false','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','credential.helper=']
 
-function runGitReadOnly(cwd, args, { allowExit1 = false } = {}) {
+function runGitReadOnly(cwd, args, { allowExit1 = false, timeout = GIT_TIMEOUT_MS } = {}) {
   try {
     return execFileSync('git', [...readConfig, ...args], {env:readEnv,
       cwd,
       encoding: 'utf8',
       maxBuffer: 8 * 1024 * 1024,
-      timeout: 30_000,
+      timeout,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
   } catch (error) {
@@ -56,11 +64,11 @@ function runGitReadOnly(cwd, args, { allowExit1 = false } = {}) {
   }
 }
 
-function runGitBuffer(cwd, args) {
+function runGitBuffer(cwd, args, timeout = GIT_TIMEOUT_MS) {
   return execFileSync('git', [...readConfig, ...args], {env:readEnv,
     cwd,
     maxBuffer: 8 * 1024 * 1024,
-    timeout: 30_000,
+    timeout,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 }
@@ -90,7 +98,21 @@ function assertRealHeadPath(rootReal, cwd, relPath, instructionPaths, reviewPath
   return { resolved, realRel }
 }
 
-function sliceLinesWithByteBudget(lines, startLine, endLine, maxBytes = MAX_RESPONSE_BYTES) {
+// Keep the longest prefix whose JSON-escaped form fits, without splitting a surrogate pair.
+function clipSerialized(text, budget) {
+  let low = 0
+  let high = Math.min(text.length, budget)
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (jsonBytes(text.slice(0, middle)) - 2 <= budget) low = middle
+    else high = middle - 1
+  }
+  const clipped = text.slice(0, low)
+  return /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped
+}
+
+// A serialized budget is strict and applies to batch items. Single reads always keep their first line.
+function sliceLinesWithByteBudget(lines, startLine, endLine, serializedBudget = null) {
   const totalLines = lines.length
   const safeStart = Math.max(1, Math.min(totalLines || 1, Math.floor(startLine || 1)))
   const requestedEnd = endLine ? Math.floor(endLine) : safeStart + DEFAULT_LINE_WINDOW - 1
@@ -98,10 +120,21 @@ function sliceLinesWithByteBudget(lines, startLine, endLine, maxBytes = MAX_RESP
   const out = []
   let bytes = 0
   let actualEnd = safeStart - 1
+  let nextStartLine = null
+  let partialLine = false
   for (let lineNo = safeStart; lineNo <= cappedEnd; lineNo++) {
     const formatted = `${lineNo}: ${lines[lineNo - 1]}`
-    const size = Buffer.byteLength(formatted) + 1
-    if (out.length && bytes + size > maxBytes) break
+    const size = serializedBudget === null ? Buffer.byteLength(formatted) + 1 : jsonBytes(formatted + '\n') - 2
+    if (serializedBudget !== null && bytes + size > serializedBudget) {
+      nextStartLine = lineNo
+      if (!out.length) {
+        out.push(clipSerialized(formatted, serializedBudget))
+        actualEnd = lineNo
+        partialLine = true
+      }
+      break
+    }
+    if (serializedBudget === null && out.length && bytes + size > MAX_RESPONSE_BYTES) break
     out.push(formatted)
     bytes += size
     actualEnd = lineNo
@@ -110,12 +143,13 @@ function sliceLinesWithByteBudget(lines, startLine, endLine, maxBytes = MAX_RESP
     totalLines,
     startLine: totalLines ? safeStart : 0,
     endLine: totalLines ? actualEnd : 0,
-    truncated: actualEnd < totalLines,
+    truncated: partialLine || actualEnd < totalLines,
     content: out.join('\n'),
+    ...(nextStartLine !== null && { batchTruncated: { reason: 'shared_response_limit', nextStartLine, ...(partialLine && { partialLine }) } }),
   }
 }
 
-export function createReadOnlyTools(config) {
+export function createReadOnlyTools(config, { clock = () => performance.now() } = {}) {
   const cwd = resolve(config.cwd)
   const rootReal = realpathSync(cwd)
   const baseSha = config.baseSha && /^[a-f0-9]{40}$/.test(config.baseSha) ? config.baseSha : null
@@ -184,6 +218,20 @@ export function createReadOnlyTools(config) {
       },
     },
   ]
+
+  const itemSchema = name => tools.find(tool => tool.name === name).inputSchema
+  tools.push({
+    name: 'read_batch',
+    description: `Return several already known file ranges and literal searches in one call (1 to ${MAX_BATCH_ITEMS} items in total). Items take the same arguments and pass the same checks as read_file and search_code. All items share one ${MAX_RESPONSE_BYTES}-byte response. Each result has its type, its index in the input array and its own status or error. batchTruncated marks an item cut by the shared limit. Continue a file from nextStartLine. Arguments: { "files": [{ "path": "relative/file.ts", "startLine": 1, "endLine": 80 }], "searches": [{ "query": "SymbolName" }] }.`,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        files: { type: 'array', maxItems: MAX_BATCH_ITEMS, items: itemSchema('read_file'), description: 'File ranges with read_file arguments.' },
+        searches: { type: 'array', maxItems: MAX_BATCH_ITEMS, items: itemSchema('search_code'), description: 'Literal searches with search_code arguments.' },
+      },
+    },
+  })
 
   const frozen = new Map((config.frozenFiles || []).map(file=>[file.path,file.content]))
   if(frozen.size)tools.push({
@@ -278,7 +326,8 @@ export function createReadOnlyTools(config) {
     return { path: relPath, baseSha, untrackedFile, empty: lines.length === 0, ...sliced }
   }
 
-  function readFile(args = {}) {
+  // Batch limits are internal. They bound output and time but never change an access check.
+  function readFile(args = {}, limits = null) {
     const relPath = normalizeRelPath(args.path)
     const ref = args.ref === 'base' ? 'base' : 'head'
     const isProtectedWorkflow = relPath === '.github/workflows/validate.yml'
@@ -288,13 +337,13 @@ export function createReadOnlyTools(config) {
       const unavailable = 'Unavailable tracked development configuration: ' + relPath
       assert(args.path === relPath && (args.ref === undefined || args.ref === 'head') &&
         !protectedPath.test(relPath.replace(/(^|\/)\./, '$1')) && !isBlockedInstructionPath(relPath, instructionPaths), unavailable)
-      const entry = runGitBuffer(cwd, ['ls-tree', 'HEAD', '--', relPath]).toString().trimEnd()
+      const entry = runGitBuffer(cwd, ['ls-tree', 'HEAD', '--', relPath], limits?.gitTimeout()).toString().trimEnd()
       const match = /^100(?:644|755) blob ([a-f0-9]{40})\t(.+)$/.exec(entry)
       assert(match && match[2] === relPath, unavailable)
       const path = safePath(cwd, relPath)
       const stat = lstatSync(path)
       assert(stat.isFile() && stat.nlink === 1 && stat.size <= 65536, unavailable)
-      bytes = runGitBuffer(cwd, ['cat-file', 'blob', match[1]])
+      bytes = runGitBuffer(cwd, ['cat-file', 'blob', match[1]], limits?.gitTimeout())
       assert(bytes.equals(readFileSync(path)) && !workflowCredentialField.test(bytes.toString()) &&
         !workflowCredentialValue.test(bytes.toString()), unavailable)
     } else if (isProtectedWorkflow) {
@@ -319,7 +368,7 @@ export function createReadOnlyTools(config) {
       assertPolicyAllowed(relPath, instructionPaths)
       assert(baseSha, 'No pinned baseSha is configured for base reads.')
       try {
-        bytes = runGitBuffer(cwd, ['show', `${baseSha}:${relPath}`])
+        bytes = runGitBuffer(cwd, ['show', `${baseSha}:${relPath}`], limits?.gitTimeout())
       } catch {
         throw new Error(`File not found at base ${baseSha.slice(0, 8)}: ${relPath}`)
       }
@@ -339,12 +388,15 @@ export function createReadOnlyTools(config) {
         'Workflow contains sensitive content. Request a sanitized, approved snapshot.')
     }
     const lines = text.split('\n')
-    const sliced = sliceLinesWithByteBudget(lines, args.startLine, args.endLine)
-    audit('read_file', { path: relPath, ref, startLine: sliced.startLine, endLine: sliced.endLine })
+    const contentBudget = limits && limits.bytes - jsonBytes({ path: relPath, ref, baseSha }) - 300
+    assert(!limits || contentBudget >= 256, 'Item metadata exceeds its share of the batch response. Read it separately.')
+    const sliced = sliceLinesWithByteBudget(lines, args.startLine, args.endLine, contentBudget)
+    const record = limits?.audit || audit
+    record('read_file', { path: relPath, ref, startLine: sliced.startLine, endLine: sliced.endLine })
     return { path: relPath, ref, ...(ref === 'base' ? { baseSha } : {}), ...sliced }
   }
 
-  function searchCode(args = {}) {
+  function searchCode(args = {}, limits = null) {
     assert(typeof args.query === 'string' && args.query.trim().length > 0 && args.query.length <= 200, 'Query must be a nonempty string up to 200 characters.')
     const query = args.query
     const maxMatches = Math.max(1, Math.min(MAX_SEARCH_MATCHES, Number.isInteger(args.maxMatches) ? args.maxMatches : 50))
@@ -354,9 +406,12 @@ export function createReadOnlyTools(config) {
       assertPolicyAllowed(prefix, instructionPaths)
     }
     const gitArgs = ['grep', '--untracked', '-I', '-n', '-z', '-F', '-e', query, '--', ...(prefix ? [prefix] : ['.'])]
-    const raw = runGitReadOnly(cwd, gitArgs, { allowExit1: true })
+    const matchBudget = limits ? limits.bytes - jsonBytes({ query, pathPrefix: prefix }) - 300 : MAX_RESPONSE_BYTES
+    assert(!limits || matchBudget >= 256, 'Item metadata exceeds its share of the batch response. Search separately.')
+    const raw = runGitReadOnly(cwd, gitArgs, { allowExit1: true, timeout: limits?.gitTimeout() })
     const matches = []
     let bytes = 0
+    let cut = false
     for (const row of raw.split('\n')) {
       if (!row) continue
       const firstSep = row.indexOf('\0')
@@ -370,16 +425,84 @@ export function createReadOnlyTools(config) {
       if (secret.test(text)) continue
       const clipped = text.length > 300 ? text.slice(0, 300) + '…' : text
       const entry = { path: filePath, line: lineNo, text: clipped }
-      const size = Buffer.byteLength(JSON.stringify(entry))
-      if (matches.length >= maxMatches || bytes + size > MAX_RESPONSE_BYTES) break
+      const size = jsonBytes(entry) + (limits ? 1 : 0)
+      if (matches.length >= maxMatches) break
+      if (bytes + size > matchBudget) {
+        cut = Boolean(limits)
+        break
+      }
       matches.push(entry)
       bytes += size
     }
-    audit('search_code', { query: query.slice(0, 60), pathPrefix: prefix, matches: matches.length })
-    return { query, pathPrefix: prefix, count: matches.length, truncated: matches.length >= maxMatches, matches }
+    const record = limits?.audit || audit
+    record('search_code', { query: secret.test(query) ? '[redacted]' : query.slice(0, 60), pathPrefix: prefix, matches: matches.length })
+    return { query, pathPrefix: prefix, count: matches.length, truncated: cut || matches.length >= maxMatches, matches,
+      ...(cut && { batchTruncated: { reason: 'shared_response_limit' } }) }
   }
 
-  function call(name, args) {
+  function readBatch(args = {}) {
+    assert(args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => ['files', 'searches'].includes(key)),
+      'A batch accepts only files and searches.')
+    const { files = [], searches = [] } = args
+    assert(Array.isArray(files) && Array.isArray(searches), 'Batch files and searches must be arrays.')
+    const items = [
+      ...files.map((input, index) => ({ type: 'file', index, input })),
+      ...searches.map((input, index) => ({ type: 'search', index, input })),
+    ]
+    assert(items.length >= 1 && items.length <= MAX_BATCH_ITEMS, `A batch requires 1 to ${MAX_BATCH_ITEMS} items in total.`)
+    audit('read_batch', { items: items.length })
+    const deadline = clock() + BATCH_TIME_LIMIT_MS
+    const timeMessage = 'Batch time limit reached. Retry this item separately.'
+    let rejected = 0
+    let remaining = MAX_RESPONSE_BYTES - 100
+    // Reads never exceed the given share, including the comma that separates results.
+    const read = ({ type, index, input }, share) => {
+      let details = {}
+      assert(clock() < deadline, timeMessage)
+      assert(input && typeof input === 'object' && !Array.isArray(input), 'Batch item must be an object.')
+      const limits = {
+        bytes: share - 100,
+        gitTimeout: () => Math.max(1, Math.min(GIT_TIMEOUT_MS, Math.floor(deadline - clock()))),
+        audit: (tool, value) => { details = value },
+      }
+      const entry = { type, index, status: 'ok', ...(type === 'file' ? readFile(input, limits) : searchCode(input, limits)) }
+      assert(jsonBytes(entry) + 1 <= share, 'Item exceeds its share of the batch response. Read it separately.')
+      return { entry, details }
+    }
+    // Reserve the response envelope, then give each item an equal share of what remains.
+    const outcomes = items.map((item, position) => {
+      let outcome
+      try {
+        outcome = read(item, Math.floor(remaining / (items.length - position)))
+      } catch (error) {
+        const message = clock() >= deadline ? timeMessage : String(error?.message || 'Read-only MCP tool error.')
+        outcome = { entry: { type: item.type, index: item.index, status: 'error', error: message.slice(0, MAX_BATCH_ERROR_CHARS) }, details: {} }
+        rejected++
+      }
+      remaining -= jsonBytes(outcome.entry) + 1
+      return outcome
+    })
+    // Small items leave unused space. Offer it once to the items that the first pass cut.
+    const cut = items.flatMap((item, position) => outcomes[position].entry.batchTruncated ? [position] : [])
+    for (const [order, position] of cut.entries()) {
+      const extra = Math.floor(remaining / (cut.length - order))
+      if (extra < MIN_BATCH_EXTRA_BYTES) continue
+      const used = jsonBytes(outcomes[position].entry) + 1
+      try {
+        const outcome = read(items[position], used + extra)
+        remaining += used - jsonBytes(outcome.entry) - 1
+        outcomes[position] = outcome
+      } catch {} // The first bounded result remains valid when the retry cannot finish.
+    }
+    const results = outcomes.map(({ entry, details }, position) => {
+      audit(items[position].type === 'file' ? 'read_file' : 'search_code', { batch: true, index: entry.index,
+        status: entry.status === 'error' ? 'rejected' : entry.batchTruncated ? 'truncated' : 'ok', ...details })
+      return entry
+    })
+    return { items: items.length, rejected, results }
+  }
+
+  function dispatch(name, args) {
     if (name==='read_instruction' && frozen.size) {
       const path=normalizeRelPath(args?.path)
       const text=frozen.get(path)
@@ -393,7 +516,18 @@ export function createReadOnlyTools(config) {
     if (name === 'get_file_diff') return getFileDiff(args)
     if (name === 'read_file') return readFile(args)
     if (name === 'search_code') return searchCode(args)
+    if (name === 'read_batch') return readBatch(args)
     throw new Error(`Unknown read-only tool: ${name}`)
+  }
+
+  // Rejected calls are round trips too. Record them without their raw arguments.
+  function call(name, args) {
+    try {
+      return dispatch(name, args)
+    } catch (error) {
+      audit(tools.some(tool => tool.name === name) ? name : 'unknown', { status: 'rejected' })
+      throw error
+    }
   }
 
   return { tools, call }
@@ -459,10 +593,31 @@ export function prepareReadMcpSession(provider, { cwd, baseSha = null, paths = [
       writeFileSync(claudeMcpConfigPath, JSON.stringify({ mcpServers: { factory_read: serverEntry } }), { mode: 0o600 })
     }
     const readAudit = () => {
-      if (!existsSync(auditPath)) return []
-      return readFileSync(auditPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      let raw
+      try { raw = readFileSync(auditPath, 'utf8') } catch { return [] }
+      // A terminated server can leave a partial last line.
+      return raw.split('\n').flatMap(line => {
+        try {
+          const entry = JSON.parse(line)
+          return entry && typeof entry === 'object' ? [entry] : []
+        } catch { return [] }
+      })
     }
-    return { workspace: activeWorkspace, serverEntry, claudeMcpConfigPath, configPath, auditPath, readAudit, cleanup }
+    // Numbers only. Null means that no call was recorded, not a measured zero.
+    const readActivity = () => {
+      const totals = { calls: 0, batchCalls: 0, batchItems: 0, rejectedItems: 0 }
+      for (const entry of readAudit()) {
+        if (entry.batch === true) {
+          totals.batchItems++
+          if (entry.status === 'rejected') totals.rejectedItems++
+        } else {
+          totals.calls++
+          if (entry.tool === 'read_batch') totals.batchCalls++
+        }
+      }
+      return totals.calls ? totals : null
+    }
+    return { workspace: activeWorkspace, serverEntry, claudeMcpConfigPath, configPath, auditPath, readAudit, readActivity, cleanup }
   } catch (error) {
     cleanup()
     throw error
