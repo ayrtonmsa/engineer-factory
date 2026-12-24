@@ -37,23 +37,6 @@ node --test tests/assistant-triage.test.mjs
 
 Shared setup lives in `tests/assistant-fixture.mjs`. `tests/assistant-cases.mjs` holds the visibility and ordinary creation cases. The `visibility-resume`, `visibility-answer`, `missing-creation` and `retained-creation` files each register the part of those cases given in their name. Neither shared module is matched as a test file.
 
-To verify the split, install the dependencies and use a checkout whose Git history contains the source commit pinned in the script.
-
-```sh
-node scripts/split-test-suite.mjs check
-```
-
-`check` rebuilds the files from that commit, compares them byte for byte with the checkout and reports remaining references to the original file. It verifies the original split. Later intentional edits to these files are reported as differences, so do not use it as a permanent CI check.
-
-To compare test names, counts and skipped tests before and after the split, create a report from each checkout with the command below. Use the same host and user, and write the reports outside the checkouts.
-
-```sh
-node --test --test-reporter=junit --test-reporter-destination=/path/to/report.xml tests/*.test.mjs
-node scripts/split-test-suite.mjs compare /path/to/before.xml /path/to/after.xml
-```
-
-`compare` exits with an error if a test is missing, added or changes state, or if either report contains failed or cancelled tests.
-
 ### Reliability regression checks
 
 Use a disposable standalone checkout matching the candidate bytes. Record the revision, workspace baseline, Node.js version, platform, exit codes and test counts. Run focused checks first, then the complete `npm test` suite above. The `Validate` workflow runs `pnpm test` with its locked dependencies. Keep project CI and registered projects outside these fixtures.
