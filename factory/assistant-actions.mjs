@@ -9,7 +9,7 @@ import {assert,digest,safePath} from '../src/files.mjs'
 import {looksLikePullFix} from '../src/pull-feedback.mjs'
 import {assertWorkspaceBranch} from '../src/workflows.mjs'
 import {validationReference,validationText} from '../src/merge-validation.mjs'
-import {secret} from '../src/workspace-context.mjs'
+import {protectedPath,secret} from '../src/workspace-context.mjs'
 import {pendingRequiredFindings} from '../src/task-recovery.mjs'
 import {isDocumentationScopeHold} from '../src/documentation.mjs'
 import {operatorActions} from './operator-actions.mjs'
@@ -53,6 +53,7 @@ const errors={
   scope_required:'Unauthorized project or activity. Use factory_onboard and ask the operator to share the project with factory_select.',
   incompatible:'Incompatible service or MCP. Finish active work, reopen Factory, reconnect this MCP client and refresh tools/list.',
   changed:'Activity changed. Call factory_diagnose and review the current decision locally.',
+  delivery_changed:'Delivery evidence or selection changed. Request factory_delivery_check with the same ids and review a fresh preview.',
   unavailable:'Action unavailable. Check factory_diagnose and use the indicated local decision.',
   budget:'Review the activity budget with factory_budget before requesting another stage.',
   daily:'Daily stage limit reached. Wait for the UTC reset or review the service limit locally.',
@@ -256,6 +257,22 @@ function recoveryTool(name,description,required,optional,run,readOnly=false){
           state.next=row.next
           if(connectionBlock){state.eligible=[];delete state.suggestion}
         }
+      }
+      // Rediscover the intent from the current task. Never restore an approval
+      // or infer that the previous form expired from a disconnected session.
+      if (context.ui?.mobile?.status?.(args.projectId)?.enabled &&
+          !row?.execution?.connectionBlock && !row?.execution?.providerBlock) {
+        const {task}=view
+        if (state.next==='review_structural_fix_locally' && state.blockers.includes('recurring_findings'))
+          state.pendingDecision={kind:'structural',surface:'local',budget:'local',automatic:false}
+        else if (state.eligible.includes('factory_answer') && planningQuestions(task))
+          state.pendingDecision={kind:'questions',tool:'factory_answer',freshForm:true,automatic:false}
+        else if (task.status==='awaiting_plan_approval' && task.plan?.digest && !task.plan.approval &&
+            !task.fullAuto && ['factory_decision','request_fresh_form'].includes(state.next) &&
+            state.blockers.every(item=>['decision_required','approval_expired'].includes(item)))
+          state.pendingDecision={kind:'plan',tool:'factory_decision',freshForm:true,automatic:false}
+        else if (state.next==='factory_budget' && state.eligible.includes('factory_budget'))
+          state.pendingDecision={kind:'budget',tool:'factory_budget',freshForm:true,automatic:false}
       }
       return state
     }
@@ -553,6 +570,85 @@ tool('commit','Request local or trusted remote approval for the exact pending pl
       'Create the displayed local commits and run hooks. No push.',{id:args.id,operatorDigest:view.operatorDigest,note:args.note,plan})
     const result=await command('git.commit',{id:plan.id,digest:args.digest,note:args.note,hooksAuthorized:true})
     return {deliveryId:plan.id,status:result.status,commits:result.completed.map(item=>item.sha)}
+  })
+const deliveryIds={type:'array',items:id,minItems:1,maxItems:20,uniqueItems:true}
+function outsideDeliveryResult(view,preview){
+  const pathAllowed=path=>typeof path==='string' && path.length>0 && !isAbsolute(path) && !/^[a-z]:/i.test(path) &&
+    !path.includes('\\') && !path.includes('\0') && !protectedPath.test(path) && !secret.test(path)
+  const items=view.items.map(item=>{
+    const {id,state,checkedAt,eligible,changedAfterReview,reasons,pullStatus,pull,atRiskCount,sharedWith,differingPaths,atRisk}=item
+    const reviewed=item.evidence?.reviewedPaths || []
+    const summary={id,state,checkedAt,eligible,changedAfterReview,reasons,pullStatus,atRiskCount,
+      sharedWithCount:sharedWith.length,differingPathsCount:differingPaths.length,reviewedPathsCount:reviewed.length,
+      pull:pull && {number:pull.number,state:pull.state,headSha:pull.headSha,
+        ...(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(pull.url) && {url:pull.url})}}
+    if(preview){
+      summary.sharedWith=sharedWith.slice(0,10)
+      summary.reviewedPaths=reviewed.filter(pathAllowed).slice(0,10)
+      summary.differingPaths=differingPaths.filter(pathAllowed).slice(0,10)
+      summary.atRisk=atRisk.filter(entry=>pathAllowed(entry.path)).slice(0,10).map(({path,kind})=>({path,kind}))
+    }
+    return summary
+  })
+  const result={projectId:view.projectId,checkedAt:view.checkedAt,items,...(preview?{digest:view.digest}:
+    {offset:view.offset,nextOffset:view.nextOffset,total:view.total,listDigest:view.listDigest})}
+  let serialized=JSON.stringify(result)
+  if(Buffer.byteLength(serialized)>80000){
+    result.pathsOmitted=true
+    for(const item of items){delete item.reviewedPaths;delete item.differingPaths;delete item.atRisk}
+    serialized=JSON.stringify(result)
+  }
+  requireAction(!secret.test(serialized) && Buffer.byteLength(serialized)<=96000,'unavailable')
+  return result
+}
+async function outsideDeliveryPreview(command,projectId,ids){
+  let preview
+  try{preview=await command('task.delivery-close-preview',{projectId,ids})}
+  catch(error){
+    if(error instanceof AssistantError || error instanceof Closed || ['TimeoutError','AbortError'].includes(error?.name))throw error
+    throw new AssistantError(error?.code==='service_unavailable'?'service_unavailable':'delivery_changed')
+  }
+  requireAction(preview.projectId===projectId && preview.items.length===ids.length &&
+    preview.items.every((item,index)=>item.id===ids[index]),'delivery_changed')
+  return preview
+}
+tool('delivery_check','Check one page of open activities using offset. Restart at zero if listDigest changes. Supply 1–20 distinct ids instead to preview closure and obtain its digest. Path samples are limited to ten entries per list.',
+  project,{offset:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},ids:deliveryIds},async({command,sessionVersion},{projectId,offset,ids})=>{
+    requireAction(ids===undefined || offset===undefined)
+    requireAction((await capabilities(command,sessionVersion)).compatible,'incompatible')
+    const view=ids?await outsideDeliveryPreview(command,projectId,ids):await command('task.delivery-check',{projectId,offset:offset??0})
+    requireAction(view.projectId===projectId,'scope_required')
+    return outsideDeliveryResult(view,Boolean(ids))
+  },true)
+tool('delivery_close','Request personal desktop confirmation to close eligible outside deliveries. Supply the same ids and digest from factory_delivery_check, explicit selectedIds and a reason. No worktree or branch is removed.',
+  {...project,ids:deliveryIds,selectedIds:deliveryIds,digest:receipt,note:string(1000)},{},
+  async({command,sessionVersion,approve},{projectId,ids,selectedIds,digest:displayed,note})=>{
+    requireAction((await capabilities(command,sessionVersion)).compatible,'incompatible')
+    requireAction(selectedIds.every(key=>ids.includes(key)) && note.length<=1000,'delivery_changed')
+    const preview=await outsideDeliveryPreview(command,projectId,ids)
+    const eligible=key=>{
+      const item=preview.items.find(item=>item.id===key)
+      return item?.eligible===true && !item.atRiskCount && !item.atRisk?.length
+    }
+    requireAction(preview.digest===displayed && selectedIds.every(eligible),'delivery_changed')
+    const packet={...preview,ids:[...ids],selectedIds:[...selectedIds],note}
+    const binding=digest(packet)
+    await approve('Encerrar somente as atividades selecionadas. Preservar as worktrees, branches e arquivos. Pull requests abertos continuarão abertos.',
+      'Close only the selected activities. Preserve worktrees, branches and files. Open pull requests stay open.',packet)
+    requireAction(digest(packet)===binding && packet.digest===displayed && selectedIds.every(eligible) &&
+      digest([ids,selectedIds])===digest([packet.ids,packet.selectedIds]),'delivery_changed')
+    let result
+    try{
+      result=await command('task.delivery-close',{projectId,ids:packet.ids,selectedIds:packet.selectedIds,digest:displayed,note,confirm:true})
+    }catch(error){
+      if(error?.code==='changed'||error?.code==='delivery_changed')throw new AssistantError('delivery_changed')
+      if(error instanceof AssistantError && ['scope_required','incompatible'].includes(error.code))throw error
+      throw new AssistantError('uncertain')
+    }
+    requireAction(result?.projectId===projectId && Array.isArray(result.results) && result.results.length===selectedIds.length &&
+      result.results.every((entry,index)=>entry.id===selectedIds[index] && ['closed','failed'].includes(entry.status)),'uncertain')
+    return {projectId,results:result.results.map(({id,status,reason})=>({id,status,
+      ...(reason==='activity_changed_or_active' && {reason})}))}
   })
 tool('cleanup_preview','Inspect worktrees and preservation counts. No removal.',project,{},async({command},{projectId})=>{
   const preview=await command('workspace.cleanup-preview',{projectId})

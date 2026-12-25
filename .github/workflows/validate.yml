@@ -62,7 +62,7 @@ jobs:
           bash packaging/ubuntu/check-package.sh "$deb"
           bash packaging/ubuntu/smoke.sh "$deb"
           bash packaging/ubuntu/cold-install.sh "$deb"
-          bash packaging/ubuntu/upgrade-smoke.sh "$deb" "$deb"
+          bash packaging/ubuntu/upgrade-smoke.sh "$deb" "$deb" --synthetic
           sha256sum "$deb"
       - name: Cross-build verified local assistant
         run: |

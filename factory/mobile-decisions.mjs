@@ -243,7 +243,7 @@ export function mobileDecisions(server,clock=Date.now) {
     if(task.status==='awaiting_findings_decision')current.findings=pendingRequiredFindings(task)
     return entry.decision===decisionKey(entry.tool,current)
   }
-  async function confirm(label,packet,signal,tr,tool,verify,row){
+  async function confirm(label,packet,signal,tr,tool,verify,row,recovery){
     const {projectId,details}=packet
     const defaults=defaultsTools.includes(tool)
     const delivery=remoteDecisions.remoteOnly.includes(tool)
@@ -305,7 +305,11 @@ export function mobileDecisions(server,clock=Date.now) {
     const binding=()=>digest([tool,label,packet,revisions.get(projectId)])
     const expected=binding()
     const decisionIdentity=decisionKey(tool,details)
-    const reopened=!expired.get(projectId)?.cancelled && expired.get(projectId)?.digest===expected
+    const previous=await recovery?.open(details)
+    signal.throwIfAborted()
+    if(grants.get(projectId)!==grant || !status(projectId).enabled || binding()!==expected)throw new Closed()
+    const reopened=previous==='expired' || previous==='interrupted' ||
+      !expired.get(projectId)?.cancelled && expired.get(projectId)?.digest===expected
     expired.delete(projectId)
     const planChoice=tool==='factory_decision' && details.status==='awaiting_plan_approval' && details.plan
     const legacy=packet.legacyForm===true || !(interactive || planChoice)
@@ -364,6 +368,8 @@ export function mobileDecisions(server,clock=Date.now) {
         if(response.action!=='accept' || response.content?.[final?'authorize':'next']!==(final&&!legacy?approve:true))throw new Closed()
       }
     }catch(error){
+      const timedOut=error.name==='TimeoutError' || error.code===-32001
+      await recovery?.close(cancelled?'cancelled':timedOut?'expired':'interrupted')
       if(cancelled && error instanceof Closed && tool && grants.get(projectId)===grant && status(projectId).enabled){
         expired.set(projectId,{tool,digest:expected,decision:decisionIdentity,id:row?.id,revision:row?.revision,
           cancelled:true,until:Math.min(clock()+formTimeout,grant.until)})

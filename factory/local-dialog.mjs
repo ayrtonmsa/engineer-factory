@@ -85,7 +85,7 @@ async function command(command,input={},requestSignal) {
   const research=command==='planner.research'
   const send=research?researchRequest:fetch
   const remoteTests=command==='task.tests.run' && input.assistantClient && input.mode==='isolated' && input.runTriage===false
-  const timeout=AbortSignal.timeout(research?plannerResearchTimeout:remoteTests?900000:['verification.run','git.suggest','git.commit','workspace.cleanup-apply'].includes(command)?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create'].includes(command)?150000:30000)
+  const timeout=AbortSignal.timeout(research?plannerResearchTimeout:remoteTests?900000:['verification.run','git.suggest','git.commit','workspace.cleanup-apply'].includes(command)?1950000:command==='task.local-start'?360000:command==='task.install-approve'?350000:['source.import','git.prepare-imported-pr','task.create','task.delivery-check','task.delivery-close-preview','task.delivery-close'].includes(command)?150000:30000)
   const signal=remoteTests && requestSignal?AbortSignal.any([requestSignal,timeout]):timeout
   const response = await send(origin+'/api/command',{method:'POST',redirect:'error',signal,
     // A blocking native dialog can outlive the local server's idle connection.

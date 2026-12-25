@@ -1,3 +1,4 @@
+import {activityFrame} from './activity-replay.mjs'
 import {dailyBudget,exhausted,reserveStage} from './daily-stage-budget.mjs'
 import { assertPreventionPlan, preventionReport, preventionSummary, recordPreventionStage } from './review-prevention.mjs'
 import {initialReviewFix} from './approval-forecast.mjs'
@@ -17,6 +18,7 @@ import { collectRepositoryPrecedents, collectFeedbackPrecedents, feedbackEvidenc
 import { feedbackSelectionDigest, feedbackContractChange, verifyFeedbackPlan } from './pull-feedback.mjs'
 import { changeEvidence, operationIndex, skillSourceIndex } from './change-evidence.mjs'
 import { captureContinuation, continuationReview } from './continuation-review.mjs'
+import { pluginManifestPath, protectedPluginPath, verifiedPluginVersion } from './plugin-version-evidence.mjs'
 import { assessActivityLint } from './activity-lint.mjs'
 import { WorkspaceDependencies } from './workspace-dependencies.mjs'
 import { bindPendingTestReport, canTriageTestFailure, completeTestTriage, focusedTestPaths, previewFocusedTests, readPendingTestReport, runFocusedTests, saveTestReport, triageTestFailure } from './focused-tests.mjs'
@@ -44,7 +46,7 @@ import { stagePrompt, qualityFirstPassRules, reviewLifecycleRule, currentValidat
 import { proposalBaseHashes, frozenBaseHashes, bindProposalBaseHashes, buildProposal, prepareProposal, decideProposal, assertProposalPath, proposalDigest } from './proposals.mjs'
 import { documentationScopeHold, documentationWritesExpand, documentationImpact, documentationSkill, proposalPaths, omittedDocumentationPaths, isTestPath, internalPattern, internalCorrection, internalPolicyAllows, reviewGatesAllowReuse, correctionKind, remediationTail, guideInventory, hasUnusedGuideConsent, selectedGuides, isDocumentationScopeHold } from './documentation.mjs'
 import { runtimeIdentity } from './runtime.mjs'
-import { MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, validateFeedbackAssessment, separateQualityCorroboration } from './stage-contract.mjs'
+import { changedReviewPaths, MissingProposalPathsError, normalizeRepeatedDeletions, validatePlanPrecedents, validateStageContract, validateFeedbackAssessment, separateQualityCorroboration } from './stage-contract.mjs'
 import { exportReviewHtml } from './review-html.mjs'
 import { isReadOnlyReview, reviewReport } from './review-report.mjs'
 import { recordDeliveryUsage, budgetStop, unlimitedTokens, validTokenLimit } from './usage.mjs'
@@ -65,12 +67,163 @@ export function assertWorkspaceBranch(input, profileId) {
 // A delegated decision is valid only for a proposal produced by a checked feedback stage.
 const feedbackPermit=Symbol('verified feedback decision')
 const fullAutoPermit=Symbol('verified Full Auto decision')
+// File names, coordinates and operation names alone cannot distinguish failures.
+function findingSignals(finding) {
+  const terms = value => {
+    if (typeof value !== 'string') return new Set()
+    for (const path of finding.repairPaths || []) if (path) value = value.replaceAll(path,' ')
+    // Keep compound identifiers intact so their components cannot count as separate facts.
+    const tokens = value.normalize('NFKC').replace(/\S+:\d+(?::\d+)?/gu,' ')
+      .match(/[\p{L}\p{M}\p{N}_$]+(?:[./:-][\p{L}\p{M}\p{N}_$]+)*/gu) || []
+    return new Set(tokens.filter(token => /^\p{L}{3,}$/u.test(token) && !/\p{Ll}\p{Lu}/u.test(token))
+      .map(token => token.toLowerCase()))
+  }
+  const operation = terms(finding.location)
+  const reason = terms(finding.reason).difference(operation)
+  const reproduction = terms(finding.reproduction).difference(operation)
+  const evidence = Array.isArray(finding.evidence) ? finding.evidence.filter(value => typeof value === 'string' && value.trim()) : []
+  const observations = terms(evidence.join(' ')).difference(operation)
+  const corroborated = reason.intersection(reproduction).intersection(observations)
+  return {reason,reproduction,observations,corroborated,
+    all:operation.union(reason).union(reproduction).union(observations)}
+}
+
+function distinguishesFailure(current,previous) {
+  const cause = current.reason.difference(previous.all)
+  const failure = current.reproduction.difference(previous.all)
+  const observed = current.observations.difference(previous.all)
+  const corroborated = current.corroborated.difference(previous.all)
+  // Require independent detail in the observation, condition and reproduction.
+  return corroborated.size > 1 && observed.size > corroborated.size &&
+    !cause.isSubsetOf(failure.union(observed)) && !failure.isSubsetOf(cause.union(observed))
+}
+
+function initialReviewWrite(task,decision,store) {
+  const [review,plan,execute,next]=task.results
+  if (!store || task.profile!=='review-fix' || task.findingDecisions[0]!==decision ||
+      review.stage!=='review' || plan?.stage!=='plan' || execute?.stage!=='execute' ||
+      !next?.baseline || next.baseline===decision.baseline ||
+      plan.baseline!==decision.baseline || execute.baseline!==decision.baseline ||
+      task.plan?.baseline!==decision.baseline || !task.plan.digest ||
+      task.plan.approval?.digest!==task.plan.digest || !execute.result?.proposals?.length) return false
+  // A later unrelated proposal cannot substitute for this first Execute.
+  return execute.result.proposals.every((item,index)=>{
+    const id=task.proposalIds?.[index]
+    if (!id) return false
+    let receipt
+    try { receipt=store.get('proposals',id) } catch { return false }
+    return receipt.id===id && receipt.taskId===task.id && receipt.projectId===task.projectId &&
+      receipt.root===task.cwd && receipt.status==='applied' && receipt.decision?.decision==='approve' &&
+      receipt.decision.digest===receipt.digest && receipt.digest===proposalDigest(receipt) &&
+      receipt.title===item.title && receipt.reason===item.reason && item.changes?.length &&
+      receipt.changes.length===item.changes.length && item.changes.every(({path,content},i)=>
+        task.plan.paths.includes(path) && receipt.appliedPaths?.includes(path) &&
+        receipt.changes[i].path===path && receipt.changes[i].after===content)
+  })
+}
+
+function correctionHistory(task,decision,store) {
+  const results = task.results || []
+  const ids = new Set(decision.ids || [])
+  const link=decision.simplificationLink
+  const matches=results.flatMap((record,index)=>{
+    if (!decision.baseline || !record.result?.findings?.some(finding=>ids.has(finding.id))) return []
+    if (!link) return record.baseline===decision.baseline ? [index] : []
+    const {digest:seal,...body}=link
+    return seal===digest(body) && record.stage==='simplify' && link.record===digest(record) &&
+      link.planDigest===task.plan?.digest && link.baseline===record.baseline &&
+      link.appliedBaseline===decision.baseline && link.index===index &&
+      results[index+1]?.stage==='remediate' && results[index+1].baseline===decision.baseline &&
+      link.selection===digest(decision.ids) && link.proposals?.length===record.result.proposals?.length &&
+      link.proposals?.length && link.proposals.every(p=>p.id && p.digest && task.proposalIds?.includes(p.id))
+      ? [index] : []
+  })
+  const index=matches.length===1?matches[0]:-1
+  if (index < 0) return {complete:false,history:[]}
+  const selected = results[index].result.findings.filter(finding => ids.has(finding.id))
+  const selectionComplete = new Set(selected.map(finding => finding.id)).size === ids.size &&
+    !decision.rootCauses?.some(key => key && !selected.some(finding => finding.rootCauseKey === key))
+
+  // Only count a correction in this decision's own sequence of write groups.
+  // A later unrelated baseline change is not evidence that this repair ran.
+  const changed = new Set()
+  const initial=index===0 && !link && initialReviewWrite(task,decision,store)
+  let correctionRecorded = false
+  for (let i=index+(initial?2:1); i<results.length && (!initial || i===2); i++) {
+    const record = results[i]
+    if (!initial && !['remediate','openapi','documentation'].includes(record.stage)) break
+    const next = results[i+1]
+    // An empty proposal list records a completed attempt without changes.
+    // A missing result or baseline leaves the correction history uncertain.
+    correctionRecorded = Boolean(record.baseline && next?.baseline && Array.isArray(record.result?.proposals) &&
+      (i > index+1 || record.baseline === decision.baseline))
+    if (!correctionRecorded) break
+    if (next.baseline === record.baseline) continue
+    for (const proposal of record.result.proposals) {
+      for (const change of proposal.changes || []) changed.add(change.path)
+    }
+  }
+  const delta = task.reviewDelta
+  const progressed = finding => {
+    const paths = finding.repairPaths || []
+    const implementation = paths.filter(path => !isTestPath(path))
+    return decision.baseline !== task.baseline && (implementation.length ? implementation : paths).some(path =>
+      changed.has(path) && (delta?.fromBaseline !== decision.baseline ||
+        delta.toBaseline && delta.toBaseline !== decision.baseline && delta.paths?.includes(path)))
+  }
+  const history = selected.map(finding => ({finding,signals:findingSignals(finding),progressed:progressed(finding)}))
+  return {complete:selectionComplete && correctionRecorded,history}
+}
+
+function compareFailure(item,signals,old) {
+  if (old.finding.rootCauseKey === item.rootCauseKey || !old.progressed) return 'unresolved'
+  // A paraphrased observation can omit the condition named in both reports.
+  // Retain the condition shared by the reasons and their reproductions.
+  const shared = signals.reason.intersection(signals.reproduction)
+    .intersection(old.signals.reason).intersection(old.signals.reproduction)
+  if (shared.size < 2 && distinguishesFailure(signals,old.signals) &&
+      distinguishesFailure(old.signals,signals)) return 'distinct'
+  if (signals.reason.size && signals.reproduction.size && signals.observations.size &&
+      item.reason === old.finding.reason && item.reproduction === old.finding.reproduction &&
+      !signals.observations.symmetricDifference(old.signals.observations).size) return 'repeated'
+  return 'uncertain'
+}
+
+function recurrenceAssessment(task,required,store) {
+  const resolutions = task.results?.at(-1)?.result.reviewAssessment?.priorFindings || []
+  const prior = (task.findingDecisions || []).filter(item => item.decision === 'remediate')
+    .map(decision => ({
+      decision,
+      ...correctionHistory(task,decision,store),
+      unresolved:resolutions.filter(entry => decision.rootCauses?.includes(entry.rootCauseKey) && entry.status !== 'fixed'),
+    }))
+  const causes = new Set()
+  const previous = new Set()
+  let uncertain = false
+  for (const item of required) {
+    if (item.severity !== 'required') continue
+    const signals = findingSignals(item)
+    for (const {decision,complete,history,unresolved} of prior) {
+      const sameKey = item.rootCauseKey && decision.rootCauses?.includes(item.rootCauseKey)
+      // Compare every recoverable finding. A different path cannot establish
+      // independence from the missing part of an earlier selection.
+      const incomplete = !complete && item.repairPaths?.length
+      const comparisons = history.map(old => compareFailure(item,signals,old))
+      if (sameKey || unresolved.length || incomplete || comparisons.some(value => value !== 'distinct')) {
+        if (incomplete || unresolved.some(entry => entry.status !== 'persists') || comparisons.includes('uncertain')) {
+          uncertain = true
+        }
+        causes.add(item.rootCauseKey || item.title)
+        previous.add(decision)
+      }
+    }
+  }
+  return {causes:[...causes],uncertain,previous:prior.filter(({decision}) => previous.has(decision))
+    .map(({decision:{baseline,ids}}) => ({baseline,ids}))}
+}
+
 export function recurringFindings(task,required) {
-  const prior=(task.findingDecisions || []).filter(item=>item.decision==='remediate')
-  const keys=new Set(prior.flatMap(item=>item.rootCauses || []).filter(Boolean))
-  return [...new Set(required.filter(item=>item.severity==='required' && (keys.has(item.rootCauseKey) ||
-    prior.filter(decision=>decision.paths?.some(path=>item.repairPaths?.includes(path))).length>=2))
-    .map(item=>item.rootCauseKey || item.title))]
+  return recurrenceAssessment(task,required).causes
 }
 
 export function compatibleReviewedPlan(task,previous){
@@ -89,7 +242,8 @@ export function mayRepairLint(task) {
 }
 
 export function automaticTestTriageEnabled(task) {
-  return Boolean(task.testBeforeReview && task.project?.testRecipes?.isolated && !task.limits.maxCallsPerProvider)
+  return Boolean(task.testBeforeReview && task.project?.testRecipes?.isolated &&
+    (!task.limits.maxCallsPerProvider || task.fullAuto || task.autoConduct || task.requestedConduct==='automatic'))
 }
 
 function eligibleInternalCorrection(store, task, changes) {
@@ -100,6 +254,21 @@ function proposedInternalCorrection(store, task, proposals) {
   return proposals.length === 1 && !task.reviewDelta?.proposalIds?.length &&
     !task.pendingDocumentationRemediation && !(task.findingBatches?.length > 1) &&
     eligibleInternalCorrection(store,task,proposals[0].changes)
+}
+
+function mentionedPluginPaths(paths, checks) {
+  const mentioned = new Set()
+  if (!paths.length) return mentioned
+  // Consume the longest known name before checking its suffix. An invalid suffix cannot select a shorter path.
+  const alternatives = paths.toSorted((left, right) => right.length - left.length).map(RegExp.escape)
+  const mention = new RegExp("(?:^|[\\s`'\"(\\[])(" + alternatives.join('|') + ")", 'g')
+  const boundary = /^(?:#L[1-9]\d*)?(?:$|[\s`'"),:;\]]|\.(?:\s|$))/
+  for (const check of checks || []) {
+    for (const match of check.matchAll(mention)) {
+      if (boundary.test(check.slice(match.index + match[0].length))) mentioned.add(match[1])
+    }
+  }
+  return mentioned
 }
 
 const workflowPath = '.github/workflows/validate.yml'
@@ -137,15 +306,25 @@ export class Workflows {
     this.store = store; this.projects = projects; this.model = model; this.concurrency = concurrency
     this.workspaceDependencies = new WorkspaceDependencies(store,projects,{installRunner:workspaceInstallRunner,resolveManager:workspaceManagerResolver,focusedSandboxProbe})
     this.runtime = runtimeIdentity(); this.decisions = decisions; this.focusedTestRunner = focusedTestRunner
+    this.productRoot = join(import.meta.dirname, '..')
     this.assessActivityLint = assessActivityLint
     this.activeSplits = new Map()
     this.active = new Map(); this.reserved = new Set()
     for (const task of store.tasksWhere(row => row.research || ['running','queued'].includes(row.status))) {
       if (task.currentResearch) { task.currentResearch = null; store.put('tasks',task); store.event(task,'question_research_interrupted_on_restart') }
       if (['running', 'queued'].includes(task.status)) {
-        task.status = 'interrupted'; task.error = 'Application restarted. Explicit retry is required.'
+        const previousStatus = task.status
+        const journal = store.journal(task.id,true)
+        const last = journal.last
+        const queued = previousStatus==='queued' && journal.integrity?.intact===true &&
+          last?.frame && digest(last.frame)===digest(activityFrame(task))
+        const recovery = {previousStatus,stage:task.stage,attempts:task.attempts,baseline:task.baseline,
+          outcome:queued?'queued_before_dispatch':'inspect_receipts'}
+        task.status = 'interrupted'
+        task.error = queued ? 'Application restarted while queued. Confirm a fresh start before dispatch.'
+          : 'Application restarted. Check receipts and the workspace before any retry.'
         store.put('tasks', task)
-        store.event(task, 'interrupted_on_restart',{},true)
+        store.event(task, 'interrupted_on_restart',recovery,true)
       }
     }
     const waiting = store.taskRows().filter(task => (task.autoConduct || task.assistedConduct) && task.runtimeDigest === this.runtime.digest &&
@@ -749,6 +928,10 @@ export class Workflows {
     assert(!this.active.has(key), 'Task is still stopping.')
     assert(!exhausted(dailyBudget(this.store)),'Daily stage call limit reached. Resume manually after 00:00 UTC.')
     this.assertReservationHistory(key)
+    if (task.status==='interrupted') {
+      assert(!task.proposalIds?.some(id=>['applying','recovery_required'].includes(this.store.get('proposals',id).status)),
+        'Reconcile interrupted proposal writes before retrying.')
+    }
     if (task.limits.tokenPolicy==='pause_before_call') {
       assert(!budgetStop(task,this.store.stageUsageEvents(key),stagePolicy(task.project,task.stage,task.risk,{},task).provider), 'Activity budget exhausted. Review the current limits.')
     }
@@ -794,7 +977,29 @@ export class Workflows {
       const paths=required.flatMap(item=>item.repairPaths)
       assert(preview && (preview.scope==='project' || paths.every(path=>preview.paths.includes(path))), 'Missing test coverage.')
       if (task.fullAuto) this.verifyProtectedExecution(this.store.get('tasks',task.id))
-      const run=await this.isolatedDecision(task,preview.digest)
+      let verify
+      if (task.fullAuto) {
+        const receipt = fullAutoReceipt(task)
+        const key = digest([receipt,task.baseline,task.simplificationProof,preview.digest])
+        verify = (validation=task.workspaceValidation) => {
+          const live = this.store.get('tasks',task.id)
+          this.verifyProtectedExecution(live)
+          assert(!this.closing && digest(live)===digest({...task,workspaceValidation:validation}) && !this.instructionStatus(live).changed &&
+            live.status==='awaiting_findings_decision' && live.stage==='simplify' &&
+            live.testBeforeReview && live.stages.slice(live.stageIndex+1).includes('quality') &&
+            live.stages.slice(live.stageIndex+1).includes('review') && !live.pendingTriage && !live.pendingRecipient &&
+            preview.mode==='isolated' && preview.scope==='touched-isolated' && preview.baseline===live.baseline &&
+            preview.recipeDigest===live.project.testRecipesDigest && preview.paths.length &&
+            preview.paths.every(path=>live.plan.paths.includes(path)) &&
+            this.verifiedSimplification(live,record,required,true), 'Protected test evidence changed.')
+          this.checkDependencies(live)
+        }
+        verify()
+        // Reserve before dispatch. A crash or an uncertain run requires review.
+        if (this.store.events(task.id).some(e=>e.type==='simplification_test_reserved' && e.data.key===key)) return
+        this.store.event(task,'simplification_test_reserved',{...receipt,key,baseline:task.baseline,preview:preview.digest})
+      }
+      const run=await this.isolatedDecision(task,preview.digest,verify)
       const current=this.store.get('tasks',task.id)
       const report=this.store.get('test-reports',run.attemptReportId)
       const evidence=current.testEvidence
@@ -805,6 +1010,7 @@ export class Workflows {
         digest(current.results.at(-1))===digest(record) && digest(pendingRequiredFindings(current))===digest(required) &&
         !this.blocksAutomaticFindings(current) && !this.instructionStatus(current).changed &&
         this.verifiedSimplification(current,record,required,true) &&
+        !recurrenceAssessment(current,required,this.store).causes.length &&
         report.taskId===task.id && report.baseline===task.baseline && report.mode==='isolated' &&
         report.status==='passed' && report.exitCode===0 && report.digest===preview.digest &&
         evidence?.attemptReportId===run.attemptReportId && report.attemptReportId===run.attemptReportId &&
@@ -848,6 +1054,9 @@ export class Workflows {
       if (proposal.taskId !== task.id || proposal.target !== 'workspace' || proposal.root !== task.cwd ||
           proposal.status !== 'applied' || proposal.digest !== receipt.digest || proposalDigest(proposal) !== receipt.digest ||
           proposal.decision?.decision !== 'approve' || proposal.decision.digest !== receipt.digest) return false
+      if (task.fullAuto && verifyTests &&
+          (Object.entries(fullAutoReceipt(task)).some(([name,value])=>proposal.decision[name]!==value) ||
+           !proposal.changes.every(change=>isTestPath(change.path) && paths.includes(change.path)))) return false
       for (const change of proposal.changes) {
         if ((!verifyTests && paths.includes(change.path)) || !allowed.includes(change.path) ||
             (verifyTests && paths.includes(change.path) && (typeof change.after!=='string' || !change.after.trim() ||
@@ -958,22 +1167,23 @@ export class Workflows {
           !task.pendingTriage && !task.pendingRecipient && !task.customActivity && !task.plan.externalArtifacts?.length &&
           record && approved.digest===signed && digest(planBody)===signed &&
           required.every(item=>item.id && item.disposition==='must_fix_in_scope' && item.repairPaths?.length) &&
-          this.verifiedSimplification(task,record,required,true)){
+          this.verifiedSimplification(task,record,required,true) &&
+          !recurrenceAssessment(task,required,this.store).causes.length){
           void this.verifyAppliedTests(task,record,required)
           return
         }
         if(task.remediationRounds>=task.limits.maxRemediationRounds)return
-        const recurring = recurringFindings(task,required)
+        const {causes:recurring,previous,uncertain} = recurrenceAssessment(task,required,this.store)
         if(recurring.length){
-          task.automaticHold='Repeated required finding. Compare the failed corrections, trace the shared cause and agree on a structural fix with a regression test before another round.'
+          const reason = uncertain ? 'Uncertain recurrence: incomplete correction history or insufficient independent failure evidence.' :
+            'Repeated or unresolved required finding.'
+          task.automaticHold=reason+' Compare the corrections and failure evidence and agree on a structural fix with a regression test before another round.'
           const repeated=required.filter(item=>item.severity==='required' && recurring.includes(item.rootCauseKey || item.title))
           const paths=[...new Set(repeated.flatMap(item=>item.repairPaths || []))]
           task.automaticHoldContext={kind:'recurring_findings',causes:recurring,message:task.automaticHold,
             paths,baseline:task.baseline,round:task.remediationRounds,
             strategy:repeated.map(({title,reason,recommendation,repairPaths})=>({title,reason,recommendation,repairPaths})),
-            previous:task.findingDecisions.filter(item=>item.decision==='remediate' &&
-              (item.rootCauses?.some(key=>recurring.includes(key)) || item.paths?.some(path=>paths.includes(path))))
-              .map(({baseline,ids})=>({baseline,ids}))}
+            previous}
           this.save(task,'remediation_cycle_detected',task.automaticHoldContext)
           return
         }
@@ -992,7 +1202,21 @@ export class Workflows {
           const note = 'Server selected required in-scope findings under the approved plan.'
           this.projects.assertWorkspace(task.projectId,task.workspaceId)
           this.checkDependencies(task)
-          const hasBudget = stage => !budgetStop(task,this.store.stageUsageEvents(task.id),stagePolicy(task.project,stage,task.risk,{},task).provider)
+          const events=this.store.stageUsageEvents(task.id)
+          const {projection}=budgetView(task,events,this.store)
+          const cap=task.limits.maxCallsPerProvider
+          const insufficient=projection.minimumAttempts>task.limits.maxAttempts ||
+            (cap && Object.entries(projection.minimumCalls).some(([provider,need])=>
+              (projection.used[provider] || 0)+need>cap))
+          if(insufficient && (cap || task.requestedConduct==='automatic' || task.fullAuto)){
+            const marker={stage:task.stage,baseline:task.baseline,round:task.remediationRounds,
+              minimumAttempts:projection.minimumAttempts,projectedAttempts:projection.projectedAttempts}
+            const last=this.store.events(task.id).at(-1)
+            if(last?.type!=='automatic_capacity_shortfall' || digest(last.data)!==digest(marker))
+              this.store.event(task,'automatic_capacity_shortfall',marker)
+            return
+          }
+          const hasBudget = stage => !budgetStop(task,events,stagePolicy(task.project,stage,task.risk,{},task).provider)
           if (['quality','review'].includes(task.stage)) {
             const current = this.store.get('tasks',task.id)
             assert(current.status === task.status && current.stage === task.stage && current.baseline === task.baseline &&
@@ -1113,6 +1337,7 @@ export class Workflows {
     return task.locale || factoryLocale(this.store)
   }
   verifiedReviewEdits(task, delta) {
+    if (delta.paths?.some(protectedPluginPath)) return null
     try {
       const proposals = delta.proposalIds.map(key => this.store.get('proposals',key))
       const contents = new Map()
@@ -1182,6 +1407,8 @@ export class Workflows {
     const quality = index + Number(documentation)
     if (task.stages[quality] !== 'quality' || task.stages[quality+1] !== 'review' ||
         (task.deferredDocumentation && task.deferredDocumentation.baseline !== task.baseline)) return null
+    if (Object.keys(task.continuationAnchor.files).some(protectedPluginPath) ||
+        changedReviewPaths(task).some(protectedPluginPath)) return null
     return continuationReview(this.store,task)
   }
   canReuseParentDocumentation(task, possiblePaths = []) {
@@ -1225,12 +1452,14 @@ export class Workflows {
   async triageRecordedFailure(task,controller) {
     let report
     const pending = task.pendingTriage
-    const provider = stagePolicy(task.project,'test-triage',task.risk,{},task).provider
+    const policy=stagePolicy(task.project,'test-triage',task.risk,{},task)
+    const provider=policy.provider
+    let reservation
     const check = () => {
       controller.signal.throwIfAborted()
       // Only a verified pre-send hold may restore the pending marker.
       task.pendingTriage = pending
-      if (this.pauseForModelChange(task) || this.pauseForBudget(task) ||
+      if (this.pauseForModelChange(task) || (!reservation && this.pauseForBudget(task,{provider})) ||
           this.pauseForRecipient(task,'test-triage',provider)) return false
       if (this.scheduledModel(task.id)) {
         this.blockSubscriptionDispatch(task,false,'activity_model_changed',
@@ -1249,11 +1478,45 @@ export class Workflows {
     }
     if(task.feedbackProtocol && !await this.verifyFeedback(task,controller.signal))return false
     if (!check()) return false
+    // Test triage precedes the current review reservation. Keep the original
+    // failure pending if the mandatory review path no longer fits after triage.
+    if (task.limits.maxCallsPerProvider && pending) {
+      const events=this.store.stageUsageEvents(task.id)
+      const {projection}=budgetView({...task,status:'queued'},events,this.store)
+      const demand={...projection.minimumCalls}
+      demand[provider]=(demand[provider] || 0)+1
+      const missing=Object.keys(demand).filter(key=>
+        (projection.used[key] || 0)+demand[key]>task.limits.maxCallsPerProvider)
+      const minimumAttempts=projection.minimumAttempts+1
+      if (minimumAttempts>task.limits.maxAttempts || missing.length) {
+        task.pendingTriage=pending
+        task.status='blocked'
+        task.error='Review the budget for test triage and all remaining mandatory stages.'
+        this.save(task,'automatic_capacity_shortfall',{stage:task.stage,baseline:task.baseline,
+          round:task.remediationRounds,minimumAttempts,minimumCalls:demand,providers:missing,
+          projectedAttempts:projection.projectedAttempts+1})
+        return false
+      }
+    }
     // Consume the marker before entering the adapter. An interrupted or uncertain
     // send must not become a retry of the same test failure.
     this.save(task,'focused_test_triage_started',{attemptReportId:report.attemptReportId,provider})
     const model = {run:input=>{
-      assert(input.project.provider === provider,'Test triage routing changed.')
+      assert(input.project.provider === provider && !reservation,'Test triage routing changed.')
+      if (task.limits.maxCallsPerProvider) {
+        if (!check()) throw new Error(task.error)
+        if (!reserveStage(this.store)) {
+          task.pendingTriage=pending
+          this.pauseDaily(task)
+          throw new Error(task.error)
+        }
+        const {model,reasoning,serviceTier,requestedServiceTier,serviceTierApplied}=policy
+        reservation=id()
+        task.attempts++
+        this.save(task,'focused_test_triage_reserved',{attemptId:reservation})
+        this.store.event(task,'runtime_selected',{stage:'test-triage',provider,model,reasoning,
+          serviceTier,requestedServiceTier,serviceTierApplied,attemptId:reservation})
+      }
       return this.model.run({...input,localAttempt:{capacity:()=>{},beforeSend:()=>{
         if (!check()) throw new Error(task.error)
       }}})
@@ -1263,6 +1526,8 @@ export class Workflows {
     if (task.status === 'blocked') return false
     controller.signal.throwIfAborted()
     assert(workspaceDigest(task.cwd) === task.baseline,'Workspace changed during test triage.')
+    if (reservation) recordDeliveryUsage(task,{stage:'test-triage',provider,at:now(),
+      callId:reservation,attemptId:reservation,usage:result.triageMeta?.usage})
     task.testEvidence = completeTestTriage(this.store,report,result)
     this.save(task,'focused_tests_assessed',{evidence:task.testEvidence})
     return true
@@ -1417,7 +1682,7 @@ export class Workflows {
           // Protected execution records the deterministic result before model selection.
           outcome = await runFocusedTests(
             task,
-            { mode:'isolated', digest:preview.digest, runTriage:!task.subscriptionStartDigest && automaticTestTriageEnabled(task), locale:testLocale },
+            { mode:'isolated', digest:preview.digest, runTriage:!task.subscriptionStartDigest && !task.limits.maxCallsPerProvider && automaticTestTriageEnabled(task), locale:testLocale },
             { model:this.feedbackTriageModel(task,controller,this.model), signal:controller.signal, runner:this.focusedTestRunner, includeFullReport:true, prepared:prepared?.context }
           )
           if(task.status==='blocked')return
@@ -1521,7 +1786,9 @@ export class Workflows {
       if (task.stage === 'propose' && task.target === 'instructions') promptTask = { ...promptTask, proposalBaseHashes: frozenBaseHashes(frozen) }
       if (['quality','review','understanding','draft-pr','feature-split-prs'].includes(task.stage) || (customRead && task.target === 'workspace')) {
         const index = changeEvidence(this.store,task,frozen)
-        promptTask = {...promptTask,changeEvidence:index.summary,requiredReviewPaths:index.paths,repositoryPrecedents:index.precedents}
+        const summary = index.paths.some(protectedPluginPath) ? {...index.summary,
+          files:index.summary.files.map(file => protectedPluginPath(file.path) ? {path:file.path,status:file.status} : file)} : index.summary
+        promptTask = {...promptTask,changeEvidence:summary,requiredReviewPaths:index.paths,repositoryPrecedents:index.precedents}
       }
       if (customStep?.skillPath) {
         promptTask = {...promptTask,skillSources:skillSourceIndex(task,frozen,customStep.skillPath)}
@@ -1533,6 +1800,12 @@ export class Workflows {
       }
       if (['quality', 'review'].includes(task.stage)) {
         const focus = task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline ? task.continuationReview : null
+        const hasProtectedPluginPath = promptTask.requiredReviewPaths.some(protectedPluginPath)
+        if (focus && (hasProtectedPluginPath || focus.paths.some(protectedPluginPath) ||
+            focus.edits.some(edit => protectedPluginPath(edit.path)))) {
+          this.expandContinuationReview(task, 'Protected plugin changes require independent full reviews.')
+          return
+        }
         if (focus) {
           promptTask.repositoryPrecedents = collectRepositoryPrecedents(task,focus.paths,promptTask.requiredReviewPaths)
           promptTask.requiredReviewPaths = focus.paths
@@ -1559,7 +1832,7 @@ export class Workflows {
                 item.path === path && item.classification === 'existing_pattern')) &&
               reviewGatesAllowReuse(assessment)) {
             const edits = this.verifiedReviewEdits(task,delta)
-            if (edits) promptTask.reviewEdits = edits
+            if (edits && !hasProtectedPluginPath) promptTask.reviewEdits = edits
           }
         }
         if(!focus && (delta || task.results.some(row=>row.stage===task.stage))){
@@ -1570,7 +1843,7 @@ export class Workflows {
               task.hookRecovery || task.project.agentHookDigest?'hook_context':
               !task.results.some(row=>row.stage===task.stage && row.baseline===delta.fromBaseline)?'first_pass':'coverage_or_scope_not_verified')})
         }
-        if (task.stage === 'review') {
+        if (task.stage === 'review' && !hasProtectedPluginPath) {
           const quality = task.results.findLast(record => record.stage === 'quality')
           if ((!task.feedbackProtocol || task.plan?.feedback?.allowDelegation && !feedbackContractChange(task.plan)) && quality?.reviewScopeDigest === reviewScopeDigest) {
             promptTask.reuseQualityCoverage = true
@@ -1619,12 +1892,24 @@ export class Workflows {
       const promptedFailures = reviewing ? new Set(currentValidationFailures(promptTask).map(item => digest(item))) : null
       const reviewedEvidenceBaseline = reviewing ? task.baseline : null
       const packedReview = task.repeatedReviewId && effectiveProject.provider==='gemini'
+      const pluginPaths = reviewing ? promptTask.requiredReviewPaths.filter(protectedPluginPath) : []
+      const manifestRequired = pluginPaths.includes(pluginManifestPath)
+      const derivePluginVersion = () => verifiedPluginVersion(this, task, frozen, promptTask.requiredReviewPaths)
+      const pluginVersionEvidence = manifestRequired ? derivePluginVersion() : undefined
+      const checkPluginVersion = () => {
+        if (pluginVersionEvidence) assert(digest(derivePluginVersion()) === digest(pluginVersionEvidence),
+          'Plugin version evidence changed. Review the current approval, receipts and baseline.')
+      }
+      const unavailablePluginPaths = packedReview ? pluginPaths
+        : manifestRequired && !pluginVersionEvidence ? [pluginManifestPath] : []
       const snapshotPath = effectiveProject.provider === 'codex' ? this.store.path('snapshots', frozen.id) : null
       const diagnosis = !packedReview && !triage ? diagnose({ ...task.project, repository: task.cwd }, frozen.files) : null
       if (task.stage === 'quality' && diagnosis) delete diagnosis.at
       const prompt = packedReview
-        ? [reviewLifecycleRule, ...(task.stage === 'quality' ? qualityFirstPassRules : []), replayPrompt(promptTask,frozen,promptTask.requiredReviewPaths)].join('\n\n')
-        : triage ? triagePrompt(promptTask, frozen) : stagePrompt(promptTask, task.project, frozen, task.stage, diagnosis, feedback, snapshotPath)
+        ? [reviewLifecycleRule, ...(task.stage === 'quality' ? qualityFirstPassRules : []),
+          ...(unavailablePluginPaths.length ? ['Protected patches omitted. Include each listed path in coverage with a gap and in remainingChecks, with objectiveGate=partial and verdict=blocked. ' + JSON.stringify(unavailablePluginPaths)] : []),
+          replayPrompt(promptTask,frozen,promptTask.requiredReviewPaths.filter(path => !protectedPluginPath(path)))].join('\n\n')
+        : triage ? triagePrompt(promptTask, frozen) : stagePrompt(promptTask, task.project, frozen, task.stage, diagnosis, feedback, snapshotPath, pluginVersionEvidence)
       let outcome
       let correction = ''
       const previousInvalid = task.invalidOutputs?.findLast(item => item.stage === task.stage &&
@@ -1709,12 +1994,18 @@ export class Workflows {
             consentAttempt?.beforeSend(input)
           },
         } : consentAttempt
+        const dispatchGuard = task.fullAuto ? async () => {
+          controller.signal.throwIfAborted()
+          this.verifyProtectedExecution(task)
+          assert(!this.pauseForDecisions(task,requestedRuntime),'Full Auto routing changed.')
+        } : beforeDispatch
+        checkPluginVersion()
         const runModel = () => this.model.run({ localAttempt,
-          beforeDispatch:task.fullAuto ? async () => {
+          beforeDispatch: pluginVersionEvidence ? async () => {
+            if (dispatchGuard) await dispatchGuard()
             controller.signal.throwIfAborted()
-            this.verifyProtectedExecution(task)
-            assert(!this.pauseForDecisions(task,requestedRuntime),'Full Auto routing changed.')
-          } : beforeDispatch, project: routing.project,
+            checkPluginVersion()
+          } : dispatchGuard, project: routing.project,
           ...(task.stage === 'quality' && routing.project.provider === 'gemini' && { qualityDeadline: stageDeadline }),
           ...(forwardStageDeadline && { stageDeadline }),
           workflowRead: approvedWorkflowRead(this.store, task, frozen, reviewPaths, promptTask.proposalBaseHashes), evidence:{planning,...(snapshotPath && {frozenFiles:frozen.files}),packedReview,snapshotStage:task.stage === 'propose',snapshotValidation:validationStage,diffOnly:task.stage === 'draft-pr',preferDiff:validationStage && task.stage !== 'draft-pr',snapshotProposal:task.target === 'workspace' && (planning || checkExecution),questionGoal:goalText,snapshotQuestion:['answer','intake','backlog-triage','feature-decompose'].includes(task.stage) || customRead,reviewOnly:task.profile==='code-review',paths:[...reviewPaths, ...relatedTests], baseSha:task.reviewProvenance?.mergeBase || task.reviewProvenance?.baseSha || task.baseSha}, agentHooks:frozen.agentHooks, cwd: task.cwd, signal: controller.signal, images: imagePaths(task), schema,
@@ -1740,6 +2031,7 @@ export class Workflows {
         } catch (error) {
           if (task.status === 'blocked') return
           if (!(error instanceof InvalidReviewJson) || !['quality','review'].includes(task.stage)) throw error
+          checkPluginVersion()
           checkNativeDeadline()
           assert(!controller.signal.aborted && workspaceDigest(task.cwd) === task.baseline, 'Review baseline changed.')
           const artifactId = id()
@@ -1754,6 +2046,7 @@ export class Workflows {
           continue
         }
         outcome.contextMetrics = { promptCharacters: attemptPrompt.length }
+        checkPluginVersion()
         checkNativeDeadline()
         assert(!controller.signal.aborted, 'Operation interrupted.')
         assert(workspaceDigest(task.cwd) === task.baseline, 'Workspace changed during the read-only stage.')
@@ -1779,6 +2072,16 @@ export class Workflows {
             if (missing.length) throw new Error('Missing review coverage: ' + missing.join(', '))
             // A schema-rejected assessment must never complete a stage.
             if (coverageError) throw coverageError
+            const assessment = outcome.result.reviewAssessment
+            // Resolve overlapping names against the full comparison before checking required omissions.
+            const mentioned = mentionedPluginPaths(unavailablePluginPaths.length ? pluginPaths : [], assessment?.remainingChecks)
+            for (const path of unavailablePluginPaths) {
+              const rows = assessment.coverage.filter(item => item.path === path)
+              assert(rows.length === 1 && rows[0].gaps?.some(gap => gap.trim()) && mentioned.has(path) &&
+                assessment.objectiveGate === 'partial' && assessment.verdict === 'blocked',
+              'Protected plugin patch unavailable. Record a coverage gap and name ' + path +
+                ' in remainingChecks with objectiveGate=partial and verdict=blocked.')
+            }
             if (!(task.stage === 'review' && task.continuationReview?.toBaseline === task.baseline)) validateStageContract(task, separateQualityCorroboration(task,outcome.result))
             break
           }
@@ -1932,6 +2235,7 @@ export class Workflows {
         if(!await this.verifyFeedback(task,controller.signal))return
       }
       checkNativeDeadline()
+      checkPluginVersion()
       identifyFindings(task, result)
       assert(typeof result.summary === 'string' && Array.isArray(result.paths) && Array.isArray(result.proposals) && Array.isArray(result.findings), 'Invalid stage output.')
       if(reviewing){
@@ -2476,6 +2780,14 @@ export class Workflows {
     return this.enqueue(key, true, undefined, subscriptionStart)
   }
 
+  runnerPreview(task) {
+    if (!task.runtime?.digest || task.runtime.digest===this.runtime.digest || task.fullAuto || task.feedbackProtocol ||
+        task.profile!=='feature' || task.stage!=='plan' || task.status!=='awaiting_plan_approval' ||
+        !task.plan?.digest || task.plan.approval || task.plan.feedback || task.planRevisions?.length ||
+        task.questions?.length || task.proposalIds.length || !this.reservationHistoryIntact(task.id) ||
+        this.instructionStatus(task).changed) return
+    return {from:task.runtime.digest,to:this.runtime.digest,operatorDigest:digest(task)}
+  }
   approvePlan(key, expectedDigest, note, activityModel, runnerChange, stageSelection, policyDigest, conduct, contractDecision, guideSelection, guideSource = 'local_operator', permit) {
     const task = this.store.get('tasks', key)
     if (task.fullAuto) {
@@ -2486,7 +2798,13 @@ export class Workflows {
     if (activityModel) task.project.activityModel = activityModelSettings(activityModel)
     if (runnerChange) {
       // Only a never-approved plan can cross runners at its first operator approval.
-      assert(activityModel && Object.keys(activityModel).length && task.runtime?.digest === runnerChange.from && this.runtime.digest === runnerChange.to &&
+      if (Object.hasOwn(runnerChange,'operatorDigest')) {
+        const preview = this.runnerPreview(task)
+        assert(preview && digest(preview)===digest(runnerChange) && guideSource==='local_operator' &&
+          !activityModel && !policyDigest && !guideSelection && !stageSelection,
+          'Runner change expired. Review the unchanged plan and settings locally.')
+      } else assert(activityModel && Object.keys(activityModel).length, 'Runner change requires an explicit model.')
+      assert(task.runtime?.digest === runnerChange.from && this.runtime.digest === runnerChange.to &&
         !task.plan?.approval && !task.proposalIds.length &&
         task.results.every(record => ['intake','plan'].includes(record.stage)) &&
         !this.store.events(key).some(event => event.type === 'plan_approved'), 'Runner change requires a fresh, unapproved plan.')
@@ -2520,6 +2838,8 @@ export class Workflows {
         'Prevention drafts require both reviews, manual proposals and disabled automatic checks.')
     }
     const selectedRoute = applyApprovedStageSelection(task, stageSelection)
+    if (runnerChange?.operatorDigest) assert(['quality','review'].every(stage=>task.stages.includes(stage)),
+      'Keep both reviews enabled across a runner change.')
     task.plan.approval = { digest: expectedDigest, at: now(), note, ...(task.fullAuto ? fullAutoReceipt(task) : policyDigest?{actor:'jira_policy',policyDigest}:{actor:'local_operator'}), ...(activityModel ? { activityModel: task.project.activityModel } : {}), ...(runnerChange ? { runnerChange } : {}), ...(selectedRoute ? { stageSelection: selectedRoute } : {}) }
     const prior=task.planRevisions?.at(-1)?.plan
     if(compatibleReviewedPlan(task,prior) && task.results.some(row=>row.baseline===task.baseline &&
@@ -2918,6 +3238,13 @@ export class Workflows {
     } else { assert(decision === 'accept', 'Unknown finding decision.');if(task.profile==='review-fix'&&task.stageIndex===0)task.initialReviewDecision='accept';this.next(task) }
     task.findingDecisions ||= []
     task.findingDecisions.push({ ids: decided.map(item => item.id), rootCauses: decided.map(item => item.rootCauseKey), paths:decided.flatMap(item=>item.repairPaths || []), decision, note, baseline: task.baseline, at: now() })
+    const source=task.results.at(-1)
+    if (decision==='remediate' && source?.stage==='simplify' && source.baseline!==task.baseline &&
+        this.verifiedSimplification(task,source,decided)) {
+      const link={...structuredClone(task.simplificationProof),index:task.results.length-1,
+        selection:digest(decided.map(item=>item.id))}
+      task.findingDecisions.at(-1).simplificationLink={...link,digest:digest(link)}
+    }
     const authorization = task.fullAuto ? {...fullAutoReceipt(task),findingDigest:digest(decided)} : {}
     if (task.fullAuto) Object.assign(task.findingDecisions.at(-1),authorization)
     this.save(task, 'findings_decided', { decision, note, ...authorization }); this.pump(); return task

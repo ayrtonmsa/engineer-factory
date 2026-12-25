@@ -3,7 +3,7 @@ import {join} from 'node:path'
 import {Server} from '@modelcontextprotocol/sdk/server/index.js'
 import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js'
 import {CallToolRequestSchema,ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js'
-import {assert,readJson} from '../src/files.mjs'
+import {assert,digest,readJson} from '../src/files.mjs'
 import {grantProject} from '../src/full-auto-enrollment.mjs'
 import {secret} from '../src/workspace-context.mjs'
 import {automaticReads} from './operator-actions.mjs'
@@ -35,11 +35,170 @@ export function registerAssistantTools(server,{client,data,command,confirmDialog
     return grantProject(data,client,id,pending)
   }
   scope()
-  const connection={client,data,command,confirmDialog,scope,grant,mobile:mobileDecisions(server,clock),reads:automaticReads(),busy:false}
+  const connection={client,data,command,confirmDialog,scope,grant,clock,mobile:mobileDecisions(server,clock),reads:automaticReads(),busy:false}
   server.setRequestHandler(ListToolsRequestSchema,()=>{
     try {scope();return {tools}} catch {return {tools:[]}}
   })
   server.setRequestHandler(CallToolRequestSchema,(request,extra)=>callTool(connection,request,extra))
+}
+
+const recoverableWrites=new Set(['task.approve-plan','proposal.decide','findings.select','task.scope-amend','task.answer'])
+
+// Correlation stays inside the transport. Neither a tool argument nor a stored
+// reference can supply a human response or select a business command.
+function recoveryTransport({command,authorization,verify,liveScope,tool,args,clock=Date.now}){
+  const {client,projectId,revision}=authorization
+  const id=args.id
+  const base={client,projectId,revision}
+  const request=(operation,fields={})=>command('factory.mobile-recovery',{...base,operation,...fields})
+  const inspect=()=>request('inspect',{id})
+  let prior,view,reference,started,attempted=false,closed=false,existing
+  const stop=new Error('Return the verified existing outcome.')
+  const decision=tool==='factory_decision'
+  const reading=decision && ['inspect','scope-preview'].includes(args.operation)
+  const kindFor=status=>({awaiting_plan_approval:'plan',awaiting_changes_approval:'proposals',
+    awaiting_findings_decision:'findings',revision_required:'scope',awaiting_answers:'questions'})[status]
+  const uncertain=()=>new AssistantError('uncertain')
+  function expectedOperation(row){
+    if(!decision)return row.kind==='questions'
+    if(args.operation==='scope-amend')return row.kind==='scope' && args.digest===row.digest
+    if(args.operation==='triage')return row.kind==='findings' && args.disposition===row.decision &&
+      digest([...args.ids].sort())===row.selection
+    if(args.operation==='select')return row.kind==='proposals' && digest([...args.ids].sort())===row.selection
+    if(args.operation==='all')return row.kind==='proposals' && row.all===true
+    return !args.operation && row.kind!=='questions'
+  }
+  async function before(rows){
+    const current=rows.find(item=>item.id===id)
+    if(!current)throw new AssistantError('scope_required')
+    prior=await inspect()
+    await verify()
+    const row=prior.recovery
+    if(!row)return
+    if(reading){
+      if(args.operation==='inspect' && current.status==='revision_required' && current.stage==='documentation-check'){
+        if(args.ids || args.disposition || args.digest)throw new AssistantError('invalid_fields')
+        existing={id,status:current.status,stage:current.stage,recovery:row}
+        throw stop
+      }
+      return
+    }
+    if(row.state==='unknown')throw uncertain()
+    if(row.state==='stale' || row.state==='pending')throw new AssistantError('changed')
+    if(row.state==='confirmed'){
+      const next=kindFor(current.status)
+      const explicitNext=decision && (args.operation==='scope-amend' && next==='scope' ||
+        args.operation==='triage' && next==='findings' || ['select','all'].includes(args.operation) && next==='proposals')
+      const completedSelection=args.operation==='select' && row.decision!=='defer' ||
+        args.operation==='triage' && row.decision!=='remediate'
+      const newQuestions=!decision && next==='questions'
+      const nextPlan=decision && !args.operation && next==='plan' && row.kind!=='plan'
+      if(!newQuestions && !nextPlan && expectedOperation(row) && (!explicitNext || row.current || completedSelection)){
+        existing={id,acted:false,reconciled:true,recovery:row}
+        throw stop
+      }
+      if(!next || next==='scope' && current.stage!=='documentation-check' ||
+        !explicitNext && !(next==='plan' && decision && !args.operation) && !(next==='questions' && !decision))
+        throw new AssistantError('changed')
+      return
+    }
+    if(row.kind!==kindFor(current.status) || row.managed!==(args.manageHere===true) ||
+      decision===(row.kind==='questions') || row.kind==='scope' && args.operation!=='scope-amend')
+      throw new AssistantError('changed')
+  }
+  async function open(details){
+    if(reading || !view || details.id!==id || details.operatorDigest!==view.operatorDigest){
+      if(prior?.recovery && !reading)throw new AssistantError('changed')
+      return
+    }
+    const kind=kindFor(details.status)
+    if(kind==='questions' && (decision || details.stage==='intake') || kind==='scope' && details.interactive!=='scope' ||
+      kind==='findings' && details.interactive!=='triage' || !kind){
+      if(prior?.recovery)throw new AssistantError('changed')
+      return
+    }
+    if(kind==='plan' && details.interactive==='contract')return
+    if(reference || !prior || !view.budget?.digest)throw new AssistantError('changed')
+    const group=kind==='proposals'?details.proposals || [details.proposal]:kind==='findings'?details.findings:[]
+    const ids=group.map(item=>item.id)
+    const target=kind==='plan'?details.plan?.digest:kind==='scope'?details.preview?.digest:
+      kind==='questions'?digest(details.questions):kind==='proposals'?digest(group.map(item=>[item.id,item.digest])):digest(group)
+    const result=await request('open',{id,previous:prior.version,kind,target,ids,
+      decision:kind==='findings'?details.decision:null,managed:args.manageHere===true,
+      operatorDigest:details.operatorDigest,budgetDigest:view.budget.digest})
+    reference=result.reference
+    started=clock()
+    await verify()
+    return prior.recovery?.state
+  }
+  let expiredBeforeAttempt=false
+  async function close(state){
+    if(!reference || attempted || closed)return
+    closed=true
+    // A lost cancellation cannot approve anything. The server deadline remains
+    // authoritative if the connection has already disappeared.
+    const receipt=await request('close',{id,reference,state}).catch(()=>null)
+    expiredBeforeAttempt=state==='expired' && receipt?.state==='expired'
+  }
+  async function send(name,input,forward){
+    if(name==='factory.activities'){
+      const rows=await forward(name,input)
+      await before(rows)
+      return rows
+    }
+    if(name==='task.inspect'){
+      const result=await forward(name,input)
+      if(!view)view=result
+      return result
+    }
+    if(!reading && prior?.recovery && mobileWrites.has(name) && !recoverableWrites.has(name) &&
+      name!=='task.scope-preview')throw new AssistantError('changed')
+    if(!recoverableWrites.has(name))return forward(name,input)
+    if(!reference || attempted || closed || input.operatorTaskId!==id || input.operatorDigest!==view.operatorDigest ||
+      clock()-started>=formTimeout)throw new AssistantError('changed')
+    await verify()
+    liveScope()
+    const ids=name==='proposal.decide'?(input.batch || [input]).map(item=>item.id):name==='findings.select'?input.ids:[]
+    const choice={name,ids,decision:input.decision ?? null,digest:input.digest ?? null}
+    await request('attempt',{id,reference,choice})
+    attempted=true
+    liveScope()
+    if(clock()-started>=formTimeout)throw uncertain()
+    return forward(name,input,reference)
+  }
+  async function run(dispatchTool){
+    let result,failure
+    try {result=await dispatchTool()}
+    catch(error){
+      if(error===stop)return existing
+      failure=error
+    }finally{
+      if(!attempted)await close('interrupted')
+    }
+    if(attempted){
+      let current
+      try {current=await inspect();await verify();liveScope()} catch {throw uncertain()}
+      if(current.reference!==reference || current.recovery?.state!=='confirmed')throw uncertain()
+      const outcome=current.recovery.kind==='questions'?
+        {id,answered:true,queued:true,next:'factory_progress'}:{id,acted:true}
+      return {...(result || outcome),...(failure && {reconciled:true}),recovery:current.recovery}
+    }
+    if(expiredBeforeAttempt && !attempted && failure?.code==='uncertain')
+      throw new DOMException('Form expired','TimeoutError')
+    if(failure)throw failure
+    if(tool==='factory_mobile'){
+      const {recovery}=await request('list')
+      await verify()
+      return {...result,recovery}
+    }
+    if(args.operation==='inspect'){
+      const current=await inspect()
+      await verify()
+      return {...result,...(current.recovery && {recovery:current.recovery})}
+    }
+    return result
+  }
+  return {open,close,send,run}
 }
 
 async function callTool(connection,{params},{signal}){
@@ -88,15 +247,23 @@ async function callTool(connection,{params},{signal}){
       if(current.revision!==preview?.revision)throw new AssistantError('changed')
       if(authorization && !mobile.status(projectId).enabled)throw new Closed()
     }
+    const args=params.arguments ?? {}
+    assert(token && !JSON.stringify(args).includes(token) && Buffer.byteLength(JSON.stringify(args))<=96000,'Unsafe input.')
+    const durable=mobile.status(projectId).persistent && mobile.status(projectId).enabled &&
+      (['factory_decision','factory_answer'].includes(params.name) || params.name==='factory_mobile' && args.operation==='status')
+    const recovery=durable?recoveryTransport({command,authorization:mobile.authorization(client,projectId),
+      verify,liveScope,tool:params.name,args,clock:connection.clock}):null
     const mobileWrite=name=>authorization && mobileWrites.has(name)
     const verifyWrite=name=>mobileWrite(name) && !defaultsTools.includes(params.name) && verify()
-    const send=remote ? administrativeSender({command,authorization,verify,liveScope,remote,defaults:defaultsTools.includes(params.name)}) : async(name,input)=>{
+    const forward=remote ? administrativeSender({command,authorization,verify,liveScope,remote,defaults:defaultsTools.includes(params.name)}) : async(name,input,reference)=>{
       if(mobileWrite(name)){
         liveScope()
-        return command(name,{...input,mobileDecision:authorization})
+        const mobileDecision=reference?{...authorization,recovery:reference}:authorization
+        return command(name,{...input,mobileDecision})
       }
       return command(name,input)
     }
+    const send=recovery?(name,input)=>recovery.send(name,input,forward):forward
     const localUi={...ui,desktop:true,mobile,reads,signal:decision,
       mobileSession:async()=>{
         await verify()
@@ -126,7 +293,7 @@ async function callTool(connection,{params},{signal}){
         if(!defaults && !Array.isArray(display))delete display.workspace
         if(params.name==='factory_cleanup' && Array.isArray(display.candidates))
           display.candidates=display.candidates.map(({path:_,...candidate})=>candidate)
-        return mobile.confirm(label,{...packet,details:display,projectName:project.name},decision,ui.tr,params.name,verify,row)
+        return mobile.confirm(label,{...packet,details:display,projectName:project.name},decision,ui.tr,params.name,verify,row,recovery)
       }
       if(params.arguments?.remoteOnly===true)throw new AssistantError('remote_unavailable')
       if(remote){
@@ -140,11 +307,10 @@ async function callTool(connection,{params},{signal}){
         ? AbortSignal.any([decision,AbortSignal.timeout(240000)])
         : researchWait ? AbortSignal.any([decision,AbortSignal.timeout(300000)]) : decision)
     }}
-    const args=params.arguments ?? {}
-    assert(token && !JSON.stringify(args).includes(token) && Buffer.byteLength(JSON.stringify(args))<=96000,'Unsafe input.')
     const verifyRemote=authorization ? verify : undefined
-    const result=await dispatch({command:send,administrativeRoot:data,verifyWrite,verifyRemote,verifyDefaults:verifyRemote,
+    const dispatchTool=()=>dispatch({command:send,administrativeRoot:data,verifyWrite,verifyRemote,verifyDefaults:verifyRemote,
       scope:liveScope,grant,client,ui:localUi,sessionVersion},params.name,args)
+    const result=recovery?await recovery.run(dispatchTool):await dispatchTool()
     liveScope()
     const text=JSON.stringify(result)
     assert(!text.includes(token) && !secret.test(text) && Buffer.byteLength(text)<=96000,'Unsafe output.')
@@ -158,6 +324,10 @@ async function callTool(connection,{params},{signal}){
       if(e instanceof Closed && !decision.aborted)return error('Project defaults confirmation cancelled. Inspect the same scope before requesting another decision.')
       return error('Project defaults request interrupted or unverified. Inspect the same project and profile with operation=status. Obtain a fresh decision. Never retry automatically.')
     }
+    if((params.name==='factory_decision' || params.name==='factory_answer' && authorization && !authorization.session) &&
+      e?.code==='uncertain')return error('uncertain · '+ui.tr(
+      'Resultado não comprovado. Confira a atividade e os recibos no painel local. Não reenvie a decisão.',
+      'Outcome unverified. Inspect the activity and receipts locally. Do not resubmit the decision.'))
     if(params.name==='factory_answer' && (decision.aborted || ['TimeoutError','AbortError'].includes(e?.name) || e?.code==='uncertain')){
       return error('Answer interrupted. Inspect factory_diagnose. If still waiting for planner answers, request explicit permission to reopen the draft with factory_answer recoverExpired within 15 minutes. Never retry automatically.')
     }

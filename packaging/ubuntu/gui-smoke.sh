@@ -21,7 +21,7 @@ docker run --rm -i --platform "linux/$(dpkg --print-architecture)" ubuntu:24.04 
       local label=\$1
       shift
       for i in {1..100}; do
-        win=\$(xdotool search --onlyvisible --name \"^Engineer Factory\$\" 2>/dev/null | head -1)
+        win=\$(xdotool search --onlyvisible --name \"^Engineer Factory( · Factory · factory_register)?\$\" 2>/dev/null | head -1)
         if test -n \"\$win\"; then
           pid=\$(xdotool getwindowpid \"\$win\" 2>/dev/null || true)
           if test -n \"\$pid\" && grep -aFq -- \"\$label\" /proc/\$pid/cmdline; then

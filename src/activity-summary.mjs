@@ -1,4 +1,7 @@
 import {approvalForecast,scopedProfile} from './approval-forecast.mjs'
+import {autonomyDiagnostics} from './autonomy-diagnostics.mjs'
+import {activityFrame} from './activity-replay.mjs'
+import {proposalDigest} from './proposals.mjs'
 import {reviewReport} from './review-report.mjs'
 import {budgetView} from './task-recovery.mjs'
 import {activityTiming} from './activity-progress.mjs'
@@ -151,6 +154,98 @@ function executionFacts(task,events,projection,client) {
   }
 }
 
+// Only the cached journal head can establish a current structured dispatch hold.
+function currentBlock(store,task) {
+  if(task.status!=='blocked')return null
+  const journal=store.journal(task.id)
+  const event=journal.last
+  if(journal.integrity?.intact===false || event?.type!=='blocked' || event.taskId!==task.id ||
+    event.data?.stage!==task.stage || !event.frame || digest(event.frame)!==digest(activityFrame(task)) ||
+    !(Date.parse(event.at)>=Date.parse(task.updatedAt)))return null
+  return event.data.reason
+}
+
+// Verify recorded application receipts only. Operational checks remain with the executor.
+function appliedSimplification(store,task,limit) {
+  const record=task.results?.at(-1)
+  const proof=task.simplificationProof
+  const {approval,digest:recorded,...plan}=task.plan || {}
+  if(task.stage!=='simplify' || task.target!=='workspace' || record?.stage!=='simplify' ||
+    !record.baseline || !task.baseline || !proof || proof.record!==digest(record) ||
+    !recorded || approval?.digest!==recorded || digest(plan)!==recorded || proof.planDigest!==recorded ||
+    proof.baseline!==record.baseline || proof.appliedBaseline!==task.baseline ||
+    !Array.isArray(record.result?.proposals) || !Array.isArray(proof.proposals) ||
+    !proof.proposals.length || proof.proposals.length>limit || proof.proposals.length!==record.result.proposals.length ||
+    !Array.isArray(task.proposalIds))return null
+  const ids=task.proposalIds.slice(-proof.proposals.length)
+  if(ids.length!==proof.proposals.length || new Set(ids).size!==ids.length)return null
+  const applied=new Map()
+  for(const [index,receipt] of proof.proposals.entries()){
+    if(!receipt?.id || receipt.id!==ids[index] || !receipt.digest)return null
+    const proposal=store.get('proposals',receipt.id)
+    if(proposal.id!==receipt.id || proposal.taskId!==task.id || proposal.projectId!==task.projectId ||
+      proposal.target!=='workspace' || proposal.root!==task.cwd || proposal.status!=='applied' ||
+      proposal.digest!==receipt.digest || proposalDigest(proposal)!==receipt.digest ||
+      proposal.decision?.decision!=='approve' || proposal.decision.digest!==receipt.digest ||
+      !Array.isArray(proposal.changes) || !proposal.changes.length || !Array.isArray(proposal.appliedPaths))return null
+    for(const {path,after} of proposal.changes){
+      if(applied.has(path) || !plan.paths.includes(path) || !proposal.appliedPaths.includes(path))return null
+      applied.set(path,typeof after==='string' && Boolean(after.trim()))
+    }
+  }
+  // Keep only the facts needed to distinguish overlap from eligible test verification.
+  const {last,integrity,incompleteTest}=store.journal(task.id)
+  const marker=last?.type==='resolution_verification_incomplete' ? last : incompleteTest
+  const verificationIncomplete=integrity?.intact===true && marker?.anchored &&
+    marker.taskId===task.id && marker.status===task.status && marker.data?.stage===task.stage &&
+    marker.data.baseline===task.baseline && Date.parse(last.at)>=Date.parse(task.updatedAt) &&
+    (marker===last || (last.type==='budget_increased' && last.frame?.plan===recorded &&
+      last.frame.approvedPlan===recorded && last.frame.attempts===task.attempts &&
+      digest(last.frame.proposals)===digest(task.proposalIds) && digest(last.data.after)===digest(task.limits)))
+  return {applied,verificationIncomplete}
+}
+
+// Inspect only owned references. An incomplete inventory cannot establish a pending human decision.
+function proposalState(store,task) {
+  if(['closed','archived'].includes(task.organization?.state))return null
+  const limit=16
+  let ids=task.proposalIds || []
+  let pending=false
+  try {
+    if(task.status==='awaiting_findings_decision' && task.stage==='simplify')
+      return appliedSimplification(store,task,limit)
+    if(!['awaiting_changes_approval','awaiting_artifact_approval','interrupted'].includes(task.status))return null
+    if(task.status==='awaiting_artifact_approval'){
+      if(!task.pendingArtifact)return null
+      const artifact=store.get('artifacts',task.pendingArtifact)
+      if(artifact.id!==task.pendingArtifact || artifact.taskId!==task.id || artifact.status!=='pending' ||
+        !task.baseline || artifact.baseline!==task.baseline)return null
+      const {digest:recorded,...body}=artifact
+      if(recorded!==digest(body))return null
+      if(!artifact.proposalId)return 'pending'
+      ids=[artifact.proposalId]
+    }
+    if(!Array.isArray(ids))return null
+    let complete=ids.length<=limit
+    for(const id of ids.slice(-limit)){
+      let proposal
+      try { proposal=store.get('proposals',id) }
+      catch { complete=false; continue }
+      if(proposal.id!==id || proposal.taskId!==task.id || proposal.projectId!==task.projectId ||
+        proposal.target!==task.target || (task.target==='workspace' && proposal.root!==task.cwd)){
+        complete=false
+        continue
+      }
+      if(['applying','recovery_required'].includes(proposal.status))return 'uncertain'
+      if(['pending','deferred'].includes(proposal.status)){
+        if(!proposal.digest || proposal.digest!==proposalDigest(proposal))complete=false
+        else pending=true
+      }
+    }
+    return complete && pending?'pending':null
+  } catch { return null }
+}
+
 export function activitySummary(store,task,locale='pt-BR',client) {
   const {id,status,stage,projectId,profile,createdAt,updatedAt,limits,attempts}=task
   const events=store.stageUsageEvents(id)
@@ -180,8 +275,14 @@ export function activitySummary(store,task,locale='pt-BR',client) {
     ['blocked','failed','interrupted'].includes(status)?status:null)
   const next=done?(status==='completed'?'read_report':'human_review'):reason || (status.startsWith('awaiting_')?status.slice(9):status)
   const revision=digest([id,status,stage,attempts,updatedAt])
+  const forecast=approvalForecast(task,store)
+  const execution=executionFacts(task,events,projection,client)
+  const routeGrant=task.pendingRouteChange?.grant
+  const diagnostics=autonomyDiagnostics(task,budget,forecast,execution,{
+    block:currentBlock(store,task),proposal:proposalState(store,task),now:Date.now(),
+    routeMismatch:Boolean(client && routeGrant && routeGrant!==digest([client,projectId]))})
   return {id,status,stage,projectId,profile,createdAt,updatedAt,
-    forecast:approvalForecast(task,store),execution:executionFacts(task,events,projection,client),
+    forecast,execution,autonomyDiagnostics:diagnostics,
     ...(task.fullAuto && {fullAuto:true,policyDigest:task.fullAuto.policyDigest,authorizationExpiresAt:task.fullAuto.expiresAt}),
     title:pr?'PR #'+pr:task.kind || profile,...(task.kind && {kind:task.kind}),interruptions,timing:activityTiming(task,history),
     ...(task.kind==='pr-fix' && {verification:{

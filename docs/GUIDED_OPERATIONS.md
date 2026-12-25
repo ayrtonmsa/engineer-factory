@@ -14,6 +14,18 @@ After human review, call `factory_commit_preview` with the project and activity 
 
 Use `factory_cleanup_preview` before `factory_cleanup`. Select only eligible candidate IDs from the same project and digest. Check paths and preservation details in the local dialog. Removing worktrees retains branches. Refresh a stale inventory and review it again.
 
+### Close work delivered outside Factory
+
+Use `factory_delivery_check` with `projectId` for a shared project. Follow `nextOffset` by passing it as `offset` until it is null. If `listDigest` changes, discard the partial list and start again at offset zero. Each page covers up to 50 open activities and reports states, reasons, pull request information and counts. For a closure preview, omit `offset` and supply 1–20 distinct activity IDs in `ids`. Review the returned `digest`, eligibility and local work at risk.
+
+The preview includes up to ten entries each in `sharedWith`, `reviewedPaths`, `differingPaths` and `atRisk`. Check `sharedWithCount`, `reviewedPathsCount`, `differingPathsCount` and `atRiskCount` for totals. Path samples contain only permitted relative paths. A large response can omit the path lists and set `pathsOmitted: true`. Use the local activity details to investigate incomplete evidence. MCP responses exclude absolute local paths, credentials and provider diagnostics.
+
+Request `factory_delivery_close` with the same `projectId`, `ids` and `digest`, a nonempty `selectedIds` list of eligible activities and a nonblank `note` of up to 1,000 characters. The assistant obtains a fresh preview and checks the digest and selection. Review the complete packet, including every activity, the selection, reason and digest, in the local desktop dialog. Mobile confirmation is unavailable for this action. Cancelling sends no closure. The service rechecks the evidence before closing. Local work at risk blocks selection. Closure preserves worktrees, branches and files and leaves open pull requests open.
+
+Inspect each entry in `results` for `closed` or `failed` and its reason. For `delivery_changed`, request `factory_delivery_check` with the same `ids` and review a new preview. For `uncertain` after a timeout or lost response, inspect every selected activity before another decision. Never replay the closure automatically.
+
+With a compatible service, `factory_capabilities` and `factory_catalog` report the check and preview as `direct` and closure as `interactive_decision`. With an incompatible service, all three commands are `local_only` and the tools return `incompatible`. Reconnect to a compatible service and refresh capabilities before using them.
+
 ## Reviews and adjustments
 
 Omit `provider` on `factory_create` and `factory_review_batch` to inherit stage defaults. An explicit provider selects one worker for the activity. Use `stageProviders` for individual overrides or `factoryTemplateId` for a saved flow. Review the effective stages before sending context. Existing activities keep their recorded configuration.
@@ -110,6 +122,28 @@ Use **Inbox and results**, the dashboard inbox or `factory_inbox`. Open an item 
 `factory_inbox` and `factory_activities` return the usual `{activities}` list when it is small and no optional argument is supplied. Larger results, or requests with `cursor`, `compact`, `status`, `goal` or `count`, return pages of `{activities, nextCursor}` below the MCP response limit, plus `total` when `count` is true. Pass each non-null `nextCursor` as `cursor` with the same project and filters. `compact: true` returns short rows, `status` keeps the listed statuses and `goal` applies the literal goal search of the project. If a cursor is reported invalid or stale, restart without a cursor. If a single activity exceeds the limit, retry with `compact: true`.
 
 For a complete review use `factory_report`. While `nextOffset` is present and non-null, pass it as `offset` with the same report digest. Restart from the beginning if the digest changes. Static findings, executed checks and approval to merge are distinct.
+
+### Reading simultaneous autonomy diagnostics
+
+Use administrative `factory_progress` for one activity or inspect a detailed row from `factory_activities` or `factory_inbox`. `factory_report` also includes the summary. Read [autonomy diagnostics](API_CONTRACT.md#autonomy-diagnostics) alongside `reason`, `next` and `budget.projection`. Several conditions can coexist even when the summary shows one primary reason. The list is advisory and bounded. An empty list does not establish readiness or permission to resume.
+
+For example, an automatic correction can stop on `recurring_findings` after 16 of 18 attempts. With `minimumAttempts` of 20 and `projectedAttempts` of 23, the summary still shows `attemptsLeft: 2`. The `attempts` entry has `minimumDeficit: 2`, `projectedDeficit: 5` and `risk: "minimum"`. The activity has two attempts left, but the shortest forecast needs four more. Review the recurring cause and earlier correction before deciding whether to change capacity.
+
+| Risk | Interpretation |
+| --- | --- |
+| `exhausted` | The applicable limit has been reached. Check the current stop reason and which resource the next required work needs. |
+| `minimum` | Even the minimum forecast exceeds the limit. The minimum deficit measures the shortfall for that forecast. |
+| `conditional` | The minimum fits. Additional stages could exceed the limit. |
+
+The projected deficit already includes the minimum shortfall. Never add the two. Check remediation rounds separately. For each provider, compare existing reservations plus additional calls with its own cap. Different provider maxima can belong to mutually exclusive schedules. A provider with no calls left can still show conditional risk when only an optional stage would use it.
+
+- For `execution_recipient_changed` or `route_confirmation_required`, review the current stage, provider and recipients in a fresh execution preview. Increasing a budget grants no recipient consent. Confirming a recipient leaves the limits unchanged.
+- For `pending_test_failure`, check the current isolated failure awaiting triage. For `test_result_replaced`, review the replacement report before confirming the remaining work. For `test_validation_changed`, restore compatible validation inputs or obtain a compatible isolated result through the existing validation procedure.
+- For changed access, activity settings or Decisions routing, inspect the current grant and execution settings locally. Return to the originating connection when required. For changed or expired Full Auto authorization, inspect the policy locally. A persistent policy without an expiry date does not by itself establish current authority.
+- For `interrupted`, inspect the latest activity state and receipts before choosing recovery. `operation_uncertain` means an owned proposal was applying or requires recovery. Inspect the proposal recovery preview and actual files before explicitly deciding whether to finish or roll back. Never replay an uncertain operation automatically.
+- For a pending human decision, inspect the current question, plan, proposal, finding, artifact, split, documentation scope or final review as applicable. A pending `documentation_scope` can appear while `execution.humanDecision` remains `none`. Check the current scope preview before deciding. A forecast of a future decision alone is insufficient.
+
+Refresh after a decision or revision change. Missing or stale evidence can suppress a diagnosis. Use `factory_diagnose` separately to check available recovery actions and follow the existing approval procedure. Diagnostics start no work and grant no eligibility, delegation or approval. Automatic conduct and Full Auto retain their separate restrictions and final human review.
 
 ### Planning evidence and interrupted answers
 
@@ -264,3 +298,90 @@ If `full-auto.status` reports `Full Auto policy verification could not be saved.
 Both tools appear in `factory_capabilities.tools` and require a compatible service and an existing grant for the selected project. Their schemas reject extra fields, including `client`, `digest` and `confirm`. Mutations require the host's local dialog or a trusted mobile form. Only the final mobile page can authorize the displayed packet. The approval window is at most 15 minutes and can end sooner when a Full Auto policy expires. Changes to the displayed scope or policy state during confirmation, revoked access and invalid or expired confirmation block application. Another connection's policy is withheld and cannot be changed with these tools.
 
 Older services may lack support. The adapter returns `unsupported` for a recognized missing command or the known rejection of `"unlimited"` on this base. Tool discovery alone only confirms that the MCP adapter exposes the controls. After an interrupted or uncertain mutation, use `operation: "status"` for the same project and, for tokens, the same profile. Obtain a fresh decision before requesting another change. Never retry the write automatically.
+
+## Detailed administrative and review contracts
+
+### Autonomy diagnostics
+
+`factory.activities` with `detail: true` and `factory.inbox` include `autonomyDiagnostics` per row. Administrative `factory_activities` and `factory_inbox` include it on detailed rows, `factory_progress` and `factory_report` at top level. Minimal and compact rows and project MCP omit it.
+
+The array holds up to 16 entries, unique by `code` and optional `provider`, without free text, paths, private IDs, digests or secrets. Every `owner` is `local_operator` except `provider` for `subscription_quota`.
+
+- `attempts`, `remediation_rounds` and `provider_calls` include `minimumDeficit` and `projectedDeficit` (integer demand above the limit, floored at zero) and `risk` (`exhausted`, `minimum` or `conditional`). `tokens` adds only `risk: "exhausted"` for a reached finite pause-before-call limit.
+- Only `provider_calls` and `execution_recipient_changed` include `provider` (`codex`, `claude`, `gemini` or `openai-compatible`).
+- Other signals include `recurring_findings`, `interrupted`, `operation_uncertain`, `originating_connection_required`, `administrative_access_changed`, `activity_model_changed`, `decisions_routing`, `full_auto_authorization_changed`, `full_auto_authorization_expired`, `provider_login_required`, `subscription_unverified`, `route_confirmation_required`, `pending_test_failure`, `test_result_replaced` and `test_validation_changed`.
+- Pending decisions use `plan_approval`, `answer_required`, `findings_decision`, `proposal_approval`, `artifact_approval`, `split_decision`, `documentation_scope` or `human_review`.
+
+Queued, running, completed, incomplete, closed, archived and unknown states return `[]`. Only `human_review` can appear at handoff. These advisory reads preserve `reason`, `next`, revision, eligibility and access controls.
+
+### Verified version-only review evidence for the bundled Engineer Factory plugin manifest
+
+For a `contractVersion: 2` workspace activity on Engineer Factory itself, the host can supply `TASK.pluginVersionEvidence` independently to Quality and Code Review. It represents the complete static patch for `plugins/engineer-factory/.claude-plugin/plugin.json` when only the value of `version` changed. The raw manifest remains protected.
+
+The host requires all of the following before supplying the evidence.
+
+- The registered project matches the running product checkout or its verified packaged self-registration and source inventory. The workspace, runtime, frozen instructions and Git comparison provenance match the activity.
+- The exact manifest path appears in required changed-file coverage and in the implementation scope of the plan approved at the latest `plan_approved` event. It must remain in implementation scope through every subsequent amendment. It is neither a deletion nor a reserved external artifact or blocked instruction path. Each plan in this chain must have a matching digest, the same frozen instruction digest and a `local_operator` approval with a nonblank note.
+- Successive local documentation and finding scope amendments preserve eligibility when the host can reconcile `planRevisions` in order with the `documentation_scope_amended` and `finding_scope_approved` events. It checks the retained paths, amendment digests, decision notes and baseline at each transition. Documentation amendments must match the recorded scope changes. Finding amendments must match the selected remediation decision and repair routes. Missing, reordered, altered or nonlocally approved revisions prevent the host from supplying the evidence.
+- The verified activity journal and applied proposal receipts connect the original approved plan baseline to the current workspace baseline. The host checks each proposal against the plan in effect when it was decided, including proposals retained across full replanning. A `plan_revision_requested` event ends the previous approval. The next `plan_approved` event starts a new approval cycle. Exactly one approved, applied change must cover the manifest, and it must belong to the latest cycle, including any verified scope amendments. A manifest change applied under an earlier approval prevents the host from supplying the evidence even if the new plan includes the same path. Its decision comes from `local_operator` or `delegated_agent` and matches the proposal digest. Its recorded before and after contents match the Git blob and current file respectively.
+- A rejected documentation proposal can remain unapplied when the operator explicitly confirms its omission. For each `omit` entry in `documentationDecisions`, the host checks the plan and baseline in effect at the corresponding `documentation_omission_accepted` event. It verifies the proposal ID, digests, paths, decision note and original rejection against the journal and the rejected proposal. Every omitted path must belong to that plan's approved `other` documentation scope. Only omissions on the current baseline must also match the current documentation assessment. A baseline change requires reassessment. Earlier omissions remain verifiable history and grant no authority to omit files on the new baseline. Missing or inconsistent receipts prevent the host from supplying the evidence. The manifest itself must always have an approved, applied change.
+- The comparison base, pinned HEAD and stage-zero index identify the same tracked `100644` blob. The current manifest and public reference are regular, single-link, non-executable files. Each input is nonempty UTF-8 JSON of at most 16 KiB. The host rejects duplicate keys, ambiguous encodings, recognized sensitive content and an invalid product identity.
+- The manifest name is `engineer-factory`. Each version is a string of at most 64 characters with three decimal components and no leading zeros except for `0`. The versions must differ. All bytes outside the version value must match the bundled public reference and remain identical across the change, including whitespace, key order and line endings.
+
+The evidence contains only these fields.
+
+| Fields | Meaning |
+| --- | --- |
+| `kind`, `path` | `plugin_version_only` and the exact manifest path above |
+| `oldVersion`, `newVersion` | Previous and replacement values, for example `1.2.3` and `1.2.4` |
+| `baseSha`, `baseline` | Git comparison commit, using the merge base when present, and the current reviewed workspace digest |
+| `planDigest`, `proposalDigest` | Digest of the current approved plan, including verified amendments, and digest of the applied manifest proposal, even when that proposal predates an amendment |
+| `beforeSha256`, `afterSha256` | SHA-256 hashes of the complete original and replacement bytes |
+
+The host derives the evidence for the review attempt and rechecks it before dispatch, including repair calls, and before accepting the response. A changed or unverifiable proof stops the affected attempt. A prior review, activity goal or model-supplied assertion cannot establish authorization.
+
+Each reviewer must assess the two versions independently and cite the proof in the manifest's coverage row. Inspect consumers, every other required patch and all seven gates. Protected plugin changes exclude raw incremental edits, focused continuation review and reuse of Quality coverage by Code Review. The compact Gemini replay omits every required patch whose path contains a `.claude-plugin` directory, including patches for other plugins. Visible changes retain their usual coverage requirements.
+
+When the required manifest patch has no verified evidence in the review prompt, include exactly one coverage row for it with a nonblank gap and name its full path in `remainingChecks`. Apply both requirements separately to every protected plugin path omitted from a compact Gemini replay. In `remainingChecks`, each mention identifies the longest matching full path. For example, if the omitted paths include `plugins/another-plugin/.claude-plugin/plugin.json` and `plugins/another-plugin/.claude-plugin/plugin.json copy`, naming the second path alone leaves the first outstanding. Name both paths explicitly. In either case, return `objectiveGate: "partial"` and `verdict: "blocked"`. The proof grants no general file or shell access, write permission, review approval or publication authority. Existing protected-path rules and separate human decisions remain in force.
+
+The optional administrative diagnostic hint identifies a supported fresh form or a local decision. Structural review stays local. It never replays a response. A resolution_verification_incomplete signal preserves the findings when a verification step could not be completed. An older disjoint receipt cannot authorize the protected manifest.
+
+## Release review and recovery
+
+### Verified version-only review evidence for the bundled Engineer Factory plugin manifest
+
+For a `contractVersion: 2` workspace activity on Engineer Factory itself, the host can supply `TASK.pluginVersionEvidence` independently to Quality and Code Review. It represents the complete static patch for `plugins/engineer-factory/.claude-plugin/plugin.json` when only the value of `version` changed. The raw manifest remains protected.
+
+The host requires all of the following before supplying the evidence.
+
+- The registered project matches the running product checkout or its verified packaged self-registration and source inventory. The workspace, runtime, frozen instructions and Git comparison provenance match the activity.
+- The exact manifest path appears in required changed-file coverage and in the implementation scope of the plan approved at the latest `plan_approved` event. It must remain in implementation scope through every subsequent amendment. It is neither a deletion nor a reserved external artifact or blocked instruction path. Each plan in this chain must have a matching digest, the same frozen instruction digest and a `local_operator` approval with a nonblank note.
+- Successive local documentation and finding scope amendments preserve eligibility when the host can reconcile `planRevisions` in order with the `documentation_scope_amended` and `finding_scope_approved` events. It checks the retained paths, amendment digests, decision notes and baseline at each transition. Documentation amendments must match the recorded scope changes. Finding amendments must match the selected remediation decision and repair routes. Missing, reordered, altered or nonlocally approved revisions prevent the host from supplying the evidence.
+- The verified activity journal and applied proposal receipts connect the original approved plan baseline to the current workspace baseline. The host checks each proposal against the plan in effect when it was decided, including proposals retained across full replanning. A `plan_revision_requested` event ends the previous approval. The next `plan_approved` event starts a new approval cycle. Exactly one approved, applied change must cover the manifest, and it must belong to the latest cycle, including any verified scope amendments. A manifest change applied under an earlier approval prevents the host from supplying the evidence even if the new plan includes the same path. Its decision comes from `local_operator` or `delegated_agent` and matches the proposal digest. Its recorded before and after contents match the Git blob and current file respectively.
+- A rejected documentation proposal can remain unapplied when the operator explicitly confirms its omission. For each `omit` entry in `documentationDecisions`, the host checks the plan and baseline in effect at the corresponding `documentation_omission_accepted` event. It verifies the proposal ID, digests, paths, decision note and original rejection against the journal and the rejected proposal. Every omitted path must belong to that plan's approved `other` documentation scope. Only omissions on the current baseline must also match the current documentation assessment. A baseline change requires reassessment. Earlier omissions remain verifiable history and grant no authority to omit files on the new baseline. A new omission preview lists all rejected documentation proposals without a confirmed omission on the current baseline, in proposal order. It can include both previously omitted proposals and newly rejected proposals for the same path. The operator must confirm the complete selection with the new preview digest and a nonblank note. The host records one decision per proposal under that digest and verifies the ordered selection against the journal, preserving each original rejection. Missing or inconsistent receipts prevent the host from supplying the evidence. The manifest itself must always have an approved, applied change.
+- The comparison base, pinned HEAD and stage-zero index identify the same tracked `100644` blob. The current manifest and public reference are regular, single-link, non-executable files. Each input is nonempty UTF-8 JSON of at most 16 KiB. The host rejects duplicate keys, ambiguous encodings, recognized sensitive content and an invalid product identity.
+- The manifest name is `engineer-factory`. Each version is a string of at most 64 characters with three decimal components and no leading zeros except for `0`. The versions must differ. All bytes outside the version value must match the bundled public reference and remain identical across the change, including whitespace, key order and line endings.
+
+The evidence contains only these fields.
+
+| Fields | Meaning |
+| --- | --- |
+| `kind`, `path` | `plugin_version_only` and the exact manifest path above |
+| `oldVersion`, `newVersion` | Previous and replacement values, for example `1.2.3` and `1.2.4` |
+| `baseSha`, `baseline` | Git comparison commit, using the merge base when present, and the current reviewed workspace digest |
+| `planDigest`, `proposalDigest` | Digest of the current approved plan, including verified amendments, and digest of the applied manifest proposal, even when that proposal predates an amendment |
+| `beforeSha256`, `afterSha256` | SHA-256 hashes of the complete original and replacement bytes |
+
+The host derives the evidence for the review attempt and rechecks it before dispatch, including repair calls, and before accepting the response. A changed or unverifiable proof stops the affected attempt. A prior review, activity goal or model-supplied assertion cannot establish authorization.
+
+Each reviewer must assess the two versions independently and cite the proof in the manifest's coverage row. Inspect consumers, every other required patch and all seven gates. Protected plugin changes exclude raw incremental edits, focused continuation review and reuse of Quality coverage by Code Review. The compact Gemini replay omits every required patch whose path contains a `.claude-plugin` directory, including patches for other plugins. Visible changes retain their usual coverage requirements.
+
+When the required manifest patch has no verified evidence in the review prompt, include exactly one coverage row for it with a nonblank gap and name its full path in `remainingChecks`. Apply both requirements separately to every protected plugin path omitted from a compact Gemini replay. In normal reviews and compact Gemini replays, the host matches each mention in `remainingChecks` against the longest known protected plugin path in the comparison before checking its suffix. An optional line reference such as `#L12` identifies only that full path. An invalid suffix such as `#L12extra` makes that occurrence ineligible for both the matched path and any shorter prefix. Separate valid mentions still count independently. For example, if the omitted paths include `plugins/another-plugin/.claude-plugin/plugin.json` and `plugins/another-plugin/.claude-plugin/plugin.json copy`, naming the second path alone leaves the first outstanding. Name both paths explicitly. In either case, return `objectiveGate: "partial"` and `verdict: "blocked"`. The proof grants no general file or shell access, write permission, review approval or publication authority. Existing protected-path rules and separate human decisions remain in force.
+
+### Restart and isolated verification
+
+For an interrupted activity, inspect `task.inspect.restart`. A matching journal frame yields `queued_before_dispatch` for that stage. Otherwise `inspect_receipts` requires checking the journal, proposal receipts and checkout before any retry. Neither outcome launches a worker. Incomplete proposal writes prevent enqueue. An interrupted activity on a different runner still needs a reviewed continuation.
+
+For an unchanged first pending feature plan the dashboard may offer `task.inspect.runnerChange`. Review the full plan and both runner digests. Check the explicit confirmation and approve the plan to return the exact object to `task.approve-plan`. The operator snapshot expires on change. This route preserves routing, limits and both reviews. It cannot amend the model or add guides. Check for a separate execution prompt after approval. Previously approved plans and Full Auto grants do not transfer.
+
+Full Auto may reserve one isolated verification for a test-only Simplify proposal with matching policy, run, plan, applied bytes and baseline. The exact touched-path preview must stay within the plan. The reservation precedes execution. An incomplete or unsuccessful check leaves the decision pending. The public test command gains no Full Auto permission. Passing still requires Quality and Review.

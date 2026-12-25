@@ -68,7 +68,7 @@ function checkPath(project, path, directory = false) {
 
 function recipients(project, limits) {
   const selected = [...stages]
-  if (project.testRecipes?.isolated && !limits.maxCallsPerProvider) selected.push('test-triage')
+  if (project.testRecipes?.isolated) selected.push('test-triage')
   return selected.map(stage => {
     const {provider,model,reasoning,serviceTier,source} = stagePolicy(project,stage,'yellow',{}, {stage,results:[]})
     assert(SUBSCRIPTION_PROVIDERS.includes(provider), 'Full Auto requires subscription providers for every recipient.')

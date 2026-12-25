@@ -354,6 +354,9 @@ export function remoteCoverage({remoteSupported:supported,compatible,recovery},c
   group('direct','decision','task.scope-preview','Documentation scope preview only','Originating connection and eligible documentation scope hold')
   direct('hooks','project.hooks-preview')
   direct('cleanup_preview','workspace.cleanup-preview')
+  direct('delivery_check','task.delivery-check task.delivery-close-preview','Open activity status or a bounded closure preview')
+  group('interactive_decision','delivery_close','task.delivery-close','Personal confirmation of the complete closure preview',
+    'Shared project, current digest, eligible selection and local desktop dialog only')
   direct('report','task.report','Paged consolidated report only')
   recoveryRoute('change_model','task.change-model-preview',direct)
   direct('mobile','factory.mobile-preview','Current connection status only')
@@ -420,6 +423,7 @@ export function remoteCoverage({remoteSupported:supported,compatible,recovery},c
   decision('setup','factory.locale settings.notifications settings.conduct','Local setup checklist')
   if(!compatible){
     unavailable(scopeDecisionCommands.join(' '))
+    unavailable('task.delivery-check task.delivery-close-preview task.delivery-close')
     unavailable('task.approve-plan findings.select')
     unavailable('full-auto.status full-auto.start full-auto.preview full-auto.enable full-auto.disable')
     decision('decision','proposal.decide','Only rejection or deferral on the originating connection. Approval requires a compatible service')

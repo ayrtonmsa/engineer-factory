@@ -192,6 +192,10 @@ test('selection indexes reflect rollback and restart without replaying queued wo
   t.after(()=>restarted.close())
   assert.equal(restarted.store.queued.size,0)
   assert.equal(restarted.store.get('tasks',task.id).status,'interrupted')
+  const restart=restarted.store.events(task.id).at(-1)
+  assert.equal(restart.type,'interrupted_on_restart')
+  assert.equal(restart.data.previousStatus,'queued')
+  assert.equal(restart.data.outcome,'inspect_receipts') // no matching queue checkpoint
   assert.deepEqual(await restarted.command('task.search-goals',{projectId:task.projectId,query:'new'}),{ids:[task.id]})
 })
 

@@ -1,10 +1,12 @@
 import {installFixtureCli} from './native-cli-fixture.mjs'
-import {Model} from '../src/model.mjs'
+import {Model, stagePrompt} from '../src/model.mjs'
+import { pluginManifestPath, verifiedPluginVersion } from '../src/plugin-version-evidence.mjs'
+import { workspaceContext } from '../src/workspace-context.mjs'
 import { operationIndex } from '../src/change-evidence.mjs'
 import { withContract } from './contract-fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, readdirSync, chmodSync, linkSync, symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
@@ -25,18 +27,20 @@ import { handoffSummary, reviewReport } from '../src/review-report.mjs'
 import { profiles } from '../src/profiles.mjs'
 import { digest, workspaceDigest } from '../src/files.mjs'
 
-function makeSut(t, results, withSkill = true, stageResults = {}) {
+function makeSut(t, results, withSkill = true, stageResults = {}, prepareRepository = null, repositoryPath = 'repository') {
   const root = mkdtempSync(join(tmpdir(), 'engineer-factory-flow-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const repository = join(root, 'repository'); mkdirSync(repository)
+  const store = new Store(join(root, 'data'))
+  const repository = join(root, repositoryPath); mkdirSync(repository)
   execFileSync('git', ['init', repository], { stdio: 'ignore' })
   writeFileSync(join(repository, 'AGENTS.md'), 'Project instructions')
   writeFileSync(join(repository, 'file.txt'), 'before')
   for (const name of ['repo-simplify','repo-delivery-understanding','fixture-instruction-improvement']) { mkdirSync(join(repository,'.codex/skills',name), {recursive:true}); writeFileSync(join(repository,'.codex/skills',name,'SKILL.md'), 'Fixture project procedure: '+name) }
   if (withSkill) { mkdirSync(join(repository, '.codex/skills/repo-openapi-docs'), { recursive: true }); writeFileSync(join(repository, '.codex/skills/repo-openapi-docs/SKILL.md'), 'Use verified HTTP contracts.') }
+  prepareRepository?.(repository)
   execFileSync('git', ['-C', repository, 'add', '.'])
   execFileSync('git', ['-C', repository, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'Fixture'], { stdio: 'ignore' })
-  const store = new Store(join(root, 'data')), projects = new Projects(store)
+  const projects = new Projects(store)
   const project = projects.save({ repository, instructionsRoot: repository, instructionPaths: ['AGENTS.md', '.codex/skills'], skills: { propose: 'fixture-instruction-improvement' } })
   const workspace = projects.workspace(project.id, 'HEAD')
   const prompts = [], calls = []
@@ -442,6 +446,930 @@ test('review reads the applied workflow only through a current approved receipt'
   task.baseline=workspaceDigest(cwd)
   assert.equal(read(),null)
   assert.throws(()=>reader.call('read_file',{path}),/stale/)
+})
+
+const pluginFixture = '{\n  "name": "engineer-factory",\n  "description": "PRIVATE_MANIFEST_SENTINEL",\n  "version": "1.2.3"\n}\n'
+const pluginTask = input => JSON.parse(input.prompt.split('\n\nTASK\n')[1].trimStart().split('\n')[0])
+
+function writePluginFixture(root, content) {
+  mkdirSync(join(root, 'plugins/engineer-factory/.claude-plugin'), {recursive:true})
+  writeFileSync(join(root, pluginManifestPath), content)
+}
+
+function makePluginSut(t, before = pluginFixture, after = before.replace('1.2.3', '1.2.4'), repositoryPath) {
+  const paths = [pluginManifestPath, 'file.txt']
+  const sut = makeSut(t, [result({paths}), result({paths, proposals:[change(pluginManifestPath, after), change('file.txt', 'release fixture')]}),
+    result(), result(), result(), result()], true, {}, repository => writePluginFixture(repository, before), repositoryPath)
+  // The temporary principal represents the running product checkout in this fixture.
+  sut.workflows.productRoot = sut.repository
+  sut.waitAttempts = 1000
+  return sut
+}
+
+async function applyPluginFixture(sut) {
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  await approveNext(sut, task.id)
+  return task
+}
+
+function assertPluginTaskChangeRejected(store, current, read, mutate) {
+  const altered = structuredClone(current)
+  mutate(altered)
+  store.put('tasks', altered)
+  try {
+    assert.equal(read(current), null, 'A stale task must not retain plugin evidence')
+    assert.equal(read(altered), null, 'An altered task must not acquire plugin evidence')
+  } finally {
+    store.put('tasks', current)
+  }
+}
+
+function assertPluginProposalChangeRejected(store, proposal, read, mutate) {
+  const altered = structuredClone(proposal)
+  mutate(altered)
+  store.put('proposals', altered)
+  try {
+    assert.equal(read(), null, 'An altered proposal must not retain plugin evidence')
+  } finally {
+    store.put('proposals', proposal)
+  }
+}
+
+function markPluginReviewIncomplete(review, paths = [pluginManifestPath]) {
+  review.objectiveGate = 'partial'
+  review.verdict = 'blocked'
+  review.remainingChecks = paths.map(path => 'Inspect ' + path)
+  for (const path of paths) review.coverage.find(row => row.path === path).gaps = ['Protected patch unavailable']
+}
+
+test('both independent reviewers receive only the verified plugin version patch, including coverage repair', async t => {
+  const sut = makePluginSut(t)
+  const calls = []
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    await input.beforeDispatch?.()
+    const outcome = await run(input)
+    if (!['quality', 'review'].includes(sent.stage)) {
+      assert.equal(sent.pluginVersionEvidence, undefined)
+      return outcome
+    }
+    calls.push({input, sent})
+    if (calls.length === 1) outcome.result.reviewAssessment.coverage = []
+    return outcome
+  }
+  const task = await applyPluginFixture(sut)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  const proposal = sut.store.get('proposals', done.proposalIds[0])
+  const expected = {kind:'plugin_version_only', path:pluginManifestPath, oldVersion:'1.2.3', newVersion:'1.2.4',
+    baseSha:done.baseSha, baseline:done.baseline, planDigest:done.plan.digest, proposalDigest:proposal.digest,
+    beforeSha256:digest(pluginFixture), afterSha256:digest(pluginFixture.replace('1.2.3', '1.2.4'))}
+  assert.notEqual(done.baseline, done.plan.baseline)
+  assert.deepEqual(calls.map(({sent}) => sent.stage), ['quality', 'quality', 'review'])
+  assert.match(calls[1].input.prompt, /Missing review coverage/)
+  for (const {input, sent} of calls) {
+    assert.deepEqual(sent.pluginVersionEvidence, expected)
+    assert.deepEqual(new Set(sent.requiredReviewPaths), new Set([pluginManifestPath, 'file.txt']))
+    assert.equal(input.workflowRead, null)
+    assert.equal(sent.reviewEdits, undefined)
+    assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+    assert.match(input.prompt, /host-verified complete version-only patch/)
+    if (sent.stage === 'review') assert.doesNotMatch(input.prompt, /Use Quality coverage on the current baseline/)
+    const compact = stagePrompt({...done, stage:sent.stage, requiredReviewPaths:sent.requiredReviewPaths},
+      {...done.project, provider:'openai-compatible'}, sut.store.get('snapshots', done.snapshotId), sent.stage, {}, [], null, expected)
+    assert.deepEqual(pluginTask({prompt:compact}).pluginVersionEvidence, expected)
+    assert.doesNotMatch(compact, /PRIVATE_MANIFEST_SENTINEL/)
+    const context = workspaceContext(input.cwd, input.project, input.evidence)
+    assert.doesNotMatch(context, /PRIVATE_MANIFEST_SENTINEL/)
+    assert.match(context, /release fixture/)
+  }
+  assert.equal(done.results.filter(row => ['quality','review'].includes(row.stage)).length, 2)
+  assert.equal(sut.workflows.verifiedReviewEdits(done, {paths:[pluginManifestPath], proposalIds:[proposal.id]}), null)
+  const reader = createReadOnlyTools({cwd:done.cwd, baseSha:done.baseSha, paths:[pluginManifestPath], workflowRead:null})
+  const similar = pluginManifestPath.replace('engineer-factory', 'another-plugin')
+  for (const path of [pluginManifestPath, similar]) {
+    for (const ref of ['head', 'base']) assert.throws(() => reader.call('read_file', {path, ref}), /protected path/)
+    assert.throws(() => reader.call('get_file_diff', {path}), /protected path/)
+    assert.throws(() => reader.call('search_code', {query:'version', pathPrefix:path}), /protected path/)
+    const batch = reader.call('read_batch', {files:[{path}], searches:[{query:'version', pathPrefix:path}]})
+    assert.equal(batch.rejected, 2)
+    assert.doesNotMatch(JSON.stringify(batch), /PRIVATE_MANIFEST_SENTINEL/)
+  }
+  assert.deepEqual(reader.call('search_code', {query:'PRIVATE_MANIFEST_SENTINEL'}).matches, [])
+  assert.deepEqual(reader.call('list_changed_files', {}).files.map(item => item.path), ['file.txt'])
+})
+
+for (const variant of ['valid', 'project', 'source', 'manifest hash', 'directory', 'directory name']) {
+  test('packaged plugin evidence checks the private registration: ' + variant, async t => {
+    const repositoryPath = variant === 'directory' ? 'factory-source-Fixture'
+      : join('data', variant === 'directory name' ? 'unregistered-source' : 'factory-source-Fixture')
+    const sut = makePluginSut(t, pluginFixture, undefined, repositoryPath)
+    const product = join(sut.root, 'installed-product')
+    writePluginFixture(product, pluginFixture)
+    const files = {[pluginManifestPath]:digest(variant === 'manifest hash' ? 'different bytes' : pluginFixture)}
+    writeFileSync(join(product, 'self-source.json'), JSON.stringify(files))
+    sut.store.put('settings', {id:'self-project', projectId:variant === 'project' ? 'other' : sut.project.id,
+      source:variant === 'source' ? digest('stale inventory') : digest(files)})
+    sut.workflows.productRoot = product
+    const stages = []
+    const run = sut.workflows.model.run.bind(sut.workflows.model)
+    sut.workflows.model.run = async input => {
+      const sent = pluginTask(input)
+      await input.beforeDispatch?.()
+      const outcome = await run(input)
+      if (!['quality', 'review'].includes(sent.stage)) return outcome
+      stages.push(sent.stage)
+      assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+      if (variant === 'valid') {
+        assert.equal(sent.pluginVersionEvidence.kind, 'plugin_version_only')
+        assert.equal(sent.pluginVersionEvidence.oldVersion, '1.2.3')
+        assert.equal(sent.pluginVersionEvidence.newVersion, '1.2.4')
+        assert.equal(sent.pluginVersionEvidence.baseline, sent.baseline)
+        assert.equal(sent.pluginVersionEvidence.beforeSha256, digest(pluginFixture))
+      } else {
+        assert.equal(sent.pluginVersionEvidence, undefined)
+        markPluginReviewIncomplete(outcome.result.reviewAssessment)
+      }
+      return outcome
+    }
+    const task = await applyPluginFixture(sut)
+    await settled(sut, task.id, variant === 'valid' ? 'ready_for_manual_review' : 'revision_required')
+    assert.deepEqual(stages, variant === 'valid' ? ['quality', 'review'] : ['quality'])
+  })
+}
+
+test('historical omission remains bound to its approved baseline through reapproval', async t => {
+ const prior=change('file.txt','independent reviewed update')
+ const manifest=change(pluginManifestPath,pluginFixture.replace('1.2.3','1.2.4'))
+ const docs=['README.md']
+ const impact={openApi:none(),other:required(docs[0],'Release guidance')}
+ const initial=['file.txt',...docs]
+ const queue=[result({paths:initial,documentation:impact}),result({paths:['file.txt'],proposals:[prior]}),result({paths:docs,documentation:impact}),result({proposals:[change(docs[0],'Release guidance')]}),result()]
+ queue.push(result({paths:[pluginManifestPath]}),result({paths:[pluginManifestPath],proposals:[manifest]}),result(),result())
+ const sut=makeSut(t,queue,true,{},repo=>writePluginFixture(repo,pluginFixture))
+ sut.workflows.productRoot=sut.repository
+ sut.waitAttempts=500
+ const run=sut.workflows.model.run.bind(sut.workflows.model)
+ let checks=[]
+ sut.workflows.model.run=async input=>{
+   const reply=await run(input)
+   const p=pluginTask(input)
+   if(p.stage==='quality'){
+     checks.push(p.pluginVersionEvidence?.newVersion??null)
+     const a=reply.result.reviewAssessment
+     a.objectiveGate='partial'
+     a.verdict='blocked'
+     a.remainingChecks=['Verify synthetic file.txt']
+     if(p.requiredReviewPaths.includes(pluginManifestPath)&&!p.pluginVersionEvidence)markPluginReviewIncomplete(a)
+   }
+   return reply
+ }
+ const task=await startPlanned(sut)
+ await approveNext(sut,task.id)
+ {
+   const pendingDoc=await settled(sut,task.id,'awaiting_changes_approval')
+   assert.equal(pendingDoc.stage,'documentation')
+   const rejected=sut.store.get('proposals',pendingDoc.proposalIds.at(-1))
+   sut.workflows.decide(rejected.id,{decision:'reject',digest:rejected.digest,note:'Do not update this guide'})
+   await settled(sut,task.id,'revision_required')
+   const recovery=new TaskRecovery(sut.store,sut.workflows)
+   const preview=recovery.omissionPreview(task.id)
+   recovery.omitDocumentation({taskId:task.id,digest:preview.digest,note:'Skip the previous guide',acceptRuntime:true})
+   const held=await settled(sut,task.id,'revision_required')
+   assert.equal(held.stage,'quality')
+   new Checkpoints(sut.store,sut.workflows,sut.workflows.model).revise({taskId:task.id,digest:held.plan.digest,note:'Add manifest version to currently applied update',continue:true})
+   const pending=await settled(sut,task.id,'awaiting_plan_approval')
+   sut.workflows.approvePlan(task.id,pending.plan.digest,'Approve updated fixture')
+ }
+ await approveNext(sut,task.id)
+ const end=await settled(sut,task.id,'revision_required')
+ assert.equal(end.stage,'quality')
+ assert.equal(end.proposalIds.length,3)
+ assert.equal(end.documentationDecisions.length,1)
+ assert.notEqual(end.baseline,end.documentationDecisions[0].baseline)
+ const frozen=sut.store.get('snapshots',end.snapshotId)
+ const verify=sample=>verifiedPluginVersion(sut.workflows,sample,frozen,['file.txt',pluginManifestPath])
+ assert.equal(verify(end)?.newVersion,'1.2.4')
+ for(const key of ['baseline','digest','proposalDigest','note']){
+   assertPluginTaskChangeRejected(sut.store,end,verify,value=>{value.documentationDecisions[0][key]='stale'})
+   assert.equal(verify(end)?.newVersion,'1.2.4')
+ }
+ assert.equal(checks.at(-1),'1.2.4')
+})
+
+test('plugin evidence preserves confirmed documentation omissions and refuses stale or missing receipts', async t => {
+  const docs = ['README.md', 'guide.md']
+  const impact = {openApi:none(), other:{...required(docs[0], 'Release guidance'), paths:docs}}
+  const sut = makeSut(t, [
+    result({paths:[pluginManifestPath, ...docs], documentation:impact}),
+    result({proposals:[change(pluginManifestPath, pluginFixture.replace('1.2.3', '1.2.4'))]}),
+    result({paths:docs, documentation:impact}),
+    result({proposals:docs.map(path => change(path, 'Release guidance'))}), result(), result(),
+  ], true, {}, repository => writePluginFixture(repository, pluginFixture))
+  sut.workflows.productRoot = sut.repository
+  sut.waitAttempts = 1000
+  const stages = []
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    if (['quality', 'review'].includes(sent.stage)) {
+      stages.push(sent.stage)
+      assert.equal(sent.pluginVersionEvidence.newVersion, '1.2.4')
+      assert.equal(sent.pluginVersionEvidence.baseline, sent.baseline)
+      assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+      if (sent.stage === 'quality') {
+        const current = sut.store.tasksWhere(row => row.status === 'running')[0]
+        const frozen = sut.store.get('snapshots', current.snapshotId)
+        const read = task => verifiedPluginVersion(sut.workflows, task, frozen, sent.requiredReviewPaths)
+        assert.deepEqual(read(current), sent.pluginVersionEvidence)
+        for (const mutate of [
+          value => { value.documentationDecisions = [] },
+          value => { value.documentationDecisions.pop() },
+          value => { value.documentationDecisions[0].decision = 'reject' },
+          value => { value.documentationDecisions[0].baseline = digest('stale') },
+          value => { value.documentationDecisions[0].digest = digest('other preview') },
+          value => { value.documentationDecisions[0].proposalDigest = digest('other proposal') },
+          value => { value.documentationDecisions[0].proposalId = value.proposalIds[0] },
+          value => { value.documentationDecisions[0].paths = [pluginManifestPath] },
+          value => { value.documentationDecisions[0].originalRejection.note = 'changed' },
+          value => { value.documentationDecisions[0].note = 'changed' },
+          value => { value.documentation.other.paths = [] },
+        ]) {
+          assertPluginTaskChangeRejected(sut.store, current, read, mutate)
+        }
+        const rejected = sut.store.get('proposals', current.documentationDecisions[0].proposalId)
+        for (const mutate of [
+          value => { value.status = 'pending' },
+          value => { value.decision.digest = digest('stale') },
+          value => { value.changes[0].after = 'changed' },
+        ]) {
+          const altered = structuredClone(rejected)
+          mutate(altered)
+          sut.store.put('proposals', altered)
+          assert.equal(read(current), null)
+        }
+        sut.store.put('proposals', rejected)
+        assert.deepEqual(read(current), sent.pluginVersionEvidence)
+      }
+    }
+    await input.beforeDispatch?.()
+    return run(input)
+  }
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.equal(pending.stage, 'documentation')
+  for (const id of pending.proposalIds.slice(1)) {
+    const proposal = sut.store.get('proposals', id)
+    sut.workflows.decide(id, {decision:'reject', digest:proposal.digest, note:'Omit release guidance'})
+  }
+  const held = await settled(sut, task.id, 'revision_required')
+  const recovery = new TaskRecovery(sut.store, sut.workflows)
+  const preview = recovery.omissionPreview(task.id)
+  const confirmation = {taskId:task.id, digest:preview.digest, note:'Continue without these guides', acceptRuntime:true}
+  assert.throws(() => recovery.omitDocumentation({...confirmation, digest:'stale'}), /Confirm/)
+  assert.deepEqual(stages, [])
+  recovery.omitDocumentation(confirmation)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.deepEqual(stages, ['quality', 'review'])
+  assert.deepEqual(done.plan, held.plan)
+  assert.deepEqual(done.proposalIds, held.proposalIds)
+  assert.deepEqual(done.documentationDecisions.flatMap(item => item.paths), docs)
+  for (const item of done.documentationDecisions) {
+    assert.equal(sut.store.get('proposals', item.proposalId).status, 'rejected')
+    assert.equal(item.baseline, done.baseline)
+    assert.throws(() => readFileSync(join(done.cwd, item.paths[0])), /ENOENT/)
+  }
+})
+
+test('plugin evidence follows successive local scope amendments and rejects inconsistent receipts', async t => {
+  const impact = {openApi:none(), other:required('README.md', 'Release guidance')}
+  const finding = {title:'Missing recovery guidance', severity:'required', repairPaths:['guide.md'],
+    evidence:['README.md'], recommendation:'Describe recovery'}
+  const sut = makeSut(t, [
+    result({paths:[pluginManifestPath]}),
+    result({proposals:[change(pluginManifestPath, pluginFixture.replace('1.2.3', '1.2.4'))]}),
+    result({paths:['README.md'], documentation:impact}),
+    result({proposals:[change('README.md', 'Release guidance')]}),
+    result(), result({findings:[finding]}),
+    result({proposals:[change('guide.md', 'Recovery guidance')]}), result(), result(),
+  ], true, {}, repository => writePluginFixture(repository, pluginFixture))
+  sut.workflows.productRoot = sut.repository
+  sut.waitAttempts = 1000
+  const reviews = []
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    if (['quality', 'review'].includes(sent.stage)) {
+      const current = sut.store.tasksWhere(row => row.status === 'running')[0]
+      const proof = sent.pluginVersionEvidence
+      assert.equal(proof.planDigest, current.plan.digest)
+      assert.equal(proof.baseline, current.baseline)
+      assert.equal(proof.proposalDigest, sut.store.get('proposals', current.proposalIds[0]).digest)
+      assert.equal(proof.newVersion, '1.2.4')
+      assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+      reviews.push([sent.stage, proof.planDigest, proof.baseline])
+      if (sent.stage === 'quality' && current.planRevisions.length === 2) {
+        const frozen = sut.store.get('snapshots', current.snapshotId)
+        const read = task => verifiedPluginVersion(sut.workflows, task, frozen, sent.requiredReviewPaths)
+        assert.deepEqual(read(current), proof)
+        for (const mutate of [
+          value => { value.planRevisions.shift() },
+          value => { value.planRevisions.pop() },
+          value => { value.planRevisions.reverse() },
+          value => { value.planRevisions[0].plan.paths = [] },
+          value => { value.planRevisions[0].plan.approval.actor = 'jira_policy' },
+          value => { value.planRevisions[0].priorDigest = digest('stale') },
+          value => { value.planRevisions[0].baseline = digest('stale') },
+          value => { value.planRevisions[0].added = [pluginManifestPath] },
+          value => { value.planRevisions[0].amendmentDigest = digest('another preview') },
+          value => { value.planRevisions[1].plan.approval.actor = 'mcp_operator' },
+          value => { value.planRevisions[1].plan.documentation.other.paths.push(pluginManifestPath) },
+          value => { value.planRevisions[1].amendmentDigest = digest('another finding') },
+          value => { value.planRevisions[1].note = 'Changed scope decision' },
+          value => { value.plan.approval.actor = 'delegated_documentation' },
+          value => { value.plan.approval.amendmentDigest = digest('stale') },
+          value => { value.findingDecisions = [] },
+          value => { value.findingDecisions[0].paths = [pluginManifestPath] },
+        ]) {
+          assertPluginTaskChangeRejected(sut.store, current, read, mutate)
+        }
+        assert.deepEqual(read(current), proof)
+      }
+    }
+    await input.beforeDispatch?.()
+    return run(input)
+  }
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const held = await settled(sut, task.id, 'revision_required')
+  const recovery = new TaskRecovery(sut.store, sut.workflows)
+  const preview = recovery.amendmentPreview(task.id)
+  assert.deepEqual(preview.scope.implementation, [pluginManifestPath])
+  assert.throws(() => recovery.amendDocumentation({taskId:task.id, digest:'stale', note:'Approve guide'}), /displayed scope/)
+  const amended = recovery.amendDocumentation({taskId:task.id, digest:preview.digest, note:'Approve guide'})
+  assert.deepEqual(amended.planRevisions[0].plan, held.plan)
+  await approveNext(sut, task.id)
+  const reviewed = await settled(sut, task.id, 'awaiting_findings_decision')
+  const scopes = new ScopeDecisions(sut.store, sut.workflows, recovery)
+  const selection = {taskId:task.id, ids:reviewed.results.at(-1).result.findings.map(item => item.id)}
+  const scope = scopes.findingPreview(selection)
+  assert.deepEqual(scope.added, ['guide.md'])
+  assert.throws(() => scopes.approveFindings({...selection, digest:'stale', note:'Approve recovery'}), /Finding scope changed/)
+  const corrected = scopes.approveFindings({...selection, digest:scope.digest, note:'Approve recovery'})
+  assert.deepEqual(corrected.planRevisions[1].plan, amended.plan)
+  await approveNext(sut, task.id)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.equal(done.planRevisions.length, 2)
+  assert.notEqual(done.plan.digest, amended.plan.digest)
+  assert.notEqual(done.baseline, reviewed.baseline)
+  assert.deepEqual(reviews, [
+    ['quality', amended.plan.digest, reviewed.baseline], ['review', amended.plan.digest, reviewed.baseline],
+    ['quality', done.plan.digest, done.baseline], ['review', done.plan.digest, done.baseline],
+  ])
+})
+
+async function approveRevisedPluginPlan(sut, held) {
+  const checkpoints = new Checkpoints(sut.store, sut.workflows, sut.workflows.model)
+  const revision = {taskId:held.id, digest:held.plan.digest, note:'Review the complete release scope', continue:true}
+  assert.throws(() => checkpoints.revise({...revision, digest:'stale'}), /Displayed plan changed/)
+  checkpoints.revise(revision)
+  const pending = await settled(sut, held.id, 'awaiting_plan_approval')
+  assert.deepEqual(pending.planRevisions[0].plan, held.plan)
+  assert.deepEqual(pending.proposalIds, held.proposalIds)
+  assert.equal(pending.plan.baseline, held.baseline)
+  assert.notEqual(pending.plan.digest, held.plan.digest)
+  assert.throws(() => sut.workflows.approvePlan(held.id, held.plan.digest, 'Stale scope'), /not pending or changed/)
+  sut.workflows.approvePlan(held.id, pending.plan.digest, 'Approve the current release scope')
+}
+
+test('plugin evidence verifies a historical documentation omission after replanning and reassessment', t =>
+  verifyReplannedPluginOmission(t, false))
+
+test('plugin evidence verifies fresh confirmation of historical and current documentation rejections', t =>
+  verifyReplannedPluginOmission(t, true))
+
+async function verifyReplannedPluginOmission(t, reconfirm) {
+  const impact = {openApi:none(), other:required('README.md', 'Release guidance')}
+  const reassessment = reconfirm ? impact : documentation()
+  const guides = reassessment.other.paths
+  const sut = makeSut(t, [
+    result({paths:['file.txt', 'README.md'], documentation:impact}),
+    result({proposals:[change('file.txt', 'release fixture')]}),
+    result({paths:['README.md'], documentation:impact}),
+    result({proposals:[change('README.md', 'Release guidance')]}), result(),
+    result({paths:['file.txt', pluginManifestPath, ...guides], documentation:reassessment}),
+    result({proposals:[change(pluginManifestPath, pluginFixture.replace('1.2.3', '1.2.4'))]}),
+    result({paths:guides, documentation:reassessment}),
+    ...(reconfirm ? [result({proposals:[change('README.md', 'Updated release guidance')]})] : []),
+    result(), result(),
+  ], true, {}, repository => writePluginFixture(repository, pluginFixture))
+  sut.workflows.productRoot = sut.repository
+  sut.waitAttempts = 1000
+  const reviews = []
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    await input.beforeDispatch?.()
+    const outcome = await run(input)
+    if (!['quality', 'review'].includes(sent.stage)) return outcome
+    reviews.push([sent.stage, sent.baseline])
+    assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+    if (reviews.length === 1) {
+      assert.deepEqual(sent.requiredReviewPaths, ['file.txt'])
+      assert.equal(sent.pluginVersionEvidence, undefined)
+      const assessment = outcome.result.reviewAssessment
+      assessment.objectiveGate = 'partial'
+      assessment.verdict = 'blocked'
+      assessment.remainingChecks = ['Inspect the complete release scope for file.txt']
+      assessment.coverage[0].gaps = ['Release scope requires replanning']
+      return outcome
+    }
+    const current = sut.store.tasksWhere(row => row.status === 'running')[0]
+    const proof = sent.pluginVersionEvidence
+    assert.deepEqual(new Set(sent.requiredReviewPaths), new Set(['file.txt', pluginManifestPath]))
+    assert.equal(proof.planDigest, current.plan.digest)
+    const manifest = sut.store.get('proposals', current.proposalIds[2])
+    assert.equal(manifest.changes[0].path, pluginManifestPath)
+    assert.equal(proof.proposalDigest, manifest.digest)
+    assert.equal(proof.baseline, current.baseline)
+    assert.equal(proof.oldVersion, '1.2.3')
+    assert.equal(proof.newVersion, '1.2.4')
+    assert.notEqual(current.documentationDecisions[0].baseline, current.baseline)
+    assert.deepEqual(current.documentation.other.paths, guides)
+    assert.equal(current.documentationDecisions.length, reconfirm ? 3 : 1)
+    if (reconfirm) {
+      const [historical, repeated, latest] = current.documentationDecisions
+      assert.equal(repeated.proposalId, historical.proposalId)
+      assert.equal(repeated.proposalDigest, historical.proposalDigest)
+      assert.deepEqual(repeated.originalRejection, historical.originalRejection)
+      assert.equal(latest.proposalId, current.proposalIds.at(-1))
+      assert.notEqual(latest.proposalId, historical.proposalId)
+      assert.equal(repeated.baseline, current.baseline)
+      assert.equal(latest.baseline, current.baseline)
+      assert.equal(repeated.digest, latest.digest)
+      assert.notEqual(repeated.digest, historical.digest)
+    }
+    if (sent.stage === 'quality') {
+      const frozen = sut.store.get('snapshots', current.snapshotId)
+      const read = task => verifiedPluginVersion(sut.workflows, task, frozen, sent.requiredReviewPaths)
+      assert.deepEqual(read(current), proof)
+      for (const mutate of [
+        value => { value.documentationDecisions = [] },
+        value => { value.documentationDecisions[0].baseline = value.baseline },
+        value => { value.documentationDecisions[0].baseline = digest('unrelated baseline') },
+        value => { value.documentationDecisions[0].digest = digest('changed omission') },
+        value => { value.documentationDecisions[0].proposalDigest = digest('changed proposal') },
+        value => { value.documentationDecisions[0].originalRejection.note = 'Changed rejection' },
+        value => { value.documentationDecisions[0].paths = [pluginManifestPath] },
+        value => { value.planRevisions[0].plan.documentation.other.paths = [] },
+      ]) assertPluginTaskChangeRejected(sut.store, current, read, mutate)
+      if (reconfirm) {
+        for (const mutate of [
+          value => { value.documentationDecisions.splice(1, 1) },
+          value => { value.documentationDecisions.reverse() },
+          value => { value.documentationDecisions[1].proposalId = value.documentationDecisions[2].proposalId },
+          value => { value.documentationDecisions[2].proposalId = value.documentationDecisions[0].proposalId },
+          value => { value.documentationDecisions[1].paths = ['other.md'] },
+          value => { value.documentationDecisions[2].paths = [pluginManifestPath] },
+          value => { value.documentationDecisions[1].digest = value.documentationDecisions[0].digest },
+          value => { value.documentationDecisions[2].digest = digest('changed confirmation') },
+          value => { value.documentationDecisions[1].proposalDigest = value.documentationDecisions[2].proposalDigest },
+          value => { value.documentationDecisions[2].proposalDigest = digest('changed rejection') },
+          value => { value.documentationDecisions[1].baseline = value.documentationDecisions[0].baseline },
+          value => { value.documentationDecisions[1].originalRejection.note = 'Changed historical rejection' },
+          value => { value.documentation.other.paths = [] },
+        ]) assertPluginTaskChangeRejected(sut.store, current, read, mutate)
+      }
+      assert.deepEqual(read(current), proof)
+    }
+    return outcome
+  }
+  const task = await startPlanned(sut)
+  const recovery = new TaskRecovery(sut.store, sut.workflows)
+  async function omitGuide(previous) {
+    const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+    assert.equal(pending.stage, 'documentation')
+    const rejected = sut.store.get('proposals', pending.proposalIds.at(-1))
+    sut.workflows.decide(rejected.id, {decision:'reject', digest:rejected.digest, note:'Omit release guidance'})
+    await settled(sut, task.id, 'revision_required')
+    const preview = recovery.omissionPreview(task.id)
+    const confirmation = {taskId:task.id, digest:preview.digest, note:'Continue without this guide', acceptRuntime:true}
+    assert.deepEqual(preview.proposals.map(item => item.id), previous ? [previous.proposalId, rejected.id] : [rejected.id])
+    if (previous) {
+      assert.notEqual(preview.baseline, previous.baseline)
+      assert.notEqual(preview.digest, previous.digest)
+      assert.throws(() => recovery.omitDocumentation({...confirmation, digest:previous.digest}), /Confirm/)
+      assert.deepEqual(sut.store.get('tasks', task.id).documentationDecisions, [previous])
+      assert.deepEqual(reviews, [['quality', previous.baseline]])
+    }
+    recovery.omitDocumentation(confirmation)
+    return rejected
+  }
+  await approveNext(sut, task.id)
+  const rejected = await omitGuide()
+  const held = await settled(sut, task.id, 'revision_required')
+  assert.equal(held.stage, 'quality')
+  assert.equal(held.results.at(-1).result.reviewAssessment.objectiveGate, 'partial')
+  assert.equal(held.documentationDecisions[0].baseline, held.baseline)
+  await approveRevisedPluginPlan(sut, held)
+  await approveNext(sut, task.id)
+  if (reconfirm) await omitGuide(held.documentationDecisions[0])
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.notEqual(done.baseline, held.baseline)
+  assert.deepEqual(done.documentationDecisions.slice(0, 1), held.documentationDecisions)
+  assert.equal(done.documentationDecisions.length, reconfirm ? 3 : 1)
+  assert.equal(sut.store.get('proposals', rejected.id).status, 'rejected')
+  if (reconfirm) assert.equal(sut.store.get('proposals', done.proposalIds.at(-1)).status, 'rejected')
+  assert.throws(() => readFileSync(join(done.cwd, 'README.md')), /ENOENT/)
+  assert.deepEqual(done.results.filter(row => row.stage === 'documentation-check').map(row =>
+    [row.baseline, row.result.documentation.other.status]), [[held.baseline, 'required'], [done.baseline, reassessment.other.status]])
+  assert.deepEqual(reviews, [['quality', held.baseline], ['quality', done.baseline], ['review', done.baseline]])
+}
+
+test('plugin evidence verifies two documentation omissions across different baselines', async t => {
+  const impact = {openApi:none(), other:required('README.md', 'Release guidance')}
+  const sut = makeSut(t, [
+    result({paths:['file.txt', 'README.md'], documentation:impact}),
+    result({proposals:[change('file.txt', 'release fixture')]}),
+    result({paths:['README.md'], documentation:impact}),
+    result({proposals:[change('README.md', 'Release guidance')]}), result(),
+    result({paths:['file.txt', pluginManifestPath,'README.md'], documentation:impact}),
+    result({proposals:[change(pluginManifestPath, pluginFixture.replace('1.2.3', '1.2.4'))]}),
+    result({paths:['README.md'],documentation:impact}), result({proposals:[change('README.md','Reassessed guidance')]}), result(), result(),
+  ], true, {}, repository => writePluginFixture(repository, pluginFixture))
+  sut.workflows.productRoot = sut.repository
+  sut.waitAttempts = 1000
+  const reviews = []
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    await input.beforeDispatch?.()
+    const outcome = await run(input)
+    if (!['quality', 'review'].includes(sent.stage)) return outcome
+    reviews.push([sent.stage, sent.baseline])
+    assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+    if (reviews.length === 1) {
+      assert.deepEqual(sent.requiredReviewPaths, ['file.txt'])
+      assert.equal(sent.pluginVersionEvidence, undefined)
+      const assessment = outcome.result.reviewAssessment
+      assessment.objectiveGate = 'partial'
+      assessment.verdict = 'blocked'
+      assessment.remainingChecks = ['Inspect the complete release scope for file.txt']
+      assessment.coverage[0].gaps = ['Release scope requires replanning']
+      return outcome
+    }
+    const current = sut.store.tasksWhere(row => row.status === 'running')[0]
+    const proof = sent.pluginVersionEvidence
+    assert.deepEqual(new Set(sent.requiredReviewPaths), new Set(['file.txt', pluginManifestPath]))
+    assert.equal(proof.planDigest, current.plan.digest)
+    assert.equal(proof.proposalDigest, sut.store.get('proposals', current.proposalIds.at(-2)).digest)
+    assert.equal(proof.baseline, current.baseline)
+    assert.equal(proof.oldVersion, '1.2.3')
+    assert.equal(proof.newVersion, '1.2.4')
+    assert.notEqual(current.documentationDecisions[0].baseline, current.baseline)
+    assert.deepEqual(current.documentation.other.paths, ['README.md'])
+    assert.equal(current.documentationDecisions.length,3)
+    if (sent.stage === 'quality') {
+      const frozen = sut.store.get('snapshots', current.snapshotId)
+      const read = task => verifiedPluginVersion(sut.workflows, task, frozen, sent.requiredReviewPaths)
+      assert.deepEqual(read(current), proof)
+      for (const mutate of [
+        value => { value.documentationDecisions = [] },
+        value => { value.documentationDecisions[1].proposalId=value.documentationDecisions[2].proposalId },
+        value => { value.documentationDecisions[1].proposalDigest=digest('stale') },
+        value => { value.documentationDecisions[1].paths=['file.txt'] },
+        value => { value.documentationDecisions[1].digest=value.documentationDecisions[0].digest },
+        value => { value.documentationDecisions[0].baseline = value.baseline },
+        value => { value.documentationDecisions[0].baseline = digest('unrelated baseline') },
+        value => { value.documentationDecisions[0].digest = digest('changed omission') },
+        value => { value.documentationDecisions[0].proposalDigest = digest('changed proposal') },
+        value => { value.documentationDecisions[0].originalRejection.note = 'Changed rejection' },
+        value => { value.documentationDecisions[0].paths = [pluginManifestPath] },
+        value => { value.planRevisions[0].plan.documentation.other.paths = [] },
+      ]) assertPluginTaskChangeRejected(sut.store, current, read, mutate)
+      assert.deepEqual(read(current), proof)
+    }
+    return outcome
+  }
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const pending = await settled(sut, task.id, 'awaiting_changes_approval')
+  assert.equal(pending.stage, 'documentation')
+  const rejected = sut.store.get('proposals', pending.proposalIds.at(-1))
+  sut.workflows.decide(rejected.id, {decision:'reject', digest:rejected.digest, note:'Omit release guidance'})
+  await settled(sut, task.id, 'revision_required')
+  const recovery = new TaskRecovery(sut.store, sut.workflows)
+  const preview = recovery.omissionPreview(task.id)
+  recovery.omitDocumentation({taskId:task.id, digest:preview.digest, note:'Continue without this guide', acceptRuntime:true})
+  const held = await settled(sut, task.id, 'revision_required')
+  assert.equal(held.stage, 'quality')
+  assert.equal(held.results.at(-1).result.reviewAssessment.objectiveGate, 'partial')
+  assert.equal(held.documentationDecisions[0].baseline, held.baseline)
+  await approveRevisedPluginPlan(sut, held)
+  await approveNext(sut, task.id)
+  const again=await settled(sut,task.id,'awaiting_changes_approval')
+  assert.equal(again.stage,'documentation')
+  const second=sut.store.get('proposals',again.proposalIds.at(-1))
+  sut.workflows.decide(second.id,{decision:'reject',digest:second.digest,note:'Omit updated guidance'})
+  await settled(sut,task.id,'revision_required')
+  const repeated=recovery.omissionPreview(task.id)
+  assert.deepEqual(repeated.proposals.map(p=>p.id),[rejected.id,second.id])
+  recovery.omitDocumentation({taskId:task.id,digest:repeated.digest,note:'Omit both on new baseline',acceptRuntime:true})
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  assert.notEqual(done.baseline, held.baseline)
+  assert.deepEqual(done.documentationDecisions.slice(0,1),held.documentationDecisions)
+  assert.equal(sut.store.get('proposals', rejected.id).status, 'rejected')
+  assert.throws(() => readFileSync(join(done.cwd, 'README.md')), /ENOENT/)
+  assert.deepEqual(done.results.filter(row => row.stage === 'documentation-check').map(row =>
+    [row.baseline, row.result.documentation.other.status]), [[held.baseline, 'required'], [done.baseline, 'required']])
+  assert.deepEqual(reviews, [['quality', held.baseline], ['quality', done.baseline], ['review', done.baseline]])
+})
+
+for (const priorManifest of [false, true]) {
+  test('plugin evidence after full replanning ' + (priorManifest ? 'refuses a historical manifest change' : 'verifies historical receipts'), async t => {
+    const manifest = change(pluginManifestPath, pluginFixture.replace('1.2.3', '1.2.4'))
+    const other = change('file.txt', 'release fixture')
+    const impact = {openApi:none(), other:required('README.md', 'Release guidance')}
+    const sut = makeSut(t, [
+      result({paths:[priorManifest ? pluginManifestPath : 'file.txt']}),
+      result({proposals:[priorManifest ? manifest : other]}),
+      result({paths:['README.md'], documentation:impact}),
+      result({paths:['file.txt', pluginManifestPath]}),
+      result({proposals:[priorManifest ? other : manifest]}), result(), result(), result(),
+    ], true, {}, repository => writePluginFixture(repository, pluginFixture))
+    sut.workflows.productRoot = sut.repository
+    sut.waitAttempts = 1000
+    const reviews = []
+    const run = sut.workflows.model.run.bind(sut.workflows.model)
+    sut.workflows.model.run = async input => {
+      const sent = pluginTask(input)
+      await input.beforeDispatch?.()
+      const outcome = await run(input)
+      if (!['quality', 'review'].includes(sent.stage)) return outcome
+      reviews.push(sent.stage)
+      assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+      assert.deepEqual(new Set(sent.requiredReviewPaths), new Set(['file.txt', pluginManifestPath]))
+      if (priorManifest) {
+        assert.equal(sent.pluginVersionEvidence, undefined)
+        markPluginReviewIncomplete(outcome.result.reviewAssessment)
+        return outcome
+      }
+      const current = sut.store.tasksWhere(row => row.status === 'running')[0]
+      const [historical, applied] = current.proposalIds.map(id => sut.store.get('proposals', id))
+      const proof = sent.pluginVersionEvidence
+      assert.equal(proof.planDigest, current.plan.digest)
+      assert.equal(proof.proposalDigest, applied.digest)
+      assert.equal(proof.baseline, current.baseline)
+      assert.equal(proof.oldVersion, '1.2.3')
+      assert.equal(proof.newVersion, '1.2.4')
+      if (sent.stage === 'quality') {
+        const frozen = sut.store.get('snapshots', current.snapshotId)
+        const read = task => verifiedPluginVersion(sut.workflows, task, frozen, sent.requiredReviewPaths)
+        assert.deepEqual(read(current), proof)
+        for (const mutate of [
+          value => { value.planRevisions = [] },
+          value => { value.planRevisions[0].plan.approval.note = 'Changed approval' },
+          value => { value.planRevisions[0].plan.baseline = digest('stale baseline') },
+          value => { value.planRevisions[0].plan.paths = [pluginManifestPath] },
+          value => { value.plan.baseline = digest('unrelated baseline') },
+          value => { value.proposalIds.shift() },
+          value => { value.proposalIds.reverse() },
+        ]) assertPluginTaskChangeRejected(sut.store, current, read, mutate)
+        for (const mutate of [
+          value => { value.status = 'pending' },
+          value => { value.appliedPaths = [] },
+          value => { value.decision.digest = digest('stale receipt') },
+          value => { value.decision.note = 'Changed decision' },
+          value => {
+            value.changes[0].after = 'different content'
+            value.digest = proposalDigest(value)
+            value.decision.digest = value.digest
+          },
+        ]) {
+          const altered = structuredClone(historical)
+          mutate(altered)
+          sut.store.put('proposals', altered)
+          try { assert.equal(read(current), null) } finally { sut.store.put('proposals', historical) }
+        }
+        assert.deepEqual(read(current), proof)
+      }
+      return outcome
+    }
+    const task = await startPlanned(sut)
+    await approveNext(sut, task.id)
+    const held = await settled(sut, task.id, 'revision_required')
+    assert.equal(held.stage, 'documentation-check')
+    await approveRevisedPluginPlan(sut, held)
+    await approveNext(sut, task.id)
+    const done = await settled(sut, task.id, priorManifest ? 'revision_required' : 'ready_for_manual_review')
+    assert.equal(done.proposalIds.length, 2)
+    assert.equal(done.proposalIds[0], held.proposalIds[0])
+    assert.notEqual(done.baseline, held.baseline)
+    assert.deepEqual(reviews, priorManifest ? ['quality'] : ['quality', 'review'])
+    if (priorManifest) {
+      const assessment = done.results.at(-1).result.reviewAssessment
+      assert.equal(assessment.verdict, 'blocked')
+      assert.equal(assessment.objectiveGate, 'partial')
+      assert.deepEqual(assessment.remainingChecks, ['Inspect ' + pluginManifestPath])
+    }
+  })
+}
+
+test('the distributed public envelope supports an exact release version replacement', async t => {
+  const before = readFileSync(join(import.meta.dirname, '..', pluginManifestPath), 'utf8')
+  const {version} = JSON.parse(before)
+  const next = version === '9.8.7' ? '9.8.8' : '9.8.7'
+  const after = before.replace(/("version"\s*:\s*")[^"]+"/, '$1' + next + '"')
+  const sut = makePluginSut(t, before, after)
+  const task = await applyPluginFixture(sut)
+  const done = await settled(sut, task.id, 'ready_for_manual_review')
+  const reviews = sut.prompts.map(prompt => pluginTask({prompt})).filter(item => ['quality','review'].includes(item.stage))
+  assert.equal(reviews.length, 2)
+  for (const review of reviews) {
+    assert.equal(review.pluginVersionEvidence.oldVersion, version)
+    assert.equal(review.pluginVersionEvidence.newVersion, next)
+    assert.equal(review.pluginVersionEvidence.baseline, done.baseline)
+    assert.equal(review.pluginVersionEvidence.afterSha256, digest(after))
+  }
+})
+
+for (const [variant, transform, target = 'update'] of [
+  ['wrong product name in the base', text => text.replace('engineer-factory', 'another-plugin'), 'base'],
+  ['duplicate name in the base', text => text.replace('"name":', '"name": "other", "name":'), 'base'],
+  ['sensitive field in the base', text => text.replace('"description":', '"token":'), 'base'],
+  ['another field', text => text.replace('PRIVATE_MANIFEST_SENTINEL', 'changed')],
+  ['extra whitespace', text => text + '\n'],
+  ['line endings', text => text.replaceAll('\n', '\r\n')],
+  ['key order', text => JSON.stringify({version:'1.2.4', name:'engineer-factory', description:'PRIVATE_MANIFEST_SENTINEL'})],
+  ['duplicate version', text => text.replace('"version":', '"version":"1.2.3", "version":')],
+  ['escaped duplicate key', text => text.replace('"version":', '"\\u0076ersion":"1.2.3", "version":')],
+  ['invalid JSON', text => text.slice(0, -2)],
+  ['leading zero', text => text.replace('1.2.4', '01.2.4')],
+  ['prerelease version', text => text.replace('1.2.4', '1.2.4-rc.1')],
+  ['non-string version', text => text.replace('"1.2.4"', '124')],
+  ['byte order mark', text => '\ufeff' + text],
+]) {
+  test('plugin evidence refuses ' + variant + ' and rejects a fabricated complete assessment', async t => {
+    const sut = target === 'base'
+      ? makePluginSut(t, transform(pluginFixture))
+      : makePluginSut(t, pluginFixture, transform(pluginFixture.replace('1.2.3', '1.2.4')))
+    let reviews = 0
+    const run = sut.workflows.model.run.bind(sut.workflows.model)
+    sut.workflows.model.run = async input => {
+      const outcome = await run(input)
+      const sent = pluginTask(input)
+      if (sent.stage === 'quality') {
+        assert.equal(sent.pluginVersionEvidence, undefined)
+        assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL/)
+        if (++reviews === 2) markPluginReviewIncomplete(outcome.result.reviewAssessment)
+      }
+      return outcome
+    }
+    const task = await applyPluginFixture(sut)
+    const held = await settled(sut, task.id, 'revision_required')
+    assert.equal(reviews, 2)
+    assert.match(held.invalidOutputs.at(-1).validationError, /Protected plugin patch unavailable/)
+    const assessment = held.results.at(-1).result.reviewAssessment
+    assert.equal(assessment.objectiveGate, 'partial')
+    assert.equal(assessment.verdict, 'blocked')
+    assert.ok(assessment.remainingChecks[0].includes(pluginManifestPath))
+    assert.equal(held.results.some(row => row.stage === 'review'), false)
+  })
+}
+
+test('plugin evidence requires the current product, scope, snapshots, receipts, index and regular file', async t => {
+  const sut = makePluginSut(t)
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  let checked = false
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    if (sent.stage === 'quality') {
+      const task = sut.store.tasksWhere(row => row.status === 'running')[0]
+      const frozen = sut.store.get('snapshots', task.snapshotId)
+      const paths = sent.requiredReviewPaths
+      const read = (current = task, snapshot = frozen, required = paths) => verifiedPluginVersion(sut.workflows, current, snapshot, required)
+      const proof = read()
+      assert.ok(proof)
+      assert.equal(read(task, frozen, ['file.txt']), null)
+      assert.equal(read({...task, stage:'execute'}), null)
+      assert.equal(read({...task, target:'read'}), null)
+      assert.equal(read({...task, workspaceId:'other'}), null)
+      assert.equal(read({...task, projectId:'other'}), null)
+      assert.equal(read({...task, baseline:digest('stale')}), null)
+      assert.equal(read({...task, baseSha:'0'.repeat(40)}), null)
+      assert.equal(read(task, {...frozen, files:[]}), null)
+      const root = sut.workflows.productRoot
+      sut.workflows.productRoot = task.cwd
+      assert.equal(read(), null)
+      sut.workflows.productRoot = root
+      for (const mutate of [
+        value => { value.plan.approval.actor = 'jira_policy' },
+        value => { value.plan.approval.note = '' },
+        value => { value.plan.approval.digest = digest('stale') },
+        value => { value.plan.paths = ['file.txt'] },
+        value => { value.plan.instructionDigest = digest('stale') },
+        value => { value.proposalIds.shift() },
+      ]) {
+        assertPluginTaskChangeRejected(sut.store, task, read, mutate)
+      }
+      const receipt = sut.store.get('proposals', task.proposalIds[0])
+      for (const mutate of [
+        value => { value.status = 'pending' }, value => { value.appliedPaths = [] },
+        value => { value.projectId = 'another' }, value => { value.taskId = 'another' },
+        value => { value.root = sut.repository }, value => { value.target = 'instructions' },
+        value => { value.decision.decision = 'reject' }, value => { value.decision.digest = digest('stale') },
+        value => { value.changes[0].before += ' ' },
+        value => { value.changes[0].after += ' '; value.digest = proposalDigest(value); value.decision.digest = value.digest },
+      ]) {
+        const altered = structuredClone(receipt)
+        mutate(altered)
+        sut.store.put('proposals', altered)
+        assert.equal(read(), null)
+      }
+      sut.store.put('proposals', receipt)
+      assert.deepEqual(read(), proof)
+      const file = join(task.cwd, pluginManifestPath)
+      const bytes = readFileSync(file)
+      chmodSync(file, 0o755)
+      assert.equal(read(), null)
+      chmodSync(file, 0o644)
+      const other = join(sut.root, 'manifest-copy')
+      linkSync(file, other)
+      assert.equal(read(), null)
+      rmSync(other)
+      rmSync(file)
+      symlinkSync(join(sut.repository, pluginManifestPath), file)
+      assert.equal(read(), null)
+      rmSync(file)
+      writeFileSync(file, Buffer.concat([bytes, Buffer.from([0xff])]))
+      assert.equal(read(), null)
+      writeFileSync(file, bytes)
+      execFileSync('git', ['-C', task.cwd, 'add', '--', pluginManifestPath])
+      assert.equal(read(), null)
+      execFileSync('git', ['-C', task.cwd, 'restore', '--staged', '--', pluginManifestPath])
+      assert.deepEqual(read(), proof)
+      checked = true
+    }
+    await input.beforeDispatch?.()
+    return run(input)
+  }
+  const task = await applyPluginFixture(sut)
+  await settled(sut, task.id, 'ready_for_manual_review')
+  assert.equal(checked, true)
+})
+
+for (const point of ['dispatch', 'response', 'repair']) {
+  test('stale plugin evidence stops review at ' + point, async t => {
+    const sut = makePluginSut(t)
+    const run = sut.workflows.model.run.bind(sut.workflows.model)
+    let attempts = 0, sent = 0
+    sut.workflows.model.run = async input => {
+      if (pluginTask(input).stage !== 'quality') return run(input)
+      attempts++
+      assert.equal(typeof input.beforeDispatch, 'function')
+      const invalidate = () => {
+        const current = sut.store.tasksWhere(row => row.status === 'running')[0]
+        const proposal = sut.store.get('proposals', current.proposalIds[0])
+        proposal.decision.digest = digest('replaced receipt')
+        sut.store.put('proposals', proposal)
+      }
+      if (point === 'dispatch' || point === 'repair' && attempts === 2) invalidate()
+      await input.beforeDispatch()
+      sent++
+      const outcome = await run(input)
+      if (point === 'response') invalidate()
+      if (point === 'repair') outcome.result.reviewAssessment.coverage = []
+      return outcome
+    }
+    const task = await applyPluginFixture(sut)
+    const failed = await settled(sut, task.id, 'failed')
+    assert.match(failed.error, /Plugin version evidence changed/)
+    assert.equal(failed.results.some(row => ['quality','review'].includes(row.stage)), false)
+    assert.equal(sent, point === 'dispatch' ? 0 : 1)
+    assert.equal(attempts, point === 'repair' ? 2 : 1)
+  })
+}
+
+test('a manifest created in the workspace cannot acquire tracked plugin evidence', async t => {
+  const sut = makeSut(t, [result({paths:[pluginManifestPath]}),
+    result({proposals:[change(pluginManifestPath, pluginFixture)]}), result(), result()])
+  sut.workflows.productRoot = sut.repository
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const outcome = await run(input)
+    const sent = pluginTask(input)
+    if (sent.stage === 'quality') {
+      assert.equal(sent.pluginVersionEvidence, undefined)
+      markPluginReviewIncomplete(outcome.result.reviewAssessment)
+    }
+    return outcome
+  }
+  const task = await startPlanned(sut)
+  await approveNext(sut, task.id)
+  const held = await settled(sut, task.id, 'revision_required')
+  assert.equal(held.results.at(-1).result.reviewAssessment.objectiveGate, 'partial')
 })
 
 const truncatedHash = hash => hash.slice(0, 24) + hash.slice(32)
@@ -1878,6 +2806,133 @@ for (const provider of ['claude','gemini']) {
   })
 }
 
+function pluginLineChecks(paths) {
+  return paths.map(path => 'Inspect (' + path + '#L12).')
+}
+
+function omitShortPluginCheck(assessment, longer) {
+  assessment.remainingChecks.shift()
+  assessment.remainingChecks.push('Inspect ' + longer + '#L12.', 'Inspect ' + longer + '#L12extra')
+}
+
+function assertPluginReviewRepairs(done, calls, paths) {
+  const stages = ['quality', 'review']
+  assert.deepEqual(calls, stages.flatMap(stage => [{stage, repair:false}, {stage, repair:true}]))
+  assert.deepEqual(done.invalidOutputs.map(item => item.stage), stages)
+  for (const invalid of done.invalidOutputs) assert.match(invalid.validationError, /Protected plugin patch unavailable/)
+  assert.deepEqual(done.results.map(item => item.stage), stages)
+  for (const {baseline, result:answer} of done.results) {
+    const assessment = answer.reviewAssessment
+    assert.equal(baseline, done.baseline)
+    assert.equal(assessment.reviewedBaseline, baseline)
+    assert.equal(assessment.objectiveGate, 'partial')
+    assert.equal(assessment.verdict, 'blocked')
+    assert.deepEqual(assessment.remainingChecks, pluginLineChecks(paths))
+    for (const path of paths) assert.ok(assessment.coverage.find(row => row.path === path).gaps.length)
+  }
+}
+
+for (const invalidSuffix of [false, true]) test(invalidSuffix
+  ? 'normal reviews reject an invalid suffix on the only manifest reference'
+  : 'normal reviews require an explicit manifest check when longer protected paths overlap', async t => {
+  const paths = [pluginManifestPath, pluginManifestPath + ' copy', pluginManifestPath + ' copy old', pluginManifestPath + '.backup']
+  const sut = makeSut(t, [result(), result(), result(), result()], true, {}, repository => {
+    writePluginFixture(repository, pluginFixture)
+    for (const path of paths.slice(1)) writeFileSync(join(repository, path), 'PRIVATE_COPY_BEFORE')
+  })
+  sut.waitAttempts = 1000
+  writePluginFixture(sut.workspace.path, pluginFixture.replace('1.2.3', '1.2.4'))
+  for (const path of paths.slice(1)) writeFileSync(join(sut.workspace.path, path), 'PRIVATE_COPY_AFTER')
+  const calls = []
+  const run = sut.workflows.model.run.bind(sut.workflows.model)
+  sut.workflows.model.run = async input => {
+    const sent = pluginTask(input)
+    const repair = input.prompt.includes('HOST REVIEW VALIDATION:')
+    calls.push({stage:sent.stage, repair})
+    assert.notEqual(input.evidence.packedReview, true)
+    assert.equal(sent.pluginVersionEvidence, undefined)
+    assert.deepEqual(new Set(sent.requiredReviewPaths), new Set(paths))
+    assert.doesNotMatch(input.prompt, /PRIVATE_MANIFEST_SENTINEL|PRIVATE_COPY_BEFORE|PRIVATE_COPY_AFTER/)
+    const outcome = await run(input)
+    const assessment = outcome.result.reviewAssessment
+    markPluginReviewIncomplete(assessment, paths)
+    if (!repair && invalidSuffix) {
+      assessment.remainingChecks = pluginLineChecks(paths)
+      assessment.remainingChecks[0] = 'Inspect ' + paths[0] + '#L12extra'
+    } else if (!repair) omitShortPluginCheck(assessment, paths[1])
+    else {
+      assert.ok(input.prompt.includes(pluginManifestPath + ' in remainingChecks'))
+      assessment.remainingChecks = pluginLineChecks(paths)
+    }
+    return outcome
+  }
+  const task = sut.workflows.create({projectId:sut.project.id, workspaceId:sut.workspace.id,
+    profile:'code-review', goal:'Inspect protected release files'})
+  sut.workflows.enqueue(task.id)
+  const done = await settled(sut, task.id, 'incomplete')
+  assertPluginReviewRepairs(done, calls, paths)
+  for (const invalid of done.invalidOutputs) {
+    assert.ok(invalid.validationError.includes(pluginManifestPath + ' in remainingChecks'))
+  }
+})
+
+for (const scenario of ['single', 'mixed', 'invalid suffix']) {
+  const mixed = scenario === 'mixed'
+  const invalidSuffix = scenario === 'invalid suffix'
+  test(invalidSuffix ? 'Gemini replay rejects an invalid suffix on the only manifest reference'
+    : 'Gemini replay requires gaps for ' + (mixed ? 'every omitted plugin patch alongside visible changes' : 'another plugin manifest'), async t => {
+    const other = 'plugins/another-plugin/.claude-plugin/plugin.json'
+    const omitted = mixed ? [other, other + '.backup', other + ' copy'] : [other]
+    const sut = makeSut(t, [result(), result()], true, {}, repository => {
+      mkdirSync(join(repository, 'plugins/another-plugin/.claude-plugin'), {recursive:true})
+      for (const path of omitted) writeFileSync(join(repository, path), 'PRIVATE_REPLAY_BEFORE')
+    })
+    sut.waitAttempts = 1000
+    for (const path of omitted) writeFileSync(join(sut.workspace.path, path), 'PRIVATE_REPLAY_AFTER')
+    if (mixed) writeFileSync(join(sut.workspace.path, 'file.txt'), 'VISIBLE_REPLAY_PATCH')
+    const original = sut.workflows.create({projectId:sut.project.id, workspaceId:sut.workspace.id,
+      profile:'code-review', goal:'Inspect fixture changes'})
+    sut.workflows.enqueue(original.id)
+    const completed = await settled(sut, original.id, 'completed')
+    const frozen = sut.store.get('snapshots', original.snapshotId)
+    const replay = sut.workflows.repeatReview({id:original.id, instructionDigest:frozen.digest, provider:'gemini'})
+    const calls = []
+    sut.workflows.model.run = async input => {
+      const {stage} = sut.store.get('tasks', replay.id)
+      const repair = input.prompt.includes('HOST REVIEW VALIDATION:')
+      calls.push({stage, repair})
+      assert.equal(input.evidence.packedReview, true)
+      assert.doesNotMatch(input.prompt, /PRIVATE_REPLAY_BEFORE|PRIVATE_REPLAY_AFTER/)
+      assert.match(input.prompt, /Protected patches omitted/)
+      for (const path of omitted) assert.ok(input.prompt.includes(path))
+      if (mixed) assert.match(input.prompt, /VISIBLE_REPLAY_PATCH/)
+      const answer = structuredClone(completed.results.find(row => row.stage === stage).result)
+      const assessment = answer.reviewAssessment
+      if (repair || mixed || invalidSuffix) {
+        markPluginReviewIncomplete(assessment, omitted)
+        if (repair) assessment.remainingChecks = pluginLineChecks(omitted)
+        else if (invalidSuffix) assessment.remainingChecks = ['Inspect ' + other + '#L12extra']
+        else if (stage === 'quality') assessment.coverage.find(row => row.path === omitted[1]).gaps = []
+        else omitShortPluginCheck(assessment, omitted[2])
+      }
+      return {result:answer, usage:null}
+    }
+    sut.workflows.enqueue(replay.id)
+    const done = await settled(sut, replay.id, 'incomplete')
+    assertPluginReviewRepairs(done, calls, omitted)
+    if (invalidSuffix) {
+      for (const invalid of done.invalidOutputs) assert.ok(invalid.validationError.includes(other + ' in remainingChecks'))
+    }
+    if (mixed) {
+      assert.ok(done.invalidOutputs[0].validationError.includes(omitted[1]))
+      assert.ok(done.invalidOutputs[1].validationError.includes(other + ' in remainingChecks'))
+      for (const {result:answer} of done.results) {
+        assert.deepEqual(answer.reviewAssessment.coverage.find(row => row.path === 'file.txt').gaps, [])
+      }
+    }
+  })
+}
+
 test('repeat review binds a fresh read-only activity to the original checkout and instructions',async t=>{
   const sut=makeSut(t,[result(),result()])
   const original=sut.workflows.create({projectId:sut.project.id,workspaceId:sut.workspace.id,profile:'code-review',goal:'Inspect fixture'})
@@ -2185,4 +3240,65 @@ test('deduplicated and trimmed questions stay synchronized with stage results fo
   assert.equal(resolvedReview.status, 'draft')
   assert.deepEqual(resolvedReview.findingDecisions.at(-1).rootCauses, ['fixture'])
   assert.equal(resolvedReview.findingDecisions.at(-1).effect, 'future_debt')
+})
+
+test('version proof tracks earlier applied work through a revised plan', async t=>{
+ const paths=['file.txt',pluginManifestPath]
+ const prior=change('file.txt','independent reviewed update')
+ const manifest=change(pluginManifestPath,pluginFixture.replace('1.2.3','1.2.4'))
+ const docs=['README.md']
+ const impact={openApi:none(),other:required(docs[0],'Release guidance')}
+ const initial=['file.txt',...docs]
+ const queue=[result({paths:initial,documentation:impact}),result({paths:['file.txt'],proposals:[prior]}),result({paths:docs,documentation:impact}),result({proposals:[change(docs[0],'Release guidance')]}),result()]
+ queue.push(result({paths:[pluginManifestPath]}),result({paths:[pluginManifestPath],proposals:[manifest]}),result(),result())
+ const sut=makeSut(t,queue,true,{},repo=>writePluginFixture(repo,pluginFixture))
+ sut.workflows.productRoot=sut.repository
+ sut.waitAttempts=500
+ const run=sut.workflows.model.run.bind(sut.workflows.model)
+ let checks=[]
+ sut.workflows.model.run=async input=>{
+   const reply=await run(input)
+   const p=pluginTask(input)
+   if(p.stage==='quality'){
+     checks.push(p.pluginVersionEvidence?.newVersion??null)
+     const a=reply.result.reviewAssessment
+     a.objectiveGate='partial'
+     a.verdict='blocked'
+     a.remainingChecks=['Verify synthetic file.txt']
+     if(p.requiredReviewPaths.includes(pluginManifestPath)&&!p.pluginVersionEvidence)markPluginReviewIncomplete(a)
+   }
+   return reply
+ }
+ const task=await startPlanned(sut)
+ await approveNext(sut,task.id)
+ {
+   const pendingDoc=await settled(sut,task.id,'awaiting_changes_approval')
+   assert.equal(pendingDoc.stage,'documentation')
+   const rejected=sut.store.get('proposals',pendingDoc.proposalIds.at(-1))
+   sut.workflows.decide(rejected.id,{decision:'reject',digest:rejected.digest,note:'Do not update this guide'})
+   await settled(sut,task.id,'revision_required')
+   const recovery=new TaskRecovery(sut.store,sut.workflows)
+   const preview=recovery.omissionPreview(task.id)
+   recovery.omitDocumentation({taskId:task.id,digest:preview.digest,note:'Skip the previous guide',acceptRuntime:true})
+   const held=await settled(sut,task.id,'revision_required')
+   assert.equal(held.stage,'quality')
+   new Checkpoints(sut.store,sut.workflows,sut.workflows.model).revise({taskId:task.id,digest:held.plan.digest,note:'Add manifest version to currently applied update',continue:true})
+   const pending=await settled(sut,task.id,'awaiting_plan_approval')
+   sut.workflows.approvePlan(task.id,pending.plan.digest,'Approve updated fixture')
+ }
+ await approveNext(sut,task.id)
+ const end=await settled(sut,task.id,'revision_required')
+ assert.equal(end.stage,'quality')
+ assert.equal(end.proposalIds.length,3)
+ assert.equal(end.documentationDecisions.length,1)
+ assert.notEqual(end.baseline,end.documentationDecisions[0].baseline)
+ console.log('HISTORICAL '+JSON.stringify({kind:'omission',checks,stage:end.stage,receipts:end.proposalIds.length}))
+ const frozen=sut.store.get('snapshots',end.snapshotId)
+ const verify=sample=>verifiedPluginVersion(sut.workflows,sample,frozen,['file.txt',pluginManifestPath])
+ for(const key of ['baseline','digest','proposalDigest','note']){
+   const altered=structuredClone(end)
+   altered.documentationDecisions[0][key]='stale'
+   assert.equal(verify(altered),null)
+ }
+ assert.equal(checks.at(-1),'1.2.4')
 })

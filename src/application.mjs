@@ -6,6 +6,7 @@ import { currentPreventionSummary, preventionCommands } from './review-preventio
 import { fullAutoService } from './full-auto.mjs'
 import {storageSummary} from '../factory/state-backup.mjs'
 import {remoteCommand,remoteRequest} from '../factory/assistant-remote.mjs'
+import {mobileRecoveryService} from '../factory/mobile-recovery.mjs'
 import manifest from '../package.json' with {type:'json'}
 import {configureDaily,dailyBudget,exhausted} from './daily-stage-budget.mjs'
 import {activityReplay,restoreActivity} from './activity-replay.mjs'
@@ -46,6 +47,7 @@ import { canReuseDocumentationAssessment, TaskRecovery, budgetView, correctionCa
 import { exportReviewHtml } from './review-html.mjs'
 import { handoffSummary, reviewReport, recordReviewResponse } from './review-report.mjs'
 import { organizeTask } from './task-organization.mjs'
+import { DeliveryCheck } from './delivery-check.mjs'
 import { configureWorktrees, recoverProjectWorktree, existingWorktrees, registerExistingWorktree, currentWorkspace } from './project-worktrees.mjs'
 import { restoreMoves, recoveryCache, cleanupWorktrees, originalCheckoutPresent } from './worktree-cleanup.mjs'
 import { promoteTriagedCards, triageCards, updateTriageEffort } from './backlog-triage.mjs'
@@ -172,10 +174,10 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       this.assertDependencyCheckouts(task)
       return super.checkDependencies(task)
     }
-    findings(key, decision, note, selected = null) {
+    findings(key, decision, note, selected = null, permit) {
       // Automatic conduct calls findings directly, before the execution-time check.
       if (decision === 'remediate') this.assertDependencyCheckouts(this.store.get('tasks',key))
-      return super.findings(key,decision,note,selected)
+      return super.findings(key,decision,note,selected,permit)
     }
   }
   const workflows = new ApplicationWorkflows(store, projects, model, settings.concurrency, decisions, { focusedTestRunner, focusedSandboxProbe, workspaceInstallRunner, workspaceManagerResolver })
@@ -210,13 +212,22 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     },
   })
   workflows.providerConsent = consent
-  workflows.isolatedDecision = async (task,expected) => {
+  // An internal request is identified by object identity. No field on a CLI,
+  // dashboard or MCP request can confer a Full Auto test authorization.
+  const automaticChecks = new WeakMap()
+  workflows.isolatedDecision = async (task,expected,verify) => {
     const current=store.get('tasks',task.id)
     assert(digest(task)===digest(current) && workspaceDigest(current.cwd)===task.baseline &&
       digest(workspaceDependencies.withCurrentTestRecipes(current).project.testRecipes.isolated)===
         digest(task.project.testRecipes.isolated),'Refresh the isolated test authorization.')
     const input={id:task.id,mode:'isolated',runTriage:false}
-    return expected?command('task.tests.run',{...input,digest:expected}):command('task.tests.preview',input)
+    if (!expected) return command('task.tests.preview',input)
+    const request = Object.freeze({...input,digest:expected})
+    if (task.fullAuto) {
+      assert(typeof verify === 'function', 'Missing protected test authorization.')
+      automaticChecks.set(request,verify)
+    }
+    return command('task.tests.run',request)
   }
   const workspaceDependencies = workflows.workspaceDependencies
   const mergeValidation = new MergeValidation(store,workflows)
@@ -321,6 +332,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
   const artifacts = new Artifacts(store, workflows, projects)
   workflows.contextProvider = (task, digest) => checkpoints.context(task, digest, unavailableCheckout(task))
   const connectors = new Connectors(store, origin, local)
+  const outsideDelivery = new DeliveryCheck({store,command,local,run:(...args)=>connectors.run(...args),busy:task=>Boolean(hasActiveRecoveryOperation(task))})
   workflows.checkPullFeedback=async task=>{
     const {url,digest:expected}=task.source.feedback
     const item=await connectors.resolve(task.source.items[0].connectorId || 'github-account',url)
@@ -1016,6 +1028,13 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       }
       return true
     }
+    // Disclose reachable implementation corrections on a new protected start.
+    // The recipient remains conditional and grants no plan or proposal approval.
+    if (!plan && task.profile==='feature' && !task.fullAuto && has('plan') &&
+        task.requestedConduct==='automatic' && task.remediationRounds<task.limits.maxRemediationRounds &&
+        has('execute') && ['simplify','quality','review'].some(stage=>has(stage) &&
+          workflows.supportsAutomaticFindings(task,stage) && fits([...route.slice(0,route.indexOf(stage)+1),'remediate'])))
+      include('remediate','delegated_findings')
     const verifiedRename = approved && workflows.verifiedPrivateRename(reviewTask)
     const futureRename = approved && !task.proposalIds.length && reviewTask.lintBeforeReview &&
       task.profile === 'feature' && plan.paths.length === 1 && repairable.some(path =>
@@ -1425,7 +1444,13 @@ export function application({ root, origin, model, providerDialog, confirmDialog
     }
     return storageRead
   }
+  const mobileRecovery = mobileRecoveryService({store,workflows,recovery,mobilePreview,administrativeProjects,
+    managedDecision,busy:hasActiveRecoveryOperation,unavailable:unavailableCheckout})
   async function command(name, input = {}, policyDigest, requestSignal, authorizeStart, fullAutoVerifier) {
+    if (name === 'factory.mobile-recovery') {
+      assert(!policyDigest && !authorizeStart && !fullAutoVerifier, 'Mobile recovery requires the administrative connection.')
+      return mobileRecovery.request(input)
+    }
     if (['task.prevention-list','task.prevention-report','task.prevention-followup-preview','task.prevention-followup-prepare'].includes(name)) {
       assert(!policyDigest, 'Prevention preparation uses the local application decision.')
       return preventionCommands({ store, workflows, completedReceiptFor, unavailableCheckout }, name, input)
@@ -1717,6 +1742,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         existsSync(store.path('tasks', affectedTask)) ? store.get('tasks', affectedTask) : null
       if (task?.fullAuto && !['ready_for_manual_review','completed'].includes(task.status)) {
         const allowed = ['task.stop','task.validation-check','task.start-preview','task.organize'].includes(name) ||
+          (name === 'task.tests.run' && automaticChecks.has(input)) ||
           (name === 'task.start' && fullAutoVerifier) ||
           (name === 'proposal.decide' && ['reject','defer'].includes(input.decision))
         assert(allowed,'Full Auto is limited to its confirmed policy. Stop it and create a continuation for other decisions.')
@@ -1767,6 +1793,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       }
       assertCheckouts(taskIds)
     }
+    const recordMobile = mobile?.recovery !== undefined ? mobileRecovery.enter(name,input,mobile) : value=>value
     switch (name) {
       case 'split.preview': return splits.preview(input)
       case 'split.approve': return splits.approve(input)
@@ -1779,7 +1806,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       case 'artifact.path-preview': return scope.artifactPreview(input)
       case 'artifact.path-approve': return scope.approveArtifact(input)
       case 'task.scope-preview': return recovery.amendmentPreview(input.taskId)
-      case 'task.scope-amend': return recovery.amendDocumentation(input,access ? 'mcp_operator' : 'local_operator')
+      case 'task.scope-amend': return recordMobile(recovery.amendDocumentation(input,access ? 'mcp_operator' : 'local_operator'))
       case 'task.lint-report': {
         const task=store.get('tasks',input.taskId)
         const baseline=input.baseline || task.baseline
@@ -1820,6 +1847,12 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         } finally {release()}
       }
       case 'task.organize': return organizeTask(store, workflows, input)
+      case 'task.delivery-check':
+      case 'task.delivery-close-preview':
+      case 'task.delivery-close':
+        assert(!mobile && !policyDigest, 'Review outside deliveries in the local application.')
+        return name === 'task.delivery-check' ? outsideDelivery.check(input) :
+          name === 'task.delivery-close' ? outsideDelivery.close(input) : outsideDelivery.preview(input)
       case 'activity.wait': {
         assert(typeof input.revision === 'string' && input.revision.length === 36, 'Provide an activity revision.')
         if (input.id !== undefined) assert(typeof input.id === 'string' && existsSync(store.path('tasks',input.id)), 'Unknown activity.')
@@ -1852,14 +1885,15 @@ export function application({ root, origin, model, providerDialog, confirmDialog
             const handoff = handoffFor(task, unavailable, dashboardWorkspaceDigest)
             return {...dashboardTask(task), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task), usage:{warningMilestone,...(lastProvider && {lastProvider})}}
           }, () => dashboardBaselines.get(row.cwd)?.expires)
-          return {...view, timing:activityTiming(view, journal.timing)}
+          return {...view, timing:activityTiming(view, journal.timing), ...outsideDelivery.projection(row.id)}
         }) : store.list('tasks').map(task => {
           const unavailable = history.unavailable(task)
           const handoff = handoffFor(task,unavailable)
           return {
             ...task, ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task),
             ...(Object.hasOwn(task,'prevention') && {prevention:currentPreventionSummary(task,handoff?.baseline)}),
-            timing:activityTiming(task,store.timingEvents(task.id)), usage:taskUsage(task,store.stageUsageEvents(task.id))
+            timing:activityTiming(task,store.timingEvents(task.id)), usage:taskUsage(task,store.stageUsageEvents(task.id)),
+            ...outsideDelivery.projection(task.id)
           }
         })
         return {...(compact && {activityRevision:updates.revision,storage:await dashboardStorage()}),projects:projectViews,workspaces:store.list('workspaces').filter(workspace=>history.workspaces.has(workspace.id)||workspace.readiness==='needs_attention').map(workspace=>({...workspace,currentCheckout:history.workspaces.has(workspace.id)?checkout(workspace.path):null})),tasks,profiles,settings,defaultProvider,
@@ -2047,6 +2081,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         return previewFocusedTests({...task,baseline},input.mode || 'isolated',prepared)
       }
       case 'task.tests.run': {
+        const check = automaticChecks.get(input)
+        automaticChecks.delete(input)
+        check?.()
         const task = workspaceDependencies.withCurrentTestRecipes(store.get('tasks', input.id))
         const mode = input.mode || 'isolated'
         const activityBaseline = task.baseline || task.baseSha || ''
@@ -2061,7 +2098,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           assert(input.digest === previewFocusedTests(observedTask,mode,prepared).digest,
             'Focused test preview expired. Generate a new preview before running tests.')
           remote?.recheck()
-          let readinessIdentity
+          let readinessIdentity, checkedReport
           if (task.workspaceValidation && mode === 'isolated') {
             const {report, context} = await workspaceDependencies.check(task,{useCurrentRecipes:true,
               ...(remote && {signal:requestSignal})})
@@ -2073,10 +2110,14 @@ export function application({ root, origin, model, providerDialog, confirmDialog
             remote?.recheck(report)
             prepared = context
             readinessIdentity = report.identity
+            checkedReport = report
           }
-          const outcome = await runFocusedTests(observedTask, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model:remote?null:model, runner: workflows.focusedTestRunner, includeFullReport: true, prepared,
+          // Recheck after asynchronous readiness and before accepting the result.
+          check?.(checkedReport)
+          const outcome = await runFocusedTests(observedTask, { ...input, locale: input.locale ? validateLocale(input.locale) : factoryLocale(store) }, { model:remote || check ? null : model, runner: workflows.focusedTestRunner, includeFullReport: true, prepared,
             ...(remote && {signal:requestSignal}) })
           remote?.recheck(undefined,true)
+          check?.(checkedReport)
           const latest = store.get('tasks',task.id)
           assert(latest.cwd === task.cwd && latest.baseline === task.baseline && workspaceDigest(cwd) === observedBaseline &&
             (!prepared || workspaceDependencies.context(workspaceDependencies.withCurrentTestRecipes(latest)).identity === prepared.identity),
@@ -2266,7 +2307,7 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       case 'question.research': return checkpoints.research(input)
       case 'question.resolve': return checkpoints.resolve(input)
       case 'question.reuse': return checkpoints.reuse(input, decisions)
-      case 'findings.select': return checkpoints.findings(input)
+      case 'findings.select': return recordMobile(checkpoints.findings(input))
       case 'context.promote': return checkpoints.promote(input)
       case 'task.review-html': return exportReviewHtml(store,store.get('tasks',input.id),input.includeHtml === true,input.locale ? validateLocale(input.locale) : factoryLocale(store))
       case 'project.missing-activities': {
@@ -2725,7 +2766,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
         const scheduledModel = pendingModel && {
           ...pendingSettings, ...(serviceTierConfigured === true ? { serviceTier } : {}),
         }
-        return { operatorDigest:digest(task), ...(recoveryState && {recoveryState}), ...validationViews(handoff), ...(task.agentReview && {agentReviewCurrent:!unavailable && opinionCurrent(task,handoff)}), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(task.prevention && {prevention:currentPreventionSummary(task,handoff?.baseline)}), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events,store), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
+        const runnerChange = !unavailable && workflows.runnerPreview(task)
+        const restart = task.status==='interrupted' && events.findLast(event=>event.type==='interrupted_on_restart')?.data
+        return { ...(runnerChange && {runnerChange}), ...(restart?.outcome && {restart}), ...outsideDelivery.projection(task.id,true), operatorDigest:digest(task), ...(recoveryState && {recoveryState}), ...validationViews(handoff), ...(task.agentReview && {agentReviewCurrent:!unavailable && opinionCurrent(task,handoff)}), delivery, objectiveMetrics:cycleMetrics(task,tasks), earlyCommitStatus:deliveryPlanning.status(task), canReuseDocumentationAssessment:canReuseDocumentationAssessment(task), scheduledModel, flowMetrics:flowMetrics(task,events,proposals), task: {...task, ...(task.prevention && {prevention:currentPreventionSummary(task,handoff?.baseline)}), ...(unavailable && {checkoutUnavailable:true}), handoff, progress:progressFor(task, events),timing:activityTiming(task,store.timingEvents(task.id))}, split:store.list('splits').find(item=>item.id===(task.splitId||task.splitParentId||task.id))||null, analysisDigest:task.featureAnalysis?digest(task.featureAnalysis):null, usage: taskUsage(task,events), budget: budgetView(task,events,store), currentCheckout: unavailable ? null : checkoutReference(task.cwd), reviewReport: reviewReportFor(task,handoff), analysisFreshness: unavailable ? 'unavailable' : workflows.analysisFreshness(task), modelPreview: modelPreview(task.project, task.risk, decisions.status(), task), instructions: workflows.instructionStatus(task), proposals: proposals.filter(item => item.taskId === task.id), events, checkpoints: task.questionCheckpoints || [], artifacts: store.forTasks('artifacts', current), deliveries: store.forTasks('deliveries', current), publications: store.forTasks('publications', current), pullRequests: store.forTasks('pull-requests', current), integrations: store.forTasks('integrations', current), review: unavailable ? null : gitDelivery.reviewPacket(task) }
       }
       case 'task.progress': {
         const task = store.get('tasks', input.id)
@@ -2746,11 +2789,11 @@ export function application({ root, origin, model, providerDialog, confirmDialog
           ...(budget && {projection:budget.projection}), progress, lastEvent,
           ...(task.workspaceValidation ? {workspaceValidation:task.workspaceValidation,workspaceInstall:task.workspaceInstall ?? null} : {}) }
       }
-      case 'task.approve-plan': return workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
+      case 'task.approve-plan': return recordMobile(workflows.approvePlan(input.id, input.digest, input.note, input.activityModel, input.runnerChange,
         (input.selectedStages !== undefined || input.lintBeforeReview !== undefined || input.testBeforeReview !== undefined || input.useRecommended !== undefined)
           ? { selectedStages: input.selectedStages, lintBeforeReview: input.lintBeforeReview, testBeforeReview: input.testBeforeReview, useRecommended: input.useRecommended }
-          : undefined,policyDigest,input.conduct,input.contractDecision,input.guideSelection,access ? 'mcp_operator' : 'local_operator')
-      case 'task.answer': return workflows.answer(input.id, input.text, recoveryStart)
+          : undefined,policyDigest,input.conduct,input.contractDecision,input.guideSelection,access ? 'mcp_operator' : 'local_operator'))
+      case 'task.answer': return recordMobile(workflows.answer(input.id, input.text, recoveryStart))
       case 'task.findings': return workflows.findings(input.id, input.decision, input.note)
       case 'task.integrate': {
         if(!remote)return workflows.integrate(input.id, input.note)
@@ -2768,9 +2811,9 @@ export function application({ root, origin, model, providerDialog, confirmDialog
       case 'task.evidence': return workflows.evidence(input.id, input)
       case 'task.reconcile-instructions': return workflows.reconcileInstructions(input.id)
       case 'proposal.decide': {
-        if (!Object.hasOwn(input,'batch')) return workflows.decide(input.id,input,policyDigest)
+        if (!Object.hasOwn(input,'batch')) return recordMobile(workflows.decide(input.id,input,policyDigest))
         assert(!policyDigest && !input.delegated && input.operatorDigest && input.operatorTaskId, 'Review the current batch locally.')
-        return workflows.decideBatch(input)
+        return recordMobile(workflows.decideBatch(input))
       }
       case 'proposal.hunks': return proposalHunks(store.get('proposals', input.id), input.digest)
       case 'proposal.revise': return workflows.reviseProposal(input.id, input.changes, input.note, input.digest, input.outsideScope)
