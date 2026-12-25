@@ -49,7 +49,8 @@ async function makeSut(t, overrides = {}) {
     assert.equal(init.headers['X-Engineer-Token'], 'fixture-token')
     const request = JSON.parse(init.body); calls.push(request)
     assert.ok(commands[request.command], 'Unexpected command: ' + request.command)
-    return new Response(JSON.stringify(await commands[request.command](request.input)))
+    const result = await commands[request.command](request.input)
+    return result instanceof Response ? result : new Response(JSON.stringify(result))
   }
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
   await new AsyncFunction('document','window','localStorage','location','fetch','setInterval','clearInterval','setTimeout', readFileSync(new URL('../public/app.js', import.meta.url), 'utf8'))(
@@ -61,7 +62,7 @@ async function makeSut(t, overrides = {}) {
     assert.ok(node, 'Missing button: ' + text); await node.onclick()
   }
   const navigate = async page => { dom.window.history.replaceState(null, '', '#' + page); await dom.window.onhashchange() }
-  return { dom, document: dom.window.document, state, task, proposal, calls, click, navigate, timers }
+  return { dom, document: dom.window.document, state, task, proposal, calls, click, navigate, timers, commands }
 }
 
 for (const locale of ['pt-BR','en']) {
@@ -525,6 +526,181 @@ for (const locale of ['pt-BR','en']) {
     assert.equal(dialog.querySelector('input[type=checkbox]'),null)
     assert.ok(!sut.calls.some(item=>['full-auto.enable','full-auto.disable'].includes(item.command)))
   })
+  test('outside delivery is checked on demand and survives opening the activity in '+locale,async t=>{
+    const en=locale==='en',checkedAt='2026-12-20T12:34:56.000Z'
+    const item={id:'task',title:'<img src=x>',state:'pull_request_open',checkedAt,stale:true,eligible:false,
+      reasons:['local_work_at_risk','future_reason'],changedAfterReview:true,sharedWith:['peer-activity'],
+      differingPaths:['src/<img src=x>.js'],atRiskCount:2,atRisk:[{path:'work/<script>test</script>',kind:'untracked'}],
+      pull:{number:17,state:'open',url:'https://github.com/example/demo/pull/17'}}
+    let sut
+    sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'task.inspect':()=>({task:sut.task,outsideDelivery:item,proposals:[],events:[],instructions:{source:'fixture',changed:false}}),
+      'task.delivery-check':({projectId,offset})=>({projectId,offset,total:1,nextOffset:null,items:[item]}),
+    }})
+    Object.assign(sut.task,{status:'ready_for_manual_review',stage:'done'})
+    sut.state.tasks=[{...sut.task,outsideDelivery:{state:item.state,checkedAt,stale:true}}]
+    await sut.navigate('tasks');await sut.document.querySelector('#refresh').onclick()
+    assert.equal(sut.calls.some(call=>call.command==='task.delivery-check'),false)
+    const card=()=>sut.document.querySelector('[data-activity-id="task"] [data-outside-delivery]')
+    const summary=card().textContent
+    assert.ok(summary.includes(en?'Pull request still open':'Pull request ainda aberto'))
+    assert.ok(summary.includes(new Date(checkedAt).toLocaleString(en?'en-US':'pt-BR')))
+    assert.ok(summary.includes(en?'Stale':'Desatualizada'))
+    await sut.click(en?'Open activity':'Abrir atividade')
+    const dialog=sut.document.querySelector('dialog[open]')
+    assert.equal(dialog.querySelector('[data-outside-delivery]').textContent,summary)
+    assert.equal(card().textContent,summary)
+    assert.match(dialog.textContent,/Pull request #17/)
+    assert.match(dialog.textContent,/peer-activity/);assert.match(dialog.textContent,/future_reason/)
+    assert.ok(dialog.textContent.includes(en?'Content changed after review.':'O conteúdo mudou após a revisão.'))
+    assert.ok(dialog.textContent.includes(en?'Branch or worktree shared':'Branch ou worktree compartilhada'))
+    assert.ok(dialog.textContent.includes(en?'Local work at risk (2)':'Trabalho local em risco (2)'))
+    assert.ok(dialog.textContent.includes(en?'Local work has no confirmed copy.':'Há trabalho local sem uma cópia confirmada.'))
+    assert.ok(dialog.textContent.includes('src/<img src=x>.js'))
+    assert.ok(dialog.textContent.includes('work/<script>test</script>'))
+    assert.equal(dialog.querySelector('img,script'),null)
+    assert.equal(dialog.querySelector('a[href*="github.com"]').href,item.pull.url)
+    assert.equal(sut.calls.some(call=>call.command==='task.delivery-check'),false)
+    dialog.close();item.pull.url='https://github.com.invalid/example/demo/pull/17'
+    await sut.click(en?'Open activity':'Abrir atividade')
+    assert.equal(dialog.querySelector('a[href*="github.com"]'),null)
+    dialog.close();await sut.click(en?'Check outside deliveries':'Verificar entregas externas')
+    assert.equal(sut.calls.filter(call=>call.command==='task.delivery-check').length,1)
+    assert.equal(dialog.querySelector('img,script'),null)
+    dialog.close();sut.state.tasks=[{...sut.task,organization:{state:'closed'},outsideDelivery:item}]
+    await sut.document.querySelector('#refresh').onclick()
+    assert.equal(sut.document.querySelector('#activity-list [data-outside-delivery]'),null)
+  })
+
+  for(const outcome of ['complete','failed','dismissed','stalled','closed','replaced'])test('outside delivery paging is '+outcome+' in '+locale,async t=>{
+    const en=locale==='en',second=Promise.withResolvers(),started=Promise.withResolvers()
+    const items=Array.from({length:50},(_,index)=>({id:'item-'+index,title:'Fixture '+index,state:'no_changes',eligible:false,
+      checkedAt:'2026-12-20T12:34:56Z',reasons:['no_reviewed_content'],atRisk:[],atRiskCount:0}))
+    const last={...items[0],id:'last',state:'merged',eligible:true,preselected:true,reasons:[]}
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'task.delivery-check':({projectId,offset})=>{
+        if(offset===0)return {projectId,offset,total:51,listDigest:'first',nextOffset:50,items}
+        started.resolve();return second.promise
+      },
+      'task.delivery-close-preview':({projectId,ids})=>({projectId,digest:'batch',items:ids.map(id=>id==='last'?last:items.find(item=>item.id===id))}),
+    }})
+    await sut.navigate('tasks')
+    const checking=sut.click(en?'Check outside deliveries':'Verificar entregas externas')
+    await started.promise
+    const dialog=sut.document.querySelector('dialog[open]')
+    assert.match(dialog.querySelector('[role=status]').textContent,/50 \/ 51/)
+    if(outcome==='dismissed')dialog.close()
+    if(outcome==='failed')second.reject(new Error('Synthetic page failure'))
+    else if(outcome==='closed')second.resolve({projectId:'project',offset:50,total:50,listDigest:'changed',nextOffset:null,items:[]})
+    else second.resolve({projectId:'project',offset:50,total:51,listDigest:outcome==='replaced'?'changed':'first',nextOffset:outcome==='dismissed'?100:outcome==='stalled'?50:null,items:[items[0],last]})
+    await checking
+    assert.deepEqual(sut.calls.filter(call=>call.command==='task.delivery-check').map(call=>call.input),
+      [{projectId:'project',offset:0},{projectId:'project',offset:50}])
+    if(outcome==='dismissed'){assert.equal(dialog.open,false);return}
+    assert.match(dialog.textContent,/Fixture 0/)
+    if(outcome!=='complete'){
+      if(['closed','replaced'].includes(outcome))assert.match(dialog.querySelector('[role=status]').textContent,/50 \/ 51/)
+      assert.ok(dialog.textContent.includes(en?'Check incomplete':'Verificação incompleta'))
+      return
+    }
+    assert.match(dialog.querySelector('[role=status]').textContent,/51 \/ 51/)
+    assert.ok(dialog.textContent.includes(en?'Activities in later previews · 1':'Atividades nas próximas prévias · 1'))
+    await sut.click((en?'Preview closure':'Conferir encerramento')+' · 1–50')
+    const {ids}=sut.calls.find(call=>call.command==='task.delivery-close-preview').input
+    assert.equal(ids.length,50);assert.equal(new Set(ids).size,50);assert.equal(ids[0],'last')
+    assert.equal(dialog.querySelectorAll('input:checked').length,0)
+    assert.equal(sut.calls.some(call=>call.command==='task.delivery-close'),false)
+  })
+
+  for(const outcome of ['partial','stale','ineligible','rejected','timeout','lost'])test('outside closure handles '+outcome+' in '+locale,async t=>{
+    const en=locale==='en',check=en?'Check outside deliveries':'Verificar entregas externas'
+    const previewLabel=en?'Preview closure':'Conferir encerramento',applyLabel=en?'Close selected':'Encerrar selecionadas'
+    const base={state:'merged',eligible:true,preselected:true,checkedAt:'2026-12-20T12:34:56Z',reasons:[],atRisk:[],atRiskCount:0}
+    const items=[{...base,id:'first',title:'First'},{...base,id:'second',title:'Second',changedAfterReview:true,sharedWith:['peer'],
+      state:'pull_request_open',pull:{number:9,state:'open',url:'javascript:alert(1)'}},
+      {...base,id:'risk',title:'Local work',eligible:false,atRiskCount:1,atRisk:[{path:'keep.txt',kind:'uncommitted'}]},
+      {...base,id:'unknown',title:'Unknown',state:'undetermined',eligible:false,reasons:['github_timeout']}]
+    const ids=items.map(item=>item.id),pending=Promise.withResolvers(),started=Promise.withResolvers()
+    let previews=0
+    const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+      'task.delivery-check':({projectId,offset})=>({projectId,offset,total:4,nextOffset:null,items}),
+      'task.delivery-close-preview':({projectId})=>{
+        previews++
+        return {projectId,digest:outcome==='stale'&&previews===3?'changed':'shown',
+          items:outcome==='ineligible'&&previews===3?items.map(item=>item.id==='first'?{...item,eligible:false,atRiskCount:1}:item):items}
+      },
+      'task.delivery-close':()=>{started.resolve();return pending.promise},
+    }})
+    await sut.navigate('tasks');await sut.click(check);await sut.click(previewLabel)
+    const dialog=sut.document.querySelector('dialog[open]')
+    const find=text=>[...dialog.querySelectorAll('button')].find(node=>node.textContent===text)
+    const writes=()=>sut.calls.filter(call=>call.command==='task.delivery-close')
+    await find(en?'Cancel':'Cancelar').onclick()
+    assert.equal(dialog.open,false);assert.equal(writes().length,0)
+    await sut.click(check);await sut.click(previewLabel)
+    const [first,second,risk,unknown,confirm]=dialog.querySelectorAll('input[type=checkbox]')
+    assert.equal(dialog.querySelectorAll('input:checked').length,0)
+    assert.equal(risk.disabled,true);assert.equal(unknown.disabled,true)
+    assert.ok(dialog.textContent.includes(en?'Eligible for closure (2)':'Elegíveis para encerramento (2)'))
+    assert.ok(dialog.textContent.includes(en?'Local work at risk (1)':'Trabalho local em risco (1)'))
+    assert.ok(dialog.textContent.includes(en?'Undetermined (1)':'Não confirmadas (1)'))
+    assert.match(dialog.textContent,/keep.txt/);assert.match(dialog.textContent,/Pull request #9/)
+    assert.equal(dialog.querySelector('a[href^="javascript:"]'),null)
+    const heading=dialog.querySelector('h2')
+    assert.ok(heading)
+    const note=dialog.querySelector('[name=deliveryNote]'),apply=find(applyLabel)
+    assert.equal(note.maxLength,1000);assert.equal(apply.disabled,true)
+    first.click();confirm.click();assert.equal(apply.disabled,true)
+    note.value='Verified delivery';note.oninput();assert.equal(apply.disabled,false)
+    second.click();assert.equal(confirm.checked,false);assert.equal(apply.disabled,true)
+    confirm.click();assert.equal(apply.disabled,false)
+    const submission=apply.onclick();await apply.onclick()
+    if(['stale','ineligible'].includes(outcome)){
+      await submission;assert.equal(writes().length,0)
+    }else{
+      await started.promise
+      const close=dialog.querySelector('button.close')
+      assert.equal(close.disabled,true)
+      assert.equal(dialog.dispatchEvent(new sut.dom.window.Event('cancel',{cancelable:true})),false)
+      assert.equal(writes().length,1)
+      assert.deepEqual(writes()[0].input,{projectId:'project',ids,selectedIds:['first','second'],digest:'shown',note:'Verified delivery',confirm:true})
+      const unavailable=outcome==='partial'?null:t.mock.method(sut.commands,'overview',()=>{
+        throw new TypeError('Overview unavailable')
+      },{times:1})
+      if(outcome==='partial')pending.resolve({projectId:'project',results:[{id:'first',status:'closed'},{id:'second',status:'failed',reason:'activity_changed_or_active'}]})
+      else if(outcome==='rejected')pending.resolve(Response.json({error:'Preview changed'},{status:400}))
+      else if(outcome==='timeout')pending.reject(Object.assign(new Error('Timeout'),{name:'TimeoutError'}))
+      else pending.reject(new TypeError('Lost response'))
+      await submission;assert.equal(writes().length,1);assert.equal(close.disabled,false)
+      if(unavailable)assert.equal(unavailable.mock.callCount(),1)
+    }
+    if(outcome!=='partial'){
+      assert.equal(dialog.querySelector('h2'),heading)
+      assert.equal(dialog.querySelector('[data-action-error]'),null)
+      assert.equal(dialog.querySelectorAll('[role=alert]').length,1)
+    }
+    assert.equal(dialog.querySelectorAll('input:checked').length,0)
+    assert.equal(find(applyLabel),undefined)
+    if(outcome==='partial'){
+      const results=[...dialog.querySelectorAll('section.card')].map(panel=>
+        [...panel.querySelectorAll('strong,p')].map(node=>node.textContent))
+      assert.deepEqual(results,[
+        ['First · first',en?'Closed':'Encerrada'],
+        ['Second · second',en?'Not closed':'Não encerrada',en?'The activity changed or is active.':'A atividade mudou ou está em uso.'],
+      ])
+    }else if(['lost','timeout'].includes(outcome)){
+      assert.ok(dialog.textContent.includes(en?'Outcome unknown':'Resultado incerto'))
+      assert.equal(find(en?'Create a new preview':'Gerar nova prévia'),undefined)
+    }else{
+      assert.ok(dialog.textContent.includes(en?'The preview changed or was rejected':'A prévia mudou ou foi recusada'))
+      await find(en?'Create a new preview':'Gerar nova prévia').onclick()
+      assert.equal(dialog.querySelectorAll('input:checked').length,0)
+      assert.equal(find(applyLabel).disabled,true)
+      assert.equal(writes().length,outcome==='rejected'?1:0)
+    }
+    assert.equal(sut.calls.some(call=>['task.organize','workspace.cleanup-apply'].includes(call.command)),false)
+  })
+
   test('optional cleanup requires a fresh selection and explicit confirmation in '+locale,async t=>{
     const en=locale==='en',title=en?'Clean up worktrees':'Limpar worktrees',apply=en?'Remove selected':'Remover selecionadas'
     const preview={projectId:'project',digest:'displayed-digest',candidates:[
@@ -6471,4 +6647,35 @@ for(const locale of ['pt-BR','en'])test('planner answer form numbers questions i
   panel.querySelector('[name=answer-1]').value='Não'
   await sut.click(submit)
   assert.deepEqual(sut.calls.find(call=>call.command==='task.answer').input,{id:sut.task.id,text:'Qual ambiente?\nProdução\n\nManter legado?\nNão'})
+})
+
+for(const locale of ['pt-BR','en'])test('local runner approval must be affirmative and current in '+locale,async t=>{
+  const runnerChange={from:'previous-runner',to:'current-runner',operatorDigest:'operator'}
+  let snapshot=runnerChange
+  const sut=await makeSut(t,{state:{settings:{locale,concurrency:2}},commands:{
+    'task.inspect':()=>({task:sut.task,proposals:[],events:[],instructions:{source:'fixture',changed:false},
+      operatorDigest:snapshot.operatorDigest,runnerChange:snapshot}),
+    'task.approve-plan':input=>input,
+  }})
+  Object.assign(sut.task,{stage:'plan',status:'awaiting_plan_approval',requestedConduct:'automatic',
+    plan:{digest:'unchanged',paths:['result.txt']}})
+  sut.state.tasks=[sut.task]
+  await sut.navigate('tasks')
+  await sut.document.querySelector('[data-activity-id="task"] [data-card-action="open"]').onclick()
+  const panel=sut.document.querySelector('#dialog [data-next-action]')
+  const approvals=()=>sut.calls.filter(item=>item.command==='task.approve-plan')
+  const checkbox=panel.querySelector('[name=confirmRunner]')
+  assert.equal(checkbox.checked,false)
+  for(const text of [runnerChange.from,runnerChange.to,'unchanged'])assert.ok(panel.textContent.includes(text))
+  await sut.click('Aprovar este plano')
+  assert.equal(approvals().length,0)
+  checkbox.checked=true
+  snapshot={...runnerChange,to:'newer-runner'}
+  await sut.click('Aprovar este plano')
+  assert.equal(approvals().length,0)
+  snapshot=runnerChange
+  await sut.click('Aprovar este plano')
+  assert.equal(approvals().length,1)
+  assert.deepEqual(approvals()[0].input.runnerChange,runnerChange)
+  assert.equal(approvals()[0].input.selectedStages,undefined)
 })

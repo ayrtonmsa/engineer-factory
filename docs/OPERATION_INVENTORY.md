@@ -187,6 +187,9 @@ The service handles `task.agent-review-preview` and `task.agent-review` outside 
 | `task.continue-plan` | yes | yes | listed | — | — |
 | `task.create` | yes | yes | listed | yes | yes |
 | `task.delegation` | yes | yes | listed | — | yes |
+| `task.delivery-check` | yes | yes | listed | — | yes |
+| `task.delivery-close` | yes | yes | listed | — | yes |
+| `task.delivery-close-preview` | yes | yes | listed | — | yes |
 | `task.documentation-omit-preview` | yes | yes | listed | — | — |
 | `task.documentation-retry-preview` | yes | yes | listed | — | — |
 | `task.evidence` | yes | yes | listed | — | yes |

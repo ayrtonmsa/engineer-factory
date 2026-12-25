@@ -4605,11 +4605,12 @@ for(const kind of ['documentation','artifact','mixed'])test('approved '+kind+' p
   assert.equal(sut.calls.length,1)
 })
 
-for(const [path,assess,blocked] of [
+for(const [path,assess,blocked,control='positive'] of [
   ['README.md',false,false],['README.md',true,false],
   ['fixture.test.mjs',false,false],['fixture.test.mjs',true,false],
   ['README.md',false,true],
-])test(`review-fix preserves final checks after ${path} correction with assessment=${assess} blocked=${blocked}`,async t=>{
+  ...['thin','missing execute','missing receipt','stale receipt','same cause'].map(kind=>['README.md',false,false,kind]),
+])test(`review-fix preserves final checks after ${path} correction with assessment=${assess} blocked=${blocked} control=${control}`,async t=>{
   const docs=path==='README.md'
   const correction=docs?'documentation':'remediate'
   const paths=['file.txt',path]
@@ -4617,7 +4618,11 @@ for(const [path,assess,blocked] of [
   const documentation={openApi:none,other:docs?{status:'required',reason:'Describe the fixture',paths:[path],targets:['Fixture'],evidence:['file.txt']}:none}
   const current={openApi:none,other:docs?{...documentation.other,status:'current'}:none}
   const finding=(key,file)=>({rootCauseKey:key,title:'Correct '+file,severity:'required',remediationSkill:'repo-execute',
-    repairPaths:[file],evidence:[file],recommendation:'Correct the fixture'})
+    repairPaths:[file],recommendation:'Correct the fixture',...(control==='thin'?{evidence:[file]}:key==='initial'?{
+      reason:'Negative quantities increase available stock',reproduction:'Reserve negative quantities and observe increased stock instead of rejection',
+      evidence:[file,'Negative quantities increase stock']}:{
+      reason:'Expired coupons reduce the order total',reproduction:'Apply expired coupons and observe a reduced total instead of the original price',
+      evidence:[file,'Expired coupons reduce the total']})})
   const change=(file,content)=>result({paths:[file],proposals:[{title:'Update '+file,reason:'Resolve the fixture finding',changes:[{path:file,content}]}]})
   const content=docs?'# Corrected fixture\n':'export const corrected = true\n'
   const understanding={objective:'Correct the fixture',changes:'Updated the approved files',decisions:'Preserved the final checks',
@@ -4658,8 +4663,27 @@ for(const [path,assess,blocked] of [
   app.workflows.conduct(implementation)
   await perform('simplify',result({paths:[]}))
   if(assess)await perform('documentation-check',result({paths,documentation:current}))
-  const held=await perform('quality',result({paths,findings:[finding('final-correction',path)]}))
+  const held=await perform('quality',result({paths,findings:[finding(control==='same cause'?'initial':'final-correction',path)]}))
   assert.equal(held.status,'awaiting_findings_decision')
+  if(control!=='positive'){
+    if(control==='missing execute')held.results.splice(2,1)
+    if(control==='missing receipt')held.proposalIds=[]
+    if(control==='stale receipt'){
+      const receipt=app.store.get('proposals',held.proposalIds[0])
+      receipt.decision.digest='stale'
+      app.store.put('proposals',receipt)
+    }
+    app.store.put('tasks',held)
+    const calls=sut.calls.length
+    app.workflows.conduct(read())
+    app.workflows.conduct(read())
+    assert.equal(read().status,'awaiting_findings_decision')
+    assert.equal(read().remediationRounds,0)
+    assert.match(read().automaticHold,/^(Uncertain recurrence:|Repeated or unresolved required finding)/)
+    assert.equal(sut.calls.length,calls)
+    assert.equal(app.store.events(id).filter(e=>e.type==='remediation_cycle_detected').length,1)
+    return
+  }
   assert.equal(Boolean(held.documentation),assess)
   const before=held.baseline
   const tail=docs||assess?finalChecks:['simplify',...finalChecks]
@@ -4978,16 +5002,25 @@ for(const variant of ['none','one','multiple','overlap','missing','assisted','de
   assert.equal(sut.calls.length,1)
 })
 
-for(const decision of ['accept','false_positive','out_of_scope'])test('automatic correction excludes current '+decision+' decisions without losing the remaining cause',t=>{
+for(const incomplete of [false,true])for(const decision of ['accept','false_positive','out_of_scope'])test('automatic correction excludes current '+decision+' decisions without losing the remaining cause, incomplete='+incomplete,t=>{
   const {app,task,findings,read}=mixedFindingFixture(t)
   findings[1].rootCauseKey='disposed-documentation'
   task.findingDecisions=[{baseline:task.baseline,ids:['f1'],decision},{baseline:'previous',ids:['f0'],decision:'accept'},
-    {baseline:task.baseline,ids:['f0'],decision:'remediate'}]
+    ...(incomplete?[{baseline:task.baseline,ids:['f0'],decision:'remediate'}]:[])]
+  const prior=structuredClone(task.findingDecisions)
   app.store.put('tasks',task)
   app.workflows.conduct(task)
+  assert.deepEqual(read().findingDecisions.slice(0,prior.length),prior)
+  if(incomplete){
+    assert.equal(read().remediationRounds,0)
+    assert.equal(read().status,'awaiting_findings_decision')
+    assert.match(read().automaticHold,/^Uncertain recurrence:/)
+    assert.deepEqual(read().automaticHoldContext.causes,['shared'])
+    assert.equal(read().findingBatches,undefined)
+    return
+  }
   assert.deepEqual(read().findingBatches.map(batch=>batch.paths),[['file.txt']])
   assert.equal(read().remediationRounds,1)
-  assert.deepEqual(read().findingDecisions.slice(0,3),task.findingDecisions)
 })
 
 test('automatic mixed corrections preserve approved ownership and consume one round',async t=>{

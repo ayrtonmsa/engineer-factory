@@ -8,7 +8,7 @@ import {profiles} from '../src/profiles.mjs'
 import {documentationScopeHold} from '../src/documentation.mjs'
 import {dispatch,tools} from '../factory/assistant-actions.mjs'
 import {administrativeSender,boundCatalog,remotePrompt,remoteWrites} from '../factory/assistant-remote.mjs'
-import {mobileDecisions,mobilePrompt} from '../factory/mobile-decisions.mjs'
+import {mobileDecisions,mobilePrompt,remoteDecisions} from '../factory/mobile-decisions.mjs'
 import {Closed,commandError} from '../factory/local-dialog.mjs'
 
 const client='engineer-factory-0123456789abcdef'
@@ -182,6 +182,9 @@ for(const support of ['current','without routing','incompatible'])test('discover
     ['task.change-model','interactive_decision','factory_change_model',routing],
     ['task.scope-preview','direct','factory_decision',compatible],
     ['task.scope-amend','interactive_decision','factory_decision',compatible],
+    ['task.delivery-check','direct','factory_delivery_check',compatible],
+    ['task.delivery-close-preview','direct','factory_delivery_check',compatible],
+    ['task.delivery-close','interactive_decision','factory_delivery_close',compatible],
   ]
   assert.equal(capabilities.recovery.includes('factory_change_model'),routing)
   for(const {remoteCoverage:{operations}} of [capabilities,catalog]){
@@ -192,6 +195,10 @@ for(const support of ['current','without routing','incompatible'])test('discover
       if(!available)assert.match(entry.prerequisite,/reconnect/,name)
     }
     if(compatible)assert.match(operations['task.scope-preview'].prerequisite,/Originating connection/)
+    if(compatible){
+      assert.match(operations['task.delivery-close'].prerequisite,/local desktop dialog only/)
+      for(const name of ['task.delivery-check','task.delivery-close-preview'])assert.match(operations[name].prerequisite,/Shared project/)
+    }
     assert.equal(operations['task.inspect'].mode,'direct')
     for(const name of ['task.answer','task.resume-output','task.revise-plan','task.evidence','task.intake-plan-preview','task.intake-plan-prepare','task.tests.run'])
       assert.equal(operations[name].mode,support==='incompatible'?'local_only':'interactive_decision')
@@ -222,6 +229,16 @@ for(const support of ['current','without routing','incompatible'])test('discover
       assert.match(entry.routes.at(-1).prerequisite,/Budget defaults for new activities/)
       assert.ok(entry.routes.every(route=>route.prerequisite && capabilities.tools.includes(route.tool)),name)
     }
+  }
+  assert.equal(remoteDecisions.supported.includes('factory_delivery_close'),false)
+  assert.equal(remoteDecisions.remoteOnly.includes('factory_delivery_close'),false)
+  assert.ok(capabilities.tools.includes('factory_delivery_check'))
+  assert.ok(capabilities.tools.includes('factory_delivery_close'))
+  if(!compatible){
+    const projectId=sut.projectId,ids=[sut.id]
+    for(const input of [{projectId},{projectId,ids}])await assert.rejects(dispatch(sut.ctx,'factory_delivery_check',input),{code:'incompatible'})
+    await assert.rejects(dispatch(sut.ctx,'factory_delivery_close',{projectId,ids,selectedIds:ids,digest:'a'.repeat(64),note:'Review closure'}),{code:'incompatible'})
+    assert.equal(sut.requests.some(request=>request.name.startsWith('task.delivery-')),false)
   }
   if(routing)assert.equal((await sut.call('change_model',{previewOnly:true})).blocked,'synthetic_destination_unavailable')
   else await assert.rejects(sut.call('change_model',{previewOnly:true}),{code:'incompatible'})
@@ -913,6 +930,20 @@ for(const phase of ['dispatch','readiness'])test('the service consumes and rejec
   assert.equal(sut.read().focusedTests,undefined)
   assert.equal(sut.app.store.events(sut.id).some(row=>row.type==='focused_tests'),false)
   assert.equal(sut.calls.length,0)
+})
+
+test('outside delivery HTTP commands allow time for the bounded check without changing other deadlines',async t=>{
+  const {root}=makeSut(t)
+  const previous=process.env.ENGINEER_FACTORY_DATA
+  process.env.ENGINEER_FACTORY_DATA=root
+  t.after(()=>{if(previous===undefined)delete process.env.ENGINEER_FACTORY_DATA;else process.env.ENGINEER_FACTORY_DATA=previous})
+  writeJson(join(root,'session.json'),{origin:'http://127.0.0.1:4338',token:'synthetic-local-session'})
+  const {command}=await import('../factory/local-dialog.mjs?outside-delivery-timeout')
+  const deadlines=[]
+  t.mock.method(AbortSignal,'timeout',ms=>{deadlines.push(ms);return new AbortController().signal})
+  t.mock.method(globalThis,'fetch',async()=>({ok:true,json:async()=>({})}))
+  for(const name of ['task.delivery-check','task.delivery-close-preview','task.delivery-close','task.inspect','workspace.cleanup-preview'])await command(name)
+  assert.deepEqual(deadlines,[150000,150000,150000,30000,30000])
 })
 
 for(const phase of ['readiness','execution','timeout'])test('isolated HTTP cancellation during '+phase+' never retries or accepts a late result',async t=>{

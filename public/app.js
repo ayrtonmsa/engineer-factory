@@ -417,7 +417,7 @@ function showError(error) {
 async function guard(action) { const page=viewGeneration,modal=modalGeneration;try { await action() } catch(error) { if(!(error instanceof ObsoleteResponse)&&page===viewGeneration&&modal===modalGeneration)showError(error) } }
 function advanced(parent,title='Opções avançadas') { const node=el('details');append(node,el('summary',title));parent.append(node);return node }
 function choices(parent,label,items,values=[]) { const box=el('fieldset');box.append(el('legend',label));for(const item of items){const node=el('input');node.type='checkbox';node.value=item.id;node.checked=values.includes(item.id);append(box,append(el('label',item.label),node))}if(!items.length)box.append(el('p','Nenhum item disponível.','muted'));parent.append(box);return ()=>[...box.querySelectorAll('input:checked')].map(node=>node.value) }
-async function api(command,input={}) { const page=viewGeneration,generation=modalGeneration;const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-Engineer-Token':token},body:JSON.stringify({command,input})}); const value=await response.json(); if(!['activity.wait','factory.locale'].includes(command)&&(page!==viewGeneration||generation!==modalGeneration))throw new ObsoleteResponse(); if(!response.ok)throw new Error(value.error); return value }
+async function api(command,input={}) { const page=viewGeneration,generation=modalGeneration;const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json','X-Engineer-Token':token},body:JSON.stringify({command,input})}); const value=await response.json(); if(!['activity.wait','factory.locale'].includes(command)&&(page!==viewGeneration||generation!==modalGeneration))throw new ObsoleteResponse(); if(!response.ok)throw Object.assign(new Error(value.error),{status:response.status}); return value }
 function field(parent,label,name,value='',type='text') { const node=el(type==='textarea'?'textarea':'input'); node.name=name; node.value=value; if(type!=='textarea')node.type=type; const wrapper=el('label',label); append(wrapper,node); parent.append(wrapper); return node }
 function select(parent,label,options,value='') { const wrapper=el('label',label),node=el('select'); options.forEach(item=>{const option=el('option',item.label);option.value=item.id;node.append(option)});node.value=value||options[0]?.id||'';append(wrapper,node);parent.append(wrapper);return node }
 function modal(title,renderTitle=el) { clearNotice();content.onpaste=null;modalGeneration++; delete dialog.dataset.taskId;delete dialog.dataset.dirty; content.replaceChildren(renderTitle('h2',title)); if(!dialog.open)dialog.showModal();return content }
@@ -1231,6 +1231,7 @@ function tasksPage(){
       }))
     }
   },'quiet'))
+  chooser.append(button(validationCopy('Verificar entregas externas','Check outside deliveries'),()=>checkOutsideDeliveries(selected),'quiet'))
   const readinessButton=button('Ver o que falta configurar',()=>readinessForm(selected),'quiet')
   const addChoices=(parent,items)=>{const grid=el('div',undefined,'activity-options');for(const item of items){const action=button('',()=>taskForm({profile:item.id}),'activity-option');action.setAttribute('aria-label',item.id==='code-review'?tr('Nova atividade')+' · '+tr(item.label):tr(item.label));action.dataset.profile=item.id;const readiness=project().readiness?.activities.find(value=>value.id===item.id);if(readiness&&!readiness.available){action.disabled=true;action.title=[...readiness.configuration,...readiness.missing.map(value=>value.message)].join(' ')}append(action,el('strong',item.label),el('span',item.description));grid.append(action)}parent.append(grid)}
   addChoices(advanced(chooser,'Ver todos os tipos de atividade'),[...activityPriority.map(id=>data.profiles.find(item=>item.id===id)).filter(Boolean),...data.profiles.filter(item=>!activityPriority.includes(item.id))])
@@ -1578,6 +1579,222 @@ function fullAutoBatchForm(projectId,client,projects){
 }
 function cleanupButton(projectId){
   return button(validationCopy('Limpar worktrees','Clean up worktrees'),()=>cleanupForm(projectId),'quiet')
+}
+const deliveryLabels={
+  merged:['Conteúdo integrado','Content merged'],pull_request_open:['Pull request ainda aberto','Pull request still open'],
+  pushed_without_pull_request:['Branch enviada sem pull request','Branch pushed without a pull request'],
+  local_changes_only:['Alterações apenas locais','Local changes only'],no_changes:['Sem alterações','No changes'],
+  undetermined:['Entrega não confirmada','Delivery undetermined'],open:['aberto','open'],closed:['fechado sem integração','closed without merging'],
+  untracked:['arquivo não rastreado','untracked file'],uncommitted:['alteração sem commit','uncommitted change'],unpushed:['commit não enviado','unpushed commit'],
+  no_reviewed_content:['Não há propostas aplicadas para conferir.','There are no applied proposals to check.'],
+  no_net_change:['O conteúdo voltou ao estado inicial.','The content returned to its initial state.'],
+  read_only_activity:['Atividade somente de leitura.','Read-only activity.'],unsupported_target:['Tipo de atividade não compatível.','Unsupported activity type.'],
+  activity_active:['A atividade está em uso.','The activity is active.'],activity_changed_or_active:['A atividade mudou ou está em uso.','The activity changed or is active.'],
+  activity_base_unavailable:['O commit inicial não está disponível.','The starting commit is unavailable.'],
+  base_unknown:['Não foi possível identificar a branch de destino.','The target branch could not be identified.'],
+  branch_unknown:['Não foi possível identificar a branch da atividade.','The activity branch could not be identified.'],
+  base_reverted:['O conteúdo foi revertido na branch de destino.','The content was reverted on the target branch.'],
+  worktree_missing:['A worktree não foi encontrada.','The worktree was not found.'],worktree_unreadable:['Não foi possível conferir a worktree.','The worktree could not be checked.'],
+  local_work_at_risk:['Há trabalho local sem uma cópia confirmada.','Local work has no confirmed copy.'],
+  local_work_limit:['O trabalho local excede o limite da verificação.','Local work exceeds the check limit.'],
+  content_not_proven:['Não foi possível confirmar o conteúdo revisado.','The reviewed content could not be confirmed.'],
+  pull_request_closed:['O pull request foi fechado sem integração.','The pull request was closed without merging.'],
+  pull_request_other_target:['O pull request aponta para outro destino.','The pull request targets another destination.'],
+  pull_request_ambiguous:['Não foi possível identificar um único pull request.','A unique pull request could not be identified.'],
+  pushed_pull_request_unknown:['A branch foi enviada, mas o pull request não pôde ser conferido.','The branch was pushed, but the pull request could not be checked.'],
+  proposal_unavailable:['Uma proposta aplicada não está disponível.','An applied proposal is unavailable.'],
+  reviewed_path_limit:['Há caminhos revisados demais para esta verificação.','There are too many reviewed paths for this check.'],
+  history_limit:['O histórico excede o limite da verificação.','History exceeds the check limit.'],
+  time_limit:['A verificação atingiu o limite de tempo.','The check reached its time limit.'],
+  git_unavailable:['Não foi possível consultar o Git.','Git could not be queried.'],git_timeout:['A consulta ao Git expirou.','The Git query timed out.'],
+  git_output_limit:['A resposta do Git excede o limite.','The Git response exceeds the limit.'],
+  github_remote_unsupported:['O repositório remoto não é compatível com a consulta ao GitHub.','The remote repository does not support this GitHub lookup.'],
+  github_login_required:['Conecte o GitHub para conferir pull requests.','Connect GitHub to check pull requests.'],
+  github_unavailable:['Não foi possível consultar o GitHub.','GitHub could not be reached.'],github_timeout:['A consulta ao GitHub expirou.','The GitHub query timed out.'],
+  github_limit:['O limite de consultas ao GitHub foi atingido.','The GitHub lookup limit was reached.'],
+  github_invalid_response:['O GitHub devolveu uma resposta inválida.','GitHub returned an invalid response.'],
+  github_tree_truncated:['O GitHub devolveu uma lista incompleta de arquivos.','GitHub returned an incomplete file list.'],
+  check_failed:['A verificação não pôde ser concluída.','The check could not be completed.'],
+}
+function deliveryLabel(code){return Object.hasOwn(deliveryLabels,code)?validationCopy(...deliveryLabels[code]):code}
+function renderOutsideDelivery(parent,item,compact=false){
+  if(!item)return
+  const copy=validationCopy
+  const summary=literal('p',[copy('Entrega externa','Outside delivery'),deliveryLabel(item.state),
+    copy('Verificada em ','Checked at ')+new Date(item.checkedAt).toLocaleString(fmtLocale()),
+    item.stale&&copy('Desatualizada','Stale')].filter(Boolean).join(' · '),item.stale?'callout':'muted')
+  summary.dataset.outsideDelivery='';parent.append(summary)
+  if(compact)return
+  if(item.pull){
+    const {number,state,url}=item.pull
+    const status=state==='merged'?copy('integrado','merged'):deliveryLabel(state)
+    const line=literal('p','Pull request #'+number+' · '+status,state==='open'?'callout':'')
+    try{
+      const link=new URL(url)
+      if(link.origin==='https://github.com'&&!link.username&&!link.password){
+        const anchor=el('a',copy('Ver no GitHub','View on GitHub'))
+        anchor.href=link.href;anchor.target='_blank';anchor.rel='noopener noreferrer'
+        line.append(document.createTextNode(' · '),anchor)
+      }
+    }catch{}
+    parent.append(line)
+  }
+  if(item.changedAfterReview)parent.append(el('p',copy('O conteúdo mudou após a revisão.','Content changed after review.'),'callout'))
+  if(item.sharedWith?.length){
+    parent.append(el('p',copy('Branch ou worktree compartilhada com outras atividades.','Branch or worktree shared with other activities.'),'callout'))
+    for(const id of item.sharedWith)parent.append(literal('p',id,'path'))
+  }
+  for(const reason of item.reasons||[])parent.append(literal('p',deliveryLabel(reason)))
+  if(item.differingPaths?.length){
+    const paths=advanced(parent,copy('Caminhos divergentes','Differing paths')+' ('+item.differingPaths.length+')')
+    for(const path of item.differingPaths)paths.append(literal('p',path,'path'))
+  }
+  if(item.atRiskCount){
+    const work=advanced(parent,copy('Trabalho local em risco','Local work at risk')+' ('+item.atRiskCount+')')
+    for(const entry of item.atRisk||[])work.append(literal('p',entry.path+' · '+deliveryLabel(entry.kind),'path'))
+    if(item.atRiskCount>(item.atRisk?.length||0))work.append(el('p',copy('A lista exibida é parcial.','Only part of the list is shown.')))
+  }
+}
+function canCloseDelivery(item){return item?.eligible===true&&!item.atRiskCount&&!item.atRisk?.length}
+async function checkOutsideDeliveries(projectId){
+  const copy=validationCopy,body=modal(copy('Entregas externas','Outside deliveries'))
+  const generation=modalGeneration,items=new Map()
+  const current=()=>dialog.open&&generation===modalGeneration
+  const progress=el('p',copy('Verificando atividades abertas…','Checking open activities…'))
+  progress.setAttribute('role','status')
+  append(body,literal('p',project(projectId).name),progress)
+  let offset=0,listDigest,total
+  try{
+    while(current()){
+      const page=await api('task.delivery-check',{projectId,offset})
+      if(!current())return
+      if(page.projectId!==projectId||page.offset!==offset)throw new Error()
+      if(offset===0){listDigest=page.listDigest;total=page.total}
+      else if(page.listDigest!==listDigest||page.total!==total)throw new Error()
+      for(const item of page.items)items.set(item.id,item)
+      progress.textContent=copy('Atividades verificadas','Activities checked')+' · '+items.size+' / '+page.total
+      if(page.nextOffset===null){
+        if(items.size!==total)throw new Error()
+        break
+      }
+      if(!Number.isSafeInteger(page.nextOffset)||page.nextOffset<=offset)throw new Error()
+      offset=page.nextOffset
+    }
+  }catch(error){
+    if(error instanceof ObsoleteResponse||!current())return
+    body.append(el('p',copy('Verificação incompleta. Os resultados recebidos foram mantidos.','Check incomplete. Results received so far were kept.'),'callout'))
+  }
+  if(!current())return
+  const ordered=[...items.values()].sort((a,b)=>Number(canCloseDelivery(b))-Number(canCloseDelivery(a)))
+  if(!ordered.length)body.append(el('p',copy('Nenhuma atividade verificada.','No activities checked.')))
+  for(let start=0;start<ordered.length;start+=50){
+    const batch=ordered.slice(start,start+50),ids=batch.map(item=>item.id)
+    const range=ordered.length>50?' · '+(start+1)+'–'+(start+batch.length):''
+    body.append(button(copy('Conferir encerramento','Preview closure')+range,()=>deliveryClosure(projectId,ids)))
+    if(!start&&ordered.length>50)body.append(el('p',copy('Atividades nas próximas prévias','Activities in later previews')+' · '+(ordered.length-50)))
+    const list=advanced(body,copy('Resultados da verificação','Check results')+range)
+    for(const item of batch){
+      const panel=append(el('section',undefined,'section'),literal('strong',item.title||item.id))
+      renderOutsideDelivery(panel,item);list.append(panel)
+    }
+  }
+  await refresh(false);updateActivityCards()
+}
+async function deliveryClosure(projectId,ids){
+  const copy=validationCopy,body=modal(copy('Encerrar entregas externas','Close outside deliveries'))
+  const generation=modalGeneration,heading=body.firstElementChild
+  const retry=()=>button(copy('Gerar nova prévia','Create a new preview'),()=>deliveryClosure(projectId,ids),'quiet')
+  const changed=()=>{
+    const message=el('p',copy('A prévia mudou ou foi recusada. Confira uma nova prévia antes de encerrar.','The preview changed or was rejected. Review a new preview before closing.'),'callout')
+    message.setAttribute('role','alert');body.replaceChildren(heading,message,retry())
+  }
+  const packet=async()=>{
+    const view=await api('task.delivery-close-preview',{projectId,ids})
+    if(view.projectId!==projectId||!view.digest||view.items.length!==ids.length||view.items.some((item,index)=>item.id!==ids[index]))throw new Error()
+    return view
+  }
+  const loading=el('p',copy('Conferindo a entrega…','Checking delivery…'));loading.setAttribute('role','status');body.append(loading)
+  let preview
+  try{preview=await packet()}catch(error){if(!(error instanceof ObsoleteResponse)&&generation===modalGeneration)changed();return}
+  if(!dialog.open||generation!==modalGeneration)return
+  loading.remove()
+  append(body,literal('p',project(projectId).name),literal('p','Digest · '+preview.digest,'path'),
+    el('p',copy('Encerrar preserva o histórico, as worktrees, as branches e os arquivos. Um pull request aberto continuará aberto.','Closing preserves history, worktrees, branches and files. An open pull request stays open.')))
+  const controls=[]
+  const groups=[copy('Elegíveis para encerramento','Eligible for closure'),copy('Trabalho local em risco','Local work at risk'),copy('Não confirmadas','Undetermined')]
+  const group=item=>item.atRiskCount||item.atRisk?.length?1:canCloseDelivery(item)?0:2
+  groups.forEach((title,index)=>{
+    const items=preview.items.filter(item=>group(item)===index)
+    body.append(el('h3',title+' ('+items.length+')'))
+    for(const item of items){
+      const panel=el('section',undefined,'card section'),box=el('input')
+      box.type='checkbox';box.value=item.id;box.checked=false;box.disabled=index!==0
+      panel.append(append(el('label'),box,literal('span',(item.title||item.id)+' · '+item.id,'path')))
+      renderOutsideDelivery(panel,item);body.append(panel);controls.push({box,item})
+    }
+  })
+  const note=field(body,copy('Motivo do encerramento','Closure reason'),'deliveryNote','','textarea');note.maxLength=1000
+  const confirm=field(body,copy('Confirmo o encerramento das atividades selecionadas.','I confirm closure of the selected activities.'),'deliveryConfirm','','checkbox')
+  const cancel=button(copy('Cancelar','Cancel'),()=>dialog.close(),'quiet')
+  const close=dialog.querySelector('form[method="dialog"] button')
+  const selection=()=>controls.filter(({box})=>box.checked).map(({item})=>item.id)
+  let submitted=false,confirmed=[]
+  const matches=()=>confirm.checked&&confirmed.length>0&&JSON.stringify(confirmed)===JSON.stringify(selection())&&
+    controls.every(({box,item})=>!box.checked||box.value===item.id&&canCloseDelivery(item))
+  const disabled=()=>submitted||!matches()||!note.value.trim()||note.value.length>1000
+  const apply=button(copy('Encerrar selecionadas','Close selected'),async()=>{
+    if(submitted)return
+    if(!matches()){changed();return}
+    if(disabled())return
+    submitted=true
+    const selectedIds=[...confirmed],reason=note.value
+    const pending=el('p',copy('Conferindo a seleção e aguardando o resultado…','Checking the selection and waiting for the result…'),'callout')
+    pending.setAttribute('role','status');body.append(pending)
+    const preventDismiss=event=>event.preventDefault()
+    dialog.dataset.cleanupPending='true';cancel.disabled=close.disabled=note.disabled=confirm.disabled=true
+    for(const {box} of controls)box.disabled=true
+    dialog.addEventListener('cancel',preventDismiss);close.form.addEventListener('submit',preventDismiss)
+    let sent=false,response
+    try{
+      const current=await packet()
+      if(current.digest!==preview.digest||!matches()||note.value!==reason||
+        !selectedIds.every(id=>canCloseDelivery(current.items.find(item=>item.id===id)))){changed();return}
+      sent=true
+      response=await api('task.delivery-close',{projectId,ids,selectedIds,digest:preview.digest,confirm:true,note:reason})
+      if(response.projectId!==projectId||response.results.length!==selectedIds.length||
+        response.results.some((entry,index)=>entry.id!==selectedIds[index]||!['closed','failed'].includes(entry.status)))throw new Error()
+    }catch(error){
+      if(error instanceof ObsoleteResponse)throw error
+      if(!sent||error.status===400)changed()
+      else{
+        const warning=el('p',copy('Resultado incerto. Confira as atividades antes de tomar outra decisão. O encerramento não será reenviado.','Outcome unknown. Inspect the activities before another decision. Closure will not be retried.'),'callout')
+        warning.setAttribute('role','alert');body.replaceChildren(heading,warning)
+      }
+      try{await refresh(false)}catch(refreshError){
+        if(refreshError instanceof ObsoleteResponse)throw refreshError
+        return
+      }
+      updateActivityCards();return
+    }finally{
+      dialog.removeEventListener('cancel',preventDismiss);close.form.removeEventListener('submit',preventDismiss)
+      cancel.disabled=close.disabled=false;delete dialog.dataset.cleanupPending;pending.remove()
+    }
+    const result=modal(copy('Resultado do encerramento','Closure results'))
+    for(const entry of response.results){
+      const item=preview.items.find(item=>item.id===entry.id)
+      const panel=append(el('section',undefined,'card section'),literal('strong',(item.title||item.id)+' · '+entry.id),
+        el('p',entry.status==='closed'?copy('Encerrada','Closed'):copy('Não encerrada','Not closed')))
+      if(entry.reason)panel.append(literal('p',deliveryLabel(entry.reason),'callout'))
+      result.append(panel)
+    }
+    result.append(button(copy('Fechar','Close'),()=>dialog.close(),'quiet'))
+    await refresh(true,true,{preserveDialog:true})
+  },'',disabled)
+  const update=()=>{apply.disabled=disabled()}
+  for(const {box} of controls)box.onchange=()=>{confirm.checked=false;confirmed=[];update()}
+  confirm.onchange=()=>{confirmed=confirm.checked?selection():[];update()}
+  note.oninput=update;update();append(body,apply,cancel)
+  await refresh(false);updateActivityCards()
 }
 async function cleanupForm(projectId){
   const copy=validationCopy
@@ -2361,6 +2578,7 @@ function updateActivityCards(){
     append(main,title,nextStep)
     if(task.organization?.state==='closed'||task.organization?.state==='archived')main.append(el('small',nextActionText(task)))
     renderHandoff(main,task,true)
+    if(!['closed','archived'].includes(task.organization?.state))renderOutsideDelivery(main,task.outsideDelivery,true)
     if(factsText)main.append(literal('p',factsText,'kanban-facts'))
     const bench=el('div',undefined,'activity-bench');bench.setAttribute('aria-hidden','true')
     append(next,bench,main,badge(task.status),append(el('div',undefined,'actions'),open,organize))
@@ -3535,7 +3753,7 @@ function renderFeedbackBehavior(parent,plan){
   if(plan.feedback.evidence.truncated)parent.append(el('p',connectionText('A pesquisa de referências atingiu o limite. Confira as limitações registradas.','Reference search reached its limit. Check the recorded limitations.')))
   parent.append(el('p',connectionText('Cada proposta desta discussão exige conferência humana do comportamento, inclusive correções de lint.','Each proposal for this discussion requires human behavior confirmation, including lint fixes.'),'callout'))
 }
-function renderPlanDecision(parent,task,projection,operatorDigest){
+function renderPlanDecision(parent,task,projection,operatorDigest,runnerChange){
   const plan=task.plan
   if(plan.summary)parent.append(el('p',plan.summary,'message'))
   for(const [key,title] of [['acceptanceCriteria','O que será entregue'],['risks','Riscos'],['exclusions','Fora do escopo']]){
@@ -3561,7 +3779,15 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
     parent.append(append(el('label'),contractCheck,el('span',connectionText('Autorizo a mudança de contrato público descrita neste plano.','I authorize the public contract change described in this plan.'))))
     contractReason=field(parent,connectionText('Motivo da decisão contratual','Contract decision reason'),'contractDecisionReason','','textarea')
   }
-  const route=task.recommendedStageRoute
+  let runnerCheck
+  if(runnerChange){
+    code(parent,connectionText('Mudança de executor','Runner change'),runnerChange)
+    runnerCheck=el('input');runnerCheck.type='checkbox';runnerCheck.name='confirmRunner';runnerCheck.checked=false
+    parent.append(append(el('label'),runnerCheck,el('span',connectionText(
+      'Autorizo este executor para a primeira aprovação do plano exibido. Manter modelo, limites, etapas e as duas revisões.',
+      'I authorize this runner for the first approval of the displayed plan. Keep the model, limits, stages and both reviews.'))))
+  }
+  const route=!runnerChange && task.recommendedStageRoute
   let stageCheckboxes=[],lintCheck=null,testCheck=null
   if(route?.details?.length){
     const box=el('fieldset',undefined,'stage-route-picker')
@@ -3612,7 +3838,7 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
       : connectionText('A aprovação permite aplicar propostas e lint no plano. Você decide os achados.','Approval allows in-plan proposals and lint. You decide findings.'),'callout'))
   }
   const guideChecks=[]
-  if(!revised && (mode==='automatic' || !mode && task.autoConduct) && plan.guideOffer?.files?.length){
+  if(!runnerChange && !revised && (mode==='automatic' || !mode && task.autoConduct) && plan.guideOffer?.files?.length){
     const box=el('fieldset')
     box.append(el('legend',connectionText('Ampliação documental opcional','Optional documentation extension')),
       el('p',connectionText('Autorize uma única ampliação para os guias marcados. Mantenha todos desmarcados para decidir depois.','Allow one extension for the checked guides. Leave all unchecked to decide later.')),
@@ -3645,9 +3871,14 @@ function renderPlanDecision(parent,task,projection,operatorDigest){
       if(!contractReason.value.trim())invalid(connectionText('Registre o motivo da decisão contratual.','Record the contract decision reason.'),contractReason)
       input.contractDecision={confirmed:true,digest:displayedDigest,reason:contractReason.value.trim()}
     }
-    if(plan.feedback || input.guideSelection || (revised && operatorDigest)){
+    if(runnerChange){
+      if(!runnerCheck.checked)invalid(connectionText('Confirme o executor exibido.','Confirm the displayed runner.'),runnerCheck)
+      input.runnerChange=runnerChange
+    }
+    if(runnerChange || plan.feedback || input.guideSelection || (revised && operatorDigest)){
       const current=await api('task.inspect',{id:task.id})
-      if((operatorDigest && current.operatorDigest!==operatorDigest) || current.instructions?.changed || ((plan.feedback || input.guideSelection) && (current.task?.plan?.digest!==displayedDigest || current.task.status!=='awaiting_plan_approval'))){
+      if((runnerChange && (current.runnerChange?.to!==runnerChange.to || current.runnerChange?.from!==runnerChange.from)) ||
+        (operatorDigest && current.operatorDigest!==operatorDigest) || current.instructions?.changed || ((plan.feedback || input.guideSelection) && (current.task?.plan?.digest!==displayedDigest || current.task.status!=='awaiting_plan_approval'))){
         invalid(connectionText('A atividade ou as instruções mudaram. Reabra o plano antes de aprovar.','The activity or instructions changed. Reopen the plan before approving.'))
       }
     }
@@ -3738,7 +3969,7 @@ function renderCodeReference(body,task,currentCheckout){
   }
   body.append(panel)
 }
-async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);if(task.checkoutUnavailable)body.append(el('p',validationCopy('Ambiente indisponível. O histórico da atividade foi preservado.','Workspace unavailable. Activity history was preserved.'),'callout'));const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskOrganization=task.organization?.state??'active';dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);data.tasks=data.tasks.map(item=>item.id===key?task:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage,task);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
+async function inspect(key,{background=false}={}){const generation=++modalGeneration;currentTask=key;let result;try{result=await api('task.inspect',{id:key})}catch(error){if(generation===modalGeneration&&!(error instanceof ObsoleteResponse))showError(error);return}if(generation!==modalGeneration||(background&&(dialog.dataset.dirty||pendingActions)))return;const task=result.task;const body=modal(task.title,literal);if(task.checkoutUnavailable)body.append(el('p',validationCopy('Ambiente indisponível. O histórico da atividade foi preservado.','Workspace unavailable. Activity history was preserved.'),'callout'));const next=append(el('section',undefined,'next-action'),el('h3',nextActionText(task)));next.dataset.nextAction='';const context=advanced(body,'Código, branch e contexto');const history=advanced(body,'Histórico das etapas e decisões');const options=advanced(body,'Mais opções');const technical=advanced(body,'Consumo e detalhes técnicos');body.querySelector('h2').after(next);next.append(el('p',(stageLabels[task.stage]||task.stage)+' · '+taskBranchLabel(task),'muted'));const latest=el(['awaiting_answers','awaiting_plan_approval','awaiting_changes_approval','revision_required'].includes(task.status)?'details':'section',undefined,'latest-result');if(latest.tagName==='DETAILS')latest.append(el('summary','Resultado da última etapa'));next.after(latest);options.append(button('Organizar atividade',()=>organizationForm(task),'quiet'));if(task.organization?.state&&task.organization.state!=='active')body.append(el('p',task.organization.state==='archived'?'Atividade arquivada. Reabra para alterar sua execução.':task.organization.deliveryId?'Atividade encerrada após os commits.':'Atividade encerrada manualmente. O resultado técnico abaixo permanece preservado.','callout'));if(result.reviewReport)renderReviewReport(latest,task,result.reviewReport);if(task.workspaceId&&!['feature-decompose','feature-split-prs'].includes(task.profile)){append(options,button('Avaliar divisão da feature',()=>taskForm({profile:'feature-decompose',workspaceId:task.workspaceId,parentTask:task,goal:task.goal}),'quiet'),button('Avaliar divisão em PRs',()=>taskForm({profile:'feature-split-prs',workspaceId:task.workspaceId,parentTask:task,goal:'Avalie a divisão do diff desta atividade em PRs menores. '+task.goal}),'quiet'))}if(task.featureAnalysis)renderFeatureAnalysis(task.status==='awaiting_split_decision'?next:latest,task.featureAnalysis,result.analysisFreshness);renderSplitActions(next,task,result);dialog.dataset.taskId=key;dialog.dataset.taskStatus=task.status;dialog.dataset.taskStage=task.stage;dialog.dataset.taskOrganization=task.organization?.state??'active';dialog.dataset.taskCounters=JSON.stringify([task.attempts,task.tokens]);if(!['closed','archived'].includes(task.organization?.state))renderOutsideDelivery(next,result.outsideDelivery);data.tasks=data.tasks.map(item=>item.id===key?{...task,outsideDelivery:result.outsideDelivery}:item);updateActivityCards();append(context,badge(task.status),el('p',task.goal,'message'));const guidance=artifactGuidance(task.status);if(guidance)append(next,el('p',guidance,'callout'));renderScopeHold(next,task,result.usage);if(task.documentationDecisions?.length)code(history,'Documentação dispensada pelo operador',task.documentationDecisions);const hookRuns=(result.events||[]).filter(event=>event.type==='project_change_hook'||event.type==='model'&&event.data.type==='project_hooks');if(hookRuns.length)code(history,'Hooks do agente por execução',hookRuns.map(event=>({at:event.at,...event.data})));if(task.patternReview)code(history,'Verificação de padrões do projeto',task.patternReview);if(task.lintEvidence)code(history,'ESLint antes da revisão',task.lintEvidence);if(task.testEvidence)code(history,'Testes unitários antes da revisão',task.testEvidence);renderUsage(technical,result.usage,task);if(result.budget&&!['running','queued','completed','ready_for_manual_review'].includes(task.status))(task.attempts>=task.limits?.maxAttempts?next:options).append(button('Ajustar limites e avisos',()=>budgetForm(task),'quiet'));history.append(stageCards(task));renderCodeReference(context,task,result.currentCheckout);if(task.images?.length){context.append(el('p','Imagens anexadas: '+task.images.map((image,index)=>image.name||'Imagem '+(index+1)).join(', '),'muted'));const geminiOmitted=(result.events||[]).some(event=>event.type==='model'&&event.data?.type==='images_omitted')||task.project?.providerPolicy?.provider==='gemini'||Object.values(task.project?.providerPolicy?.stages||{}).includes('gemini');if(geminiOmitted)append(next,el('p','Aviso do Gemini (agy): esta integração aceita somente texto. As imagens anexadas não foram enviadas ao modelo e a conferência visual permanece pendente.','callout'))}append(context,el('small','INSTRUÇÕES'),el('p',result.instructions.source,'path'),el('p',result.instructions.changed?'A fonte mudou. Esta tarefa mantém a versão capturada; crie uma continuação para adotar a atualização.':'Versão das instruções preservada.','muted'));if(result.instructions.revision)context.append(el('p','Commit das instruções: '+result.instructions.revision,'path'));const environment=data.workspaces.find(item=>item.id===task.workspaceId);if(environment?.origin)context.append(el('p',environment.origin==='created'?'Worktree criada pela Atividade.':'Worktree existente registrada na Atividade.','muted'));if(environment?.hooksAtSetup?.missingSetup)context.append(el('p','Hooks pendentes no checkout principal durante a preparação inicial. A prontidão será conferida no plano de commits.','muted'));if(environment?.kind==='project-worktree')context.append(el('p',environment.bootstrap==='operator_pending'?'Ambiente local: preparação ou conferência de dependências pendente.':'Preparação: '+(environment.bootstrap==='operator_confirmed'?'conferida pelo operador.':'wrapper do projeto concluído; testes ainda não validados.'),'muted')); code(technical,'Proveniência e limites',{snapshot:result.instructions,workspace:task.cwd,baseline:task.baseline,limits:task.limits,dependencies:task.dependencies});if(task.error){const reason=task.stage==='documentation'&&task.status==='revision_required'?'A documentação foi rejeitada. Decida se ela deve ser dispensada ou se o plano precisa de ajuste.':task.stage==='documentation-check'&&task.status==='failed'?'A análise documental não foi concluída. Você pode tentar novamente nesta atividade.':task.error;next.append(el('p',reason,'stop-reason'));code(technical,'Erro registrado',task.error)}
   if(task.target==='workspace'){
     const forecast=['closed','archived'].includes(task.organization?.state)?connectionText('Atividade encerrada.','Activity closed.'):
       task.status==='completed'?connectionText('Atividade concluída.','Activity completed.'):
@@ -3952,6 +4183,9 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
     'Segundos medidos por etapa':result.flowMetrics.measuredStageSeconds,'Propostas revisadas':result.flowMetrics.proposalRevisions
   })
   const runtimeDetails=advanced(technical,'Modelos e execução');const modelPanel=el('section');runtimeDetails.append(modelPanel);renderModels(modelPanel,result.modelPreview,task.stages);for(const record of task.results||[])if(record.requestedRuntime)code(modelPanel,tr('Modelo solicitado')+' · '+stageLabel(record.stage,task),{...record.requestedRuntime,requestedModel:record.requestedModel||record.requestedRuntime.model||null,reportedModel:record.reportedModel||null})
+  if(result.restart) next.append(el('p',result.restart.outcome==='queued_before_dispatch'
+    ? connectionText('Interrompida na fila antes do envio. Confira a prévia e confirme a retomada.','Interrupted in the queue before dispatch. Review the preview and confirm resumption.')
+    : connectionText('Resultado incerto. Confira os recibos, as propostas e os arquivos antes de retomar.','Uncertain outcome. Inspect receipts, proposals and files before resuming.'),'callout'))
   const actions=el('div',undefined,'actions');next.append(actions);if(task.deliveryPreparation?.status==='running')append(next,el('p','Preparando a entrega nesta worktree…'),button('Interromper preparação',async()=>{await api('task.stop',{id:key});await inspect(key)},'quiet'));if(task.deliveryPreparation?.status==='failed')append(next,el('p','A preparação da entrega falhou. Confira o motivo e tente novamente.'),el('p',task.deliveryPreparation.error,'stop-reason'))
 
   if(task.plan && ((task.stage==='execute' && task.status==='failed') || task.status==='awaiting_plan_approval') && !task.proposalIds?.length && !task.pendingOutput) {
@@ -3989,7 +4223,7 @@ async function inspect(key,{background=false}={}){const generation=++modalGenera
       code(next,'Classificação consultiva',advisory)
     },'quiet'))
   }
-  if(task.plan){code(history,'Plano e arquivos autorizados',task.plan);if(task.status==='awaiting_plan_approval')renderPlanDecision(next,task,projection,result.operatorDigest)}
+  if(task.plan){code(history,'Plano e arquivos autorizados',task.plan);if(task.status==='awaiting_plan_approval')renderPlanDecision(next,task,projection,result.operatorDigest,result.runnerChange)}
   if(task.status==='awaiting_findings_decision'){
     if(task.limits && task.remediationRounds >= task.limits.maxRemediationRounds && task.profile!=='hotfix' && task.limits.maxRemediationRounds<5)next.append(button('Rever limite de correções',()=>budgetForm(task),'quiet'))
     const estimate = result.budget?.remediationEstimate

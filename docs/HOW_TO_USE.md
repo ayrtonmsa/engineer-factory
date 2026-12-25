@@ -337,6 +337,115 @@ node factory/cli.mjs workspace.cleanup-apply apply.json
 
 Check every entry in `results`, including `reason`, `recoveryId` and `recoveryRef` when present. A successful request can contain failed items. See the [command contract](API_CONTRACT.md#optional-worktree-cleanup) for the response fields.
 
+### Close work delivered outside Factory
+
+Use the dashboard, administrative MCP or CLI when you committed, pushed or merged activity work yourself and the activity is still open. Factory compares the reviewed content with the registered repository and, when the GitHub connection is available, with the pull requests for the activity branch. The check runs only on demand. It never fetches, changes branches or worktrees, or starts a model.
+
+Reviewed content means the last applied proposal content for each path of the activity. A branch name, card key, missing worktree or deleted branch never proves delivery.
+
+#### Dashboard
+
+1. Open **Activities**, select the project and choose **Check outside deliveries**. The dialog shows how many open activities have been checked out of the total and follows the remaining pages. Closing the dialog stops further page requests. If a page fails, the dialog keeps the results received so far and marks the check incomplete. Loading or refreshing the dashboard never starts a check.
+2. Expand **Check results** or open an activity. The card and details show the last known state, check time and **Stale** when the activity record has changed. Review the reasons, pull request number and state, differing paths, IDs of other activities sharing the branch or worktree, and the total and listed paths of any local work at risk. Check again when the evidence may have changed.
+3. Choose **Preview closure** for a batch of up to 50 activities. Eligible activities appear first in the check results. Larger sets have separate preview buttons. The preview groups activities under **Eligible for closure**, **Local work at risk** and **Undetermined**. The last group includes other ineligible states such as `no_changes`. Each item retains its own state and reasons.
+4. Review the warnings for an open pull request, content changed after review or a shared branch or worktree. Compare differing files and check the other activities before deciding. Only eligible activities can be selected. Every checkbox starts clear, even when the service suggests an item with `preselected: true`.
+5. Select the activities to close, enter a **Closure reason** of up to 1,000 characters, confirm the selection and choose **Close selected**. Changing the selection clears confirmation. **Cancel** leaves the activities open.
+
+Factory checks the preview digest and selected activities again before closing. A mismatch closes nothing. If the preview changed or was rejected, choose **Create a new preview** and review the selection again. If the dialog reports **Outcome unknown** after submission, inspect every selected activity before deciding what remains to be done. Factory does not resend the closure automatically.
+
+Read **Closure results** for each activity, including the reason for any **Not closed** result. A later failure leaves earlier closures in place. Closure preserves worktrees, branches and files. An open pull request stays open.
+
+#### Administrative MCP
+
+If `listDigest` changes across pages, discard the partial list and restart at offset zero. This also applies to CLI checks. The dashboard reports an incomplete check when membership changes.
+
+Use `factory_delivery_check` with `projectId` and follow `nextOffset` using `offset` to check open activities. For a closure preview, supply `projectId` and 1–20 distinct `ids` without `offset`. Review the states, reasons, pull requests, counts and filtered relative path samples. A list can be incomplete even when the reported total is larger. If `pathsOmitted` is true, inspect the evidence locally.
+
+Request `factory_delivery_close` with the same `projectId`, `ids` and `digest`, explicit eligible `selectedIds` and a required `note` of up to 1,000 characters. Confirm the full preview and selection in the local desktop dialog. This closure has no mobile form. Review each result. For `delivery_changed`, obtain a new preview. For `uncertain`, inspect the selected activities before another decision and do not automatically repeat the request. See [Guided operations](GUIDED_OPERATIONS.md#close-work-delivered-outside-factory) for response limits and compatibility.
+
+#### CLI
+
+1. Check the open activities of one project. For `check.json`, supply the project ID.
+
+   ```json
+   {"projectId":"PROJECT_ID"}
+   ```
+
+   ```sh
+   node factory/cli.mjs task.delivery-check check.json
+   ```
+
+   Each page covers up to 50 activities. Repeat with `offset` set to the returned `nextOffset` until it is null. To check specific activities, send `ids` with 1 to 50 activity IDs and omit `offset`.
+
+2. Preview the closure. For `preview.json`, supply the activities you want to review.
+
+   ```json
+   {"projectId":"PROJECT_ID","ids":["ACTIVITY_ID","OTHER_ACTIVITY_ID"]}
+   ```
+
+   ```sh
+   node factory/cli.mjs task.delivery-close-preview preview.json
+   ```
+
+   Review `state`, `eligible`, `evidence`, `pull`, `differingPaths`, `sharedWith`, `atRisk` and `reasons` for every item. An open pull request can still change or be closed later.
+
+3. Confirm the closure. For `close.json`, repeat the same `ids`, list only the eligible activities in `selectedIds` and copy the exact `digest`. The note is required and accepts up to 1,000 characters.
+
+   ```json
+   {
+     "projectId": "PROJECT_ID",
+     "ids": ["ACTIVITY_ID", "OTHER_ACTIVITY_ID"],
+     "selectedIds": ["ACTIVITY_ID"],
+     "digest": "EXACT_PREVIEW_DIGEST",
+     "confirm": true,
+     "note": "Merged by the team outside Factory."
+   }
+   ```
+
+   ```sh
+   node factory/cli.mjs task.delivery-close close.json
+   ```
+
+   Factory reads all evidence again before closing. If anything changed, it rejects the whole request and closes nothing. Request a new preview. After that check, each activity closes separately, so inspect every entry in `results`. A `failed` entry with `activity_changed_or_active` leaves that activity open and keeps earlier closures.
+
+Closure is administrative. It preserves the status, plan, approvals, findings and history. The organization note records your reason, the state, the evidence commit and the pull request. To undo it, send `{"id":"ACTIVITY_ID","action":"reopen","note":"REASON"}` to `task.organize`.
+
+#### Delivery states
+
+| State | Meaning |
+| --- | --- |
+| `merged` | All reviewed content appears together in one commit of the base history, or a merged pull request is confirmed and carries the work. This covers merge commits, squash merges and rebases. |
+| `pull_request_open` | GitHub confirms one open pull request from the activity branch to its base. The state alone does not prove that it contains the reviewed content. |
+| `pushed_without_pull_request` | The remote-tracking branch has its own commits on the reviewed paths and GitHub reports no matching pull request. |
+| `local_changes_only` | Work exists only locally. |
+| `no_changes` | The activity is read-only, or it has no net reviewed change and its worktree is clean. This includes a clean activity with no applied proposals on an already pushed shared branch without a pull request. It reports `no_reviewed_content` and is ineligible for closure. |
+| `undetermined` | The evidence is missing, conflicting or beyond a limit. Read `reasons`. |
+
+Common reasons include `base_reverted` when the base returned to earlier content, `content_not_proven` when the reviewed content was not found, `pull_request_closed` for a pull request closed without merge, and `github_login_required` or `github_unavailable` when the pull request state is unknown. Without GitHub, local evidence is still reported.
+
+Factory uses the activity's base branch when it is a known branch other than the activity branch, and otherwise the project's `baseBranch`. It reads `refs/remotes/origin/<base>` when present and uses the local base only when that ref is absent. These refs can be out of date because the check never fetches. Update them through your normal Git workflow before checking again.
+
+#### Eligibility
+
+An activity is eligible only when its state is `merged` or `pull_request_open`, delivery is proven, no local work is at risk and the activity is idle. A missing worktree does not block closure when the content is proven elsewhere.
+
+- **Open pull request.** The reviewed content must match the pull request head. The item is never preselected.
+- **Closed pull request.** The item is eligible only if the reviewed content is proven in the base. It is never preselected.
+- **Changed after review.** `changedAfterReview: true` means that you edited the reviewed files before delivery. `differingPaths` lists the files that differ. This requires an open or merged pull request from the activity branch in the same repository, a head commit available locally that contains the local tip, changes to the approved paths, a clean worktree on that branch and nothing unpushed. It does not prove that the edits preserve the reviewed behavior. Compare the files before selecting the item. It is never preselected.
+- **Shared branch or worktree.** Each activity is evaluated by its own reviewed paths. `sharedWith` lists the other open activities, and the item is not preselected. Unproven local work in a shared worktree blocks all of them.
+
+`preselected` is only a suggestion in the response. `task.delivery-close` acts on the explicit `selectedIds`.
+
+#### Local work at risk
+
+`atRisk` lists up to 100 paths that are `uncommitted`, `untracked` or `unpushed`, and `atRiskCount` gives the total. Closure stays blocked until their content is proven in the base or in the head of an open or merged pull request. Files ignored by Git are not reported, so check them yourself before removing a worktree.
+
+#### Limits and saved results
+
+A run stops after 60 seconds. Each Git read has 5 seconds and each GitHub read has 15 seconds. A run queries up to 20 distinct branches on GitHub and reads up to 200 matching commits per history search. Reaching a limit adds a reason and never makes an activity eligible. Retry with fewer `ids`.
+
+`overview` and `task.inspect` include the last result as `outsideDelivery`, with its `checkedAt` time. `stale: true` means that the activity record changed after the check. Reading it starts no Git or GitHub request, so later repository changes appear only after another check. Results stay in memory and disappear when the service restarts. The field is absent until the activity is checked.
+
 ---
 
 ## 4. Run your first Feature Delivery activity (`Implementar`)

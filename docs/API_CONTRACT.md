@@ -15,6 +15,7 @@ The browser obtains a local token from `GET /api/session`. Commands use `POST /a
 | task.answer | Answer pending questions; rerun the same stage under the existing frozen instructions. At stage `plan`, generic acknowledgements (`continue`, `continuar`, `ok`, `okay`, ignoring case, trailing punctuation and repeated pending question lines) are rejected before mutating task state, attempts or the queue, while concrete short factual answers remain accepted. Returned questions are deduplicated; if `plan` repeats a question already resolved on the same baseline, the activity stays in `awaiting_answers` with actionable feedback in `task.error` and records `planner_questions_repeated`. |
 | task.findings | Human remediation or acceptance decision with a reason. |
 | task.integrate | Human integration statement bound to the child revision/diff and fresh predecessor digests. |
+| task.delivery-check / delivery-close-preview / delivery-close | Read-only outside-delivery evidence, then digest-bound closure. Offset pages include `listDigest` for the ordered open activity IDs. It is not a closure digest. Adds optional `outsideDelivery` to overview and task.inspect. See “Close work delivered outside Factory” in the user guide. |
 | proposal.decide | Pending exact digest, human note and unchanged before-content for every file. |
 | proposal.revise | Replace a pending proposal with a new digest; no approval carries over. |
 | proposal.revert | Prepare an inverse instruction proposal; still requires human approval. |
@@ -119,6 +120,10 @@ Ordinary `task.findings` and `findings.select` follow `remediationSkill` even at
 Recount queued, blocked, interrupted, failed and `awaiting_answers` calls. Exclude running calls and calls awaiting proposal approval. Retries retain usage. `validation.failure` can require fixes and checks at `stage: "done"` without losing review. Budget increases require current digest confirmation. Cancellation preserves limits. Selection never executes.
 
 `factory.activities` with `detail: true` and `factory.inbox` use the same frozen policy as `task.inspect` for `budget.projection`. Summaries include `stage`, `status`, `reason` and `next`. Budget stops outrank automatic holds, workspace validation failures and interruptions. Pending decisions can set `next` with null `reason`. `ready_for_manual_review` sets `next` to `human_review`, `completed` to `read_report`. Both clear `reason` and suppress the summary budget warning.
+
+### Autonomy diagnostics
+
+Detailed administrative activity, inbox, progress and report reads expose up to 16 bounded autonomyDiagnostics signals. Incomplete verification can leave a decision pending. Full Auto may report resolution_verification_incomplete when verification fails. The optional factory_diagnose pendingDecision hint describes where to request a fresh decision. Neither changes authority, eligibility or revision. See the Autonomy diagnostics section of Guided Operations.
 
 ## Activity monitoring
 
@@ -349,6 +354,10 @@ When a historical checkout is unavailable, `overview` and `task.inspect` set `ch
 
 Tasks created by the current protocol use `contractVersion: 2`. Model output includes stage-specific `planDetails`, `answerDetails`, `deliveryDetails` and `reviewAssessment` (null outside the applicable stage). Reviews supply baseline, verdict, objective coverage, gate evidence, changed-file coverage and prior-finding resolutions. `incomplete` is a read-only execution that finished its stages but still has explicit unfinished static review checks. It requires a continuation, not implicit approval.
 
+
+### Manifest evidence
+
+For the bundled plugin, Quality and Review independently verify version-only changes using `TASK.pluginVersionEvidence` (path, versions, base, baseline, plan, proposal and file digests). A missing protected patch without proof requires explicit gaps and remaining checks. See the verified version-only evidence section of Guided Operations.
 
 ### Procedure-backed delivery and continuation
 
@@ -716,3 +725,7 @@ Keep sessions private. Project MCP restricts reads/dialogs. Admin `factory_capab
 - `workspace.moves-list` takes a project ID. `workspace.moves-preview` also takes the selected recovery ID. `workspace.moves-restore` requires the same IDs, the preview digest and explicit confirmation. Restoration never replaces an occupied directory.
 - `automation.reconcile` requires a project ID and interrupted execution ID. `pr.reconcile` reads the saved draft by number, verifies the original approval and updates the receipt. Neither command creates a PR or retries a push.
 - `factory.upgrade-status` reports whether a service restart is available. An older service without this operation must be stopped separately after completing work.
+
+### Restart
+
+`task.inspect.restart` distinguishes queued checkpoints from uncertain dispatch. Check receipts first. For a fresh first plan only, the local operator may return the exact `runnerChange` object with `task.approve-plan`. See the restart and isolated verification section of Guided Operations.

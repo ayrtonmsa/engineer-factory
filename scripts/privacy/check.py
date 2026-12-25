@@ -33,6 +33,9 @@ MAX_BLOB = 64 * MIB
 MAX_PACKAGE = 1024 * MIB
 MAX_TREE = 512 * MIB
 POLICY = 'scripts/privacy/reviewed-media.json'
+HISTORY_POLICY = 'scripts/privacy/reviewed-history.json'
+HISTORY_SHA256 = 'b8327563b01d7d78e0f2e306056c6a61730e023aec90ff94e486d95f2daaaccf'
+HISTORY = {}
 HEX = re.compile(r'[0-9a-f]{64}')
 OID = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
 MEDIA = {'.svg', '.png', '.webp', '.gif', '.mp4'}
@@ -167,10 +170,17 @@ def contributor_address(address):
         public_address(address)
 
 
-def inspect_text(text, name=''):
+def inspect_text(text, name='', fixture_spans=()):
     require('\0' not in text, 'binary-content')
     folded = text.casefold()
     require(not any(term in folded for term in DENY), 'local-deny-term')
+    # Character offsets in a sealed UTF-8 fixture, before any other substitutions.
+    # Keep the raw deny check above and scan the rest under today's rules.
+    end = len(text)
+    for start, stop in reversed(fixture_spans):
+        require(0 <= start < stop <= end, 'history-policy')
+        text = text[:start] + 'fixture' + text[stop:]
+        end = start
     if name == 'tests/openai-compatible-provider.test.mjs':
         key = 'process.env.ENGINEER_FACTORY_OPENAI_API_KEY'
         text = re.sub(rf"(?m)^  {re.escape(key)} = (?:'synthetic-key'|secret)$", '', text)
@@ -364,9 +374,11 @@ def inspect_mp4(data):
     require({b'moov', b'mdat'} <= top, 'invalid-media')
 
 
-def media(name, data):
-    require(REVIEWED.get(name) == sha256(data).hexdigest(), 'unreviewed-media')
+def media(name, data, historical_svg=None):
     ext = PurePosixPath(name).suffix.lower()
+    digest = sha256(data).hexdigest()
+    require(REVIEWED.get(name) == digest or (ext == '.svg' and historical_svg == digest),
+            'unreviewed-media')
     if ext == '.svg':
         inspect_text(data.decode('utf-8'), name)
         require(b'<svg' in data and b'<!ENTITY' not in data, 'invalid-media')
@@ -420,19 +432,25 @@ def blob(oid):
     return data
 
 
-def check_blob(name, oid):
+def check_blob(name, oid, commit=None):
     global TOTAL
-    key = (name, oid)
+    # Only diff sides of the original changes qualify. A new commit, tag
+    # message, final tree or package must never inherit a cached exception.
+    entry = HISTORY.get('blobs', {}).get(name, {}).get(oid)
+    review = entry if entry and commit in entry['changes'] else {}
+    key = (name, oid, bool(review))
     if key not in CACHE:
         safe_name(name)
         data = blob(oid)
+        if review:
+            require(sha256(data).hexdigest() == review['sha256'], 'history-policy')
         TOTAL += len(data)
         require(TOTAL <= 2 * MAX_PACKAGE and len(CACHE) < 100000, 'history-limit')
         if PurePosixPath(name).suffix.lower() in MEDIA:
-            media(name, data)
+            media(name, data, review.get('sha256'))
         else:
             require(not data.startswith((b'PK\x03\x04', b'\x1f\x8b', b'!<arch>\n', b'MZ\x90', b'\x7fELF')), 'unsupported-format')
-            inspect_text(data.decode('utf-8'), name)
+            inspect_text(data.decode('utf-8'), name, review.get('fixtureSpans', ()))
         CACHE[key] = sha256(data).hexdigest()
     return CACHE[key]
 
@@ -455,11 +473,20 @@ def tree(head, checkout=False):
     return result
 
 
-def inspect_git_metadata(text):
+def inspect_git_metadata(text, commit=None):
     # Local deny terms still apply to complete identities.
     folded = text.casefold()
     require(not any(term in folded for term in DENY), 'local-deny-term')
     headers, separator, message = text.partition('\n\n')
+    # Only the final automation trailer of eight individually pinned commits.
+    # No general co-author exemption, including on tags or amended commits.
+    expected = HISTORY.get('commits', {}).get(commit)
+    if expected:
+        require(sha256(text.encode()).hexdigest() == expected, 'history-policy')
+        body, newline, trailer = message.rstrip('\n').rpartition('\n')
+        require(newline and sha256(trailer.encode()).hexdigest() == HISTORY['automationTrailer'],
+                'history-policy')
+        message = body + newline + trailer.rpartition('<')[0]
     # Git permits machine-local addresses that ordinary prose matching misses.
     # Restrict structured identity validation to the object headers. Contributors
     # keep their own address in commits. Release taggers use a public address.
@@ -518,7 +545,7 @@ def history(base, head, expected_head=None, expected_name=None):
     require(len(commits) <= 10000, 'history-limit')
     for commit in commits:
         require(OID.fullmatch(commit), 'invalid-object')
-        inspect_git_metadata(git('cat-file', 'commit', commit, limit=4*MIB).decode('utf-8'))
+        inspect_git_metadata(git('cat-file', 'commit', commit, limit=4*MIB).decode('utf-8'), commit)
         rows = git('diff-tree', '--root', '-m', '-r', '--raw', '-z', '--no-commit-id',
                    '--no-renames', '--no-abbrev', commit).split(b'\0')
         require(rows.pop() == b'' and len(rows) % 2 == 0, 'invalid-diff')
@@ -530,7 +557,7 @@ def history(base, head, expected_head=None, expected_name=None):
             for mode, oid in ((oldmode, old), (newmode, new)):
                 if mode != '000000':
                     require(mode in ('100644', '100755'), 'unsupported-entry')
-                    check_blob(name, oid)
+                    check_blob(name, oid, commit)
     return tree(end)
 
 
@@ -822,7 +849,7 @@ def distribution(action, arch):
         require(not git('status', '--porcelain=v1', '-z', '--untracked-files=all') and
                 not dist.exists() and not guest_record.exists() and not host_record.exists(), 'unclean-build')
         sources = tree(head, True)
-        for path in ('scripts/privacy/check.py', POLICY, 'packaging/ubuntu/build.sh',
+        for path in ('scripts/privacy/check.py', POLICY, HISTORY_POLICY, 'packaging/ubuntu/build.sh',
                      'packaging/windows/build.sh', 'packaging/macos/build.py'):
             require(path in sources, 'missing-producer')
         return
@@ -863,7 +890,9 @@ def distribution(action, arch):
 
 
 def main(args):
-    global DENY, REVIEWED
+    global DENY, REVIEWED, HISTORY, TOTAL
+    DENY, TOTAL = (), 0
+    CACHE.clear()
     require(git('rev-parse', '--show-toplevel').decode().rstrip('\n') == str(ROOT), 'repository-root')
     if 'FACTORY_PRIVACY_DENY_FILE' in os.environ:
         path = Path(os.environ['FACTORY_PRIVACY_DENY_FILE'])
@@ -871,6 +900,13 @@ def main(args):
         regular(path, 65536)
         DENY = tuple(line.strip().casefold() for line in path.read_text(encoding='utf-8').splitlines() if line.strip())
         require(0 < len(DENY) <= 512 and all(2 <= len(t) <= 256 for t in DENY), 'deny-file')
+    historical = ROOT / HISTORY_POLICY
+    require(historical.resolve() == historical, 'history-policy')
+    regular(historical, MIB)
+    data = historical.read_bytes()
+    require(data == git('show', 'HEAD:' + HISTORY_POLICY) and
+            sha256(data).hexdigest() == HISTORY_SHA256, 'history-policy')
+    HISTORY = parse(data)
     policy = ROOT / POLICY
     require(policy.resolve() == policy, 'media-policy')
     regular(policy, MIB)

@@ -35,7 +35,10 @@ export function writeJson(path, value) {
 export function readJson(path) { return JSON.parse(readFileSync(path, 'utf8')) }
 export function git(root, args, environment = {}, mountArgs = []) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/API_KEY|TOKEN|SECRET|PASSWORD/i.test(name)))
-  const argv = ['-C', root, ...args]
+  // Even with optional locks disabled, diff can refresh stat entries after
+  // a restore. Inspection must leave the protected worktree index byte-identical.
+  const diff = args[0]==='diff' && args[1]==='--no-ext-diff' && args[2]==='--binary'
+  const argv = ['-C', root, ...(diff ? ['-c','diff.autoRefreshIndex=false'] : []), ...args]
   const isolated = mountArgs.length > 0
   return execFileSync(isolated ? 'bwrap' : 'git', isolated ? ['--args','0','--','git',...argv] : argv, {
     ...(isolated && {input:Buffer.from(mountArgs.join('\0')+'\0')}), encoding: 'utf8', stdio: [isolated ? 'pipe' : 'ignore', 'pipe', 'pipe'], timeout: 30_000, maxBuffer: 20 * 1024 * 1024, env: { ...inherited, ...environment, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } }).trimEnd()

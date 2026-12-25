@@ -19,6 +19,20 @@ function taskRow(task) {
 
 function appendSummary(summary, event, integrity=journalLink(summary.integrity,event)) {
   summary.integrity=integrity
+  // Keep one bounded observation over an uninterrupted sequence of budget updates.
+  // Recompute from the existing journal on cold reads. Never issue authority here.
+  if (event.type === 'resolution_verification_incomplete') {
+    const {taskId, status, anchored, at, data} = event
+    summary.incompleteTest = {taskId, status, anchored, at, data:{stage:data?.stage, baseline:data?.baseline}}
+  } else if (summary.incompleteTest) {
+    const prior = summary.last
+    if (event.type !== 'budget_increased' || !event.frame || !event.anchored ||
+        event.taskId !== summary.incompleteTest.taskId || event.status !== summary.incompleteTest.status ||
+        event.frame.status !== 'awaiting_findings_decision' || event.frame.stage !== 'simplify' ||
+        event.frame.baseline !== summary.incompleteTest.data.baseline ||
+        (prior.type === 'budget_increased' && (digest(event.frame) !== digest(prior.frame) ||
+          digest(event.data.before) !== digest(prior.data.after)))) delete summary.incompleteTest
+  }
   summary.last = event
   if (isStageUsageEvent(event)) summary.usage.push(event)
   const transition = timingTransition(event)

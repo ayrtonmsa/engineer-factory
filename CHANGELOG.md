@@ -1,5 +1,18 @@
 # Engineer Factory changelog
 
+## Unreleased
+
+## 0.4.7
+
+- Keep reservations and causal history visible across restarts. Distinguish a queued checkpoint from a dispatch with an unknown outcome. Allow a local first approval of an unchanged pending plan across a runner upgrade.
+- Verify test-only Simplify proposals using a bound isolated recipe. Preserve Quality and Review. Hold ambiguous recurrence, stale evidence and changes outside the approved scope.
+- Recover eligible mobile decisions with fresh confirmation and reconcile recorded outcomes before a retry. Keep structural exceptions and budget changes under local control.
+- Verify plugin version evidence against its exact manifest. Distinguish synthetic package checks from an upgrade between two builds.
+
+- Warn when the open activity list changes between pages. CLI and MCP clients can compare `listDigest` across pages.
+- Recognize activity work committed, pushed or merged outside Factory through the dashboard, administrative MCP and CLI using read-only Git and GitHub evidence. Check open activities on demand, review delivery states and confirm a reversible batch closure with explicit selection. Factory rechecks the evidence and blocks closure when local work is at risk. MCP closure requires local desktop confirmation.
+- Corrected the delivery state for a clean activity without applied proposals on an already pushed shared branch without a pull request. It now reports `no_changes` with `no_reviewed_content` and remains ineligible for closure.
+
 ## 0.4.6
 
 - Added `read_batch` to the read-only checkout tools so an agent can request up to eight known file ranges or literal searches in one bounded call. Each item passes the same access checks as a single read.
