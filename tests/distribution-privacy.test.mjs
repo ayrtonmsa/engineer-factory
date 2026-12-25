@@ -8,6 +8,7 @@ import {crc32,deflateSync,gzipSync} from 'node:zlib'
 import {digest as hash,safePath} from '../src/files.mjs'
 
 const checker=resolve('scripts/privacy/check.py')
+const historical='scripts/privacy/reviewed-history.json'
 const policy='scripts/privacy/reviewed-media.json'
 const marker='gh'+'p_'+'Q'.repeat(32)
 const privatePath=['','home','fixture-private','project'].join('/')
@@ -75,6 +76,7 @@ function makeSut(t,files={},media={}){
   }
   git('init','-q','-b','main')
   write('.gitignore','dist/\n')
+  write(historical,readFileSync(historical))
   write(policy,JSON.stringify(media))
   write('README.md','Public example <fixture@example.invalid>\n')
   for(const [name,data] of Object.entries(files))write(name,data)
@@ -108,6 +110,85 @@ test('current distribution sources pass independently of personal Git history',t
   s.git('add','--force','--','.')
   s.commit()
   s.check(['source','HEAD'])
+})
+
+test('the sealed history policy rejects drift even if the new policy is committed',t=>{
+  const s=makeSut(t)
+  s.write(historical,readFileSync(historical,'utf8')+'\n')
+  s.expectSourceRefusal('HEAD','history-policy')
+  s.commit()
+  s.expectSourceRefusal('HEAD','history-policy')
+})
+
+test('historical permissions cannot leak from cached diff sides to other contexts',t=>{
+  const s=makeSut(t)
+  const ledger=JSON.parse(readFileSync(historical))
+  const name='tests/factory-read-mcp.test.mjs'
+  const oid=Object.keys(ledger.blobs[name])[0]
+  const available=spawnSync('git',['--no-replace-objects','cat-file','-e',oid],{
+    env:{...process.env,GIT_NO_LAZY_FETCH:'1'},stdio:'ignore'
+  })
+  if(available.status!==0)return t.skip('Historical objects unavailable in this snapshot')
+  // Use real objects in one checker process so cache hits are observable.
+  s.command('python3',['-B','-c',`
+import os, sys
+os.chdir(sys.argv[1])
+sys.path.insert(0, 'scripts/privacy')
+import check as c
+from pathlib import Path
+c.HISTORY = c.parse(Path(c.HISTORY_POLICY).read_bytes())
+c.REVIEWED = c.parse(Path(c.POLICY).read_bytes())
+def refused(reason, fn, *args):
+    try:
+        fn(*args)
+    except c.Refusal as error:
+        if str(error) == reason:
+            return
+    raise AssertionError(reason)
+for name, objects in c.HISTORY['blobs'].items():
+    reason = 'unreviewed-media' if name.endswith('.svg') else 'credential'
+    for oid, entry in objects.items():
+        for commit in entry['changes']:
+            if c.check_blob(name, oid, commit) != entry['sha256']:
+                raise AssertionError('digest')
+        if entry.get('fixtureSpans'):
+            start, stop = entry['fixtureSpans'][0]
+            c.DENY = (c.blob(oid).decode()[start:stop].casefold(),)
+            c.CACHE.clear()
+            refused('local-deny-term', c.check_blob, name, oid, entry['changes'][0])
+            c.DENY = ()
+            c.check_blob(name, oid, entry['changes'][0])
+        refused(reason, c.check_blob, name, oid)
+        refused(reason, c.check_blob, name, oid, '0' * 40)
+        refused(reason, c.check_blob, 'copy/' + name, oid, entry['changes'][0])
+for commit in c.HISTORY['commits']:
+    raw = c.git('cat-file', 'commit', commit).decode()
+    c.inspect_git_metadata(raw, commit)
+    refused('private-identifier', c.inspect_git_metadata, raw)
+    refused('history-policy', c.inspect_git_metadata, raw + ' ', commit)
+`,process.cwd()])
+  const read=(kind,id)=>s.command('git',['--no-replace-objects','-C',process.cwd(),'cat-file',kind,id],{GIT_NO_LAZY_FETCH:'1'})
+  const fixture=read('blob',oid)
+  const diagram='docs/assets/pr-review-flow.svg'
+  const image=read('blob',Object.keys(ledger.blobs[diagram])[0])
+  for(const [path,bytes,reason] of [
+    [name,fixture,'credential'],['tests/copy.test.mjs',fixture,'credential'],
+    [name,fixture+'\n','credential'],[name,fixture+marker,'credential'],
+    [diagram,image,'unreviewed-media'],[diagram,image+'\n','unreviewed-media']
+  ]){
+    const base=s.git('rev-parse','HEAD')
+    s.write(path,bytes)
+    s.commit()
+    rmSync(join(s.root,path))
+    s.commit()
+    s.expectSourceRefusal(base,reason)
+  }
+  const trailer=read('commit',Object.keys(ledger.commits)[0]).toString().trimEnd().split('\n').at(-1)
+  s.git('tag','-a','fixture-history','-m',trailer)
+  assert.equal(s.check(['source','HEAD','fixture-history'],false),'Distribution privacy check refused: private-identifier')
+  const base=s.git('rev-parse','HEAD')
+  s.commit('New message\n\n'+trailer)
+  s.expectSourceRefusal(base,'private-identifier')
 })
 
 test('published examples are scoped to their exact contexts and local terms still win',t=>{
